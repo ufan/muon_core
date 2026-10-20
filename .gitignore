@@ -1,0 +1,8 @@
+# Local environment artifacts
+/.codex
+/.agents/
+/.aws/
+
+# Out-of-source build directories
+/build/
+/build-*/
