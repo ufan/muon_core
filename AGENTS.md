@@ -1,0 +1,10 @@
+# contracts — agent rules
+
+Platform-wide rules: `../platform/AGENTS.md` (or the generated workspace-root `AGENTS.md`).
+
+- This repository is the single source of truth for cross-project contracts. See `README.md` for what lives where.
+- Every change here starts from an approved change proposal in `platform/changes/`. Agents may draft contract changes but must not treat them as final without human approval.
+- Prefer machine-readable definitions (ASN.1, protobuf/flatbuffers, JSON Schema, OpenAPI/AsyncAPI, YAML transition tables) over prose. Prose documents explain; schemas decide.
+- Mark every change as breaking or additive. Breaking changes need a version bump according to the semver policy in `README.md`.
+- Do not add implementation code. Codegen configuration and schema validation helpers are allowed.
+- Consumers pin a revision via `platform/west.yml`. After a contract change merges, a manifest update is needed (skill `bump-manifest`).
