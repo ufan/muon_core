@@ -11,6 +11,6 @@ Entry point for the DAQ specification (ADR-010 §2). This file only indexes; the
 | Supported hardware | [doc/supported-hardware.md](doc/supported-hardware.md) |
 | Cross-project contracts | `contracts/` project at the revision pinned in `platform/west.yml` |
 | Current change | `platform/changes/2026-10-daq-iteration-1/` |
-| Legacy references | `usb-app2-legacy` (`../legacy/usb_app2`) and `muon400-process-legacy` (`../legacy/muon400_process/src/fx3`); declared in [west.yml](west.yml) and `platform/west.yml`; inventory in `platform/legacy_inventory.md` |
+| Legacy references | `usb-app2-legacy` (`../legacy/usb_app2`) and `muon400-process-legacy` (`../legacy/muon400_process/src/fx3`); declared in [west.yml](west.yml) and `platform/west.yml`; inventory in `platform/docs/legacy_inventory.md` |
 
 Tests should name the `FR-NNN` IDs they cover.
