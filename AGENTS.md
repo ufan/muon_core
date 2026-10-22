@@ -2,7 +2,7 @@
 
 - This project is the `daq` west project (maturity `active`) in the muon platform workspace. Platform-wide rules: `../platform/AGENTS.md` (also generated at the workspace root). Rules in this file add to them for DAQ work.
 - Specification index: [SPEC.md](SPEC.md). Current iteration change proposal: `../platform/changes/2026-10-daq-iteration-1/`.
-- Cross-project contracts (raw-capture format, service API, state-machine tables) come from the `contracts` project at the revision pinned in `../platform/west.yml`. Do not copy them here. Hardware-facing contracts stay in `ref/` (see the open ownership issue in `../contracts/README.md`).
+- Cross-project contracts (raw-capture format, service API, state-machine tables) come from the `contracts` project at the revision pinned in `../platform/west.yml`. Do not copy them here. The device ↔ host wire protocol is owned here, in `ref/<target>/` (decided 2026-10-22; `contracts` holds only cross-repository contracts).
 - Verify with `west verify daq` (workspace) or the plain command below (anywhere). West is never required inside this repo.
 - Legacy references (read-only, locked on disk with commits and pushes disabled; never edit, build in place, or depend on them):
   - `../legacy/usb_app2` (`jw-1404/usb_app2`, branch `daemon-dev`; `deploy` = field). Primary prototype reference. See `doc/guides/prototype-reference.md`.
