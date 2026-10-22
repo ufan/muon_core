@@ -7,10 +7,10 @@
 - Legacy references (read-only, locked on disk with commits and pushes disabled; never edit, build in place, or depend on them):
   - `../legacy/usb_app2` (`jw-1404/usb_app2`, branch `daemon-dev`; `deploy` = field). Primary prototype reference. See `doc/guides/prototype-reference.md`.
   - `../legacy/muon400_process/src/fx3` (gitee `chinamyworld/muon400_process`, submodule `fx3`). Older FX3 readout.
-  - Fetch and lock them with `west refs sync`. Build legacy code only in `west refs build-dir <name>`.
+  - Fetch and lock them with `west legacy sync`. Build legacy code only in `west legacy build-dir <name>`.
 - Test data: reference datasets as `<id>@<version>` from the `testdata` project (`../testdata/README.md`); pin them in `tests/golden.yml`; golden tests are labelled `golden` and skip when the data is missing on the host. Never write into the data root.
 - Prototype lane (ADR-010 §8): prototyping inside this repo needs no platform change proposal. A proposal is needed only to change `contracts/`, or to promote prototype behaviour into the spec baseline.
-- Workspace features (legacy references, agent files, skills, test data) come from a west workspace: the platform one, or a DAQ-only one with `west init -m git@github.com:ufan/muon_daq.git --mr prototype/fx3-gen1 ws && cd ws && west update && west refs sync && west agents-sync`. A plain clone of this repo is enough to build and test: `cmake -S . -B build && cmake --build build && ./build/muon_daq_state_machine_smoke`.
+- Workspace features (legacy projects, agent files, skills, test data) come from a west workspace: the platform one, or a DAQ-only one with `west init -m git@github.com:ufan/muon_daq.git --mr prototype/fx3-gen1 ws && cd ws && west update && west legacy sync && west agents-sync`. A plain clone of this repo is enough to build and test: `cmake -S . -B build && cmake --build build && ./build/muon_daq_state_machine_smoke`.
 
 # Development workflow
 

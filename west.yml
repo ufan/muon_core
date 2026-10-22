@@ -2,7 +2,7 @@
 #
 # Declares what DAQ needs, so DAQ can be developed on its own:
 #   west init -m git@github.com:ufan/muon_daq.git ws && cd ws && west update   # repo-rooted workspace
-#   then: west refs sync && west agents-sync
+#   then: west legacy sync && west agents-sync
 #
 # The platform hub imports this file; hub definitions take precedence.
 # Remote names and URLs must match platform/west.yml. Never `import` the hub (cycle).
@@ -46,8 +46,8 @@ manifest:
       path: platform
       west-commands: scripts/west-commands.yml
 
-    # DAQ-only legacy reference, at the central legacy location (ADR-009 §5, §15).
-    # Fetched and locked read-only with `west refs sync`.
+    # DAQ-only managed legacy project, at the central legacy location (ADR-009 §5, §15).
+    # Fetched and locked read-only with `west legacy sync`.
     - name: usb-app2-legacy
       remote: jw-1404
       repo-path: usb_app2
@@ -57,5 +57,5 @@ manifest:
       userdata:
         role: prototype DAQ software tested on the current hardware
         maturity: legacy
-        reference_for: [daq]
+        informs: [daq]
         spec: daq/doc/guides/prototype-reference.md
