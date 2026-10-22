@@ -1,6 +1,6 @@
 # contracts — agent rules
 
-Platform-wide rules: `../platform/AGENTS.md` (or the generated workspace-root `AGENTS.md`). If `../platform` does not exist, this repository is checked out on its own: follow this file, and read the platform docs on GitHub (`ufan/muon_platform`). Set up agent files with `muon-ws agents sync` (see the platform `04_workflow/WORKSPACE_GUIDE.md`). West is never required inside this repo.
+Platform-wide rules: `../platform/AGENTS.md` (or the generated workspace-root `AGENTS.md`). Workspace features (agent files, skills) come from a west workspace (`platform/04_workflow/WORKSPACE_GUIDE.md`); nothing in this repository needs west.
 
 - This repository is the single source of truth for cross-project contracts. See `README.md` for what lives where. Device ↔ host wire protocols are not here: they belong to `daq/ref/<target>/`.
 - Every change here starts from an approved change proposal in `platform/changes/`. Agents may draft contract changes but must not treat them as final without human approval.
