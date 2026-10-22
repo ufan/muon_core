@@ -1,0 +1,13 @@
+# Local environment artifacts
+/.codex
+/.agents/
+/.aws/
+
+# Out-of-source build directories
+/build/
+/build-*/
+
+# west agents-sync generated agent files (ADR-009 §14)
+/.agents/skills/muon-*
+/.claude/skills/muon-*
+/.claude/settings.local.json
