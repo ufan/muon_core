@@ -8,6 +8,7 @@
   - `../legacy/usb_app2` (`jw-1404/usb_app2`, branch `daemon-dev`; `deploy` = field). Primary prototype reference. See `doc/guides/prototype-reference.md`.
   - `../legacy/muon400_process/src/fx3` (gitee `chinamyworld/muon400_process`, submodule `fx3`). Older FX3 readout.
   - Fetch and lock them with `muon-ws refs sync` (or `west refs sync`). Build legacy code only in `muon-ws refs build-dir <name>`.
+- Test data: reference datasets as `<id>@<version>` from the `testdata` project (`../testdata/README.md`); pin them in `tests/golden.yml`; golden tests are labelled `golden` and skip when the data is missing on the host. Never write into the data root.
 - Prototype lane (ADR-010 §8): prototyping inside this repo needs no platform change proposal. A proposal is needed only to change `contracts/`, or to promote prototype behaviour into the spec baseline.
 - If `../platform` does not exist, this repository is checked out on its own. Follow this file for DAQ work. Get platform docs and contracts from GitHub (`ufan/muon_platform`, `ufan/muon_contracts`). Set up references and agent files with `uv tool install "git+https://github.com/ufan/muon_platform#subdirectory=tools/muon_ws"`, then `muon-ws refs sync` and `muon-ws agents sync`. Verify with `cmake -S . -B build && cmake --build build && ./build/muon_daq_state_machine_smoke`.
 

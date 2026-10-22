@@ -33,6 +33,13 @@ manifest:
       path: contracts
       groups: [contracts]
 
+    # Versioned test datasets (catalog + tool; bytes local only). Pin versions in tests/golden.yml.
+    - name: testdata
+      repo-path: muon_testdata
+      path: testdata
+      groups: [testdata]
+      west-commands: tools/west-commands.yml
+
     # The hub as a plain project: platform docs, skills and west extensions (not imported).
     - name: platform
       repo-path: muon_platform
