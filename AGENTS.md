@@ -1,3 +1,16 @@
+# Platform context
+
+- This project is the `daq` west project (maturity `active`) in the muon platform workspace. Platform-wide rules: `../platform/AGENTS.md` (also generated at the workspace root). Rules in this file add to them for DAQ work.
+- Specification index: [SPEC.md](SPEC.md). Current iteration change proposal: `../platform/changes/2026-10-daq-iteration-1/`.
+- Cross-project contracts (raw-capture format, service API, state-machine tables) come from the `contracts` project at the revision pinned in `../platform/west.yml`. Do not copy them here. Hardware-facing contracts stay in `ref/` (see the open ownership issue in `../contracts/README.md`).
+- Verify with `west verify daq` (workspace) or the plain command below (anywhere). West is never required inside this repo.
+- Legacy references (read-only, locked on disk with commits and pushes disabled; never edit, build in place, or depend on them):
+  - `../legacy/usb_app2` (`jw-1404/usb_app2`, branch `daemon-dev`; `deploy` = field). Primary prototype reference. See `doc/guides/prototype-reference.md`.
+  - `../legacy/muon400_process/src/fx3` (gitee `chinamyworld/muon400_process`, submodule `fx3`). Older FX3 readout.
+  - Fetch and lock them with `muon-ws refs sync` (or `west refs sync`). Build legacy code only in `muon-ws refs build-dir <name>`.
+- Prototype lane (ADR-010 §8): prototyping inside this repo needs no platform change proposal. A proposal is needed only to change `contracts/`, or to promote prototype behaviour into the spec baseline.
+- If `../platform` does not exist, this repository is checked out on its own. Follow this file for DAQ work. Get platform docs and contracts from GitHub (`ufan/muon_platform`, `ufan/muon_contracts`). Set up references and agent files with `uv tool install "git+https://github.com/ufan/muon_platform#subdirectory=tools/muon_ws"`, then `muon-ws refs sync` and `muon-ws agents sync`. Verify with `cmake -S . -B build && cmake --build build && ./build/muon_daq_state_machine_smoke`.
+
 # Development workflow
 
 - Follow a prototype-first workflow: briefly agree on features and component boundaries, build a runnable prototype for real hardware testing, iterate from feedback, then revisit architecture and prepare formal implementation documents. Existing design documents are provisional; do not delay the prototype with speculative design work.

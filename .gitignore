@@ -6,3 +6,9 @@
 # Out-of-source build directories
 /build/
 /build-*/
+
+# muon-ws generated agent files (ADR-009 §14)
+/.agents/skills/muon-*
+/.claude/skills/muon-*
+/.claude/settings.local.json
+/.muon/
