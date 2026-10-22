@@ -1,5 +1,9 @@
 # Development workflow
 
+- Follow a prototype-first workflow: briefly agree on features and component boundaries, build a runnable prototype for real hardware testing, iterate from feedback, then revisit architecture and prepare formal implementation documents. Existing design documents are provisional; do not delay the prototype with speculative design work.
+- The agreed prototype test interfaces are a CLI and a simple browser dashboard for quick hardware-test iterations. Both use the same DAQ control/status API; keep the dashboard thin and focused on demonstrating the main functions.
+- Implement and make the CLI toolset available before starting any local TUI or GUI. Add local interactive interfaces later when needed, using the shared service API; they must not introduce capabilities that are unavailable through the CLI. Deliver the prototype CLI before its thin browser dashboard as well.
+- Provide a self-contained Linux/systemd test harness in this repository for upper-layer integration: a test agent beside DAQ and a test server that can run locally or on another Linux host. Use lightweight Python tooling, native files/HTTP/journald, and independent systemd services. This is test tooling, not the production instrument controller. See `doc/guides/instrument-test-harness.md`.
 - Development in this project is test driven. Write or update a test that demonstrates the required behavior or reproduces a bug before implementing the change, then run the relevant tests to verify it.
 - `jw-muon-150test` is the project's hardware test and debug machine. It is connected to real DAQ hardware and can be used for hardware integration tests and debugging.
 - Connect using `ssh jw-muon-150test`. The verified remote hostname is `muon-150test`.
@@ -40,6 +44,9 @@
 
 ## Streaming and durability
 
+- Deploy headlessly with one DCM per daemon. Network outages are expected: continue autonomous acquisition while local capacity permits, retaining raw data for later upload or peripheral export over days, weeks, or months as capacity allows.
+- DAQ owns capture/spooling, stable run/segment identities, integrity metadata, replay/export reads, live raw/event/status interfaces, capacity reporting, and persistent acquisition alarms. The upper instrument layer owns server connections/credentials, reliable upload/retry and verified remote acknowledgements, retention/deletion policy, and export scheduling. Provide contracts and tests that support these integrations without absorbing the entire system into DAQ.
+- When local storage cannot retain further raw data and no confirmed remote backup permits safe reclamation, stop acquisition and raise a persistent alarm. Never overwrite unexported/unconfirmed raw data. Network or monitoring disconnection alone must not stop acquisition while local recording remains viable.
 - Persist raw acquisition data before best-effort downstream fan-out. Keep live consumers isolated from persistence latency.
 - Produce replayable raw captures preserving byte fidelity, arrival order, and source metadata; retain host timing metadata when available. Record run/session metadata and file boundaries.
 - Use append-only raw persistence with file rotation and an explicit fsync policy; do not default to per-packet fsync.

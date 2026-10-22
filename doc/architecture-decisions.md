@@ -44,6 +44,18 @@ Use bounded buffering and explicit overload/loss reporting. Monitoring work must
 
 The first implementation target is [fx3/gen1](../ref/fx3/gen1/), including its [formal protocol specification](../ref/fx3/gen1/formal_protocol_spec.md). Prototype code and historical documents provide secondary context; when they conflict with the applicable hardware references, record the discrepancy and follow `ref/`. Implement this target before adding generalization for future hardware.
 
+## Agreed deployment constraints — 2026-10-21
+
+These constraints guide prototype work; detailed architecture remains provisional pending hardware trials.
+
+- One DCM per daemon, running autonomously in a headless instrument.
+- External servers receive raw backups and live status/event monitoring through upper-layer integration. Local disk retains data across network outages for as long as capacity allows and supports later upload or peripheral export.
+- DAQ provides acquisition, durable spooling, stable capture identities/integrity metadata, resumable reads, live subscriptions, capacity reporting, and persistent alarms. Upload policy, server credentials, verified remote acknowledgements, retention/deletion decisions, and export scheduling belong to the upper instrument layer.
+- Stop acquisition and raise a persistent alarm when storage cannot retain more data without overwriting unexported/unconfirmed captures. Network loss alone does not stop acquisition while local recording is viable.
+- Prototype first: brief scope/boundary discussion, runnable hardware demonstration, short iterations, then architecture refinement and formal implementation documents.
+
+See [deployment requirements](feature-requirements.md#headless-operation-and-external-integration) for validation expectations and open policies.
+
 ## Maintaining decisions
 
 For new decisions, record context, the chosen approach, consequences, and status. Mark superseded decisions and link their replacements. Keep behavior requirements in [feature-requirements.md](feature-requirements.md) and detailed contracts in [specs/](specs/README.md).

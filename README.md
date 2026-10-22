@@ -11,6 +11,7 @@ Hardware design files in [ref/](ref/) are the single source of truth for hardwar
 The current DAQ hardware is specified by [ref/fx3/gen1/formal_protocol_spec.md](ref/fx3/gen1/formal_protocol_spec.md).
 
 - [Architecture decisions](doc/architecture-decisions.md): design rationale, system diagram, process model, module ownership, and subsystem boundaries.
+- [Architecture review](doc/architecture-review.md): implementation gaps, researched alternatives, and pending design choices.
 - [Supported hardware](doc/supported-hardware.md): hardware types, versions, variants, authoritative references, and support status.
 - [Feature requirements](doc/feature-requirements.md): requirement IDs, acceptance evidence, streaming behavior, diagnostics, security, and scope exclusions.
 - [Roadmap](doc/roadmap.md): proposed phases and exit criteria.

@@ -17,6 +17,18 @@ Status: initial requirements baseline. Inclusion here does not imply implementat
 | FR-011 | Preprocess integration as a stream consumer | Integration tests demonstrate raw feed delivery and consumer failure isolation. |
 | FR-012 | Fast online event building for muography monitoring, including live muon rate and track quality | Tests verify event association and metric correctness with known fixtures; replay and hardware tests measure throughput, monitoring latency, queue bounds, and overload behavior against agreed targets without stalling raw capture. |
 
+## Headless operation and external integration
+
+Agreed deployment requirements (2026-10-21): one DCM per daemon, normally hosted in a headless instrument. Raw streams are pushed to an external server for backup; DAQ status and built/reconstructed event objects are pushed for monitoring. Local disk provides durable backup/cache during unstable or absent connectivity, allowing autonomous operation for days, weeks, or months as capacity permits. Retained data must be available for catch-up upload after reconnection and explicit export through local peripherals.
+
+DAQ owns raw capture/spooling, run/segment identities, ordering and integrity metadata, capacity/status reporting, replay/resumable read interfaces, and live raw/event/status interfaces. The upper instrument layer owns server destinations and credentials, upload/retry and verified remote acknowledgements, retention/deletion policy, and upload/peripheral-export scheduling. Supply testable interfaces and integration fixtures for these responsibilities; do not require the DAQ core to implement the entire instrument/server system.
+
+**Storage exhaustion policy:** when no space remains for continued retention and no confirmed remote backup permits safe reclamation, stop acquisition and raise a persistent alarm. Never overwrite unexported/unconfirmed raw data. Detect approaching exhaustion early enough to attempt a controlled stop; record any incomplete or uncertain tail. Network loss or a slow monitoring consumer alone must not stop locally sustainable acquisition.
+
+Acceptance evidence must cover network outage/recovery, long-lived retained segments, interrupted/resumed export reads, restart recovery, confirmed-versus-unconfirmed retention handling, and capacity exhaustion. Verify that acquisition stops without overwriting retained data and that the alarm remains observable after process restart. Alarm acknowledgement/clearance and restart/resume policy still need a concrete prototype contract; reconnection alone does not prove safe storage reclamation.
+
+Historical event catch-up policy (retained event objects versus regeneration from raw data), durability checkpoint intervals, and the precise transfer protocol remain open for prototype testing.
+
 ## Muography event building and monitoring
 
 Provide an online event builder and lightweight track-quality processing downstream of the raw stream. Expose muon rate, track-quality indicators, and monitoring health through the shared service interfaces so operators can inspect acquisition in real time.
@@ -161,6 +173,10 @@ Optional live debug outputs:
 - board coverage summaries from downstream stages
 
 ## Local and remote UI model
+
+For current prototype tests, provide a CLI and a simple browser dashboard for quick iteration. Both must use the shared DAQ control/status API. This is a test interface for the headless service; acquisition must continue independently of connected clients.
+
+The CLI toolset must be implemented and available before any local TUI or GUI development. Deliver the prototype CLI before the browser dashboard too. Local interactive interfaces may be added as needs emerge, but their control and inspection capabilities must also be available through the CLI and shared service API.
 
 The UI should be a thin client over the service API.
 
