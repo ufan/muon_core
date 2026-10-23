@@ -1,0 +1,5 @@
+# muon metadata for this repository (platform ADR-012).
+maturity: active
+role: "scientific domain: DAQ, scientific contracts, conditions interpretation, preprocess, recon, runners"
+spec: core/SPEC.md
+verify: cmake --preset dev && cmake --build --preset dev -j && ctest --preset dev

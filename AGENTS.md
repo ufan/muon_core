@@ -1,9 +1,26 @@
-# Core agent guide
+# core: agent rules
 
-Read the platform-wide rules at `../platform/AGENTS.md` when using a workspace; this file and module rules apply in a standalone clone. ADR-012 defines repository ownership. Core contains shared online/offline implementation and canonical `contracts/`; external config contains detector parameter payloads. Do not vendor config, test data or legacy code.
+`muon_core` is the scientific domain of the platform: DAQ, scientific contracts, conditions
+interpretation, preprocess, reconstruction and the online/offline runners. Platform rules:
+`../platform/AGENTS.md` (or the generated workspace-root `AGENTS.md`). Module rules are in
+`daq/AGENTS.md` and `contracts/AGENTS.md`.
 
-Keep modules behind explicit CMake targets and APIs. Algorithms consume EDM and immutable conditions; hardware access stays behind domain services. Preserve raw data, scientific provenance, Linux ARM64 compatibility and existing DAQ requirement IDs. There are no implemented conditions, preprocess or recon modules yet.
+| Path | What | Status |
+|---|---|---|
+| `daq/` | device control, raw capture, persistence, fan-out | prototype |
+| `contracts/science/` | raw capture, EDM, pipeline records, DAQ service API, DAQ device state machine | placeholders |
+| `contracts/system/` | domain-service pattern, telemetry catalog, time base (moves to `muon_contracts` when a second domain needs it) | placeholders |
+| `docs/conditions.md` | conditions boundary: payloads in `config`, interpretation here | direction |
+| future `conditions/`, `preprocess/`, `recon/`, runners | shared by online and offline | planned |
 
-Use `cmake --preset dev && cmake --build --preset dev && ctest --preset dev` or `west verify core` in a workspace. Tests must be nonempty. Verify hardware separately when behavior changes. Never edit or build inside legacy references or golden data roots.
+Rules:
+- Online and offline use the **same** library targets. Never duplicate an algorithm for offline use.
+- Algorithms consume EDM objects and immutable conditions snapshots. They never read files, config
+  branches or live telemetry directly.
+- Nothing in core depends on other domain repositories. Data from sensor domains arrives only
+  through `contracts/system` (telemetry, time, conditions).
+- Keep Linux ARM64 compatible. Keep heavy dependencies (ROOT, Qt, VTK) out of core libraries.
+- Raw data is immutable. Every scientific product records the core SHA and the conditions snapshot identity.
 
-Ordinary cross-module changes may land atomically in one core commit. Shared contract changes and promotions into the specification baseline require an approved platform change proposal. Use a matching topic branch in platform only when platform integration/docs also change. Do not create remotes, push or delete branches without user confirmation.
+Verify: `muon verify core`. Without the tool:
+`cmake --preset dev && cmake --build --preset dev && ctest --preset dev`.

@@ -42,7 +42,7 @@ set_target_properties(muon_daq_core PROPERTIES EXPORT_NAME DaqCore)
 target_compile_features(muon_daq_core PUBLIC cxx_std_17)
 if(BUILD_TESTING)
   add_test(NAME daq.state_machine_smoke COMMAND muon_daq_state_machine_smoke)
-  set_tests_properties(daq.state_machine_smoke PROPERTIES LABELS "MIG-002;daq:FR-001")
+  set_tests_properties(daq.state_machine_smoke PROPERTIES LABELS "WS-003;daq:FR-001")
 endif()
 install(TARGETS muon_daq_core EXPORT MuonCoreTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}

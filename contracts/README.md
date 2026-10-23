@@ -1,32 +1,32 @@
-> Repository migration: this module now lives in core. Shared contracts are `core/contracts/`; platform, config, testdata and legacy remain workspace siblings of core. Historical workspace commands below are superseded by the [core guide](../README.md).
+# core contracts
 
-# muon contracts
+Machine-readable contracts of the scientific domain, at the same revision as the code that uses
+them (platform ADR-012). Consumers outside core use a pinned core revision or installed core
+packages. They never copy these files.
 
-Single source of truth for contracts that cross project boundaries in the muon
-platform (ADR-009 §7). Consumers use the revision pinned in `platform/west.yml`.
-They never copy these files.
+## `science/`: scientific domain contracts
 
 | Directory | Contract | Producer → consumers | Status |
 |---|---|---|---|
-| `pipeline/` | raw-capture stream, decoded board-frame records, events/hits/tracks | daq → preprocess → recon → imaging/analysis | empty; candidates: `daq/ref/fx3/gen1/schema/protocol.{fbs,proto}` (data frames) |
-| `persistence/` | raw capture files, run/segment metadata, dataset manifests | daq, replay, analysis | empty |
-| `api/` | service APIs (control, status, metrics, stream subscription) | daq, instrument services → CLI/UI/upper layer | empty |
-| `fsm/` | device/service state machines as transition tables | daq (and later HV, gas, ...) | empty |
-| `db/` | database schemas, if they become shared | — | empty |
+| `science/pipeline/` | raw-capture stream, decoded board-frame records, events/hits/tracks (EDM) | daq → preprocess → recon → offline/imaging | planned; candidates: `daq/ref/fx3/gen1/schema/protocol.{fbs,proto}` (data frames) |
+| `science/persistence/` | raw capture files, run/segment metadata (provenance, time-sync fields), dataset manifests | daq, replay, offline | planned (DAQ iteration 1) |
+| `science/api/` | DAQ service API (control, status, metrics, stream subscription) | DAQ service → CLI/UI/instrument | planned (DAQ iteration 1) |
+| `science/fsm/` | DAQ device state machine as a transition table | daq | planned (DAQ iteration 1) |
+
+## `system/`: system contracts (staged)
+
+The domain-service pattern (lifecycle, health, alarms, capabilities), the telemetry signal catalog,
+the time base (timestamp and clock-correlation records) and the conditions interchange format.
+These are written here first, because DAQ is the first domain service. They move to
+`muon_contracts` (with history) once a second domain or the first instrument consumes them
+(platform ADR-012, hardening triggers). See `system/README.md`.
 
 ## Versioning
 
-- Semver tags `vMAJOR.MINOR.PATCH`. The `0.x` series means provisional: breaking
-  changes are allowed with a change proposal in `platform/changes/`.
-- From `1.0`, breaking changes need an ADR and a major version bump.
-- Every change records its compatibility (breaking or additive) in the
-  change proposal's `contracts.md`.
+Contracts version with core while core is their only consumer. A `system/` contract gets semver
+tags when it is extracted. Every change is marked breaking or additive in its commit message.
 
-## Scope: what is not here
+## Not here
 
-Device ↔ host **wire protocols** are not cross-project contracts. Only DAQ talks to the hardware
-(hardware abstraction rule), so they belong to the DAQ hardware references, one per target:
-`daq/ref/<type>/<generation>/` (e.g. `daq/ref/fx3/gen1/formal_protocol_spec.md` + `schema/protocol.asn`).
-This repository covers what crosses *repository* boundaries: raw-capture format, pipeline records,
-service APIs and state-machine tables. (Decided 2026-10-22 in `platform/changes/2026-10-daq-iteration-1/`;
-the earlier `wire/` copy was retired.)
+Device ↔ host wire protocols belong to the DAQ hardware references, one per target:
+`daq/ref/<type>/<generation>/` (decided 2026-10-22, DAQ iteration 1).

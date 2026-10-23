@@ -1,8 +1,12 @@
 # Core specification index
 
-- Implemented DAQ prototype: [daq/SPEC.md](daq/SPEC.md). Existing `daq:FR-*` IDs remain valid.
-- Shared contracts: [contracts/README.md](contracts/README.md).
-- Conditions direction: [docs/conditions.md](docs/conditions.md), not implemented behavior.
-- Structural migration requirements: platform `changes/2026-10-hybrid-core-migration/specs.md` (MIG-001 through MIG-008).
+- DAQ: [daq/SPEC.md](daq/SPEC.md); requirement IDs `daq:FR-*` remain valid.
+- Contracts: [contracts/README.md](contracts/README.md) (`science/`, `system/`).
+- Conditions direction: [docs/conditions.md](docs/conditions.md). This is not implemented behaviour.
+- Repository structure requirements: platform `changes/2026-10-workspace-reorg/specs.md` (`WS-*`).
 
-MIG-002 requires root and standalone DAQ builds and nonempty CTest. MIG-003 requires a relocated installed Daq package consumer and rejection of unavailable components. CTest labels link these checks to requirements. The existing state-machine smoke covers only a subset of DAQ behavior and is not full FR-001 or hardware acceptance.
+CTest labels link tests to requirement IDs:
+- `WS-003` covers the root and standalone DAQ builds with a non-empty test set.
+- `WS-004` covers an installed, relocated `MuonCore` package that is consumable and that rejects unimplemented components.
+
+The state-machine smoke test covers only part of `daq:FR-001`. It is not hardware acceptance.

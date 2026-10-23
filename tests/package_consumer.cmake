@@ -1,4 +1,4 @@
-# MIG-003: consume a relocated install and reject unimplemented components.
+# WS-004: consume a relocated install and reject unimplemented components.
 function(run)
   execute_process(COMMAND ${ARGV} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
   if(NOT rc EQUAL 0)

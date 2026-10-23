@@ -16,9 +16,9 @@ if(MUON_BUILD_DAQ)
     ${CMAKE_CURRENT_BINARY_DIR}/MuonCoreConfigVersion.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/MuonCore)
   if(BUILD_TESTING)
-    add_test(NAME migration.package_consumer COMMAND ${CMAKE_COMMAND}
+    add_test(NAME core.package_consumer COMMAND ${CMAKE_COMMAND}
       -DCORE_BINARY_DIR=${CMAKE_BINARY_DIR} -DTEST_CONFIG=$<CONFIG>
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_consumer.cmake)
-    set_tests_properties(migration.package_consumer PROPERTIES LABELS "MIG-003")
+    set_tests_properties(core.package_consumer PROPERTIES LABELS "WS-004")
   endif()
 endif()

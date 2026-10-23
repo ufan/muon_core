@@ -1,5 +1,3 @@
-> Repository migration: this module now lives in core. Shared contracts are `core/contracts/`; platform, config, testdata and legacy remain workspace siblings of core. Historical workspace commands below are superseded by the [core guide](../README.md).
-
 # DAQ
 
 An embedded-capable C/C++ acquisition service for device control, durable raw capture, replay, and live stream distribution within the detector instrument. Browser and CLI clients use a shared control/status API.
@@ -21,4 +19,4 @@ The current DAQ hardware is specified by [ref/fx3/gen1/formal_protocol_spec.md](
 - [Guides](doc/guides/README.md): development, hardware debugging, and operational procedures.
 - [Specifications](doc/specs/README.md): detailed device control and service API proposals.
 
-Development is test driven. Real DAQ hardware is available through `ssh jw-muon-150test`. See [AGENTS.md](AGENTS.md) for development workflow and agent instructions.
+Development is test driven. Real DAQ hardware is available through `ssh jw-muon-150test`. See [AGENTS.md](AGENTS.md) for agent rules and [doc/guides/agent-guidance.md](doc/guides/agent-guidance.md) for the development workflow.
