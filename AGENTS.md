@@ -20,7 +20,7 @@ tools do not load automatically from outside this repository. Then follow the se
 | `daq/` | device control, raw capture, persistence, fan-out | prototype |
 | `contracts/science/` | raw capture, EDM, pipeline records, DAQ service API, DAQ device state machine | placeholders |
 | `contracts/system/` | domain-service pattern, telemetry catalog, time base (moves to `muon_contracts` when a second domain needs it) | placeholders |
-| `docs/conditions.md` | conditions boundary: payloads in `config`, interpretation here | direction |
+| `docs/conditions.md` | conditions boundary: payloads outside core (legacy `legacy/config` today), interpretation here | direction |
 | future `conditions/`, `preprocess/`, `recon/`, runners | shared by online and offline | planned |
 
 ## Rules

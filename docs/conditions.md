@@ -1,8 +1,8 @@
 # Conditions boundary and reproducibility
 
-Design direction from platform ADR-012. No loader or payload conversion is implemented yet. The split of `config` into model, assembly, deployment and app-config tiers is planned for the start of the preprocess iteration.
+Design direction from platform ADR-012. No loader or payload conversion is implemented yet. The legacy parameter files (`legacy/config`, read-only) will be split into model, assembly, deployment and app-config tiers at the start of the preprocess iteration, into a new conditions payload repository.
 
-External config contains two distinct scientific inputs: electronic-to-detector channel mapping for decoding, and detector topology/geometry used for preprocessing and track fitting. Preserve original payloads and units until their formats and validation are specified. Alignment is a versioned conditions input, not an algorithm constant.
+The legacy `config` parameter files contain two distinct scientific inputs: electronic-to-detector channel mapping for decoding, and detector topology/geometry used for preprocessing and track fitting. Preserve original payloads and units until their formats and validation are specified. Alignment is a versioned conditions input, not an algorithm constant.
 
 Future core conditions code owns typed schemas, format adapters, validation and selection. Keep mapping, topology, geometry, alignment and calibration separately identifiable, then resolve a compatible immutable snapshot per run or interval of validity. Validate uniqueness, channel coverage, topology references, coordinate frames, units and payload compatibility before processing. Algorithms receive explicit read-only snapshots; they do not search the filesystem or fetch mutable config branches.
 

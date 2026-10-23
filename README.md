@@ -27,7 +27,7 @@ Install from a root build with `cmake --install build/dev --prefix <prefix>`. An
 | future `preprocess/`, `recon/` | Reusable algorithms consuming EDM and conditions | Planned |
 | future runners | Online and offline composition | Planned |
 
-External `config` stores detector channel mapping, topology, geometry and alignment parameters. It is not executable conditions logic. Test data and legacy references remain external. See [conditions design](docs/conditions.md) and [specification](SPEC.md).
+Detector channel mapping, topology, geometry and alignment parameters live outside core: today in the read-only `legacy/config`, later in a conditions payload repository. It is not executable conditions logic. Test data and legacy references remain external. See [conditions design](docs/conditions.md) and [specification](SPEC.md).
 
 Online and offline consumers share library targets from this repository. They select the modules they need; neither may require a live DAQ device to process recorded data. Avoid copying shared code or creating duplicate offline algorithms. Package-level build switches will be added as each module is implemented.
 
