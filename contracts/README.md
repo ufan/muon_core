@@ -1,3 +1,5 @@
+> Repository migration: this module now lives in core. Shared contracts are `core/contracts/`; platform, config, testdata and legacy remain workspace siblings of core. Historical workspace commands below are superseded by the [core guide](../README.md).
+
 # muon contracts
 
 Single source of truth for contracts that cross project boundaries in the muon

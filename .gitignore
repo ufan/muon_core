@@ -1,0 +1,10 @@
+/build/
+/.agents/
+/.claude/
+/.codex/
+__pycache__/
+
+# west agents-sync generated agent files (ADR-009 §14)
+/.agents/skills/muon-*
+/.claude/skills/muon-*
+/.claude/settings.local.json

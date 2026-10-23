@@ -1,3 +1,5 @@
+> Repository migration: this module now lives in core. Shared contracts are `core/contracts/`; platform, config, testdata and legacy remain workspace siblings of core. Historical workspace commands below are superseded by the [core guide](../README.md).
+
 # DAQ
 
 An embedded-capable C/C++ acquisition service for device control, durable raw capture, replay, and live stream distribution within the detector instrument. Browser and CLI clients use a shared control/status API.

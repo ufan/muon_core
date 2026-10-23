@@ -1,16 +1,12 @@
 # Platform context
 
-- This project is the `daq` west project (maturity `active`) in the muon platform workspace. Platform-wide rules: `../platform/AGENTS.md` (also generated at the workspace root). Rules in this file add to them for DAQ work.
-- Specification index: [SPEC.md](SPEC.md). Current iteration change proposal: `../platform/changes/2026-10-daq-iteration-1/`.
-- Cross-project contracts (raw-capture format, service API, state-machine tables) come from the `contracts` project at the revision pinned in `../platform/west.yml`. Do not copy them here. The device ↔ host wire protocol is owned here, in `ref/<target>/` (decided 2026-10-22; `contracts` holds only cross-repository contracts).
-- Verify with `west verify daq` (workspace) or the plain command below (anywhere). West is never required inside this repo.
-- Legacy references (read-only, locked on disk with commits and pushes disabled; never edit, build in place, or depend on them):
-  - `../legacy/usb_app2` (`jw-1404/usb_app2`, branch `daemon-dev`; `deploy` = field). Primary prototype reference. See `doc/guides/prototype-reference.md`.
-  - `../legacy/muon400_process/src/fx3` (gitee `chinamyworld/muon400_process`, submodule `fx3`). Older FX3 readout.
-  - Fetch and lock them with `west legacy sync`. Build legacy code only in `west legacy build-dir <name>`.
-- Test data: reference datasets as `<id>@<version>` from the `testdata` project (`../testdata/README.md`); pin them in `tests/golden.yml`; golden tests are labelled `golden` and skip when the data is missing on the host. Never write into the data root.
-- Prototype lane (ADR-010 §8): prototyping inside this repo needs no platform change proposal. A proposal is needed only to change `contracts/`, or to promote prototype behaviour into the spec baseline.
-- Workspace features (legacy projects, agent files, skills, test data) come from a west workspace: the platform one, or a DAQ-only one with `west init -m git@github.com:ufan/muon_daq.git --mr prototype/fx3-gen1 ws && cd ws && west update && west legacy sync && west agents-sync`. A plain clone of this repo is enough to build and test: `cmake -S . -B build && cmake --build build && ./build/muon_daq_state_machine_smoke`.
+This is the DAQ module inside core. Inherit `../AGENTS.md`; platform rules are at `../../platform/AGENTS.md` in a workspace. Specifications remain [SPEC.md](SPEC.md). The active proposal is `../../platform/changes/2026-10-daq-iteration-1/`.
+
+Canonical shared contracts are in `../contracts/` at the same core revision. Device wire protocols remain in `ref/<target>/`. Verify with `west verify core`, or from this directory `cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure --no-tests=error`.
+
+Read-only legacy references are `../../legacy/usb_app2` and `../../legacy/muon400_process/src/fx3`. Fetch and lock with `west legacy sync`; build only out of tree. Datasets belong to `../../testdata`, pinned by `<id>@<version>` in `tests/golden.yml`; never write into the data root. Missing golden data is an explicit skip, not validation.
+
+Prototype work follows the existing workflow below. Contract changes and spec promotions need an approved platform proposal. Use the root core manifest for workspace setup; this module has no independent west manifest.
 
 # Development workflow
 

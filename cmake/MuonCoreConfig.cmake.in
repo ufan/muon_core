@@ -1,0 +1,10 @@
+@PACKAGE_INIT@
+include("${CMAKE_CURRENT_LIST_DIR}/MuonCoreTargets.cmake")
+set(MuonCore_Daq_FOUND TRUE)
+foreach(component IN LISTS MuonCore_FIND_COMPONENTS)
+  if(NOT component STREQUAL "Daq")
+    set(MuonCore_${component}_FOUND FALSE)
+    set(MuonCore_NOT_FOUND_MESSAGE "Unavailable MuonCore component: ${component}. Only experimental Daq is implemented.")
+  endif()
+endforeach()
+check_required_components(MuonCore)
