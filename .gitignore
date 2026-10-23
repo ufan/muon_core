@@ -10,3 +10,6 @@ __pycache__/
 /.claude/settings.local.json
 
 /.claude/.muon-adapter.json
+
+/opencode.json
+/.muon/opencode.generated
