@@ -5,6 +5,16 @@ interpretation, preprocess, reconstruction and the online/offline runners. Platf
 `../platform/AGENTS.md` (or the generated workspace-root `AGENTS.md`). Module rules are in
 `daq/AGENTS.md` and `contracts/AGENTS.md`.
 
+## Read first (every AI tool)
+
+In a muon workspace, start by reading `../platform/AGENTS.md`. It holds the workspace rules, which some
+tools do not load automatically from outside this repository. Then follow the session protocol:
+- **start:** read `## Next` in the current iteration's `../platform/changes/<iteration>/tasks.md` (the
+  iteration is named in `../platform/AGENTS.md`), then run `muon status`;
+- **end:** run `muon verify core`, update `## Next`, commit, and report what was and was not verified.
+
+## Layout
+
 | Path | What | Status |
 |---|---|---|
 | `daq/` | device control, raw capture, persistence, fan-out | prototype |
@@ -13,7 +23,8 @@ interpretation, preprocess, reconstruction and the online/offline runners. Platf
 | `docs/conditions.md` | conditions boundary: payloads in `config`, interpretation here | direction |
 | future `conditions/`, `preprocess/`, `recon/`, runners | shared by online and offline | planned |
 
-Rules:
+## Rules
+
 - Online and offline use the **same** library targets. Never duplicate an algorithm for offline use.
 - Algorithms consume EDM objects and immutable conditions snapshots. They never read files, config
   branches or live telemetry directly.
