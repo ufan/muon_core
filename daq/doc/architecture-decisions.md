@@ -75,7 +75,7 @@ The rewrite target is not a new GUI. It is a service-oriented DAQ core with:
 - real-time fan-out into the online pipeline
 - tolerance for multiple consumers appearing and disappearing at runtime
 
-This DAQ project should also be treated as one subsystem service inside a larger detector instrument. It is not the whole instrument-control layer. For the wider system view, see [`guide/instrument_architecture.md`](/home/yong/backup/src/muon_wkspc/guide/instrument_architecture.md).
+This DAQ project should also be treated as one subsystem service inside a larger detector instrument. It is not the whole instrument-control layer. For the wider system view, see [platform `design/instrument_architecture.md`](../../../platform/docs/design/instrument_architecture.md).
 
 ## Design drivers
 
