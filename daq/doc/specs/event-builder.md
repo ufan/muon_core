@@ -9,7 +9,7 @@ This document defines hardware-independent behavior. The [FX3 profile](event-bui
 Event building is a downstream consumer of the DAQ stream ([ADR-006](../architecture-decisions.md)) and belongs to the future `recon` module of core, as in the platform [system architecture](../../../../platform/docs/architecture/system_architecture.md) §5. This specification is staged under `daq/doc/` until that module exists.
 
 - The decode stage (future `preprocess`) turns raw bytes into validated fragment records. Raw bytes are never input to event building, and full event aggregation does not belong in the decode stage.
-- The published event frame is the canonical downstream handoff. Record fields are drafted in [`contracts/science/pipeline/`](../../../contracts/science/pipeline/README.md).
+- The published event frame is the canonical downstream handoff. Live and replay ingress share this path ([acquisition sources](acquisition-sources.md)). Record fields are drafted in [`contracts/science/pipeline/`](../../../contracts/science/pipeline/README.md).
 - Debug and monitoring consumers may observe intermediate outputs (decoded fragments, diagnostics, builder metrics, lifecycle notifications), but these never replace the event frame.
 
 ## Incremental stream processing

@@ -8,6 +8,7 @@ Keep executable procedures in [../guides/](../guides/README.md). Review the stat
 
 ## Initial specifications
 
+- [Acquisition sources](acquisition-sources.md): one pipeline for live and replay ingress; source adapter, pacing, clock and backpressure policies.
 - [Real-time event builder](event-builder.md): ownership boundary, streaming, completion, status, publication, observability, timestamp, and monitoring requirements (staged here for the future `recon` module).
 - [FX3 event builder profile](event-builder-fx3.md): trigger-based identity, USB/ADM/chip decoding and record mapping, initially for `fx3/gen1`.
 - [Host-side state machine](state_machine.md): formal states, transitions, and recovery behavior.

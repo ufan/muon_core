@@ -1,13 +1,28 @@
 # Pipeline record contracts
 
-Status: proposed field lists; no schema yet. Carried over from the original platform event-builder
-design note. Behaviour is specified in the [event builder requirements](../../../daq/doc/specs/event-builder.md);
+Status: proposed field lists; no schema yet. Carried over from the original platform event-builder and online-pipeline
+design notes. Behaviour is specified in the [event builder requirements](../../../daq/doc/specs/event-builder.md);
 target-specific names are mapped in hardware profiles such as the
 [FX3 profile](../../../daq/doc/specs/event-builder-fx3.md#record-mapping). The machine-readable schema
 replaces these tables when the decode stage or event building is implemented; until then, prose
 explains and nothing here is frozen.
 
 Fields are hardware-independent. Do not assume USB, ADM boards, chips or `trigger_id` on every target.
+Live and replay sources produce identical records ([acquisition sources](../../../daq/doc/specs/acquisition-sources.md)).
+
+## `raw_stream_chunk` (source adapter → decode stage)
+
+Ordered raw bytes as observed by the source; the source never decodes detector frames.
+
+| Field | Required | Meaning |
+|---|---|---|
+| bytes | yes | Byte-exact chunk, in source order. |
+| source metadata | yes | Run, device, file or stream identity. |
+| host observation timestamp | yes | Meaning set by the declared clock policy. |
+| clock policy | yes | Live runtime clock, replay host time or preserved recorded time. |
+| recorded timestamp | optional | Original run's host time, when replaying. |
+| source offset | optional | Offset in the recording or stream, for reproducing failures. |
+| replay pacing metadata | optional | Pacing mode and scale. |
 
 ## `decoded_board_frame` (decode stage → event building)
 
