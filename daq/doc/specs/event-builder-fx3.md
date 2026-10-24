@@ -28,6 +28,20 @@ Complete events using the configured expected ADM board coverage and/or flush in
 
 `frame_index` is diagnostic metadata, not an event grouping condition. For `fx3/gen1`, discontinuity is a fault under the authoritative specification; expose it to the service recovery path. Do not silently treat a discontinuity as harmless reordering.
 
+## Record mapping
+
+How the generic [pipeline record fields](../../../contracts/science/pipeline/README.md) map onto `fx3/gen1`:
+
+| Generic field | `fx3/gen1` |
+| --- | --- |
+| event key | `trigger_id` |
+| source index | `adm_index`, supplied by the enclosing USB frame |
+| sequence metadata | `frame_index` (diagnostic; discontinuity is a fault, see above) |
+| synchronization metadata | `dcm_sync_id`, `adm_sync_id` (event frame: `sync_id_summary`) |
+| expected/received/missing coverage | `expected_adm_mask`, `received_adm_mask`, `missing_adm_mask` over up to eight ADM boards |
+| source payloads | decoded chip payloads, including empty chip frames |
+| detector timestamp | the transport frame's detector-side timestamp, if present |
+
 ## Acceptance evidence
 
 - Different ADM payloads with the same `trigger_id` merge even with permuted arrivals or differing synchronization metadata; synchronization inconsistencies remain observable.
@@ -38,4 +52,4 @@ Complete events using the configured expected ADM board coverage and/or flush in
 
 ## Open policy details
 
-Specify trigger counter wrap/reset and late-fragment handling across acquisition contexts, duplicate board fragments, timeout values, and expected-board configuration before implementation. Do not invent these behaviors from prototype code alone.
+Specify trigger counter wrap/reset and late-fragment handling across acquisition contexts, duplicate board fragments, timeout values, and expected-board configuration before implementation. Do not invent these behaviors from prototype code alone. For duplicate board fragments, the [general specification](event-builder.md#completion-and-incomplete-events) records a proposed keep-first default that still needs confirmation.

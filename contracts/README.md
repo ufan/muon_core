@@ -8,7 +8,7 @@ packages. They never copy these files.
 
 | Directory | Contract | Producer → consumers | Status |
 |---|---|---|---|
-| `science/pipeline/` | raw-capture stream, decoded board-frame records, events/hits/tracks (EDM) | daq → preprocess → recon → offline/imaging | planned; candidates: `daq/ref/fx3/gen1/schema/protocol.{fbs,proto}` (data frames) |
+| `science/pipeline/` | raw-capture stream, decoded board-frame records, events/hits/tracks (EDM) | daq → preprocess → recon → offline/imaging | proposed field lists for decoded board frames and event frames ([README](science/pipeline/README.md)); schemas planned; candidates: `daq/ref/fx3/gen1/schema/protocol.{fbs,proto}` (data frames) |
 | `science/persistence/` | raw capture files, run/segment metadata (provenance, time-sync fields), dataset manifests | daq, replay, offline | planned (DAQ iteration 1) |
 | `science/api/` | DAQ service API (control, status, metrics, stream subscription) | DAQ service → CLI/UI/instrument | planned (DAQ iteration 1) |
 | `science/fsm/` | DAQ device state machine as a transition table | daq | planned (DAQ iteration 1) |
