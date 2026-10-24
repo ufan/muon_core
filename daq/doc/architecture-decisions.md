@@ -62,7 +62,7 @@ For new decisions, record context, the chosen approach, consequences, and status
 
 ## Purpose
 
-This document proposes a new DAQ architecture for the hardware prototype defined in [`protocol/wire`](/home/yong/backup/src/muon_wkspc/protocol/wire) and informed by the old test GUI in [`archive/usb_app2`](/home/yong/backup/src/muon_wkspc/archive/usb_app2).
+This document proposes a new DAQ architecture for the hardware prototype defined in [`ref/fx3/gen1`](../ref/fx3/gen1/) (formerly `protocol/wire`) and informed by the old test GUI in [`legacy/usb_app2`](../../../legacy/usb_app2/) (formerly `archive/usb_app2`).
 
 The current hardware has been tested with [jw-1404/usb_app2](https://github.com/jw-1404/usb_app2). Its `daemon-dev` branch is dedicated to the lab test machine's attached hardware, while `deploy` contains the latest field-deployed version. See the [prototype reference guide](guides/prototype-reference.md) for details.
 
@@ -190,7 +190,7 @@ For the broader detector system, prefer a centralized CLI toolset with subsystem
 
 ### 3. The device state machine is the center
 
-The wire protocol already implies a strict operational state model in [`protocol/wire/doc/device_state_model.puml`](/home/yong/backup/src/muon/protocol/wire/doc/device_state_model.puml).
+The wire protocol already implies a strict operational state model in [`ref/fx3/gen1/pic/device_state_model.puml`](../ref/fx3/gen1/pic/device_state_model.puml).
 
 The DAQ core should implement that state machine explicitly, not as scattered UI callbacks.
 

@@ -6,8 +6,8 @@ This document defines the formal host-side DAQ state machine for implementation 
 
 It is derived from:
 
-- [`protocol/wire/doc/formal_protocol_spec.md`](/home/yong/backup/src/muon/protocol/wire/doc/formal_protocol_spec.md)
-- [`protocol/wire/doc/device_state_model.puml`](/home/yong/backup/src/muon/protocol/wire/doc/device_state_model.puml)
+- [`ref/fx3/gen1/formal_protocol_spec.md`](../../ref/fx3/gen1/formal_protocol_spec.md)
+- [`ref/fx3/gen1/pic/device_state_model.puml`](../../ref/fx3/gen1/pic/device_state_model.puml)
 - [DAQ architecture decisions](../architecture-decisions.md)
 
 This is the host service state machine, not the raw device-internal state machine. It includes additional orchestration states needed for robust service behavior.
