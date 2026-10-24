@@ -11,4 +11,4 @@ Inherits `../AGENTS.md`.
   a contract change and the code that consumes it go into one commit.
 - Wire protocols (device ↔ host) are not here: they live in `../daq/ref/<target>/`.
 - `system/` changes affect future domains (HV, gas, env, pose, instrument). Keep them generic,
-  and record the decision in `platform/docs/decisions.md`.
+  and record the rationale in the system contract's README, or in `platform/docs/decisions.md` if it passes its log test.
