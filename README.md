@@ -34,5 +34,5 @@ Online and offline consumers share library targets from this repository. They se
 ## Workspace
 
 Core builds and tests from a plain clone. In the platform workspace (`muon ws init`, see
-`platform/docs/workflow/DEVELOPER_GUIDE.md`), `muon verify core` runs the same checks, and
+`platform/docs/workflow/developer_guide.md`), `muon verify core` runs the same checks, and
 legacy references and golden data appear as read-only siblings. Rules for agents: [AGENTS.md](AGENTS.md).
