@@ -3,7 +3,7 @@
 - DAQ: [daq/SPEC.md](daq/SPEC.md); requirement IDs `daq:FR-*` remain valid.
 - Contracts: [contracts/README.md](contracts/README.md) (`science/`, `system/`).
 - Conditions direction: [docs/conditions.md](docs/conditions.md). This is not implemented behaviour.
-- Repository structure requirements: platform `changes/archive/2026-10-workspace-reorg/specs.md` (`WS-*`).
+- Repository structure requirements: platform `iterations/archive/2026-10-workspace-reorg/specs.md` (`WS-*`).
 
 CTest labels link tests to requirement IDs:
 - `WS-003` covers the root and standalone DAQ builds with a non-empty test set.

@@ -10,7 +10,7 @@ Entry point for the DAQ specification (platform engineering process §2). This f
 | Detailed specs | [doc/specs/](doc/specs/README.md): state machine, device control, service API, event builder |
 | Supported hardware | [doc/supported-hardware.md](doc/supported-hardware.md) |
 | Contracts | `../contracts/` in core, at the same revision (platform repository model) |
-| Current change | `platform/changes/2026-10-daq-iteration-1/` |
+| Current iteration | `platform/iterations/2026-10-daq-iteration-1/` |
 | Legacy references | `../../legacy/usb_app2` and `../../legacy/muon400_process/src/fx3` (read-only); declared in `platform/repos/legacy.repos`; inventory in `platform/docs/legacy_inventory.md` |
 
 Tests should name the `FR-NNN` IDs they cover.
