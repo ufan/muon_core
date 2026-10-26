@@ -1,6 +1,6 @@
 # DAQ specification index
 
-Entry point for the DAQ specification (ADR-010 §2). This file only indexes; the content lives in the linked documents.
+Entry point for the DAQ specification (platform engineering process §2). This file only indexes; the content lives in the linked documents.
 
 | Layer | Document |
 |---|---|
@@ -9,7 +9,7 @@ Entry point for the DAQ specification (ADR-010 §2). This file only indexes; the
 | Architecture and decisions | [doc/architecture-decisions.md](doc/architecture-decisions.md), [doc/architecture-review.md](doc/architecture-review.md) |
 | Detailed specs | [doc/specs/](doc/specs/README.md): state machine, device control, service API, event builder |
 | Supported hardware | [doc/supported-hardware.md](doc/supported-hardware.md) |
-| Contracts | `../contracts/` in core, at the same revision (platform ADR-012) |
+| Contracts | `../contracts/` in core, at the same revision (platform repository model) |
 | Current change | `platform/changes/2026-10-daq-iteration-1/` |
 | Legacy references | `../../legacy/usb_app2` and `../../legacy/muon400_process/src/fx3` (read-only); declared in `platform/repos/legacy.repos`; inventory in `platform/docs/legacy_inventory.md` |
 

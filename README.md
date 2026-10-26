@@ -1,6 +1,6 @@
 # Muon core
 
-The scientific domain of the muon platform: one source tree for online acquisition and offline processing (platform ADR-012). It currently contains the DAQ prototype and the contract placeholders. Conditions loaders, preprocess, reconstruction and runners are planned, not implemented.
+The scientific domain of the muon platform: one source tree for online acquisition and offline processing (platform ADR-015). It currently contains the DAQ prototype and the contract placeholders. Conditions loaders, preprocess, reconstruction and runners are planned, not implemented.
 
 ## Build
 

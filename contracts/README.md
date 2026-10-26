@@ -1,7 +1,7 @@
 # core contracts
 
 Machine-readable contracts of the scientific domain, at the same revision as the code that uses
-them (platform ADR-012). Consumers outside core use a pinned core revision or installed core
+them (platform ADR-015). Consumers outside core use a pinned core revision or installed core
 packages. They never copy these files.
 
 ## `science/`: scientific domain contracts
@@ -19,7 +19,7 @@ The domain-service pattern (lifecycle, health, alarms, capabilities), the teleme
 the time base (timestamp and clock-correlation records) and the conditions interchange format.
 These are written here first, because DAQ is the first domain service. They move to
 `muon_contracts` (with history) once a second domain or the first instrument consumes them
-(platform ADR-012, hardening triggers). See `system/README.md`.
+(platform engineering process §5, hardening triggers). See `system/README.md`.
 
 ## Versioning
 

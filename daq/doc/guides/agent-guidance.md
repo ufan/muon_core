@@ -1,7 +1,7 @@
 # DAQ development guidance (agents and humans)
 
 Detailed working rules for the DAQ module, moved out of `daq/AGENTS.md` to keep the always-loaded
-rules short (platform ADR-012). Read this before non-trivial DAQ work; `daq/AGENTS.md` lists the
+rules short (platform engineering process §7). Read this before non-trivial DAQ work; `daq/AGENTS.md` lists the
 hard rules. Paths below are relative to `core/daq/`.
 
 ## Development workflow

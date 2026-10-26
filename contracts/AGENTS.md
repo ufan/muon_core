@@ -1,7 +1,7 @@
 # contracts: agent rules
 
 Contracts used inside core (`science/`) and system-level contracts staged here until a second
-domain consumes them (`system/`, extracted to `muon_contracts` at that trigger; platform ADR-012).
+domain consumes them (`system/`, extracted to `muon_contracts` at that trigger; platform engineering process §5).
 Inherits `../AGENTS.md`.
 
 - Prefer machine-readable definitions (protobuf, JSON Schema, YAML transition tables) over prose.

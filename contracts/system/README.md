@@ -1,7 +1,7 @@
 # system contracts (staged in core)
 
 Contracts shared by every domain (core, HV, gas, env, pose, LV) and by the instrument
-coordinator. They are staged here until a second consumer exists (platform ADR-012).
+coordinator. They are staged here until a second consumer exists (platform engineering process §5).
 
 | Contract | Content | Status |
 |---|---|---|
@@ -10,7 +10,7 @@ coordinator. They are staged here until a second consumer exists (platform ADR-0
 | `telemetry/` | signal catalog: name, unit, type, nominal rate, source domain, quality flags | planned (first sensor domain) |
 | `conditions/` | conditions interchange: snapshot identity, content hash, validity intervals | planned (preprocess iteration) |
 
-Principles (platform ADR-012):
+Principles (platform ADR-015):
 - The edge appliance clock is the only time authority. Every source maps its own clock to it
   through clock-correlation records, with a recorded uncertainty. The accuracy budget is about 1 s.
 - Telemetry reaches reconstruction only as conditions: a live provider online, and derived
