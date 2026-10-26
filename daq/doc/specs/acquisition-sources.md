@@ -1,8 +1,8 @@
 # Acquisition sources: live and replay ingress
 
-Status: feature requirements migrated from the platform design note `online_pipeline.md`; implementation and validation are not implied. Related requirements: [FR-005](../feature-requirements.md) (replay of persisted raw streams) and [FR-012](../feature-requirements.md) (online event building). Rationale: platform [ADR-008](../../../../platform/docs/adr/ADR-008_simulation_verification_replay.md) and [system architecture](../../../../platform/docs/architecture/system_architecture.md) §7.
+Status: feature requirements migrated from the platform design note `online_pipeline.md`; implementation and validation are not implied. Related requirements: [FR-005](../feature-requirements.md) (replay of persisted raw streams) and [FR-012](../feature-requirements.md) (online event building). Rationale: platform [ADR-008](../../../../platform/docs/adr/ADR-008_replay_and_verification.md) and [system architecture](../../../../platform/docs/architecture/system_architecture.md) §7.
 
-Live acquisition and replay of recorded raw data feed **one** pipeline: the same decode path, the same [event building](event-builder.md) and the same record contracts, with different ingress adapters. Replay is not a special-case reconstruction path. Simulation must present the same raw-stream contract; its source is specified with the simulation component.
+Live acquisition and replay of recorded raw data feed **one** pipeline: the same decode path, the same [event building](event-builder.md) and the same record contracts, with different ingress adapters. Replay is not a special-case reconstruction path. Physics simulation is not part of the project (platform ADR-008); a separate simulation project would have to present the same raw-stream contract.
 
 ```text
 live source | replay source
