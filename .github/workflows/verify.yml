@@ -1,4 +1,4 @@
-# Runs this repository's verify command (.muon/repo.yml; platform docs/workflow/engineering_process.md §5).
+# Runs this repository's verify command (.muon/repo.yml; platform governance/engineering_process.md §5).
 name: verify
 on: [push, pull_request]
 jobs:

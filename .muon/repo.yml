@@ -1,4 +1,4 @@
-# muon metadata for this repository (platform docs/workflow/engineering_process.md §6).
+# muon metadata for this repository (platform governance/engineering_process.md §6).
 maturity: active
 role: "scientific domain: DAQ, scientific contracts, conditions interpretation, preprocess, recon, runners"
 spec: core/SPEC.md
