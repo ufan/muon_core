@@ -3,6 +3,7 @@
 ## Purpose
 
 This document defines the formal host-side DAQ state machine for implementation reference.
+The authoritative machine-readable contract table is [`../../../contracts/science/fsm/daq_device.yaml`](../../../contracts/science/fsm/daq_device.yaml) (schemas decide; prose explains).
 
 It is derived from:
 

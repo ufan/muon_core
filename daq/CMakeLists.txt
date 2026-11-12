@@ -28,8 +28,38 @@ target_link_libraries(muon_daqd
     muon_daq_core
 )
 
+set(MUON_DAQ_FSM_CONTRACT_YAML
+  "${CMAKE_CURRENT_SOURCE_DIR}/../contracts/science/fsm/daq_device.yaml"
+)
+set(MUON_DAQ_FSM_CONTRACT_GENERATOR
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_fsm_contract_header.py"
+)
+set(MUON_DAQ_FSM_CONTRACT_HEADER
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/daq_device_fsm_contract.hh"
+)
+
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+add_custom_command(
+  OUTPUT "${MUON_DAQ_FSM_CONTRACT_HEADER}"
+  COMMAND "${Python3_EXECUTABLE}"
+          "${MUON_DAQ_FSM_CONTRACT_GENERATOR}"
+          "${MUON_DAQ_FSM_CONTRACT_YAML}"
+          "${MUON_DAQ_FSM_CONTRACT_HEADER}"
+  DEPENDS "${MUON_DAQ_FSM_CONTRACT_YAML}"
+          "${MUON_DAQ_FSM_CONTRACT_GENERATOR}"
+  COMMENT "Generating DAQ device FSM contract header from daq_device.yaml"
+  VERBATIM
+)
+
 add_executable(muon_daq_state_machine_smoke
   tests/state_machine_smoke.cc
+  "${MUON_DAQ_FSM_CONTRACT_HEADER}"
+)
+
+target_include_directories(muon_daq_state_machine_smoke
+  PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 
 target_link_libraries(muon_daq_state_machine_smoke
@@ -42,7 +72,7 @@ set_target_properties(muon_daq_core PROPERTIES EXPORT_NAME DaqCore)
 target_compile_features(muon_daq_core PUBLIC cxx_std_17)
 if(BUILD_TESTING)
   add_test(NAME daq.state_machine_smoke COMMAND muon_daq_state_machine_smoke)
-  set_tests_properties(daq.state_machine_smoke PROPERTIES LABELS "WS-003;daq:FR-001")
+  set_tests_properties(daq.state_machine_smoke PROPERTIES LABELS "WS-003;daq:FR-001;daq:FR-002")
 endif()
 install(TARGETS muon_daq_core EXPORT MuonCoreTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
