@@ -1,4 +1,10 @@
 @startuml
+' PROVENANCE: Historical / informational hardware behavioral sketch inferred
+' from 通信协议说明-251107-1539.docx (which contains only a 7-step happy-path
+' command flow and NO formal state machine).
+' NOT an implementation guide for the host DAQ state machine; see
+' core/contracts/science/fsm/daq_device.yaml.
+title FX3 Gen1 Inferred Device Behavioral Sketch (Informational Only — Not Host FSM Spec)
 hide empty description
 skinparam backgroundColor white
 skinparam shadowing false

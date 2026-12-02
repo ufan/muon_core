@@ -1,102 +1,122 @@
-MUON-DAQ-PROTOCOL DEFINITIONS AUTOMATIC TAGS ::=
+MUON-DAQ-FX3-GEN1-PROTOCOL DEFINITIONS AUTOMATIC TAGS ::=
 BEGIN
 
--- Source: 通信协议说明-251107-1539.docx
--- Revision dates in source document:
---   2025-11-07: USB packet format and ADM length description updated
---   2025-11-11: protocol split into USB Frame, ADM Frame, and Chip Frame
+-- Upstream root of truth: 通信协议说明-251107-1539.docx
+--   Revision 2025-11-07: variable-length USB packet & ADM length updated
+--   Revision 2025-11-11: split into USB Frame, ADM Frame, and Chip Frame
+-- Companion specification: ../formal_protocol_spec.md
 --
--- This module defines the logical protocol fields and constraints.
--- Wire-order rules that depend on fixed hexadecimal sentinels or packed
--- sub-word layouts are captured in comments and in the companion formal
--- specification document.
+-- Scope: FX3 Gen1 wire-protocol frames ONLY (Host -> DCM commands,
+-- DCM -> Host status frames, and DCM -> Host acquisition data frames).
+-- Host-side event-building EDM and persistence records belong in
+-- core/contracts/science/pipeline/ and core/contracts/science/persistence/.
+--
+-- Packed big-endian wire sentinels and sub-word bit layouts are documented
+-- in comments here and normatively in ../formal_protocol_spec.md.
 
 -- =========================================================
--- 1. Scalar Types
+-- 1. Wire Scalar Types
 -- =========================================================
 
-Byte            ::= INTEGER (0..255)
-Word16          ::= INTEGER (0..65535)
-Word32          ::= INTEGER (0..4294967295)
-UInt24          ::= INTEGER (0..16777215)
-Timestamp8ns    ::= INTEGER (0..18446744073709551615)
+Byte                 ::= INTEGER (0..255)
+Word16               ::= INTEGER (0..65535)
+Word32               ::= INTEGER (0..4294967295)
+UInt24               ::= INTEGER (0..16777215)
 
-BoardIndex      ::= INTEGER (0..7)
-ChipId          ::= INTEGER (0..255)
-RamId           ::= INTEGER (0..255)
-ChannelId       ::= INTEGER (0..127)
-ThresholdCount  ::= INTEGER (0..255)
-TriggerLayers   ::= INTEGER (0..255)
-TriggerId       ::= Word32
-SyncId          ::= Word32
-USBFrameIndex   ::= Word16
-WordCount       ::= Byte
-BoardMask       ::= BIT STRING (SIZE(8))
+-- 32-bit unsigned device timestamp in 8 ns units (USB Frame DW N).
+-- Wraps every 2^32 * 8 ns (~34.3597 s); host software must unwrap it.
+Timestamp32x8ns      ::= Word32
+
+BoardIndex           ::= INTEGER (0..7)
+ChipId               ::= Byte
+-- 4-bank ping-pong acquisition view buffer index in ChipFrame DW 0 (yy).
+AcquisitionRamId     ::= INTEGER (0..3)
+-- Target threshold RAM selector in op_type=0x04 OP_value.
+-- Working hardware (legacy/usb_app2) passes integer chip index 0..N-1
+-- (distinct from AcquisitionRamId). Open firmware confirmation: D2.
+ThresholdRamSelect   ::= Byte
+ChannelId            ::= INTEGER (0..127)
+ThresholdCount       ::= Byte
+TriggerLayers        ::= Byte
+TriggerId            ::= Word32
+SyncId               ::= Word32
+-- 16-bit unsigned DCM-wide counter, starts at 0 on Start, wraps mod 65536.
+USBFrameIndex        ::= Word16
+-- ChipFrame DW 0 low byte (ee): hardware-verified as num_hits + 4
+-- (excludes DW 0 header; includes TEMP + hits + 3 trailer words; 4..132).
+ChipWordCount        ::= INTEGER (4..132)
+BoardMask            ::= BIT STRING (SIZE(8))
 
 -- =========================================================
--- 2. Enumerations and Common Structures
+-- 2. Enumerations and Entry Structures
 -- =========================================================
 
+-- Op_type partitions:
+--   0x01..0x80: front-end (ADM/FEC) operations
+--   0x81..0xFD: back-end (DCM) operations
+--   0xFE..0xFF: reserved for internal FE <-> BE communication (forbidden from PC)
 CommandOpType ::= ENUMERATED {
-    checkLink(1),
-    writeReg1(2),
-    writeReg0(3),
-    writeThresholdData(4),
-    writeThresholdCount(5),
-    setAcquisitionMode(6),
-    startStop(7),
-    setTriggerLayers(129)
+    checkLink(1),            -- 0x01
+    writeReg1(2),            -- 0x02
+    writeReg0(3),            -- 0x03
+    writeThresholdData(4),   -- 0x04
+    writeThresholdCount(5),  -- 0x05
+    setAcquisitionMode(6),   -- 0x06
+    startStop(7),            -- 0x07
+    setTriggerLayers(129)    -- 0x81
 }
 
-FrontEndStatusType ::= ENUMERATED {
-    commandDecodeError(0),
-    checkLink(1),
-    writeReg1(2),
-    writeReg0(3),
-    writeThresholdData(4),
-    writeThresholdCount(5),
-    setAcquisitionMode(6),
-    startStop(7),
-    setTriggerLayers(129)
+StatusOpType ::= ENUMERATED {
+    commandDecodeError(0),   -- 0x00: BE failed to decode; host resends command
+    checkLink(1),            -- 0x01
+    writeReg1(2),            -- 0x02
+    writeReg0(3),            -- 0x03
+    writeThresholdData(4),   -- 0x04
+    writeThresholdCount(5),  -- 0x05
+    setAcquisitionMode(6),   -- 0x06
+    startStop(7),            -- 0x07
+    setTriggerLayers(129)    -- 0x81
 }
 
 AcquisitionMode ::= ENUMERATED {
-    baseline(0),
-    cosmic(1)
+    baseline(0),             -- 0x00: Th_en close (all 128 channels uploaded)
+    cosmic(1)                -- 0x01: Th_en open (zero-suppressed)
 }
 
 StartStopValue ::= ENUMERATED {
-    stop(0),
-    start(1)
+    stop(0),                 -- 0x00: stop & global FE reset (keeps Th_data & trigger layers)
+    start(1)                 -- 0x01: start acquisition
 }
 
 USBTriggerMode ::= ENUMERATED {
-    normalTrigger(11),   -- wire low byte of header word is 0x0B
-    baselineTrigger(15)  -- wire low byte of header word is 0x0F
+    normalTrigger(11),       -- wire USB header low byte = 0x0B (FF AB 53 0B)
+    baselineTrigger(15)      -- wire USB header low byte = 0x0F (FF AB 53 0F)
 }
 
 RegisterEntry ::= SEQUENCE {
-    chipId      INTEGER (0..5),
-    regValue    UInt24
+    chipId      ChipId,      -- .docx illustrates 0..5; variable per ADM design
+    regValue    UInt24       -- big-endian 24-bit ADAS1128 register value
 }
 
 ThresholdEntry ::= SEQUENCE {
-    channelId   ChannelId,
-    threshold   UInt24
+    channelId   ChannelId,   -- 0x00..0x7F
+    threshold   UInt24       -- big-endian 24-bit threshold (firmware-dependent abs/rel)
 }
 
 HitSample ::= SEQUENCE {
-    channelId   ChannelId,
-    adcValue    UInt24
+    channelId   ChannelId,   -- 0x00..0x7F
+    adcValue    UInt24       -- big-endian 24-bit ADC reading
 }
 
 -- =========================================================
--- 3. Host to DCM Command Frames
+-- 3. Host to DCM Command Frames (USB Bulk OUT EP 0x01)
 -- =========================================================
+-- Wire constraint: total serialized byte length MUST NOT be a multiple
+-- of 512 bytes (e.g., 512, 1024).
 
 CommandFrame ::= SEQUENCE {
     frameHeader     Byte,           -- fixed 0xFA
-    admSelect       BoardMask,      -- bit7 => board 8, bit0 => board 1
+    admSelect       BoardMask,      -- bit7 => board 8 (idx 7), bit0 => board 1 (idx 0)
     opType          CommandOpType,
     opValue         Byte,
     payload         CommandPayload OPTIONAL
@@ -107,134 +127,129 @@ CommandPayload ::= CHOICE {
     thresholdData       ThresholdDataPayload
 }
 
+-- Variable per ADM design (.docx allows adding/removing chips; captures use 6).
+-- Serialized command length = 4 + 4 * N (must avoid multiples of 512 bytes).
+RegisterConfigPayload ::= SEQUENCE (SIZE (1..255)) OF RegisterEntry
+
+-- Fixed 128 channels per chip; serialized command length = 4 + 512 = 516 bytes.
+ThresholdDataPayload ::= SEQUENCE (SIZE (128)) OF ThresholdEntry
+
 CheckCommand ::= SEQUENCE {
     frameHeader     Byte,           -- fixed 0xFA
-    admSelect       BoardMask,      -- shall be '11111111'B
-    opType          CommandOpType,  -- checkLink
-    opValue         Byte            -- shall be 0
+    admSelect       BoardMask,      -- shall be '11111111'B (0xFF)
+    opType          CommandOpType,  -- checkLink (0x01)
+    opValue         Byte            -- 0x00
 }
 
-RegisterConfigPayload ::= SEQUENCE (SIZE (1..6)) OF RegisterEntry
+RegisterConfigCommand ::= SEQUENCE {
+    frameHeader     Byte,           -- fixed 0xFA
+    admSelect       BoardMask,
+    opType          CommandOpType,  -- writeReg1 (0x02) or writeReg0 (0x03)
+    opValue         Byte,           -- 0x00
+    registers       RegisterConfigPayload
+}
 
-ThresholdDataPayload ::= SEQUENCE (SIZE (128)) OF ThresholdEntry
+ThresholdDataCommand ::= SEQUENCE {
+    frameHeader     Byte,               -- fixed 0xFA
+    admSelect       BoardMask,
+    opType          CommandOpType,      -- writeThresholdData (0x04)
+    ramSelect       ThresholdRamSelect, -- chip index 0..N-1 in usb_app2 (D2)
+    thresholds      ThresholdDataPayload
+}
 
 ThresholdCountCommand ::= SEQUENCE {
     frameHeader     Byte,           -- fixed 0xFA
     admSelect       BoardMask,
-    opType          CommandOpType,  -- writeThresholdCount
+    opType          CommandOpType,  -- writeThresholdCount (0x05)
     opValue         ThresholdCount
 }
 
 AcquisitionModeCommand ::= SEQUENCE {
     frameHeader     Byte,           -- fixed 0xFA
     admSelect       BoardMask,
-    opType          CommandOpType,  -- setAcquisitionMode
+    opType          CommandOpType,  -- setAcquisitionMode (0x06)
     opValue         AcquisitionMode
 }
 
 StartStopCommand ::= SEQUENCE {
     frameHeader     Byte,           -- fixed 0xFA
     admSelect       BoardMask,
-    opType          CommandOpType,  -- startStop
+    opType          CommandOpType,  -- startStop (0x07)
     opValue         StartStopValue
 }
 
 TriggerLayersCommand ::= SEQUENCE {
     frameHeader     Byte,           -- fixed 0xFA
-    admSelect       BoardMask,      -- shall be all zero on the wire
-    opType          CommandOpType,  -- setTriggerLayers
+    admSelect       BoardMask,      -- shall be '00000000'B (0x00)
+    opType          CommandOpType,  -- setTriggerLayers (0x81)
     opValue         TriggerLayers
 }
 
 -- =========================================================
--- 4. DCM to Host Status Frame
+-- 4. DCM to Host Status Frame (USB Bulk IN EP 0x81)
 -- =========================================================
+-- Returned within 0..2 s after every host command, multiplexed on EP 0x81
+-- with acquisition USBFrames.
+--   * returnOpType = 0x00: decode error -> host resends command
+--   * returnOpType in 0x01..0x07: value is 8-bit ADM ACK bitmap
+--   * returnOpType = 0x81: value = 0x00 error; non-zero (0x01) accepted
 
 StatusFrame ::= SEQUENCE {
-    frameHeader         Byte,               -- fixed 0xFA
-    returnOpType        FrontEndStatusType, -- 0 means decode error
-    value               Byte,               -- FE bitmap or backend status byte
-    frameTail           Byte                -- fixed 0xFE
+    frameHeader         Byte,           -- fixed 0xFA
+    returnOpType        StatusOpType,
+    value               Byte,
+    frameTail           Byte            -- fixed 0xFE
 }
 
--- For returnOpType in 0x01..0x07, status value is an ADM acknowledgement bitmap.
--- For returnOpType 0x81, value 0 indicates backend-side failure and any non-zero
--- value indicates backend-side acceptance.
-
 -- =========================================================
--- 5. DCM to Host Acquisition Data
+-- 5. DCM to Host Acquisition Data (USB Bulk IN EP 0x81)
 -- =========================================================
 
 USBFrame ::= SEQUENCE {
-    triggerMode         USBTriggerMode,
-    frameIndex          USBFrameIndex,      -- transmitted continuously from 0
-    admIndex            BoardIndex,         -- DCM input channel 0..7
-    dcmSyncId           SyncId,
-    admFrame            ADMFrame,
-    deviceTimestamp     Timestamp8ns,       -- transmitted in 8 ns units
-    crc                 Word32
+    triggerMode         USBTriggerMode,   -- DW 0: FF AB 53 <mode>
+    frameIndex          USBFrameIndex,    -- DW 1[31:16]: mod-65536 counter from 0
+    admIndex            BoardIndex,       -- DW 1[7:0] (after fixed 0xD4 byte)
+    dcmSyncId           SyncId,           -- DW 2: DCM sampling cycle count
+    admFrame            ADMFrame,         -- DW 3..N-1: exactly one ADM frame
+    deviceTimestamp     Timestamp32x8ns,  -- DW N: 32-bit 8 ns timestamp (~34.36 s wrap)
+    -- DW N+1 is fixed trailer 0xFFCC0000
+    crc                 Word32            -- DW N+2: CRC-32/MPEG-2 over DW 0..N+1 (D9)
 }
 
 ADMFrame ::= SEQUENCE {
-    frameLengthWords    Word16,             -- wire header low 16 bits
-    triggerId           TriggerId,          -- event key
-    admSyncId           SyncId,             -- must match within same triggerId
-    byteLength          Word32,             -- excludes ADM header and trailer
-    chipFrames          SEQUENCE (SIZE (1..MAX)) OF ChipFrame
+    frameLengthWords    Word16,           -- DW 0[15:0] (header 0xAC0F): byteLength/4 + 5
+    triggerId           TriggerId,        -- DW 1: strict event aggregation key
+    admSyncId           SyncId,           -- DW 2: ADM sampling cycle count
+    byteLength          Word32,           -- DW 3: bytes of chipFrames (excludes 4-DW hdr + 1-DW trl)
+    chipFrames          SEQUENCE (SIZE (1..255)) OF ChipFrame
+    -- DW M+1 is fixed trailer 0xFFFEAAAA
 }
 
 ChipFrame ::= SEQUENCE {
-    chipId              ChipId,
-    ramId               RamId,
-    wordCount           WordCount,
-    temperature         Word16,
-    hitSamples          SEQUENCE (SIZE (0..128)) OF HitSample,
-    statusRegister      Byte,
-    voltageTest         Word16,
-    configRegister0     UInt24,
-    configRegister1     UInt24
+    chipId              ChipId,           -- DW 0[23:16] (header 0xFA)
+    acquisitionRamId    AcquisitionRamId, -- DW 0[15:8]: 4-bank ping-pong view RAM (0..3)
+    wordCount           ChipWordCount,    -- DW 0[7:0]: num_hits + 4 (excludes DW 0)
+    temperature         Word16,           -- DW 1[15:0] (prefix 0x000A)
+    hitSamples          SEQUENCE (SIZE (0..128)) OF HitSample, -- DW 2..O+1
+    statusRegister      Byte,             -- DW O+2[23:16] (tag 0x81)
+    voltageTest         Word16,           -- DW O+2[15:0]
+    configRegister0     UInt24,           -- DW O+3[23:0] (tag 0x82)
+    configRegister1     UInt24            -- DW O+4[23:0] (tag 0x83)
 }
 
 -- =========================================================
--- 6. Host-side Aggregation Model
+-- 6. Normative Wire-Level Notes
 -- =========================================================
-
-Event ::= SEQUENCE {
-    triggerId               TriggerId,
-    admPayloads             SEQUENCE (SIZE (1..8)) OF EventBoardPayload,
-    syncIds                 SEQUENCE (SIZE (1..8)) OF SyncId OPTIONAL,
-    usbFrameIndices         SEQUENCE (SIZE (1..8)) OF USBFrameIndex OPTIONAL,
-    deviceTimestamps        SEQUENCE (SIZE (1..8)) OF Timestamp8ns OPTIONAL,
-    hostFirstSeenTsUs       INTEGER (0..18446744073709551615),
-    hostLastUpdateTsUs      INTEGER (0..18446744073709551615),
-    hostCompletedTsUs       INTEGER (0..18446744073709551615),
-    completionStatus        EventCompletionStatus
-}
-
-EventBoardPayload ::= SEQUENCE {
-    admIndex                BoardIndex,
-    admFrame                ADMFrame
-}
-
-EventCompletionStatus ::= ENUMERATED {
-    building(0),
-    complete(1),
-    timedOut(2),
-    failed(3)
-}
-
--- =========================================================
--- 7. Normative Notes
--- =========================================================
-
--- All DCM-to-host acquisition words are serialized in big-endian byte order.
--- Every host command must receive a status frame within 0 to 2 seconds.
--- If no status frame is received, the host shall send Stop and restart configuration.
--- frameIndex discontinuity indicates packet loss and a severe hardware fault.
--- Within one logical event, TriggerId is the only strict aggregation key.
--- Stop causes a global front-end reset:
---   * threshold data persists until power loss
---   * trigger layer setting persists until power loss
---   * other configuration values are cleared
+-- 1. Big-endian byte order for all multi-byte acquisition words and command payloads.
+-- 2. EP 0x81 carries both StatusFrame and USBFrame; host must demultiplex them.
+-- 3. StatusFrame arrives within 0..2 s:
+--      - returnOpType = 0x00 -> resend command (bounded retry)
+--      - timeout (> 2 s) -> send Stop, reset/recover, reconfigure
+-- 4. USBFrame.frameIndex discontinuity (mod 65536) indicates packet loss / fault.
+-- 5. Stop causes global FE reset:
+--      - Threshold data RAM (0x04) and trigger layers (0x81) persist until power loss
+--      - REG1 (0x02), REG0 (0x03), Th_num (0x05), and acquisition mode (0x06) are cleared
+-- 6. Host-side event aggregation (strict key: ADMFrame.triggerId) is outside
+--    this wire schema; see core/contracts/science/pipeline/.
 
 END

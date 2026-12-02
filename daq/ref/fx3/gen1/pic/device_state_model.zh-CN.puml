@@ -1,4 +1,9 @@
 @startuml
+' 来源说明：根据《通信协议说明-251107-1539.docx》推断的历史/参考性硬件行为草图
+' （上游 Word 文档仅包含 7 步正常指令流程图，未定义正式状态机）。
+' 本图不是上位机 DAQ 状态机的实现规范；正式主机状态机契约见
+' core/contracts/science/fsm/daq_device.yaml。
+title FX3 Gen1 推断设备行为草图（仅供参考 — 非主机状态机实现规范）
 hide empty description
 skinparam backgroundColor white
 skinparam shadowing false

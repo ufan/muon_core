@@ -1,259 +1,277 @@
-# MUON DAQ Formal Protocol Description
+# MUON DAQ Formal Protocol Description (`fx3/gen1`)
 
-Source document: `通信协议说明-251107-1539.docx`  
-Source filename date string: `251107`, interpreted as `2025-11-07`  
-Source revision dates: 2025-11-07 and 2025-11-11
+- **Upstream root of truth:** [`通信协议说明-251107-1539.docx`](通信协议说明-251107-1539.docx) (latest upstream version from the electronics group; filename date `251107` = `2025-11-07`; internal revision dates `2025-11-07` and `2025-11-11`)
+- **Formal wire schema:** [`schema/protocol.asn`](schema/protocol.asn) (sole formal schema in this directory; wire frames only)
+- **Working hardware reference (read-only):** `legacy/usb_app2` (`daemon-dev@3a00ac2` lab firmware, `deploy@f9ba4e0` field firmware) and golden raw captures (`platform/iterations/2026-10-daq-iteration-1/as-is.md`)
 
-## 1. Scope
+## 1. Scope and Provenance Tiers
 
-This document converts the source communication note into a formal, implementation-oriented specification. The root-of-truth source is the Word document named `通信协议说明-251107-1539.docx`, and the filename itself explicitly carries the date string `251107` corresponding to `2025-11-07`. The companion ASN.1 module is [`schema/protocol.asn`](schema/protocol.asn).
+This document converts the upstream electronics communication note into a formal, implementation-oriented wire specification for the `fx3/gen1` target. Because the upstream Word document omits several transport and bit-level details that are proven by the working hardware and recorded captures, every requirement below is classified by provenance:
+
+1. **Upstream normative (`.docx`):** stated directly in `通信协议说明-251107-1539.docx`.
+2. **Hardware-verified (`usb_app2` / captures):** observed consistently across the working demo software and recorded golden raw captures (`as-is.md` §1, §4), filling gaps or resolving contradictions in `.docx`.
+3. **Open firmware question (`D*`):** unresolved discrepancy with the upstream electronics group (`platform/iterations/2026-10-daq-iteration-1/as-is.md` §5, tracked in DAQ iteration task 9).
 
 The protocol has two directions:
 
-- Host PC -> DCM: command frames
-- DCM -> Host PC: status frames and acquisition data frames
+- **Host PC → DCM:** command frames
+- **DCM → Host PC:** 4-byte status frames and acquisition data frames
 
 The acquisition data path is hierarchical:
 
 1. `USB Frame`
-2. `ADM Frame`
-3. `Chip Frame`
+2. `ADM Frame` (one per `USB Frame`)
+3. `Chip Frame` (one per ADAS1128 chip on the ADM board, ordered by `chip_id`)
 
-## 2. System Workflow
+## 2. System Workflow and Command-Response Semantics
 
-The intended device workflow is:
+The upstream `.docx` defines a 3-stage operational flow (and a 7-box happy-path diagram `PC:CHECK → DAQ allot ID → FEC back ready → DAQ upload ready → PC:CFG_DATA → DAQ issue cfg_data → DAQ upload state → PC:START OR STOP`):
 
-1. Host sends `Check` to discover connected ADM boards.
-2. Host sends configuration commands.
-3. Host sends `Start` to begin acquisition.
-4. Device streams acquisition `USB Frame` packets.
-5. Host sends `Stop` to terminate acquisition and force reset.
+1. Host sends `Check` (`0x01`) to discover connected ADM/FEC boards.
+2. Host sends configuration commands (`0x02`, `0x03`, `0x04`, `0x05`, `0x06`, `0x81`).
+3. Host sends `Start` (`0x07`, `0x01`) to begin acquisition; DCM streams `USB Frame` packets.
+4. Host sends `Stop` (`0x07`, `0x00`) to end acquisition and reset the front-end system.
 
-After every command frame, the device shall return one 4-byte `StatusFrame` within `0..2 s`.
+> **No upstream formal state machine:** The upstream electronics group does **not** specify a formal state machine. [`pic/device_state_model.puml`](pic/device_state_model.puml) is an inferred behavioral sketch only and is **not** the implementation guide for the host DAQ state machine (which lives in `core/contracts/science/fsm/`).
 
-If the host does not receive a status frame within 2 seconds, the host shall:
+### 2.1 Per-Command Status and Error Rules (Upstream `.docx`)
 
-1. send `Stop`
-2. treat the device as reset/recovering
-3. restart configuration
+- After every command frame, the DCM shall return one 4-byte `StatusFrame` within `0..2 s`.
+- The `.docx` defines **two distinct error paths**:
+  1. **Command decode error (`return_op_type = 0x00`):** the back-end failed to decode the command; the host shall **resend the command** (bounded retry before escalating to recovery).
+  2. **Status timeout (no status frame within `2 s`):** the host shall send `Stop` (`0x07`, `0x00`) to reset the device, treat it as recovering, and restart configuration from the reset baseline.
 
-## 3. Common Conventions
+## 3. Common Conventions and USB Transport
 
-### 3.1 Endianness
+### 3.1 Endianness (Upstream `.docx`)
 
-All acquisition data uploaded from DCM to the host is serialized in big-endian order.
+All acquisition data uploaded from DCM to the host is serialized in **big-endian** byte order, with 32-bit Double Words (DW) as the minimum alignment unit. Multi-byte payload fields in host commands (`REG[23:0]`, `Th_Data[23:0]`) are likewise serialized big-endian (`[23:16]`, `[15:8]`, `[7:0]`).
 
-### 3.2 Board Selection
+### 3.2 Board Selection (Upstream `.docx`)
 
-`ADM_Select` is an 8-bit bitmap.
+`ADM_Select` is an 8-bit active-high bitmap assigned by the back-end RJ45 channels:
 
-- bit7 corresponds to the eighth front-end board
-- bit0 corresponds to the first front-end board
-- a bit value of `1` means the board is selected
+- `bit7` corresponds to the 8th front-end board (`ADM_index = 7`)
+- `bit0` corresponds to the 1st front-end board (`ADM_index = 0`)
+- `1` = selected, `0` = not selected
 
-### 3.3 Reserved Operation Space
+### 3.3 Reserved Operation Space (Upstream `.docx`)
 
-- `0x01` to `0x80`: front-end related operations
-- `0x81` to `0xFD`: back-end related operations
-- `0xFE` and `0xFF`: reserved for front-end/back-end internal communication and shall not be sent by the PC
+- `0x01..0x80`: front-end (ADM/FEC) operations
+- `0x81..0xFD`: back-end (DCM) operations
+- `0xFE..0xFF`: reserved for internal front-end ↔ back-end communication; **forbidden** from PC
 
-### 3.4 USB Length Constraint for Host Commands
+### 3.4 USB Length Constraint for Host Commands (Upstream `.docx`)
 
-Host command frame lengths shall avoid integer multiples of 512 bytes, especially 512 and 1024 bytes, because the USB chip flag behavior would prevent the FPGA from reading the buffered command correctly.
+Host command frame lengths **must avoid integer multiples of 512 bytes** (e.g., 512 B, 1024 B). Otherwise the Cypress FX3 USB chip flag misbehaves and the FPGA does not read the buffered command.
+
+- `Check`, `Th_num`, `Mode`, `Start/Stop`, `TriggerLayers`: `4` bytes (safe)
+- `Reg1` / `Reg0`: `4 + 4 × N_chips` bytes (`28` B for 6 chips, `100` B for 24 chips; encoder must reject `len % 512 == 0`, e.g., `N_chips = 127`)
+- `Th_data`: `4 + 128 × 4 = 516` bytes (safe — avoids 512 B)
+
+### 3.5 USB Transport and Shared Bulk IN Endpoint (Hardware-Verified)
+
+Not specified in `.docx`, verified from `legacy/usb_app2` (`main.py:42-45@3a00ac2`) and golden captures (`as-is.md` §1):
+
+- **USB identity:** Cypress FX3 VID `0x04B4`, PID `0x00F1`, configuration 1, interface `(0, 0)`.
+- **Endpoints:** Bulk OUT `EP 0x01` (host commands), Bulk IN `EP 0x81` (status frames **and** acquisition data frames).
+- **Mandatory IN stream demultiplexing:** Because 4-byte `StatusFrame` (`FA <op> <val> FE`) and `USBFrame` (`FF AB 53 xx ...`) share **`EP 0x81`**, late or stop-time status frames arrive interleaved with acquisition data on the same pipe (`as-is.md` §1, `D8`). A compliant host transport must demultiplex 4-byte status frames from acquisition frames before handing data to persistence, and must never persist status frames into raw capture files.
 
 ## 4. Host to DCM Command Frames
 
-### 4.1 Generic Command Frame
+### 4.1 Generic Command Frame (Upstream `.docx`)
 
-All command frames begin with the same 4-byte header:
+Every command frame begins with a 4-byte header:
 
-| Byte index | Field | Size | Meaning |
+| Byte offset | Field | Size | Meaning |
 | --- | --- | --- | --- |
 | 0 | `frame_header` | 8 bit | Fixed `0xFA` |
-| 1 | `adm_select` | 8 bit | Board selection bitmap |
+| 1 | `adm_select` | 8 bit | Board selection bitmap (`0x00` for back-end commands) |
 | 2 | `op_type` | 8 bit | Operation code |
-| 3 | `op_value` | 8 bit | Operation argument |
+| 3 | `op_value` | 8 bit | Operation argument (`0x00` when unused) |
+| `4..L-1` | `payload` | variable | Optional 4-byte-aligned payload per `op_type` |
 
-Optional payload bytes follow according to `op_type`.
+### 4.2 Check Link (`0x01`)
 
-### 4.2 Check Link
-
+- `adm_select = 0xFF` (required: probe all 8 front-end links)
 - `op_type = 0x01`
-- `adm_select = 0xFF`
 - `op_value = 0x00`
+- Length: 4 bytes
 
-Purpose: discover which ADM boards are online.
+Purpose: discover all connected ADM boards. The returned status `value` bitmap indicates which boards are online. Acquisition may subsequently use a subset via `Start`'s `adm_select`.
 
-### 4.3 Configure ADAS1128 Registers
+### 4.3 Configure ADAS1128 Registers (`0x02`, `0x03`)
 
 - `op_type = 0x02`: write `REG1`
 - `op_type = 0x03`: write `REG0`
-- payload is a repeated tuple:
-  - `chip_id`
-  - `reg_value[23:16]`
-  - `reg_value[15:8]`
-  - `reg_value[7:0]`
+- `op_value = 0x00`
+- Payload: repeated 4-byte entries (`chip_id`, `reg_value[23:16]`, `reg_value[15:8]`, `reg_value[7:0]`), one per chip.
 
-The source document defines entries for chips `0..5`, and the count may be reduced or extended according to the ADM design.
+Notes:
 
-Reset behavior: cleared by reset/stop.
+- **Variable chip count (`.docx`):** `.docx` illustrates `CHIP0..CHIP5` (6 chips) and explicitly allows reducing or extending the list according to the number of ADAS1128 chips on the ADM board. All current golden captures have 6 chips per ADM; `legacy/usb_app2` supports 6 / 16 / 24 (`D12` open).
+- **Hardware-verified defaults (`usb_app2`):** `0x02` (`REG1`) default `0x00AC0837`; `0x03` (`REG0`) default `0x0080010F`; sent one board at a time (`D4` open).
+- **Reset behavior:** cleared by `Stop`/reset and power-off.
 
-### 4.4 Configure Threshold Data
+### 4.4 Configure Threshold Data (`0x04`)
 
 - `op_type = 0x04`
-- `op_value = ram_id`
-- payload contains 128 channel threshold entries:
-  - `channel_id`
-  - `threshold[23:16]`
-  - `threshold[15:8]`
-  - `threshold[7:0]`
+- `op_value = threshold_ram_select` (selects the target chip's threshold RAM on the selected ADM)
+- Payload: 128 × 4-byte entries (`channel_id` `0x00..0x7F`, `threshold[23:16]`, `threshold[15:8]`, `threshold[7:0]`).
+- Total length: `4 + 512 = 516` bytes (avoids the 512-byte USB constraint).
 
-Reset behavior: preserved across reset/stop, lost on power-off.
+Notes:
 
-### 4.5 Configure Threshold Count
+- **Naming & encoding of `op_value` (`D2` open):** `.docx` prose explains that each ADAS1128 chip on an ADM has its own threshold RAM, and its table prints `0bxxxx_xxxx` for `OP_value`. Working hardware (`legacy/usb_app2/main.py:605,820` on both `daemon-dev` and `deploy`) sends the **integer chip index (`0..N-1`)**, not a bitmask. Do **not** confuse this field with `ChipFrame.acquisition_ram_id` (`0..3`, the 4-bank ping-pong acquisition view buffer in §6.3).
+- **Firmware-variant threshold value convention (owner-verified 2026-11-12, `D13` resolved):** Wire layout is identical across firmware versions, but the 24-bit threshold value meaning depends on the loaded firmware:
+  - Lab firmware (`daemon-dev`): **absolute** threshold (`floor(0x4000 - kσ)`).
+  - Field firmware (`deploy-*`): **relative** pedestal-subtracted threshold (`floor(mean + kσ) - 0x4000`).
+- **Reset behavior:** preserved across `Stop`/reset; lost on power-off.
+
+### 4.5 Configure Threshold Count (`0x05`)
 
 - `op_type = 0x05`
-- `op_value = threshold_count`
+- `op_value = threshold_count` (`Th_num`: over-threshold channel count threshold on the front-end board; `D1` open on valid range/semantics)
+- Length: 4 bytes
+- **Reset behavior:** cleared by `Stop`/reset and power-off.
 
-Reset behavior: cleared by reset/stop.
+### 4.6 Configure Acquisition Mode (`0x06`)
 
-### 4.6 Configure Acquisition Mode
+- `op_type = 0x06` (`Th_en`)
+- `op_value = 0x01`: cosmic mode (threshold comparison enabled / zero-suppressed)
+- `op_value = 0x00`: baseline mode (threshold comparison disabled / all 128 channels uploaded)
+- Length: 4 bytes
+- **Reset behavior:** cleared by `Stop`/reset and power-off.
 
-- `op_type = 0x06`
-- `op_value = 0x01`: cosmic mode
-- `op_value = 0x00`: baseline mode
-
-Reset behavior: cleared by reset/stop.
-
-### 4.7 Start or Stop Acquisition
+### 4.7 Start or Stop Acquisition (`0x07`)
 
 - `op_type = 0x07`
-- `op_value = 0x01`: start
-- `op_value = 0x00`: stop
+- `op_value = 0x01`: start acquisition for boards selected in `adm_select`
+- `op_value = 0x00`: stop acquisition and reset front-end
+- Length: 4 bytes
 
-`adm_select` determines which front-end boards enter acquisition.
+Stop behavior (Upstream `.docx`):
 
-Stop behavior:
+- Front-end enters global reset.
+- Threshold data RAM (`0x04`) and back-end trigger layers (`0x81`) are **preserved**.
+- All other front-end configuration (`REG1`, `REG0`, `Th_num`, acquisition mode) is **cleared**.
+- Back-end resets only its front-end communication path; its PC USB link remains active.
 
-- front-end enters global reset
-- threshold RAM contents are preserved
-- other front-end configuration is cleared
-- the back-end resets only the front-end communication path, not the PC communication path
+Hardware-verified stop behavior (`legacy/usb_app2`):
 
-### 4.8 Configure Trigger Layers
+- `usb_app2` always broadcasts `Stop` with `adm_select = 0xFF` (`FA FF 07 00`, `D14` open) and drains buffered acquisition frames from `EP 0x81` after sending `Stop` because in-flight USB frames in the FX3/FPGA FIFO may arrive ahead of or interleaved with the `Stop` status frame.
 
-- `op_type = 0x81`
+### 4.8 Configure Trigger Layers (`0x81`, Back-End)
+
 - `adm_select = 0x00`
+- `op_type = 0x81`
 - `op_value = trigger_layer_count`
+- Length: 4 bytes
+- **Reset behavior:** preserved across `Stop`/reset; lost on power-off.
 
-Reset behavior: preserved across reset/stop, lost on power-off.
+### 4.9 Undocumented Prototype Opcode (`0x08`, `D3` Open)
+
+`legacy/usb_app2` (`main.py:802-806`) contains a command `08-Filter` (`FA <adm_select> 08 <val>`), which is **absent from `.docx`** and from `schema/protocol.asn`. Do not emit `0x08` unless confirmed by the electronics group (`D3`).
 
 ## 5. DCM to Host Status Frame
 
-Status frame layout:
+Fixed 4-byte frame returned on `EP 0x81` within `0..2 s` of every host command:
 
-| Byte index | Field | Size | Meaning |
+| Byte offset | Field | Size | Meaning |
 | --- | --- | --- | --- |
 | 0 | `frame_header` | 8 bit | Fixed `0xFA` |
-| 1 | `return_op_type` | 8 bit | Returned command type |
-| 2 | `value` | 8 bit | Status byte |
+| 1 | `return_op_type` | 8 bit | `0x00` (decode error) or echoed command `op_type` (`0x01..0x07`, `0x81`) |
+| 2 | `value` | 8 bit | Status payload (front-end ACK bitmap or back-end status byte) |
 | 3 | `frame_tail` | 8 bit | Fixed `0xFE` |
 
-### 5.1 Status Interpretation
+### 5.1 Status Interpretation (Upstream `.docx`)
 
-- `return_op_type = 0x00`: command decode error on the device, host shall resend or recover
-- `return_op_type in {0x01..0x07}`:
-  - `value` is an ADM acknowledgement bitmap
-  - a bit set to `1` means the corresponding ADM board accepted the command
-- `return_op_type = 0x81`:
-  - `value = 0x00` means backend command failure
-  - any non-zero `value` means backend command acceptance
+- `return_op_type = 0x00`: back-end command decode error; host shall **resend** the command (bounded retry before escalating to recovery).
+- `return_op_type in {0x01..0x07}` (front-end commands): `value` is an 8-bit ADM acknowledgement bitmap (`bit i = 1` means ADM `i` received the command). For `Check (0x01)`, `value` is the discovered online ADM bitmap.
+- `return_op_type = 0x81` (back-end command): `value = 0x00` means back-end rejected/error; any non-zero `value` (`.docx` table shows `0x01`) means accepted.
 
 ## 6. DCM to Host Acquisition Data
 
-## 6.1 USB Frame
+All tables below use **0-based** 32-bit Double Word (DW) indices (`0..L-1`). Where `.docx` used 1-based numbering (`USB Frame`), the `.docx` index is noted explicitly.
 
-Each uploaded packet contains exactly one `ADM Frame`.
+### 6.1 USB Frame
 
-| DW index | Wire value | Meaning |
+Each `USB Frame` wraps exactly one `ADM Frame`. Total length is `N + 3` 32-bit words (`.docx` numbers DWs `1..N+3`; normalized here to `0..N+2`):
+
+| DW offset (0-based) | `.docx` DW | Wire layout (big-endian) | Meaning |
+| --- | --- | --- | --- |
+| 0 | 1 | `FF AB 53 xx` | Header sentinel; `xx = 0x0B` normal (cosmic) trigger, `0x0F` baseline mode |
+| 1 | 2 | `xx xx D4 yy` | `xxxx = frame_index` (16-bit unsigned), `0xD4` fixed marker, `yy = adm_index` (`0..7`) |
+| 2 | 3 | `yy yy yy yy` | `dcm_sync_id` (32-bit unsigned, starts at 0) |
+| `3 .. N-1` | `4 .. N` | `ADM Frame` | Exactly one embedded `ADM Frame` (`N - 3` words) |
+| `N` | `N + 1` | `tt tt tt tt` | `device_timestamp` (**32-bit unsigned**, 8 ns LSB) |
+| `N + 1` | `N + 2` | `FF CC 00 00` | Fixed USB frame trailer |
+| `N + 2` | `N + 3` | `cc cc cc cc` | 32-bit `crc` covering this USB frame |
+
+Rules and proven clarifications:
+
+- **`frame_index` (`.docx` contradiction resolved by captures, `D10` open for firmware sign-off):** `.docx` prose says *"从1开始"* while the `.docx` table says *"from 0"*. Golden captures (`as-is.md` §4) confirm a single **DCM-wide 16-bit counter starting at `0`**, reset on `Start`, continuous across file rotations, and wrapping modulo `65536` (`0xFFFF → 0x0000`). A non-modulo-1 discontinuity indicates packet loss and a hardware/transport fault.
+- **Unordered `adm_index` (`.docx`):** Multiple ADM frames for the same trigger are sent in separate USB frames and are not required to arrive in `adm_index` order. (Captures observe them arriving adjacently per trigger, but host decoders must not require adjacency.)
+- **`device_timestamp` 32-bit wrap (hardware-verified, `D11` open):** Because DW `N` is a single 32-bit word with 8 ns resolution, it wraps every `2^32 × 8 ns ≈ 34.3597 s`. Host time reconstruction must unwrap it using periodic clock-correlation records (DAQ-4 / DAQ-5).
+- **`crc` algorithm (hardware-verified, `D9` open):** `.docx` leaves the CRC algorithm unspecified. Golden captures (`as-is.md` §4) verify **CRC-32/MPEG-2** (`poly = 0x04C11DB7`, `init = 0xFFFFFFFF`, `refin = false`, `refout = false`, `xorout = 0x00000000`) computed over DW `0` (`FFAB53xx`) through DW `N + 1` (`FFCC0000`) inclusive.
+
+### 6.2 ADM Frame
+
+| DW offset (0-based) | Wire layout (big-endian) | Meaning |
 | --- | --- | --- |
-| 1 | `ffab53xx` | USB frame header, `xx = 0x0B` normal trigger, `0x0F` baseline mode |
-| 2 | `xxxxd4yy` | `xxxx = frame_index`, `yy = adm_index` |
-| 3 | `yyyyyyyy` | `dcm_sync_id` |
-| 4..N | `ADM Frame` | exactly one embedded ADM frame |
-| N+1 | `timestamp` | device timestamp in 8 ns units |
-| N+2 | `ffcc0000` | fixed trailer |
-| N+3 | `crc` | CRC check word |
+| 0 | `AC 0F xx xx` | Header sentinel; `xxxx = frame_length_words = byte_length / 4 + 5` (4 header DWs + payload DWs + 1 trailer DW) |
+| 1 | `trigger_id` | 32-bit unsigned event identifier (starts at 0) |
+| 2 | `adm_sync_id` | 32-bit unsigned sampling cycle counter (starts at 0) |
+| 3 | `byte_length` | 32-bit byte count of all embedded `Chip Frame`s (excludes ADM 4-DW header and 1-DW trailer; must be divisible by 4) |
+| `4 .. M` | `Chip 0 .. Chip i` | One `Chip Frame` per ADAS1128 chip on the ADM, ordered by ascending `chip_id` |
+| `M + 1` | `FF FE AA AA` | Fixed ADM trailer |
 
 Rules:
 
-- `frame_index` is continuous and starts from 0
-- discontinuity in `frame_index` indicates packet loss and severe hardware error
-- multiple ADM frames belonging to one event are sent in separate USB frames
-- those USB frames are not required to be ordered by `adm_index`
+- `adm_index` is supplied only by the enclosing `USB Frame` (DW 1 low byte).
+- Within one logical event (same `trigger_id`), `adm_sync_id` should match across all contributing ADMs; captures also show `dcm_sync_id == adm_sync_id`.
 
-## 6.2 ADM Frame
+### 6.3 Chip Frame
 
-| DW index | Wire value | Meaning |
+| DW offset (0-based) | Wire layout (big-endian) | Meaning |
 | --- | --- | --- |
-| 0 | `ac0fxxxx` | `xxxx = frame_length_words`, where `frame_length_words = byte_length / 4 + 5` |
-| 1 | `trigger_id` | event identifier |
-| 2 | `yyyyyyyy` | `adm_sync_id` |
-| 3 | `byte_length` | byte count excluding ADM header and trailer |
-| 4..M | chip frames | one frame per chip, ordered by chip index |
-| M+1 | `fffeaaaa` | fixed ADM trailer |
+| 0 | `FA xx yy ee` | `0xFA` header; `xx = chip_id` (from 0); `yy = acquisition_ram_id` (`0..3`, 4-bank ping-pong buffer aligning view windows across layers); `ee = word_count` (8-bit unsigned) |
+| 1 | `00 0A zz zz` | Temperature word: `xx = 0x00`, `yy = 0x0A`, `zzzz = TEMP` (16-bit raw ADAS1128 temperature) |
+| `2 .. O + 1` | `xx yy yy yy` | Hit channel records (`0..128` entries): `xx = channel_id` (`0x00..0x7F`), `yyyyyy = adc_data` (24-bit unsigned) |
+| `O + 2` | `81 yy zz zz` | `0x81` tag, `yy = SR` (ADAS1128 status register), `zzzz = VT` (voltage test input) |
+| `O + 3` | `82 yy yy yy` | `0x82` tag, `yyyyyy = CR0` (24-bit configuration register 0) |
+| `O + 4` | `83 yy yy yy` | `0x83` tag, `yyyyyy = CR1` (24-bit configuration register 1) |
 
-Rules:
+Rules and proven clarifications:
 
-- `adm_index` is not inside the ADM frame body; it is supplied by the enclosing USB frame
-- `adm_sync_id` identifies the sampling cycle count
-- within one logical event, all frames sharing the same `trigger_id` should carry the same `SYNC_ID`
+- **`ee` (`word_count`, hardware-verified):** `.docx` leaves the base of `word_nr` implicit. Golden captures prove `ee = num_hits + 4` (excludes DW 0 header; includes 1 temperature word + `num_hits` channel words + 3 trailer telemetry words). Total Chip Frame size is `ee + 1` words (`5` words when `num_hits = 0`; `133` words / `ee = 0x84` in baseline mode with all 128 channels).
+- **Empty chip frames (`.docx`):** Even if a chip has zero over-threshold hits, its 5-word empty `Chip Frame` is still uploaded so the 3-layer frame structure stays invariant.
+- **Zero suppression:** Cosmic mode (`0x0B`) uploads only over-threshold channels; baseline mode (`0x0F`) uploads all 128 channels.
 
-## 6.3 Chip Frame
+## 7. Event Aggregation Guidance (Wire-Level)
 
-| DW index | Wire value | Meaning |
-| --- | --- | --- |
-| 0 | `faxxyyee` | `xx = chip_id`, `yy = ram_id`, `ee = word_count` |
-| 1 | `xxyyzzzz` | temperature record, source text fixes `yy = 0x0A`, `zzzz = TEMP` |
-| 2..O+1 | `xxyyyyyy` | hit channel records, `xx = channel_id`, `yyyyyy = adc_data(24 bit)` |
-| O+2 | `xxyyzzzz` | trailer telemetry, `xx = 0x81`, `yy = status_register`, `zzzz = voltage_test` |
-| O+3 | `xxyyyyyy` | `xx = 0x82`, `yyyyyy = config_register_0` |
-| O+4 | `xxyyyyyy` | `xx = 0x83`, `yyyyyy = config_register_1` |
+From `.docx` (for downstream event builders; host-side event EDM and schemas live in `core/contracts/science/pipeline/`, not in `ref/fx3/gen1/schema/`):
 
-Rules:
+- **Strict aggregation key:** `trigger_id` (ADM Frame DW 1).
+- **Consistency / diagnostic metadata (never primary keys):** `dcm_sync_id`, `adm_sync_id`, `frame_index`, `device_timestamp`, `acquisition_ram_id`.
+- Up to 8 ADM frames may contribute to one event; their USB frames are not guaranteed to arrive sorted by `adm_index`.
 
-- one chip frame contains all over-threshold channels for one chip
-- non-hit channels are compressed out
-- if a chip has no over-threshold channels, an empty chip frame is still uploaded so the three-layer frame structure remains stable
-- `ram_id` aligns the chip view window inside one event
+## 8. Reset and Persistence Semantics (Upstream `.docx`)
 
-## 7. Event Aggregation Model
-
-For host-side event building:
-
-- strict event key: `trigger_id`
-- informational metadata: `sync_id`, `frame_index`, `device_timestamp`
-- one event may gather up to 8 ADM payloads
-- `sync_id` should be checked for consistency, but it is not the primary aggregation key
-
-Recommended event fields are defined in the ASN.1 `Event` type.
-
-## 8. Reset and Persistence Semantics
-
-| Item | After stop/reset | After power loss |
-| --- | --- | --- |
-| ADAS1128 register configuration | cleared | cleared |
-| threshold data RAM | preserved | lost |
-| threshold count | cleared | cleared |
-| acquisition mode | cleared | cleared |
-| trigger layers | preserved | lost |
+| Item | Opcode | After `Stop` / reset | After power loss |
+| --- | --- | --- | --- |
+| ADAS1128 `REG1` / `REG0` | `0x02`, `0x03` | cleared | cleared |
+| Threshold data RAM | `0x04` | **preserved** | lost |
+| Threshold count (`Th_num`) | `0x05` | cleared | cleared |
+| Acquisition mode (`Th_en`) | `0x06` | cleared | cleared |
+| Back-end trigger layers | `0x81` | **preserved** | lost |
 
 ## 9. Compliance Notes
 
-An implementation is compliant with this formal description if it:
+A host implementation for `fx3/gen1` is compliant with this specification if it:
 
-1. emits and accepts the exact frame sentinels and packed word layouts defined above
-2. treats every command as acknowledged only after a valid `StatusFrame`
-3. enforces the `0..2 s` status timeout rule
-4. aggregates acquisition data by `trigger_id`
-5. treats `frame_index` discontinuity as a fault
+1. Emits and parses the exact big-endian sentinels, packed bitfields, and length relations defined in §§4–6, and enforces command frame length `len % 512 != 0`.
+2. Demultiplexes 4-byte `StatusFrame`s from `USBFrame`s on shared Bulk IN `EP 0x81`, and never persists status frames into raw acquisition files.
+3. Enforces the `0..2 s` status timeout (escalating to `Stop` + recovery + reconfigure) while treating `return_op_type = 0x00` as a bounded command-resend error.
+4. Validates USB frame CRC-32/MPEG-2 and modulo-65536 `frame_index` continuity, flagging discontinuities as faults.
+5. Treats `device_timestamp` as a 32-bit 8 ns wrapping counter (~34.36 s period) and aggregates events strictly by `trigger_id`.
