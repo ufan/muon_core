@@ -10,7 +10,7 @@ This document converts the upstream electronics communication note into a formal
 
 1. **Upstream normative (`.docx`):** stated directly in `通信协议说明-251107-1539.docx`.
 2. **Hardware-verified (`usb_app2` / captures):** observed consistently across the working demo software and recorded golden raw captures (`as-is.md` §1, §4), filling gaps or resolving contradictions in `.docx`.
-3. **Open firmware question (`D*`):** unresolved discrepancy with the upstream electronics group (`platform/iterations/2026-10-daq-iteration-1/as-is.md` §5, tracked in DAQ iteration task 9).
+3. **Open firmware question (`D*`):** unresolved discrepancy with the upstream electronics group (`platform/iterations/2026-10-daq-iteration-1/as-is.md` §5, tracked in DAQ iteration task 9: `D1`, `D2`, `D4`, `D9`–`D12`, `D14`).
 
 The protocol has two directions:
 
@@ -157,9 +157,13 @@ Stop behavior (Upstream `.docx`):
 - All other front-end configuration (`REG1`, `REG0`, `Th_num`, acquisition mode) is **cleared**.
 - Back-end resets only its front-end communication path; its PC USB link remains active.
 
-Hardware-verified stop behavior (`legacy/usb_app2`):
+Hardware-verified stop & reset semantics (`legacy/usb_app2` + owner clarification 2026-12-02):
 
-- `usb_app2` always broadcasts `Stop` with `adm_select = 0xFF` (`FA FF 07 00`, `D14` open) and drains buffered acquisition frames from `EP 0x81` after sending `Stop` because in-flight USB frames in the FX3/FPGA FIFO may arrive ahead of or interleaved with the `Stop` status frame.
+- **No dedicated hardware `Reset` command exists.** On `fx3/gen1`, `Stop` (`0x07`, `0x00`) is the only wire command that triggers front-end reset.
+- `legacy/usb_app2` uses `Stop` (`FA FF 07 00`, broadcast `0xFF`, `D14` open) for two distinct host-level purposes:
+  1. **Reset / recovery:** sending `Stop` to force the front-end back to its reset baseline (without an active acquisition run).
+  2. **Real acquisition stop:** a composite host operation combining `Stop`, halting async capture, draining buffered USB frames from `EP 0x81` (because in-flight frames in the FX3/FPGA FIFO may arrive ahead of or interleaved with the `Stop` status frame), and closing run files.
+- Synthesizing a clean "reset" capability (distinct from a composite acquisition stop) is an **upper-layer DAQ software responsibility**, not a separate wire opcode.
 
 ### 4.8 Configure Trigger Layers (`0x81`, Back-End)
 
@@ -169,9 +173,9 @@ Hardware-verified stop behavior (`legacy/usb_app2`):
 - Length: 4 bytes
 - **Reset behavior:** preserved across `Stop`/reset; lost on power-off.
 
-### 4.9 Undocumented Prototype Opcode (`0x08`, `D3` Open)
+### 4.9 Unsupported Prototype Opcode (`0x08`, `D3` Resolved)
 
-`legacy/usb_app2` (`main.py:802-806`) contains a command `08-Filter` (`FA <adm_select> 08 <val>`), which is **absent from `.docx`** and from `schema/protocol.asn`. Do not emit `0x08` unless confirmed by the electronics group (`D3`).
+`legacy/usb_app2` (`main.py:802-806`) includes a legacy GUI entry `08-Filter` (`FA <adm_select> 08 <val>`). Per owner confirmation (2026-12-02), opcode `0x08` is **not supported and will not be supported**; do not implement or emit it.
 
 ## 5. DCM to Host Status Frame
 

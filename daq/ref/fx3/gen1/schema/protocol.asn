@@ -84,7 +84,7 @@ AcquisitionMode ::= ENUMERATED {
 }
 
 StartStopValue ::= ENUMERATED {
-    stop(0),                 -- 0x00: stop & global FE reset (keeps Th_data & trigger layers)
+    stop(0),                 -- 0x00: stop & global FE reset (only hardware reset trigger; no dedicated Reset opcode; keeps Th_data & trigger layers)
     start(1)                 -- 0x01: start acquisition
 }
 
