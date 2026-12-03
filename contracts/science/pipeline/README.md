@@ -12,7 +12,8 @@ Live and replay sources produce identical records ([acquisition sources](../../.
 
 ## `raw_stream_chunk` (source adapter → decode stage)
 
-Ordered raw bytes as observed by the source; the source never decodes detector frames.
+Machine-readable schema: [`raw_stream_chunk.schema.json`](raw_stream_chunk.schema.json) (`DAQ iteration 1`, Task 5; `daq:ADR-009`, `daq:FR-011`).
+Ordered raw bytes as observed by the live SHM/RAM tap or segment replay reader; the source never decodes inner detector hits.
 
 | Field | Required | Meaning |
 |---|---|---|

@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/persistence/run_manifest.schema.json",
+  "title": "RunManifest",
+  "description": "Run provenance, clock authority, conditions snapshot binding, and sealed segment inventory (DAQ-2, DAQ-4, daq:FR-004, daq:FR-005).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "target",
+    "device_id",
+    "storage_profile",
+    "started_at",
+    "provenance",
+    "segments"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Hardware reference target identifier (e.g. 'fx3/gen1')."
+    },
+    "device_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "storage_profile": {
+      "type": "string",
+      "enum": [
+        "disabled",
+        "emmc_only",
+        "external_ssd"
+      ]
+    },
+    "started_at": {
+      "$ref": "../../system/time/timestamp.schema.json"
+    },
+    "ended_at": {
+      "$ref": "../../system/time/timestamp.schema.json"
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "boot_id",
+        "core_git_sha",
+        "conditions_snapshot_id",
+        "conditions_content_sha256"
+      ],
+      "properties": {
+        "boot_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "host_id": {
+          "type": "string"
+        },
+        "core_git_sha": {
+          "type": "string",
+          "minLength": 7
+        },
+        "conditions_snapshot_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "conditions_content_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "resolved_conditions": {
+          "type": "object",
+          "description": "Embedded snapshot of resolved run/detector configuration."
+        }
+      }
+    },
+    "segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "segment_index",
+          "filename",
+          "format_id",
+          "raw_data_bytes",
+          "stored_bytes",
+          "sha256",
+          "cleanly_sealed",
+          "backup_committed"
+        ],
+        "properties": {
+          "segment_index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "filename": {
+            "type": "string",
+            "minLength": 1
+          },
+          "format_id": {
+            "type": "string",
+            "enum": [
+              "muon.rawseg.v1",
+              "legacy.fx3.dat"
+            ]
+          },
+          "raw_data_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "stored_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "cleanly_sealed": {
+            "type": "boolean"
+          },
+          "backup_committed": {
+            "type": "boolean",
+            "description": "Set true by upper-layer backup uploader once remote verification succeeds (Retention ∧ BackupCommitted)."
+          }
+        }
+      }
+    }
+  }
+}

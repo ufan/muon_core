@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/pipeline/raw_stream_chunk.schema.json",
+  "title": "RawStreamChunk",
+  "description": "Metadata descriptor accompanying an ordered raw acquisition byte slice across the live SHM/RAM ring tap or segment replay reader (daq:ADR-009, daq:FR-011).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "source_id",
+    "sequence_no",
+    "byte_length",
+    "clock_policy",
+    "observed_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sequence_no": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "byte_length": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "stream_offset_bytes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "clock_policy": {
+      "type": "string",
+      "enum": [
+        "live_edge",
+        "replay_host_now",
+        "replay_recorded_time"
+      ]
+    },
+    "observed_at": {
+      "$ref": "../../system/time/timestamp.schema.json"
+    },
+    "recorded_at": {
+      "$ref": "../../system/time/timestamp.schema.json"
+    },
+    "first_frame_index": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "frame_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "dropped_chunks_before": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Non-zero if the downstream SHM/RAM consumer lagged and missed ring slots."
+    }
+  }
+}

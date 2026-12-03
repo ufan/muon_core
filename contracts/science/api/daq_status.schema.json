@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/api/daq_status.schema.json",
+  "title": "DaqStatus",
+  "description": "Authoritative DAQ status payload returned by GET /api/v1/daq/status and streamed over /ws/v1/daq/status (daq:FR-007, daq:FR-009, DAQ-13..16).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "service",
+    "observed_at",
+    "state",
+    "fault_substate",
+    "rearm_volatile_only",
+    "health",
+    "link_state",
+    "storage_state",
+    "continuity",
+    "consumer_degraded",
+    "alarms"
+  ],
+  "properties": {
+    "service": {
+      "$ref": "../../system/domain_service/domain_service.schema.json#/$defs/ServiceIdentity"
+    },
+    "observed_at": {
+      "$ref": "../../system/time/timestamp.schema.json"
+    },
+    "state": {
+      "type": "string",
+      "enum": [
+        "disconnected",
+        "initializing",
+        "standby",
+        "configuring",
+        "ready",
+        "starting",
+        "running",
+        "stopping",
+        "fault"
+      ]
+    },
+    "fault_substate": {
+      "type": "string",
+      "enum": [
+        "none",
+        "recovering",
+        "latched"
+      ]
+    },
+    "rearm_volatile_only": {
+      "type": "boolean"
+    },
+    "workflow_progress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "substate",
+        "step_index",
+        "step_total"
+      ],
+      "properties": {
+        "substate": {
+          "type": "string"
+        },
+        "step_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "step_total": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "health": {
+      "$ref": "../../system/domain_service/domain_service.schema.json#/$defs/Health"
+    },
+    "link_state": {
+      "type": "string",
+      "enum": [
+        "offline",
+        "probing",
+        "online",
+        "degraded",
+        "lost"
+      ]
+    },
+    "storage_state": {
+      "type": "string",
+      "enum": [
+        "disabled",
+        "ready",
+        "recording",
+        "low_watermark",
+        "full"
+      ]
+    },
+    "continuity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "valid_frames",
+        "dropped_frames",
+        "crc_errors",
+        "validated_live_time_ns"
+      ],
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "clean",
+            "gaps_detected"
+          ]
+        },
+        "valid_frames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dropped_frames": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "crc_errors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "validated_live_time_ns": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "consumer_degraded": {
+      "type": "boolean"
+    },
+    "active_run_id": {
+      "type": "string"
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requires_explicit_link_probe": {
+          "type": "boolean"
+        },
+        "preserves_volatile_on_stop": {
+          "type": "boolean"
+        },
+        "supports_state_reconciliation": {
+          "type": "boolean"
+        },
+        "has_command_correlation_ids": {
+          "type": "boolean"
+        },
+        "supports_hardware_pause": {
+          "type": "boolean"
+        },
+        "supports_dedicated_reset_opcode": {
+          "type": "boolean"
+        },
+        "command_align_avoid_bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "alarms": {
+      "type": "array",
+      "items": {
+        "$ref": "../../system/domain_service/domain_service.schema.json#/$defs/AlarmRecord"
+      }
+    }
+  }
+}

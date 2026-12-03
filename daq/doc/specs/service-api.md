@@ -1,43 +1,35 @@
-# Service API proposal
+# Service API Specification
 
-Status: initial proposal migrated from the original README; implementation and protocol conformance have not been verified.
+Status: provisional contract baseline (`DAQ iteration 1`, Task 6).
+Authoritative machine-readable schemas:
+- [`../../../contracts/science/api/daq_service_api.yaml`](../../../contracts/science/api/daq_service_api.yaml)
+- [`../../../contracts/science/api/daq_status.schema.json`](../../../contracts/science/api/daq_status.schema.json)
+- [`../../../contracts/system/domain_service/domain_service.schema.json`](../../../contracts/system/domain_service/domain_service.schema.json)
 
-Related requirements: FR-007, FR-008, FR-009, and FR-010 in [feature requirements](../feature-requirements.md). See [architecture decisions](../architecture-decisions.md).
+Related requirements: `FR-007`, `FR-008`, `FR-009`, and `FR-010` in [feature requirements](../feature-requirements.md). See [architecture decisions](../architecture-decisions.md) (`ADR-004`, `ADR-008`, `ADR-009`) and platform `ADR-016`.
 
-## Service-oriented API
+## Transport & Envelope
 
-The DAQ core should be controlled through a service API, not a GUI-only interface.
+- **HTTP/JSON** for request/response commands and status/manifest queries (`CommandRequest` / `CommandResponse` envelope from `domain_service.schema.json`).
+- **WebSocket** (`/ws/v1/daq/...`) and **SSE** (`/api/v1/daq/events/status`) for live status, 1 Hz telemetry snapshots (`muon::mon`), and latched/active alarms (`WatchEventEnvelope`).
+- Heavy raw acquisition bytes do **not** flow over JSON/WebSocket in production: local `muon_preprocess` attaches to the bounded POSIX SHM/RAM ring tap (`daq:ADR-009`), while backup uploaders read sealed `.rawseg` segments (`run_manifest.schema.json`).
 
-Recommended API classes:
+## Control Endpoints (`role: control`, audited)
 
-- command API
-- state/status API
-- run/session API
-- metrics API
-- stream subscription API
+Mapped 1-to-1 to the 7 user commands of [`daq_device.yaml`](../../../contracts/science/fsm/daq_device.yaml) (`schema_version: 2`):
 
-Recommended web technologies:
+- `POST /api/v1/daq/commands/connect` (`connect_req`: `disconnected → initializing`)
+- `POST /api/v1/daq/commands/disconnect` (`disconnect_req`: quiescent/fault → `disconnected`)
+- `POST /api/v1/daq/commands/configure` (`config_req`: `standby`/`ready → configuring`, full configuration)
+- `POST /api/v1/daq/commands/start` (`start_req`: `ready → starting`, fresh or volatile re-arm)
+- `POST /api/v1/daq/commands/stop` (`stop_req`: `starting`/`running → stopping → ready`)
+- `POST /api/v1/daq/commands/abort` (`abort_req`: `configuring`/`starting`/`running → fault::recovering`)
+- `POST /api/v1/daq/commands/reset` (`reset_req`: `ready → standby`, `fault::latched → fault::recovering`)
 
-- HTTP/JSON for request/response control
-- WebSocket for live state, metrics, and debug event streaming
-- optionally SSE for lightweight status-only subscriptions
+## Query & Watch Endpoints (`role: observe`)
 
-### Example control endpoints
-
-- `POST /api/v1/device/connect`
-- `POST /api/v1/device/check`
-- `POST /api/v1/device/configure`
-- `POST /api/v1/device/start`
-- `POST /api/v1/device/stop`
-- `GET /api/v1/device/state`
-- `GET /api/v1/runs/current`
-
-### Example live subscriptions
-
-- `/ws/status`
-- `/ws/metrics`
-- `/ws/debug/raw`
-- `/ws/debug/decoded`
-- `/ws/events`
-
-The UI should be just one consumer of these interfaces.
+- `GET /api/v1/daq/status` (`daq_status.schema.json`)
+- `GET /api/v1/daq/runs/current` (`run_manifest.schema.json`)
+- `GET /api/v1/daq/metrics` (`1 Hz` `kDaq` accumulator snapshot)
+- `WS /ws/v1/daq/status` and `GET /api/v1/daq/events/status` (SSE)
+- `WS /ws/v1/daq/metrics`

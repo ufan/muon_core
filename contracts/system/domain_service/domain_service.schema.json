@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/system/domain_service/domain_service.schema.json",
+  "title": "DomainServicePattern",
+  "description": "Reusable domain-service control, health, alarm, capability, and watch-stream envelopes (ADR-003, ADR-015, ADR-016).",
+  "$defs": {
+    "Health": {
+      "type": "string",
+      "enum": [
+        "ok",
+        "degraded",
+        "fault"
+      ]
+    },
+    "ServiceIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "domain",
+        "instance_id",
+        "core_git_sha",
+        "contract_version"
+      ],
+      "properties": {
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "instance_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_id": {
+          "type": "string"
+        },
+        "core_git_sha": {
+          "type": "string",
+          "minLength": 7
+        },
+        "contract_version": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "AlarmRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alarm_id",
+        "severity",
+        "code",
+        "message",
+        "raised_at",
+        "latched",
+        "acknowledged"
+      ],
+      "properties": {
+        "alarm_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "$ref": "#/$defs/Health"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string"
+        },
+        "raised_at": {
+          "$ref": "../time/timestamp.schema.json"
+        },
+        "latched": {
+          "type": "boolean"
+        },
+        "acknowledged": {
+          "type": "boolean"
+        }
+      }
+    },
+    "CommandRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "command"
+      ],
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1
+        },
+        "issued_by": {
+          "type": "string"
+        },
+        "parameters": {
+          "type": "object"
+        }
+      }
+    },
+    "CommandResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "accepted",
+        "previous_state",
+        "state",
+        "health",
+        "action_summary"
+      ],
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "accepted": {
+          "type": "boolean"
+        },
+        "previous_state": {
+          "type": "string",
+          "minLength": 1
+        },
+        "state": {
+          "type": "string",
+          "minLength": 1
+        },
+        "health": {
+          "$ref": "#/$defs/Health"
+        },
+        "action_summary": {
+          "type": "string"
+        },
+        "error_code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "WatchEventEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sequence_no",
+        "topic",
+        "emitted_at",
+        "payload"
+      ],
+      "properties": {
+        "sequence_no": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "topic": {
+          "type": "string",
+          "enum": [
+            "status",
+            "metrics",
+            "alarms",
+            "lifecycle_transition"
+          ]
+        },
+        "emitted_at": {
+          "$ref": "../time/timestamp.schema.json"
+        },
+        "payload": {
+          "type": "object"
+        }
+      }
+    }
+  }
+}

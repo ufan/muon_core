@@ -11,6 +11,7 @@ add_library(muon_daq_core
   src/core/device_state_machine.cc
   src/core/command_dispatcher.cc
   src/hardware/fx3_stream_demuxer.cc
+  src/persistence/raw_segment.cc
   src/stream/raw_frame_bus.cc
 )
 
@@ -132,6 +133,18 @@ target_link_libraries(muon_daq_fx3_golden_replay
     muon_daq_core
 )
 
+add_executable(muon_daq_raw_segment_roundtrip
+  tests/raw_segment_roundtrip.cc
+)
+target_compile_definitions(muon_daq_raw_segment_roundtrip
+  PRIVATE
+    MUON_DAQ_TESTS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
+)
+target_link_libraries(muon_daq_raw_segment_roundtrip
+  PRIVATE
+    muon_daq_core
+)
+
 add_library(Muon::DaqCore ALIAS muon_daq_core)
 set_target_properties(muon_daq_core PROPERTIES EXPORT_NAME DaqCore)
 target_compile_features(muon_daq_core PUBLIC cxx_std_17)
@@ -147,6 +160,17 @@ if(BUILD_TESTING)
     LABELS "golden;daq:FR-004;daq:FR-005;daq:FR-009"
     SKIP_RETURN_CODE 77
   )
+
+  add_test(NAME daq.raw_segment_roundtrip COMMAND muon_daq_raw_segment_roundtrip)
+  set_tests_properties(daq.raw_segment_roundtrip PROPERTIES LABELS "daq:FR-004;daq:FR-005;daq:FR-011")
+
+  add_test(
+    NAME daq.contracts_schema_check
+    COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_contracts_schemas.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../contracts"
+  )
+  set_tests_properties(daq.contracts_schema_check PROPERTIES LABELS "WS-003;daq:FR-004;daq:FR-007;daq:FR-011")
 endif()
 install(TARGETS muon_daq_core EXPORT MuonCoreTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -158,5 +182,7 @@ install(FILES include/muon/daq/core/device_state_machine.hh
 install(FILES include/muon/daq/hardware/board_adapter.hh
   include/muon/daq/hardware/fx3_protocol.hh
   include/muon/daq/hardware/fx3_stream_demuxer.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/hardware)
+install(FILES include/muon/daq/persistence/raw_segment.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/persistence)
 install(FILES include/muon/daq/stream/raw_frame_bus.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/stream)
-install(FILES include/muon/daq/types/common.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/types)
+install(FILES include/muon/daq/types/common.hh
+  include/muon/daq/types/time.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/types)

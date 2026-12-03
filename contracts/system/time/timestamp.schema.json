@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/system/time/timestamp.schema.json",
+  "title": "Timestamp",
+  "description": "Edge-appliance authoritative host timestamp with monotonic anchor and sync uncertainty (system_architecture.md §6, DAQ-4).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "utc_ns",
+    "mono_ns",
+    "boot_id",
+    "uncertainty_ns",
+    "sync_state"
+  ],
+  "properties": {
+    "utc_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Wall-clock UTC nanoseconds since 1970-01-01T00:00:00Z (0 only if unsynced without RTC)."
+    },
+    "mono_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Host CLOCK_MONOTONIC nanoseconds within boot_id."
+    },
+    "boot_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Linux /proc/sys/kernel/random/boot_id or platform boot session identifier."
+    },
+    "uncertainty_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Estimated 1-sigma or bounded UTC accuracy in nanoseconds (~1e9 budget when synced)."
+    },
+    "sync_state": {
+      "type": "string",
+      "enum": [
+        "synced_ntp",
+        "synced_ptp",
+        "synced_gnss",
+        "holdover",
+        "unsynced"
+      ]
+    }
+  }
+}

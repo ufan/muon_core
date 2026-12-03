@@ -1,0 +1,85 @@
+# Machine-readable HTTP/JSON + WebSocket/SSE service contract for muon_daqd.
+# Builds on ../../system/domain_service/domain_service.schema.json and ../fsm/daq_device.yaml (v2).
+# Requirements: daq:FR-007, daq:FR-008, daq:FR-009, daq:FR-010; platform ADR-016.
+
+schema_version: 1
+contract: daq_service_api
+domain: daq
+fsm_contract_ref: ../fsm/daq_device.yaml
+domain_service_schema_ref: ../../system/domain_service/domain_service.schema.json
+status_schema_ref: daq_status.schema.json
+run_manifest_schema_ref: ../persistence/run_manifest.schema.json
+
+transports:
+  control_http_prefix: /api/v1/daq
+  watch_ws_prefix: /ws/v1/daq
+  watch_sse_prefix: /api/v1/daq/events
+
+roles:
+  - id: observe
+    description: Read-only access to status, capabilities, run manifests, metrics, and watch streams.
+  - id: control
+    description: Mutating lifecycle commands (connect, disconnect, configure, start, stop, abort, reset); audited.
+
+commands:
+  - command: connect_req
+    http_method: POST
+    path: /api/v1/daq/commands/connect
+    role: control
+  - command: disconnect_req
+    http_method: POST
+    path: /api/v1/daq/commands/disconnect
+    role: control
+  - command: config_req
+    http_method: POST
+    path: /api/v1/daq/commands/configure
+    role: control
+  - command: start_req
+    http_method: POST
+    path: /api/v1/daq/commands/start
+    role: control
+  - command: stop_req
+    http_method: POST
+    path: /api/v1/daq/commands/stop
+    role: control
+  - command: abort_req
+    http_method: POST
+    path: /api/v1/daq/commands/abort
+    role: control
+  - command: reset_req
+    http_method: POST
+    path: /api/v1/daq/commands/reset
+    role: control
+
+queries:
+  - id: get_status
+    http_method: GET
+    path: /api/v1/daq/status
+    role: observe
+    response_schema: daq_status.schema.json
+  - id: get_current_run
+    http_method: GET
+    path: /api/v1/daq/runs/current
+    role: observe
+    response_schema: ../persistence/run_manifest.schema.json
+  - id: get_metrics
+    http_method: GET
+    path: /api/v1/daq/metrics
+    role: observe
+
+watch_streams:
+  - id: ws_status
+    protocol: websocket
+    path: /ws/v1/daq/status
+    role: observe
+    envelope_schema: "../../system/domain_service/domain_service.schema.json#/$defs/WatchEventEnvelope"
+  - id: sse_status
+    protocol: sse
+    path: /api/v1/daq/events/status
+    role: observe
+    envelope_schema: "../../system/domain_service/domain_service.schema.json#/$defs/WatchEventEnvelope"
+  - id: ws_metrics
+    protocol: websocket
+    path: /ws/v1/daq/metrics
+    role: observe
+    envelope_schema: "../../system/domain_service/domain_service.schema.json#/$defs/WatchEventEnvelope"

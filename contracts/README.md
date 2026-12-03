@@ -8,10 +8,10 @@ packages. They never copy these files.
 
 | Directory | Contract | Producer → consumers | Status |
 |---|---|---|---|
-| `science/pipeline/` | raw-capture stream, decoded board-frame records, events/hits/tracks (EDM) | daq → preprocess → recon → offline/imaging | proposed field lists for raw stream chunks, decoded board frames and event frames ([README](science/pipeline/README.md)); schemas planned |
-| `science/persistence/` | raw capture files, run/segment metadata (provenance, time-sync fields), dataset manifests | daq, replay, offline | planned (DAQ iteration 1) |
-| `science/api/` | DAQ service API (control, status, metrics, stream subscription) | DAQ service → CLI/UI/instrument | planned (DAQ iteration 1) |
-| `science/fsm/` | DAQ device state machine as a transition table ([`daq_device.yaml`](science/fsm/daq_device.yaml)) | daq | provisional (DAQ iteration 1; checked against `DeviceStateMachine` in `daq.state_machine_smoke`) |
+| `science/pipeline/` | raw-capture stream ([`raw_stream_chunk.schema.json`](science/pipeline/raw_stream_chunk.schema.json)), decoded board-frame records, events/hits/tracks (`MuonEDM`) | daq → preprocess → recon → offline/imaging | provisional `raw_stream_chunk` schema (DAQ iteration 1); `MuonEDM` schemas planned for preprocess iteration ([README](science/pipeline/README.md)) |
+| `science/persistence/` | raw segment container ([`raw_segment_format.yaml`](science/persistence/raw_segment_format.yaml)) and run/segment manifest ([`run_manifest.schema.json`](science/persistence/run_manifest.schema.json)) | daq, replay, offline | provisional (DAQ iteration 1, task 5; checked in `daq.raw_segment_roundtrip` and `daq.contracts_schema_check`) |
+| `science/api/` | DAQ service API ([`daq_service_api.yaml`](science/api/daq_service_api.yaml), [`daq_status.schema.json`](science/api/daq_status.schema.json)) | DAQ service → CLI/UI/instrument | provisional (DAQ iteration 1, task 6; checked in `daq.contracts_schema_check`) |
+| `science/fsm/` | DAQ device state machine as a transition table ([`daq_device.yaml`](science/fsm/daq_device.yaml), `schema_version: 2`) | daq | provisional (DAQ iteration 1, task 4; checked against `DeviceStateMachine` in `daq.state_machine_smoke`) |
 
 ## `system/`: system contracts (staged)
 

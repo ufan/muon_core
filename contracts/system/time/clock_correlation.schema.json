@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/system/time/clock_correlation.schema.json",
+  "title": "ClockCorrelation",
+  "description": "Periodic correlation sample mapping a hardware/board tick counter to the edge host clock (DAQ-4, DAQ-5).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "source_id",
+    "source_ticks",
+    "tick_period_ns",
+    "wrap_modulus_ticks",
+    "host_timestamp"
+  ],
+  "properties": {
+    "source_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Hardware clock source identifier (e.g. 'fx3:dcm0')."
+    },
+    "source_ticks": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Raw hardware counter value observed at correlation point."
+    },
+    "tick_period_ns": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Nominal nanoseconds per source tick (8 ns for fx3/gen1)."
+    },
+    "wrap_modulus_ticks": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Counter wrap modulus (4294967296 = 2^32 for fx3/gen1, wrapping ~34.36 s)."
+    },
+    "host_timestamp": {
+      "$ref": "timestamp.schema.json"
+    }
+  }
+}
