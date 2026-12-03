@@ -1,327 +1,527 @@
 #include "muon/daq/core/device_state_machine.hh"
 
+#include <utility>
+
+#include "muon/daq/hardware/fx3_protocol.hh"
+
 namespace muon::daq {
 
 namespace {
 
-TransitionResult MakeRejected(const StateSnapshot& snapshot) {
-  return TransitionResult{
-      .accepted = false,
-      .previous = snapshot.lifecycle,
-      .next = snapshot.lifecycle,
-      .health = snapshot.health,
-      .action_summary = "rejected",
-  };
-}
-
-enum class HealthUpdate {
+enum class HealthPolicy {
   kPreserve,
   kOk,
   kFault,
 };
 
+TransitionResult MakeRejected(const StateSnapshot& snapshot) {
+  TransitionResult out{};
+  out.accepted = false;
+  out.previous = snapshot.lifecycle;
+  out.previous_fault_substate = snapshot.fault_substate;
+  out.next = snapshot.lifecycle;
+  out.next_fault_substate = snapshot.fault_substate;
+  out.health = snapshot.health;
+  out.action_summary = "rejected";
+  return out;
+}
+
 TransitionResult MakeAccepted(StateSnapshot& snapshot,
                               LifecycleState next,
+                              FaultSubstate next_fault_substate,
                               const char* action_summary,
-                              HealthUpdate health_update = HealthUpdate::kPreserve) {
-  const LifecycleState previous = snapshot.lifecycle;
+                              HealthPolicy health_policy) {
+  const LifecycleState prev = snapshot.lifecycle;
+  const FaultSubstate prev_sub = snapshot.fault_substate;
+
   snapshot.lifecycle = next;
-  if (next == LifecycleState::kFaultRecovery && previous != LifecycleState::kFaultRecovery) {
-    snapshot.recovery_attempts = 0;
-  } else if (next == LifecycleState::kIdle || next == LifecycleState::kDisconnected) {
-    snapshot.recovery_attempts = 0;
-    snapshot.pending_config_commands = 0;
-  }
+  snapshot.fault_substate = (next == LifecycleState::kFault) ? next_fault_substate
+                                                             : FaultSubstate::kNone;
 
-  switch (health_update) {
-    case HealthUpdate::kPreserve:
+  switch (health_policy) {
+    case HealthPolicy::kPreserve:
       break;
-    case HealthUpdate::kOk:
-      snapshot.health = snapshot.degraded ? Health::kDegraded : Health::kOk;
+    case HealthPolicy::kOk:
+      snapshot.sticky_fault = false;
       break;
-    case HealthUpdate::kFault:
-      snapshot.health = Health::kFault;
+    case HealthPolicy::kFault:
+      snapshot.sticky_fault = true;
       break;
   }
 
-  return TransitionResult{
-      .accepted = true,
-      .previous = previous,
-      .next = next,
-      .health = snapshot.health,
-      .action_summary = action_summary,
-  };
+  snapshot.health = snapshot.CompositeHealth();
+
+  TransitionResult out{};
+  out.accepted = true;
+  out.previous = prev;
+  out.previous_fault_substate = prev_sub;
+  out.next = snapshot.lifecycle;
+  out.next_fault_substate = snapshot.fault_substate;
+  out.health = snapshot.health;
+  out.action_summary = action_summary;
+  return out;
+}
+
+void EnterRecoveringFromActive(StateSnapshot& snapshot) noexcept {
+  snapshot.recovery_attempts = 0;
+  snapshot.rearm_volatile_only = false;
+  snapshot.workflow_step_index = 0;
+  snapshot.workflow_step_total = 0;
+  snapshot.workflow_substate.clear();
+}
+
+void ClearSessionOnDisconnect(StateSnapshot& snapshot, LinkState link_state) noexcept {
+  snapshot.link_state = link_state;
+  snapshot.rearm_volatile_only = false;
+  snapshot.recovery_attempts = 0;
+  snapshot.command_in_flight = false;
+  snapshot.current_command.reset();
+  snapshot.workflow_step_index = 0;
+  snapshot.workflow_step_total = 0;
+  snapshot.workflow_substate.clear();
 }
 
 }  // namespace
 
+Health StateSnapshot::CompositeHealth() const noexcept {
+  if (lifecycle == LifecycleState::kFault ||
+      sticky_fault ||
+      storage_state == StorageState::kFull) {
+    return Health::kFault;
+  }
+  if (degraded ||
+      link_state == LinkState::kDegraded ||
+      storage_state == StorageState::kLowWatermark ||
+      continuity.state == ContinuityState::kGapsDetected) {
+    return Health::kDegraded;
+  }
+  return Health::kOk;
+}
+
 bool ValidateStatusFrame(const StatusFrame& frame,
                          std::uint8_t expected_op,
                          std::uint8_t selected_boards) noexcept {
-  if (!frame.decode_ok) {
-    return false;
-  }
-  if (frame.return_op_type == 0x00 || frame.return_op_type != expected_op) {
-    return false;
-  }
-  if (expected_op == 0x01) {
-    return frame.value != 0;
-  }
-  if (expected_op >= 0x02 && expected_op <= 0x07) {
-    if (selected_boards == 0) {
-      return false;
-    }
-    if (selected_boards == 0xFF) {
-      return frame.value != 0;
-    }
-    return (frame.value & selected_boards) == selected_boards;
-  }
-  if (expected_op == 0x81) {
-    return frame.value != 0;
-  }
-  return false;
+  return ValidateFx3StatusFrame(frame, expected_op, selected_boards);
 }
 
 TransitionResult DeviceStateMachine::Handle(Event event) {
   if (event == Event::kConsumerDegraded) {
     MarkDegraded(true);
-    return TransitionResult{
-        .accepted = true,
-        .previous = snapshot_.lifecycle,
-        .next = snapshot_.lifecycle,
-        .health = snapshot_.health,
-        .action_summary = "mark_degraded",
-    };
+    TransitionResult out{};
+    out.accepted = true;
+    out.previous = snapshot_.lifecycle;
+    out.previous_fault_substate = snapshot_.fault_substate;
+    out.next = snapshot_.lifecycle;
+    out.next_fault_substate = snapshot_.fault_substate;
+    out.health = snapshot_.health;
+    out.action_summary = "mark_degraded";
+    return out;
   }
   if (event == Event::kConsumerRestored) {
     MarkDegraded(false);
-    return TransitionResult{
-        .accepted = true,
-        .previous = snapshot_.lifecycle,
-        .next = snapshot_.lifecycle,
-        .health = snapshot_.health,
-        .action_summary = "clear_degraded",
-    };
+    TransitionResult out{};
+    out.accepted = true;
+    out.previous = snapshot_.lifecycle;
+    out.previous_fault_substate = snapshot_.fault_substate;
+    out.next = snapshot_.lifecycle;
+    out.next_fault_substate = snapshot_.fault_substate;
+    out.health = snapshot_.health;
+    out.action_summary = "clear_degraded";
+    return out;
   }
 
   switch (snapshot_.lifecycle) {
     case LifecycleState::kDisconnected:
       if (event == Event::kConnectRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kConnecting, "open_transport", HealthUpdate::kPreserve);
+        snapshot_.link_state = LinkState::kProbing;
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kInitializing,
+                            FaultSubstate::kNone,
+                            "begin_init_workflow",
+                            HealthPolicy::kPreserve);
       }
       break;
 
-    case LifecycleState::kConnecting:
-      if (event == Event::kConnectSucceeded) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kIdle, "reset_host_volatile_state", HealthUpdate::kOk);
+    case LifecycleState::kInitializing:
+      if (event == Event::kWorkflowStep) {
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kInitializing,
+                            FaultSubstate::kNone,
+                            "advance_workflow_step",
+                            HealthPolicy::kPreserve);
       }
-      if (event == Event::kConnectFailed || event == Event::kTransportLost) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kFault);
+      if (event == Event::kWorkflowSucceeded) {
+        snapshot_.link_state = LinkState::kOnline;
+        snapshot_.rearm_volatile_only = false;
+        snapshot_.recovery_attempts = 0;
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kStandby,
+                            FaultSubstate::kNone,
+                            "complete_init_workflow",
+                            HealthPolicy::kOk);
+      }
+      if (event == Event::kWorkflowFailed || event == Event::kWorkflowTimeout) {
+        ClearSessionOnDisconnect(snapshot_, LinkState::kOffline);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kDisconnected,
+                            FaultSubstate::kNone,
+                            "close_transport",
+                            HealthPolicy::kFault);
       }
       if (event == Event::kDisconnectRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kPreserve);
-      }
-      break;
-
-    case LifecycleState::kIdle:
-      if (event == Event::kCheckRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kChecking, "send_check", HealthUpdate::kPreserve);
-      }
-      if (event == Event::kDisconnectRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kPreserve);
+        ClearSessionOnDisconnect(snapshot_, LinkState::kOffline);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kDisconnected,
+                            FaultSubstate::kNone,
+                            "close_transport",
+                            HealthPolicy::kPreserve);
       }
       if (event == Event::kTransportLost) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kFault);
+        ClearSessionOnDisconnect(snapshot_, LinkState::kLost);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kDisconnected,
+                            FaultSubstate::kNone,
+                            "close_transport",
+                            HealthPolicy::kFault);
       }
       break;
 
-    case LifecycleState::kChecking:
-      if (event == Event::kStatusOk) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kLinkReady, "record_status", HealthUpdate::kOk);
-      }
-      if (event == Event::kStatusError) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kIdle, "record_fault", HealthUpdate::kFault);
-      }
-      if (event == Event::kStatusTimeout) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kFaultRecovery, "send_stop", HealthUpdate::kFault);
-      }
-      if (event == Event::kDisconnectRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kPreserve);
-      }
-      if (event == Event::kTransportLost) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kFault);
-      }
-      break;
-
-    case LifecycleState::kLinkReady:
+    case LifecycleState::kStandby:
       if (event == Event::kConfigRequested) {
+        snapshot_.rearm_volatile_only = false;
         return MakeAccepted(snapshot_,
                             LifecycleState::kConfiguring,
-                            "send_next_config_cmd",
-                            HealthUpdate::kPreserve);
-      }
-      if (event == Event::kCheckRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kChecking, "send_check", HealthUpdate::kPreserve);
+                            FaultSubstate::kNone,
+                            "begin_full_config_workflow",
+                            HealthPolicy::kPreserve);
       }
       if (event == Event::kDisconnectRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kPreserve);
+        ClearSessionOnDisconnect(snapshot_, LinkState::kOffline);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kDisconnected,
+                            FaultSubstate::kNone,
+                            "close_transport",
+                            HealthPolicy::kPreserve);
       }
       if (event == Event::kTransportLost) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kFault);
+        ClearSessionOnDisconnect(snapshot_, LinkState::kLost);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kDisconnected,
+                            FaultSubstate::kNone,
+                            "close_transport",
+                            HealthPolicy::kFault);
       }
       break;
 
     case LifecycleState::kConfiguring:
-      if (event == Event::kStatusOk) {
-        if (snapshot_.pending_config_commands > 1) {
-          --snapshot_.pending_config_commands;
-          return MakeAccepted(snapshot_,
-                              LifecycleState::kConfiguring,
-                              "send_next_config_cmd",
-                              HealthUpdate::kOk);
-        }
-        snapshot_.pending_config_commands = 0;
-        return MakeAccepted(
-            snapshot_, LifecycleState::kReady, "configuration_complete", HealthUpdate::kOk);
+      if (event == Event::kWorkflowStep) {
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kConfiguring,
+                            FaultSubstate::kNone,
+                            "advance_workflow_step",
+                            HealthPolicy::kOk);
       }
-      if (event == Event::kStatusError || event == Event::kStatusTimeout) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kFaultRecovery, "send_stop", HealthUpdate::kFault);
+      if (event == Event::kWorkflowSucceeded) {
+        snapshot_.rearm_volatile_only = false;
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kReady,
+                            FaultSubstate::kNone,
+                            "complete_config_workflow",
+                            HealthPolicy::kOk);
       }
-      if (event == Event::kStopRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kStopping, "send_stop", HealthUpdate::kPreserve);
+      if (event == Event::kWorkflowFailed ||
+          event == Event::kWorkflowTimeout ||
+          event == Event::kAbortRequested) {
+        EnterRecoveringFromActive(snapshot_);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kFault,
+                            FaultSubstate::kRecovering,
+                            "begin_recover_workflow",
+                            HealthPolicy::kFault);
       }
       if (event == Event::kTransportLost) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kFault);
+        ClearSessionOnDisconnect(snapshot_, LinkState::kLost);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kDisconnected,
+                            FaultSubstate::kNone,
+                            "close_transport",
+                            HealthPolicy::kFault);
       }
       break;
 
     case LifecycleState::kReady:
       if (event == Event::kStartRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kStarting, "send_start", HealthUpdate::kPreserve);
+        const char* action = snapshot_.rearm_volatile_only ? "begin_rearm_start_workflow"
+                                                           : "begin_start_workflow";
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kStarting,
+                            FaultSubstate::kNone,
+                            action,
+                            HealthPolicy::kPreserve);
       }
       if (event == Event::kConfigRequested) {
+        snapshot_.rearm_volatile_only = false;
         return MakeAccepted(snapshot_,
                             LifecycleState::kConfiguring,
-                            "send_next_config_cmd",
-                            HealthUpdate::kPreserve);
+                            FaultSubstate::kNone,
+                            "begin_full_config_workflow",
+                            HealthPolicy::kPreserve);
       }
-      if (event == Event::kStopRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kStopping, "send_stop", HealthUpdate::kPreserve);
+      if (event == Event::kResetRequested) {
+        snapshot_.rearm_volatile_only = false;
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kStandby,
+                            FaultSubstate::kNone,
+                            "reset_to_standby",
+                            HealthPolicy::kPreserve);
       }
       if (event == Event::kDisconnectRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kPreserve);
+        ClearSessionOnDisconnect(snapshot_, LinkState::kOffline);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kDisconnected,
+                            FaultSubstate::kNone,
+                            "close_transport",
+                            HealthPolicy::kPreserve);
+      }
+      if (event == Event::kStorageFull) {
+        snapshot_.storage_state = StorageState::kFull;
+        snapshot_.rearm_volatile_only = false;
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kFault,
+                            FaultSubstate::kLatched,
+                            "latch_storage_fault",
+                            HealthPolicy::kFault);
       }
       if (event == Event::kTransportLost) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kFault);
+        ClearSessionOnDisconnect(snapshot_, LinkState::kLost);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kDisconnected,
+                            FaultSubstate::kNone,
+                            "close_transport",
+                            HealthPolicy::kFault);
       }
       break;
 
     case LifecycleState::kStarting:
-      if (event == Event::kStatusOk) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kAcquiring, "begin_stream_ingest", HealthUpdate::kOk);
+      if (event == Event::kWorkflowStep) {
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kStarting,
+                            FaultSubstate::kNone,
+                            "advance_workflow_step",
+                            HealthPolicy::kOk);
       }
-      if (event == Event::kStatusError || event == Event::kStatusTimeout) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kFaultRecovery, "send_stop", HealthUpdate::kFault);
+      if (event == Event::kWorkflowSucceeded) {
+        snapshot_.rearm_volatile_only = false;
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kRunning,
+                            FaultSubstate::kNone,
+                            "begin_stream_ingest",
+                            HealthPolicy::kOk);
       }
       if (event == Event::kStopRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kStopping, "send_stop", HealthUpdate::kPreserve);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kStopping,
+                            FaultSubstate::kNone,
+                            "begin_stop_workflow",
+                            HealthPolicy::kPreserve);
+      }
+      if (event == Event::kWorkflowFailed ||
+          event == Event::kWorkflowTimeout ||
+          event == Event::kAbortRequested) {
+        EnterRecoveringFromActive(snapshot_);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kFault,
+                            FaultSubstate::kRecovering,
+                            "begin_recover_workflow",
+                            HealthPolicy::kFault);
+      }
+      if (event == Event::kStorageFull) {
+        snapshot_.storage_state = StorageState::kFull;
+        snapshot_.rearm_volatile_only = false;
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kFault,
+                            FaultSubstate::kLatched,
+                            "latch_storage_fault",
+                            HealthPolicy::kFault);
       }
       if (event == Event::kTransportLost) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kFault);
+        ClearSessionOnDisconnect(snapshot_, LinkState::kLost);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kDisconnected,
+                            FaultSubstate::kNone,
+                            "close_transport",
+                            HealthPolicy::kFault);
       }
       break;
 
-    case LifecycleState::kAcquiring:
+    case LifecycleState::kRunning:
       if (event == Event::kStopRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kStopping, "send_stop", HealthUpdate::kPreserve);
-      }
-      if (event == Event::kStreamFault || event == Event::kStatusTimeout) {
         return MakeAccepted(snapshot_,
-                            LifecycleState::kFaultRecovery,
-                            "end_stream_ingest",
-                            HealthUpdate::kFault);
+                            LifecycleState::kStopping,
+                            FaultSubstate::kNone,
+                            "begin_stop_workflow",
+                            HealthPolicy::kPreserve);
+      }
+      if (event == Event::kAbortRequested ||
+          event == Event::kStreamFault ||
+          event == Event::kWorkflowTimeout) {
+        EnterRecoveringFromActive(snapshot_);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kFault,
+                            FaultSubstate::kRecovering,
+                            "begin_recover_workflow",
+                            HealthPolicy::kFault);
+      }
+      if (event == Event::kStorageFull) {
+        snapshot_.storage_state = StorageState::kFull;
+        snapshot_.rearm_volatile_only = false;
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kFault,
+                            FaultSubstate::kLatched,
+                            "latch_storage_fault",
+                            HealthPolicy::kFault);
       }
       if (event == Event::kTransportLost) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kFault);
+        ClearSessionOnDisconnect(snapshot_, LinkState::kLost);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kDisconnected,
+                            FaultSubstate::kNone,
+                            "close_transport",
+                            HealthPolicy::kFault);
       }
       break;
 
     case LifecycleState::kStopping:
-      if (event == Event::kStatusOk) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kIdle, "reset_host_volatile_state", HealthUpdate::kOk);
+      if (event == Event::kWorkflowStep) {
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kStopping,
+                            FaultSubstate::kNone,
+                            "advance_workflow_step",
+                            HealthPolicy::kPreserve);
       }
-      if (event == Event::kStatusError || event == Event::kStatusTimeout) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kFaultRecovery, "record_fault", HealthUpdate::kFault);
+      if (event == Event::kWorkflowSucceeded) {
+        snapshot_.rearm_volatile_only = true;
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kReady,
+                            FaultSubstate::kNone,
+                            "complete_stop_to_ready",
+                            HealthPolicy::kOk);
+      }
+      if (event == Event::kWorkflowFailed || event == Event::kWorkflowTimeout) {
+        EnterRecoveringFromActive(snapshot_);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kFault,
+                            FaultSubstate::kRecovering,
+                            "begin_recover_workflow",
+                            HealthPolicy::kFault);
       }
       if (event == Event::kTransportLost) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kFault);
+        ClearSessionOnDisconnect(snapshot_, LinkState::kLost);
+        return MakeAccepted(snapshot_,
+                            LifecycleState::kDisconnected,
+                            FaultSubstate::kNone,
+                            "close_transport",
+                            HealthPolicy::kFault);
       }
       break;
 
-    case LifecycleState::kFaultRecovery:
-      if (event == Event::kRecoveryStopSent) {
-        return MakeAccepted(snapshot_,
-                            LifecycleState::kFaultRecovery,
-                            "start_status_timer",
-                            HealthUpdate::kFault);
-      }
-      if (event == Event::kStatusOk) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kIdle, "recovery_complete", HealthUpdate::kOk);
-      }
-      if (event == Event::kStatusError || event == Event::kStatusTimeout) {
-        if (snapshot_.recovery_attempts + 1 < snapshot_.max_recovery_attempts) {
-          ++snapshot_.recovery_attempts;
-          return MakeAccepted(
-              snapshot_, LifecycleState::kFaultRecovery, "send_stop", HealthUpdate::kFault);
+    case LifecycleState::kFault:
+      if (snapshot_.fault_substate == FaultSubstate::kRecovering) {
+        if (event == Event::kWorkflowStep) {
+          return MakeAccepted(snapshot_,
+                              LifecycleState::kFault,
+                              FaultSubstate::kRecovering,
+                              "advance_workflow_step",
+                              HealthPolicy::kFault);
         }
-        snapshot_.recovery_attempts = snapshot_.max_recovery_attempts;
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kFault);
-      }
-      if (event == Event::kRecoveryRetryExhausted || event == Event::kTransportLost) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kFault);
-      }
-      if (event == Event::kDisconnectRequested) {
-        return MakeAccepted(
-            snapshot_, LifecycleState::kDisconnected, "close_transport", HealthUpdate::kPreserve);
+        if (event == Event::kWorkflowSucceeded) {
+          snapshot_.recovery_attempts = 0;
+          snapshot_.rearm_volatile_only = false;
+          snapshot_.link_state = LinkState::kOnline;
+          return MakeAccepted(snapshot_,
+                              LifecycleState::kStandby,
+                              FaultSubstate::kNone,
+                              "complete_recover_to_standby",
+                              HealthPolicy::kOk);
+        }
+        if (event == Event::kWorkflowFailed || event == Event::kWorkflowTimeout) {
+          if (snapshot_.recovery_attempts + 1 < snapshot_.max_recovery_attempts) {
+            ++snapshot_.recovery_attempts;
+            return MakeAccepted(snapshot_,
+                                LifecycleState::kFault,
+                                FaultSubstate::kRecovering,
+                                "retry_recover_workflow",
+                                HealthPolicy::kFault);
+          }
+          snapshot_.recovery_attempts = snapshot_.max_recovery_attempts;
+          return MakeAccepted(snapshot_,
+                              LifecycleState::kFault,
+                              FaultSubstate::kLatched,
+                              "latch_recovery_exhausted",
+                              HealthPolicy::kFault);
+        }
+        if (event == Event::kStorageFull) {
+          snapshot_.storage_state = StorageState::kFull;
+          snapshot_.rearm_volatile_only = false;
+          return MakeAccepted(snapshot_,
+                              LifecycleState::kFault,
+                              FaultSubstate::kLatched,
+                              "latch_storage_fault",
+                              HealthPolicy::kFault);
+        }
+        if (event == Event::kDisconnectRequested) {
+          ClearSessionOnDisconnect(snapshot_, LinkState::kOffline);
+          return MakeAccepted(snapshot_,
+                              LifecycleState::kDisconnected,
+                              FaultSubstate::kNone,
+                              "close_transport",
+                              HealthPolicy::kPreserve);
+        }
+        if (event == Event::kTransportLost) {
+          ClearSessionOnDisconnect(snapshot_, LinkState::kLost);
+          return MakeAccepted(snapshot_,
+                              LifecycleState::kDisconnected,
+                              FaultSubstate::kNone,
+                              "close_transport",
+                              HealthPolicy::kFault);
+        }
+      } else if (snapshot_.fault_substate == FaultSubstate::kLatched) {
+        if (event == Event::kResetRequested) {
+          EnterRecoveringFromActive(snapshot_);
+          if (snapshot_.storage_state == StorageState::kFull) {
+            snapshot_.storage_state = StorageState::kReady;
+          }
+          return MakeAccepted(snapshot_,
+                              LifecycleState::kFault,
+                              FaultSubstate::kRecovering,
+                              "begin_recover_workflow",
+                              HealthPolicy::kFault);
+        }
+        if (event == Event::kDisconnectRequested) {
+          ClearSessionOnDisconnect(snapshot_, LinkState::kOffline);
+          return MakeAccepted(snapshot_,
+                              LifecycleState::kDisconnected,
+                              FaultSubstate::kNone,
+                              "close_transport",
+                              HealthPolicy::kPreserve);
+        }
+        if (event == Event::kTransportLost) {
+          ClearSessionOnDisconnect(snapshot_, LinkState::kLost);
+          return MakeAccepted(snapshot_,
+                              LifecycleState::kDisconnected,
+                              FaultSubstate::kNone,
+                              "close_transport",
+                              HealthPolicy::kFault);
+        }
       }
       break;
   }
 
   return MakeRejected(snapshot_);
+}
+
+void DeviceStateMachine::RefreshHealth() noexcept {
+  snapshot_.health = snapshot_.CompositeHealth();
 }
 
 void DeviceStateMachine::SetCurrentCommand(CommandContext command) {
@@ -336,13 +536,34 @@ void DeviceStateMachine::ClearCurrentCommand() {
 
 void DeviceStateMachine::MarkDegraded(bool degraded) noexcept {
   snapshot_.degraded = degraded;
-  if (snapshot_.health != Health::kFault) {
-    snapshot_.health = degraded ? Health::kDegraded : Health::kOk;
-  }
+  RefreshHealth();
 }
 
-void DeviceStateMachine::SetPendingConfigCommands(std::size_t count) noexcept {
-  snapshot_.pending_config_commands = count;
+void DeviceStateMachine::SetLinkState(LinkState state) noexcept {
+  snapshot_.link_state = state;
+  RefreshHealth();
+}
+
+void DeviceStateMachine::SetStorageState(StorageState state) noexcept {
+  snapshot_.storage_state = state;
+  RefreshHealth();
+}
+
+void DeviceStateMachine::SetContinuityState(ContinuityState state) noexcept {
+  snapshot_.continuity.state = state;
+  RefreshHealth();
+}
+
+void DeviceStateMachine::SetRearmVolatileOnly(bool rearm_volatile_only) noexcept {
+  snapshot_.rearm_volatile_only = rearm_volatile_only;
+}
+
+void DeviceStateMachine::SetWorkflowProgress(std::string substate,
+                                             std::size_t step_index,
+                                             std::size_t step_total) {
+  snapshot_.workflow_substate = std::move(substate);
+  snapshot_.workflow_step_index = step_index;
+  snapshot_.workflow_step_total = step_total;
 }
 
 void DeviceStateMachine::SetRecoveryBudget(std::size_t attempts_used,
@@ -352,27 +573,50 @@ void DeviceStateMachine::SetRecoveryBudget(std::size_t attempts_used,
 }
 
 void DeviceStateMachine::ResetToState(LifecycleState state,
+                                      FaultSubstate fault_substate,
                                       Health health,
                                       bool degraded) noexcept {
   snapshot_ = StateSnapshot{};
   snapshot_.lifecycle = state;
+  snapshot_.fault_substate = (state == LifecycleState::kFault) ? fault_substate
+                                                               : FaultSubstate::kNone;
   snapshot_.degraded = degraded;
-  snapshot_.health = health;
+  snapshot_.sticky_fault = (health == Health::kFault);
+  snapshot_.link_state = (state == LifecycleState::kDisconnected)
+                             ? LinkState::kOffline
+                             : (state == LifecycleState::kInitializing ? LinkState::kProbing
+                                                                       : LinkState::kOnline);
+  RefreshHealth();
+}
+
+void DeviceStateMachine::ResetToState(LifecycleState state,
+                                      Health health,
+                                      bool degraded) noexcept {
+  const FaultSubstate default_sub =
+      (state == LifecycleState::kFault) ? FaultSubstate::kRecovering : FaultSubstate::kNone;
+  ResetToState(state, default_sub, health, degraded);
 }
 
 std::string_view DeviceStateMachine::ToString(LifecycleState state) noexcept {
   switch (state) {
     case LifecycleState::kDisconnected: return "disconnected";
-    case LifecycleState::kConnecting: return "connecting";
-    case LifecycleState::kIdle: return "idle";
-    case LifecycleState::kChecking: return "checking";
-    case LifecycleState::kLinkReady: return "link_ready";
+    case LifecycleState::kInitializing: return "initializing";
+    case LifecycleState::kStandby: return "standby";
     case LifecycleState::kConfiguring: return "configuring";
     case LifecycleState::kReady: return "ready";
     case LifecycleState::kStarting: return "starting";
-    case LifecycleState::kAcquiring: return "acquiring";
+    case LifecycleState::kRunning: return "running";
     case LifecycleState::kStopping: return "stopping";
-    case LifecycleState::kFaultRecovery: return "fault_recovery";
+    case LifecycleState::kFault: return "fault";
+  }
+  return "unknown";
+}
+
+std::string_view DeviceStateMachine::ToString(FaultSubstate substate) noexcept {
+  switch (substate) {
+    case FaultSubstate::kNone: return "none";
+    case FaultSubstate::kRecovering: return "recovering";
+    case FaultSubstate::kLatched: return "latched";
   }
   return "unknown";
 }
@@ -380,20 +624,19 @@ std::string_view DeviceStateMachine::ToString(LifecycleState state) noexcept {
 std::string_view DeviceStateMachine::ToString(Event event) noexcept {
   switch (event) {
     case Event::kConnectRequested: return "connect_req";
-    case Event::kConnectSucceeded: return "connect_ok";
-    case Event::kConnectFailed: return "connect_fail";
     case Event::kDisconnectRequested: return "disconnect_req";
-    case Event::kTransportLost: return "transport_lost";
-    case Event::kCheckRequested: return "check_req";
     case Event::kConfigRequested: return "config_req";
     case Event::kStartRequested: return "start_req";
     case Event::kStopRequested: return "stop_req";
-    case Event::kStatusOk: return "status_ok";
-    case Event::kStatusError: return "status_error";
-    case Event::kStatusTimeout: return "status_timeout";
+    case Event::kAbortRequested: return "abort_req";
+    case Event::kResetRequested: return "reset_req";
+    case Event::kWorkflowStep: return "workflow_step";
+    case Event::kWorkflowSucceeded: return "workflow_ok";
+    case Event::kWorkflowFailed: return "workflow_fail";
+    case Event::kWorkflowTimeout: return "workflow_timeout";
+    case Event::kTransportLost: return "transport_lost";
     case Event::kStreamFault: return "stream_fault";
-    case Event::kRecoveryStopSent: return "recovery_stop_sent";
-    case Event::kRecoveryRetryExhausted: return "recovery_retry_exhausted";
+    case Event::kStorageFull: return "storage_full";
     case Event::kConsumerDegraded: return "consumer_degraded";
     case Event::kConsumerRestored: return "consumer_restored";
   }
@@ -402,35 +645,39 @@ std::string_view DeviceStateMachine::ToString(Event event) noexcept {
 
 std::optional<LifecycleState> DeviceStateMachine::ParseState(std::string_view id) noexcept {
   if (id == "disconnected") return LifecycleState::kDisconnected;
-  if (id == "connecting") return LifecycleState::kConnecting;
-  if (id == "idle") return LifecycleState::kIdle;
-  if (id == "checking") return LifecycleState::kChecking;
-  if (id == "link_ready") return LifecycleState::kLinkReady;
+  if (id == "initializing") return LifecycleState::kInitializing;
+  if (id == "standby") return LifecycleState::kStandby;
   if (id == "configuring") return LifecycleState::kConfiguring;
   if (id == "ready") return LifecycleState::kReady;
   if (id == "starting") return LifecycleState::kStarting;
-  if (id == "acquiring") return LifecycleState::kAcquiring;
+  if (id == "running") return LifecycleState::kRunning;
   if (id == "stopping") return LifecycleState::kStopping;
-  if (id == "fault_recovery") return LifecycleState::kFaultRecovery;
+  if (id == "fault") return LifecycleState::kFault;
+  return std::nullopt;
+}
+
+std::optional<FaultSubstate> DeviceStateMachine::ParseFaultSubstate(std::string_view id) noexcept {
+  if (id == "none") return FaultSubstate::kNone;
+  if (id == "recovering") return FaultSubstate::kRecovering;
+  if (id == "latched") return FaultSubstate::kLatched;
   return std::nullopt;
 }
 
 std::optional<Event> DeviceStateMachine::ParseEvent(std::string_view id) noexcept {
   if (id == "connect_req") return Event::kConnectRequested;
-  if (id == "connect_ok") return Event::kConnectSucceeded;
-  if (id == "connect_fail") return Event::kConnectFailed;
   if (id == "disconnect_req") return Event::kDisconnectRequested;
-  if (id == "transport_lost") return Event::kTransportLost;
-  if (id == "check_req") return Event::kCheckRequested;
   if (id == "config_req") return Event::kConfigRequested;
   if (id == "start_req") return Event::kStartRequested;
   if (id == "stop_req") return Event::kStopRequested;
-  if (id == "status_ok") return Event::kStatusOk;
-  if (id == "status_error") return Event::kStatusError;
-  if (id == "status_timeout") return Event::kStatusTimeout;
+  if (id == "abort_req") return Event::kAbortRequested;
+  if (id == "reset_req") return Event::kResetRequested;
+  if (id == "workflow_step") return Event::kWorkflowStep;
+  if (id == "workflow_ok") return Event::kWorkflowSucceeded;
+  if (id == "workflow_fail") return Event::kWorkflowFailed;
+  if (id == "workflow_timeout") return Event::kWorkflowTimeout;
+  if (id == "transport_lost") return Event::kTransportLost;
   if (id == "stream_fault") return Event::kStreamFault;
-  if (id == "recovery_stop_sent") return Event::kRecoveryStopSent;
-  if (id == "recovery_retry_exhausted") return Event::kRecoveryRetryExhausted;
+  if (id == "storage_full") return Event::kStorageFull;
   if (id == "consumer_degraded") return Event::kConsumerDegraded;
   if (id == "consumer_restored") return Event::kConsumerRestored;
   return std::nullopt;

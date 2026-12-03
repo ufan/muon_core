@@ -12,13 +12,13 @@ DAQ owns device control and raw stream durability. Preprocessing, reconstruction
 
 Serialize device commands through one service-owned command/session owner. Validate state before transmission, track command deadlines, consume the expected status response, and publish results and state transitions. UI and RPC handlers submit requests through the service rather than writing to USB.
 
-Missing or invalid status responses trigger explicit recovery: enter `fault_recovery`, send `Stop`, reset volatile host acquisition state, and re-enter link/configuration. Confirm timing and status-frame details against the wire protocol before implementation.
+Missing or invalid status responses trigger explicit recovery (refined by `ADR-008`): enter `fault` (`recovering`), execute the board recovery workflow (`Stop` + drain on `fx3/gen1`) within a bounded retry budget to restore `standby`, or latch in `fault` (`latched`) if retries are exhausted. Confirm timing and status-frame details against the target reference profile before implementation.
 
-## ADR-003: Persistence before best-effort fan-out
+## ADR-003: Persistence and streaming tap isolation
 
-Append raw acquisition data durably before best-effort distribution. Preserve bytes, ordering, and source/run metadata for replay. Define file rotation and fsync policy explicitly.
+Preserve raw acquisition bytes, ordering, and source/run metadata for replay, with explicit segment rotation and sync policy. As refined by `ADR-009` for OK3568-C SKUs, the input ring feeds a hybrid tap: a bounded zero-copy SHM/RAM ring for local `muon_preprocess` alongside an optional batched segment recorder (`emmc_only` / `external_ssd`).
 
-Use bounded per-consumer queues and observable lag/drop policies. Consumer failures must not stall ingestion or raw persistence. Durable-consumer failures require a health alarm and a configured degraded-operation or controlled-stop policy.
+Use bounded per-consumer queues and observable lag/drop policies. Downstream consumer failures must not stall device ingestion or segment recording. Durable-storage exhaustion transitions the lifecycle to `fault` (`latched`); non-fatal consumer lag raises orthogonal `Health::kDegraded`.
 
 ## ADR-004: Shared control and observation interfaces
 
@@ -42,7 +42,24 @@ Use bounded buffering and explicit overload/loss reporting. Monitoring work must
 
 `ref/` is the single source of truth for hardware-facing DAQ software design. Support multiple hardware types and distinct versions or variants of each type without conflating their command, wire-format, timing, transport, or driver contracts. Specifications and validation results must identify the applicable target and reference files.
 
-The first implementation target is [fx3/gen1](../ref/fx3/gen1/), including its [formal protocol specification](../ref/fx3/gen1/formal_protocol_spec.md). Prototype code and historical documents provide secondary context; when they conflict with the applicable hardware references, record the discrepancy and follow `ref/`. Implement this target before adding generalization for future hardware.
+The first implementation target is [fx3/gen1](../ref/fx3/gen1/), including its [formal protocol specification](../ref/fx3/gen1/formal_protocol_spec.md) and [hardware profile](../ref/fx3/gen1/profile.yaml). Prototype code and historical documents provide secondary context; when they conflict with the applicable hardware references, record the discrepancy and follow `ref/`. Implement this target before adding generalization for future hardware.
+
+## ADR-008: Board-independent 9-state lifecycle, pluggable `IBoardWorkflow` and `CommandTransaction` — 2026-12-03
+
+Expose a fixed, board-independent **9-state public lifecycle** (`disconnected`, `initializing`, `standby`, `configuring`, `ready`, `starting`, `running`, `stopping`, `fault` with `fault::recovering` and `fault::latched`) in [`contracts/science/fsm/daq_device.yaml`](../../contracts/science/fsm/daq_device.yaml) (`schema_version: 2`). Never leak target wire bytes or hardware-specific register steps into the public state enum.
+
+- **Pluggable workflows (`Approach B`):** Each hardware target implements `IBoardAdapter` (`BoardCapabilities`, `IStreamDemuxer`, and asynchronous `IBoardWorkflow` step chains for `initializing`, `configuring`, `starting`, `stopping`, and `fault::recovering`), reporting `{substate, step_index, step_total}` progress inside the stable outer state.
+- **Post-stop restart & reconfiguration:** Clean `stopping` transitions to `ready` (`stopping → ready`). A direct `ready → starting` restart skips unchanged preserved registers (`Th_data`, `TriggerLayers` on `fx3/gen1`) and re-arms only volatile registers; every `config_req` (`standby/ready → configuring → ready`) sends the full configuration.
+- **Orthogonal `DaqStatus` & transaction safety:** Expose `LinkState`, `StorageState`, `Continuity` (including deadtime-corrected `validated_live_time_ns`), and composite `Health = max(...)` alongside `DaqState`. A dedicated `CommandTransaction` manager tracks `transaction_id`, `connection_epoch`, deadlines (`2000 ms` on `fx3/gen1`), and command-specific retry rules (`0x00` decode-error resend vs. timeout recovery).
+
+## ADR-009: Hybrid streaming tap (`SHM/RAM ring` + optional segment recorder) for OK3568-C SKUs — 2026-12-03
+
+Target SBC is **Forlinx OK3568-C** (`RK3568` 4× Cortex-A55, 4 GB RAM, 32 GB soldered eMMC, optional external SSD, Buildroot Linux 5.10 C++17). To support both 32 GB eMMC-only SKUs and external-SSD SKUs without premature flash wear:
+
+- **Input plane:** Dedicated realtime I/O thread (`libusb` async URB ring for USB; `Asio` sockets for future boards) feeds a zero-allocation Level-1 `IStreamDemuxer` (routing 4-byte `FA..FE` status frames to the control strand, validating outer `CRC-32` and `frame_index` continuity, with an optional pre-storage `record_raw` vs. `record_reduced` transform hook for future high-rate waveform boards).
+- **Hybrid output tap:**
+  1. **Live local `preprocess` path:** Bounded POSIX shared-memory / RAM ring buffer feeds same-host `muon_preprocess` with zero copies and **zero eMMC writes** even when raw disk recording is disabled.
+  2. **Optional segment recorder (`emmc_only` & `external_ssd` profiles):** Parallel batched writer (`4–8 MB` / `5–10 s` sync + `zstd -1` on eMMC; `1 s` sync on SSD) writes self-contained segments indexed in `SQLite WAL`; sealed segments sync to optional remote backup servers via verified closed-file transfer (`rclone`/uploader) gated by `Retention ∧ BackupCommitted`.
 
 ## Agreed deployment constraints — 2026-10-21
 
@@ -190,30 +207,24 @@ For the broader detector system, prefer a centralized CLI toolset with subsystem
 
 ### 3. The device state machine is the center
 
-The wire protocol already implies a strict operational state model in [`ref/fx3/gen1/pic/device_state_model.puml`](../ref/fx3/gen1/pic/device_state_model.puml).
-
-The DAQ core should implement that state machine explicitly, not as scattered UI callbacks.
-
-Recommended host-side service states:
+The host DAQ service implements an explicit, board-independent **9-state lifecycle** (`ADR-008`, authoritative contract in [`contracts/science/fsm/daq_device.yaml`](../../contracts/science/fsm/daq_device.yaml)), rather than scattered UI callbacks or raw wire-command states (note: [`ref/fx3/gen1/pic/device_state_model.puml`](../ref/fx3/gen1/pic/device_state_model.puml) is only an informational sketch of the `fx3/gen1` 7-step command flow):
 
 - `disconnected`
-- `connecting`
-- `idle`
-- `checking`
-- `link_ready`
+- `initializing`
+- `standby`
 - `configuring`
 - `ready`
 - `starting`
-- `acquiring`
+- `running`
 - `stopping`
-- `fault_recovery`
-- `degraded`
+- `fault` (with internal `FaultSubstate`: `recovering` vs. `latched`)
 
 Notes:
 
-- `idle`, `checking`, `link_ready`, `configuring`, `ready`, and `acquiring` map closely to the device model
-- `connecting`, `starting`, `stopping`, and `degraded` are host-service states needed for robust orchestration
-- every command transition should be serialized through one command/session owner
+- hardware-specific multi-step command sequences (`Check(0x01)`, `TimeWindow`, `SelectLayers`, `Threshold`, `Start`/`Stop` + drain on `fx3/gen1`) run inside `IBoardWorkflow` step chains while reporting `{substate, step_index, step_total}` progress
+- clean stop transitions `stopping → ready` so subsequent `ready → starting` restarts only re-arm volatile registers while `config_req` (`standby/ready → configuring → ready`) applies the full configuration
+- link, storage, stream continuity, and consumer degradation are tracked as orthogonal `DaqStatus` dimensions contributing to `CompositeHealth()`, never as extra primary states
+- every command transition is serialized through one command/session owner (`CommandTransaction`)
 
 ### 4. Control plane and data plane are separate
 

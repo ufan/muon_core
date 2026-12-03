@@ -31,6 +31,9 @@ target_link_libraries(muon_daqd
 set(MUON_DAQ_FSM_CONTRACT_YAML
   "${CMAKE_CURRENT_SOURCE_DIR}/../contracts/science/fsm/daq_device.yaml"
 )
+set(MUON_DAQ_FX3_PROFILE_YAML
+  "${CMAKE_CURRENT_SOURCE_DIR}/ref/fx3/gen1/profile.yaml"
+)
 set(MUON_DAQ_FSM_CONTRACT_GENERATOR
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_fsm_contract_header.py"
 )
@@ -45,10 +48,12 @@ add_custom_command(
   COMMAND "${Python3_EXECUTABLE}"
           "${MUON_DAQ_FSM_CONTRACT_GENERATOR}"
           "${MUON_DAQ_FSM_CONTRACT_YAML}"
+          "${MUON_DAQ_FX3_PROFILE_YAML}"
           "${MUON_DAQ_FSM_CONTRACT_HEADER}"
   DEPENDS "${MUON_DAQ_FSM_CONTRACT_YAML}"
+          "${MUON_DAQ_FX3_PROFILE_YAML}"
           "${MUON_DAQ_FSM_CONTRACT_GENERATOR}"
-  COMMENT "Generating DAQ device FSM contract header from daq_device.yaml"
+  COMMENT "Generating DAQ device FSM contract header from daq_device.yaml and fx3/gen1/profile.yaml"
   VERBATIM
 )
 
@@ -81,5 +86,7 @@ install(TARGETS muon_daq_core EXPORT MuonCoreTargets
 # Only the implemented prototype interfaces are exported.
 install(FILES include/muon/daq/core/device_state_machine.hh
   include/muon/daq/core/command_dispatcher.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/core)
+install(FILES include/muon/daq/hardware/board_adapter.hh
+  include/muon/daq/hardware/fx3_protocol.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/hardware)
 install(FILES include/muon/daq/stream/raw_frame_bus.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/stream)
 install(FILES include/muon/daq/types/common.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/types)

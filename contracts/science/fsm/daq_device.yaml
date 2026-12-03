@@ -1,94 +1,84 @@
-# Machine-readable host-side DAQ device state machine contract.
-# Derived from core/daq/doc/specs/state_machine.md and core/daq/ref/fx3/gen1/.
+# Machine-readable board-independent host DAQ lifecycle state machine contract.
+# Derived from core/daq/doc/specs/state_machine.md and core/daq/doc/architecture-decisions.md (ADR-008).
+# Target-specific wire framing, opcodes, register retention, and IBoardWorkflow step chains live in
+# core/daq/ref/<target>/profile.yaml (e.g. core/daq/ref/fx3/gen1/profile.yaml).
 # Schemas decide; prose explains (core/contracts/AGENTS.md).
 
-schema_version: 1
+schema_version: 2
 contract: daq_device_fsm
-target: fx3/gen1
+scope: board_independent
 requirements:
   - daq:FR-001
   - daq:FR-002
 decisions:
-  - DAQ-7   # status timeout = 2000 ms
-  - DAQ-8   # failure handling: Stop -> recover -> reconfigure
-  - DAQ-9   # status validation: header 0xFA, tail 0xFE, op match, ack bitmap
-  - DAQ-13  # degraded modeled as orthogonal health flag over primary lifecycle state
-  - DAQ-14  # command acceptance matrix disambiguated (no "reject or defer" cells)
-  - DAQ-15  # transport_lost from any connected state -> disconnected; status_error in fault_recovery uses recovery budget
-  - DAQ-16  # config_complete / recovery_complete / shutdown_req retired in favor of guarded status_ok and stop_req/disconnect_req
+  - DAQ-7   # default command/workflow step timeout = 2000 ms
+  - DAQ-8   # failure handling: controlled recovery within bounded retry budget -> standby or latched fault
+  - DAQ-9   # target status frame validation delegated to IBoardAdapter / target profile (fx3/gen1/profile.yaml)
+  - DAQ-13  # orthogonal DaqStatus dimensions + pure derived CompositeHealth() (transitions never clobber degradation)
+  - DAQ-14  # disambiguated 7-command acceptance; stopping -> ready (volatile re-arm vs full config); abort_req & reset_req
+  - DAQ-15  # fault substates (recovering vs latched); stopping failure arms recovery; init failure -> disconnected; storage_full -> latched
+  - DAQ-16  # 9-state board-independent lifecycle driven by IBoardWorkflow events; wire details in ref/<target>/profile.yaml
 
 parameters:
-  status_timeout_ms: 2000
+  default_status_timeout_ms: 2000
   default_recovery_budget: 3
 
-status_validation:
-  frame_bytes: 4
-  header_byte: 0xFA
-  tail_byte: 0xFE
-  decode_error_op: 0x00
-  frontend_ack_ops: [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
-  backend_ack_ops: [0x81]
-  rules:
-    must_match_inflight_op: true
-    check_op_requires_nonzero_board_bitmap: true
-    frontend_ack_requires_selected_board_bits: true
-    backend_ack_requires_nonzero_value: true
-
 initial_state: disconnected
+initial_fault_substate: none
 
 states:
   - id: disconnected
     cpp_enum: kDisconnected
-    description: Transport closed; no command in flight; no active run or stream ingest.
-  - id: connecting
-    cpp_enum: kConnecting
-    description: Transport open in progress; no device command sent yet.
-  - id: idle
-    cpp_enum: kIdle
-    description: Transport open; no active run; volatile device configuration cleared/unknown.
-  - id: checking
-    cpp_enum: kChecking
-    description: Check(0x01) command in flight; status timer active.
-  - id: link_ready
-    cpp_enum: kLinkReady
-    description: Transport open; online ADM bitmap known from latest Check(0x01).
+    description: Transport closed; no active session, workflow, or stream ingest.
+  - id: initializing
+    cpp_enum: kInitializing
+    description: Transport open and board/link discovery workflow in progress.
+  - id: standby
+    cpp_enum: kStandby
+    description: Transport and link online; quiescent baseline; full configuration required before acquisition.
   - id: configuring
     cpp_enum: kConfiguring
-    description: Configuration sequence in progress; one command in flight at a time with status timer.
+    description: Full board, front-end, and trigger configuration workflow in progress.
   - id: ready
     cpp_enum: kReady
-    description: Required board/chip/trigger configuration applied; ready to start acquisition.
+    description: Configuration baseline valid; ready to start acquisition (fresh or post-stop volatile re-arm) or apply new config.
   - id: starting
     cpp_enum: kStarting
-    description: Start(0x07, 0x01) in flight; status timer active; stream ingest awaits acknowledgement.
-  - id: acquiring
-    cpp_enum: kAcquiring
-    description: Stream ingest, raw persistence, and live fan-out active.
+    description: Run artifacts opened and acquisition arming workflow in progress.
+  - id: running
+    cpp_enum: kRunning
+    description: Acquisition active; stream demuxer, live SHM/RAM tap, and optional segment recorder running.
   - id: stopping
     cpp_enum: kStopping
-    description: Stop(0x07, 0x00) in flight or stop/drain sequence in progress.
-  - id: fault_recovery
-    cpp_enum: kFaultRecovery
-    description: Controlled recovery sending Stop(0x07, 0x00) within bounded retry budget to restore idle baseline.
+    description: Orderly acquisition stop and stream drain workflow in progress.
+  - id: fault
+    cpp_enum: kFault
+    description: Abnormal condition; fault_substate distinguishes active bounded recovery (recovering) from latched hold (latched).
+
+fault_substates:
+  - id: none
+    cpp_enum: kNone
+    description: Active whenever primary lifecycle state is not fault.
+  - id: recovering
+    cpp_enum: kRecovering
+    description: Bounded automatic board recovery workflow in progress to restore standby.
+  - id: latched
+    cpp_enum: kLatched
+    description: Recovery retries exhausted or protected storage full; awaits operator reset_req or disconnect_req.
+
+orthogonal_dimensions:
+  link_state: [offline, probing, online, degraded, lost]
+  storage_state: [disabled, ready, recording, low_watermark, full]
+  continuity_state: [clean, gaps_detected]
+  consumer_degraded: [false, true]
+  composite_health_rule: "max(lifecycle_or_sticky_fault, storage_health, continuity_health, consumer_degraded)"
 
 events:
   - id: connect_req
     cpp_enum: kConnectRequested
     kind: user_command
-  - id: connect_ok
-    cpp_enum: kConnectSucceeded
-    kind: transport
-  - id: connect_fail
-    cpp_enum: kConnectFailed
-    kind: transport
   - id: disconnect_req
     cpp_enum: kDisconnectRequested
-    kind: user_command
-  - id: transport_lost
-    cpp_enum: kTransportLost
-    kind: transport
-  - id: check_req
-    cpp_enum: kCheckRequested
     kind: user_command
   - id: config_req
     cpp_enum: kConfigRequested
@@ -99,24 +89,33 @@ events:
   - id: stop_req
     cpp_enum: kStopRequested
     kind: user_command
-  - id: status_ok
-    cpp_enum: kStatusOk
-    kind: device_status
-  - id: status_error
-    cpp_enum: kStatusError
-    kind: device_status
-  - id: status_timeout
-    cpp_enum: kStatusTimeout
-    kind: device_status
+  - id: abort_req
+    cpp_enum: kAbortRequested
+    kind: user_command
+  - id: reset_req
+    cpp_enum: kResetRequested
+    kind: user_command
+  - id: workflow_step
+    cpp_enum: kWorkflowStep
+    kind: workflow
+  - id: workflow_ok
+    cpp_enum: kWorkflowSucceeded
+    kind: workflow
+  - id: workflow_fail
+    cpp_enum: kWorkflowFailed
+    kind: workflow
+  - id: workflow_timeout
+    cpp_enum: kWorkflowTimeout
+    kind: workflow
+  - id: transport_lost
+    cpp_enum: kTransportLost
+    kind: transport
   - id: stream_fault
     cpp_enum: kStreamFault
     kind: stream
-  - id: recovery_stop_sent
-    cpp_enum: kRecoveryStopSent
-    kind: internal
-  - id: recovery_retry_exhausted
-    cpp_enum: kRecoveryRetryExhausted
-    kind: internal
+  - id: storage_full
+    cpp_enum: kStorageFull
+    kind: storage
   - id: consumer_degraded
     cpp_enum: kConsumerDegraded
     kind: health
@@ -124,430 +123,560 @@ events:
     cpp_enum: kConsumerRestored
     kind: health
 
-retired_event_aliases:
-  - id: config_complete
-    replaced_by: "status_ok in configuring with guard all_required_config_applied"
-  - id: recovery_complete
-    replaced_by: "status_ok in fault_recovery"
-  - id: shutdown_req
-    replaced_by: "stop_req (when active) followed by disconnect_req"
-
 guards:
   - id: none
-    description: Unconditional transition for the given state and event.
-  - id: transport_open
-    description: Underlying USB/mock transport handle is open.
-  - id: no_command_in_flight
-    description: No unacknowledged command is currently in flight.
-  - id: run_config_valid
-    description: Requested configuration sequence is structurally valid.
-  - id: more_config_commands_pending
-    description: Additional configuration commands remain in the active configuration plan.
-  - id: all_required_config_applied
-    description: Final configuration command in the plan was acknowledged; no pending commands remain.
-  - id: recovery_budget_remaining
-    description: Recovery retry count is strictly below max_recovery_attempts.
-  - id: recovery_budget_exhausted
-    description: Recovery retry count has reached max_recovery_attempts.
+    description: Unconditional transition for the given state, fault_substate, and event.
+  - id: fresh_config_ready
+    description: Ready state holds a freshly applied full configuration (rearm_volatile_only == false).
+  - id: post_stop_rearm_required
+    description: Ready state was reached via clean stopping -> ready; volatile registers require re-arming (rearm_volatile_only == true).
+  - id: in_fault_recovering
+    description: Primary state is fault with fault_substate == recovering.
+  - id: in_fault_latched
+    description: Primary state is fault with fault_substate == latched.
+  - id: in_fault_recovering_budget_remaining
+    description: In fault (recovering) and recovery_attempts + 1 < max_recovery_attempts.
+  - id: in_fault_recovering_budget_exhausted
+    description: In fault (recovering) and recovery_attempts + 1 >= max_recovery_attempts.
 
 actions:
-  - open_transport
+  - begin_init_workflow
+  - complete_init_workflow
+  - begin_full_config_workflow
+  - complete_config_workflow
+  - begin_start_workflow
+  - begin_rearm_start_workflow
+  - begin_stream_ingest
+  - begin_stop_workflow
+  - complete_stop_to_ready
+  - begin_recover_workflow
+  - retry_recover_workflow
+  - complete_recover_to_standby
+  - latch_recovery_exhausted
+  - latch_storage_fault
+  - reset_to_standby
+  - advance_workflow_step
   - close_transport
   - clear_session
-  - reset_host_volatile_state
-  - emit_state_event
-  - emit_alarm
-  - send_check
-  - send_next_config_cmd
-  - send_start
-  - send_stop
-  - start_status_timer
-  - cancel_status_timer
-  - record_status
-  - record_fault
-  - begin_stream_ingest
-  - end_stream_ingest
   - open_run_artifacts
   - close_run_artifacts
+  - end_stream_ingest
+  - record_fault
+  - emit_alarm
+  - emit_state_event
   - mark_degraded
   - clear_degraded
 
 transitions:
   # --- disconnected ---
   - from: disconnected
+    from_fault_substate: none
     event: connect_req
-    guard: no_command_in_flight
-    actions: [open_transport, emit_state_event]
-    primary_action: open_transport
-    to: connecting
+    guard: none
+    actions: [begin_init_workflow, emit_state_event]
+    primary_action: begin_init_workflow
+    to: initializing
+    to_fault_substate: none
     health: preserve
 
-  # --- connecting ---
-  - from: connecting
-    event: connect_ok
-    guard: transport_open
-    actions: [reset_host_volatile_state, emit_state_event]
-    primary_action: reset_host_volatile_state
-    to: idle
-    health: ok
-  - from: connecting
-    event: connect_fail
+  # --- initializing ---
+  - from: initializing
+    from_fault_substate: none
+    event: workflow_step
     guard: none
-    actions: [record_fault, close_transport, emit_alarm, emit_state_event]
+    actions: [advance_workflow_step]
+    primary_action: advance_workflow_step
+    to: initializing
+    to_fault_substate: none
+    health: preserve
+  - from: initializing
+    from_fault_substate: none
+    event: workflow_ok
+    guard: none
+    actions: [complete_init_workflow, emit_state_event]
+    primary_action: complete_init_workflow
+    to: standby
+    to_fault_substate: none
+    health: ok
+  - from: initializing
+    from_fault_substate: none
+    event: workflow_fail
+    guard: none
+    actions: [record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
     primary_action: close_transport
     to: disconnected
+    to_fault_substate: none
     health: fault
-  - from: connecting
+  - from: initializing
+    from_fault_substate: none
+    event: workflow_timeout
+    guard: none
+    actions: [record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
+    primary_action: close_transport
+    to: disconnected
+    to_fault_substate: none
+    health: fault
+  - from: initializing
+    from_fault_substate: none
     event: disconnect_req
     guard: none
     actions: [close_transport, clear_session, emit_state_event]
     primary_action: close_transport
     to: disconnected
+    to_fault_substate: none
     health: preserve
-  - from: connecting
+  - from: initializing
+    from_fault_substate: none
     event: transport_lost
     guard: none
     actions: [record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
     primary_action: close_transport
     to: disconnected
+    to_fault_substate: none
     health: fault
 
-  # --- idle ---
-  - from: idle
-    event: check_req
-    guard: no_command_in_flight
-    actions: [send_check, start_status_timer, emit_state_event]
-    primary_action: send_check
-    to: checking
-    health: preserve
-  - from: idle
-    event: disconnect_req
-    guard: none
-    actions: [close_transport, clear_session, emit_state_event]
-    primary_action: close_transport
-    to: disconnected
-    health: preserve
-  - from: idle
-    event: transport_lost
-    guard: none
-    actions: [record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
-    primary_action: close_transport
-    to: disconnected
-    health: fault
-
-  # --- checking ---
-  - from: checking
-    event: status_ok
-    guard: none
-    actions: [cancel_status_timer, record_status, emit_state_event]
-    primary_action: record_status
-    to: link_ready
-    health: ok
-  - from: checking
-    event: status_error
-    guard: none
-    actions: [cancel_status_timer, record_fault, emit_alarm, emit_state_event]
-    primary_action: record_fault
-    to: idle
-    health: fault
-  - from: checking
-    event: status_timeout
-    guard: none
-    actions: [record_fault, emit_alarm, send_stop, start_status_timer, emit_state_event]
-    primary_action: send_stop
-    to: fault_recovery
-    health: fault
-  - from: checking
-    event: disconnect_req
-    guard: none
-    actions: [cancel_status_timer, close_transport, clear_session, emit_state_event]
-    primary_action: close_transport
-    to: disconnected
-    health: preserve
-  - from: checking
-    event: transport_lost
-    guard: none
-    actions: [cancel_status_timer, record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
-    primary_action: close_transport
-    to: disconnected
-    health: fault
-
-  # --- link_ready ---
-  - from: link_ready
+  # --- standby ---
+  - from: standby
+    from_fault_substate: none
     event: config_req
-    guard: run_config_valid
-    actions: [send_next_config_cmd, start_status_timer, emit_state_event]
-    primary_action: send_next_config_cmd
+    guard: none
+    actions: [begin_full_config_workflow, emit_state_event]
+    primary_action: begin_full_config_workflow
     to: configuring
+    to_fault_substate: none
     health: preserve
-  - from: link_ready
-    event: check_req
-    guard: no_command_in_flight
-    actions: [send_check, start_status_timer, emit_state_event]
-    primary_action: send_check
-    to: checking
-    health: preserve
-  - from: link_ready
+  - from: standby
+    from_fault_substate: none
     event: disconnect_req
     guard: none
     actions: [close_transport, clear_session, emit_state_event]
     primary_action: close_transport
     to: disconnected
+    to_fault_substate: none
     health: preserve
-  - from: link_ready
+  - from: standby
+    from_fault_substate: none
     event: transport_lost
     guard: none
     actions: [record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
     primary_action: close_transport
     to: disconnected
+    to_fault_substate: none
     health: fault
 
   # --- configuring ---
   - from: configuring
-    event: status_ok
-    guard: more_config_commands_pending
-    actions: [cancel_status_timer, record_status, send_next_config_cmd, start_status_timer]
-    primary_action: send_next_config_cmd
+    from_fault_substate: none
+    event: workflow_step
+    guard: none
+    actions: [advance_workflow_step]
+    primary_action: advance_workflow_step
     to: configuring
+    to_fault_substate: none
     health: ok
   - from: configuring
-    event: status_ok
-    guard: all_required_config_applied
-    actions: [cancel_status_timer, record_status, emit_state_event]
-    primary_action: configuration_complete
+    from_fault_substate: none
+    event: workflow_ok
+    guard: none
+    actions: [complete_config_workflow, emit_state_event]
+    primary_action: complete_config_workflow
     to: ready
+    to_fault_substate: none
     health: ok
   - from: configuring
-    event: status_error
+    from_fault_substate: none
+    event: workflow_fail
     guard: none
-    actions: [cancel_status_timer, record_fault, emit_alarm, send_stop, start_status_timer, emit_state_event]
-    primary_action: send_stop
-    to: fault_recovery
+    actions: [record_fault, emit_alarm, begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
     health: fault
   - from: configuring
-    event: status_timeout
+    from_fault_substate: none
+    event: workflow_timeout
     guard: none
-    actions: [record_fault, emit_alarm, send_stop, start_status_timer, emit_state_event]
-    primary_action: send_stop
-    to: fault_recovery
+    actions: [record_fault, emit_alarm, begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
     health: fault
   - from: configuring
-    event: stop_req
+    from_fault_substate: none
+    event: abort_req
     guard: none
-    actions: [cancel_status_timer, send_stop, start_status_timer, emit_state_event]
-    primary_action: send_stop
-    to: stopping
-    health: preserve
-  - from: configuring
-    event: transport_lost
-    guard: none
-    actions: [cancel_status_timer, record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
-    primary_action: close_transport
-    to: disconnected
+    actions: [record_fault, emit_alarm, begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
     health: fault
-
-  # --- ready ---
-  - from: ready
-    event: start_req
-    guard: all_required_config_applied
-    actions: [open_run_artifacts, send_start, start_status_timer, emit_state_event]
-    primary_action: send_start
-    to: starting
-    health: preserve
-  - from: ready
-    event: config_req
-    guard: run_config_valid
-    actions: [send_next_config_cmd, start_status_timer, emit_state_event]
-    primary_action: send_next_config_cmd
-    to: configuring
-    health: preserve
-  - from: ready
-    event: stop_req
-    guard: no_command_in_flight
-    actions: [send_stop, start_status_timer, emit_state_event]
-    primary_action: send_stop
-    to: stopping
-    health: preserve
-  - from: ready
-    event: disconnect_req
-    guard: none
-    actions: [close_transport, clear_session, emit_state_event]
-    primary_action: close_transport
-    to: disconnected
-    health: preserve
-  - from: ready
+  - from: configuring
+    from_fault_substate: none
     event: transport_lost
     guard: none
     actions: [record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
     primary_action: close_transport
     to: disconnected
+    to_fault_substate: none
+    health: fault
+
+  # --- ready ---
+  - from: ready
+    from_fault_substate: none
+    event: start_req
+    guard: fresh_config_ready
+    actions: [open_run_artifacts, begin_start_workflow, emit_state_event]
+    primary_action: begin_start_workflow
+    to: starting
+    to_fault_substate: none
+    health: preserve
+  - from: ready
+    from_fault_substate: none
+    event: start_req
+    guard: post_stop_rearm_required
+    actions: [open_run_artifacts, begin_rearm_start_workflow, emit_state_event]
+    primary_action: begin_rearm_start_workflow
+    to: starting
+    to_fault_substate: none
+    health: preserve
+  - from: ready
+    from_fault_substate: none
+    event: config_req
+    guard: none
+    actions: [begin_full_config_workflow, emit_state_event]
+    primary_action: begin_full_config_workflow
+    to: configuring
+    to_fault_substate: none
+    health: preserve
+  - from: ready
+    from_fault_substate: none
+    event: reset_req
+    guard: none
+    actions: [reset_to_standby, emit_state_event]
+    primary_action: reset_to_standby
+    to: standby
+    to_fault_substate: none
+    health: preserve
+  - from: ready
+    from_fault_substate: none
+    event: disconnect_req
+    guard: none
+    actions: [close_transport, clear_session, emit_state_event]
+    primary_action: close_transport
+    to: disconnected
+    to_fault_substate: none
+    health: preserve
+  - from: ready
+    from_fault_substate: none
+    event: storage_full
+    guard: none
+    actions: [record_fault, emit_alarm, latch_storage_fault, emit_state_event]
+    primary_action: latch_storage_fault
+    to: fault
+    to_fault_substate: latched
+    health: fault
+  - from: ready
+    from_fault_substate: none
+    event: transport_lost
+    guard: none
+    actions: [record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
+    primary_action: close_transport
+    to: disconnected
+    to_fault_substate: none
     health: fault
 
   # --- starting ---
   - from: starting
-    event: status_ok
+    from_fault_substate: none
+    event: workflow_step
     guard: none
-    actions: [cancel_status_timer, record_status, begin_stream_ingest, emit_state_event]
-    primary_action: begin_stream_ingest
-    to: acquiring
+    actions: [advance_workflow_step]
+    primary_action: advance_workflow_step
+    to: starting
+    to_fault_substate: none
     health: ok
   - from: starting
-    event: status_error
+    from_fault_substate: none
+    event: workflow_ok
     guard: none
-    actions: [cancel_status_timer, record_fault, close_run_artifacts, emit_alarm, send_stop, start_status_timer, emit_state_event]
-    primary_action: send_stop
-    to: fault_recovery
+    actions: [begin_stream_ingest, emit_state_event]
+    primary_action: begin_stream_ingest
+    to: running
+    to_fault_substate: none
+    health: ok
+  - from: starting
+    from_fault_substate: none
+    event: workflow_fail
+    guard: none
+    actions: [record_fault, close_run_artifacts, emit_alarm, begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
     health: fault
   - from: starting
-    event: status_timeout
+    from_fault_substate: none
+    event: workflow_timeout
     guard: none
-    actions: [record_fault, close_run_artifacts, emit_alarm, send_stop, start_status_timer, emit_state_event]
-    primary_action: send_stop
-    to: fault_recovery
+    actions: [record_fault, close_run_artifacts, emit_alarm, begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
     health: fault
   - from: starting
+    from_fault_substate: none
     event: stop_req
     guard: none
-    actions: [cancel_status_timer, close_run_artifacts, send_stop, start_status_timer, emit_state_event]
-    primary_action: send_stop
+    actions: [close_run_artifacts, begin_stop_workflow, emit_state_event]
+    primary_action: begin_stop_workflow
     to: stopping
+    to_fault_substate: none
     health: preserve
   - from: starting
+    from_fault_substate: none
+    event: abort_req
+    guard: none
+    actions: [record_fault, close_run_artifacts, emit_alarm, begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
+    health: fault
+  - from: starting
+    from_fault_substate: none
+    event: storage_full
+    guard: none
+    actions: [record_fault, close_run_artifacts, emit_alarm, latch_storage_fault, emit_state_event]
+    primary_action: latch_storage_fault
+    to: fault
+    to_fault_substate: latched
+    health: fault
+  - from: starting
+    from_fault_substate: none
     event: transport_lost
     guard: none
-    actions: [cancel_status_timer, record_fault, close_run_artifacts, close_transport, clear_session, emit_alarm, emit_state_event]
+    actions: [record_fault, close_run_artifacts, close_transport, clear_session, emit_alarm, emit_state_event]
     primary_action: close_transport
     to: disconnected
+    to_fault_substate: none
     health: fault
 
-  # --- acquiring ---
-  - from: acquiring
+  # --- running ---
+  - from: running
+    from_fault_substate: none
     event: stop_req
-    guard: no_command_in_flight
-    actions: [send_stop, start_status_timer, emit_state_event]
-    primary_action: send_stop
+    guard: none
+    actions: [begin_stop_workflow, emit_state_event]
+    primary_action: begin_stop_workflow
     to: stopping
+    to_fault_substate: none
     health: preserve
-  - from: acquiring
+  - from: running
+    from_fault_substate: none
+    event: abort_req
+    guard: none
+    actions: [record_fault, end_stream_ingest, close_run_artifacts, emit_alarm, begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
+    health: fault
+  - from: running
+    from_fault_substate: none
     event: stream_fault
     guard: none
-    actions: [record_fault, emit_alarm, end_stream_ingest, send_stop, start_status_timer, emit_state_event]
-    primary_action: end_stream_ingest
-    to: fault_recovery
+    actions: [record_fault, end_stream_ingest, close_run_artifacts, emit_alarm, begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
     health: fault
-  - from: acquiring
-    event: status_timeout
+  - from: running
+    from_fault_substate: none
+    event: workflow_timeout
     guard: none
-    actions: [record_fault, emit_alarm, end_stream_ingest, send_stop, start_status_timer, emit_state_event]
-    primary_action: end_stream_ingest
-    to: fault_recovery
+    actions: [record_fault, end_stream_ingest, close_run_artifacts, emit_alarm, begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
     health: fault
-  - from: acquiring
+  - from: running
+    from_fault_substate: none
+    event: storage_full
+    guard: none
+    actions: [record_fault, end_stream_ingest, close_run_artifacts, emit_alarm, latch_storage_fault, emit_state_event]
+    primary_action: latch_storage_fault
+    to: fault
+    to_fault_substate: latched
+    health: fault
+  - from: running
+    from_fault_substate: none
     event: transport_lost
     guard: none
-    actions: [record_fault, emit_alarm, end_stream_ingest, close_run_artifacts, close_transport, clear_session, emit_state_event]
+    actions: [record_fault, end_stream_ingest, close_run_artifacts, close_transport, clear_session, emit_alarm, emit_state_event]
     primary_action: close_transport
     to: disconnected
+    to_fault_substate: none
     health: fault
 
   # --- stopping ---
   - from: stopping
-    event: status_ok
+    from_fault_substate: none
+    event: workflow_step
     guard: none
-    actions: [cancel_status_timer, record_status, end_stream_ingest, close_run_artifacts, reset_host_volatile_state, emit_state_event]
-    primary_action: reset_host_volatile_state
-    to: idle
+    actions: [advance_workflow_step]
+    primary_action: advance_workflow_step
+    to: stopping
+    to_fault_substate: none
+    health: preserve
+  - from: stopping
+    from_fault_substate: none
+    event: workflow_ok
+    guard: none
+    actions: [end_stream_ingest, close_run_artifacts, complete_stop_to_ready, emit_state_event]
+    primary_action: complete_stop_to_ready
+    to: ready
+    to_fault_substate: none
     health: ok
   - from: stopping
-    event: status_error
+    from_fault_substate: none
+    event: workflow_fail
     guard: none
-    actions: [cancel_status_timer, record_fault, end_stream_ingest, close_run_artifacts, emit_alarm, emit_state_event]
-    primary_action: record_fault
-    to: fault_recovery
+    actions: [record_fault, end_stream_ingest, close_run_artifacts, emit_alarm, begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
     health: fault
   - from: stopping
-    event: status_timeout
+    from_fault_substate: none
+    event: workflow_timeout
     guard: none
-    actions: [record_fault, end_stream_ingest, close_run_artifacts, emit_alarm, emit_state_event]
-    primary_action: record_fault
-    to: fault_recovery
+    actions: [record_fault, end_stream_ingest, close_run_artifacts, emit_alarm, begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
     health: fault
   - from: stopping
+    from_fault_substate: none
     event: transport_lost
     guard: none
-    actions: [cancel_status_timer, record_fault, end_stream_ingest, close_run_artifacts, close_transport, clear_session, emit_alarm, emit_state_event]
+    actions: [record_fault, end_stream_ingest, close_run_artifacts, close_transport, clear_session, emit_alarm, emit_state_event]
     primary_action: close_transport
     to: disconnected
+    to_fault_substate: none
     health: fault
 
-  # --- fault_recovery ---
-  - from: fault_recovery
-    event: recovery_stop_sent
-    guard: none
-    actions: [start_status_timer]
-    primary_action: start_status_timer
-    to: fault_recovery
+  # --- fault (recovering) ---
+  - from: fault
+    from_fault_substate: recovering
+    event: workflow_step
+    guard: in_fault_recovering
+    actions: [advance_workflow_step]
+    primary_action: advance_workflow_step
+    to: fault
+    to_fault_substate: recovering
     health: fault
-  - from: fault_recovery
-    event: status_ok
-    guard: none
-    actions: [cancel_status_timer, record_status, reset_host_volatile_state, close_run_artifacts, emit_state_event]
-    primary_action: recovery_complete
-    to: idle
+  - from: fault
+    from_fault_substate: recovering
+    event: workflow_ok
+    guard: in_fault_recovering
+    actions: [complete_recover_to_standby, emit_state_event]
+    primary_action: complete_recover_to_standby
+    to: standby
+    to_fault_substate: none
     health: ok
-  - from: fault_recovery
-    event: status_error
-    guard: recovery_budget_remaining
-    actions: [cancel_status_timer, record_fault, emit_alarm, send_stop, start_status_timer]
-    primary_action: send_stop
-    to: fault_recovery
+  - from: fault
+    from_fault_substate: recovering
+    event: workflow_fail
+    guard: in_fault_recovering_budget_remaining
+    actions: [record_fault, emit_alarm, retry_recover_workflow]
+    primary_action: retry_recover_workflow
+    to: fault
+    to_fault_substate: recovering
     health: fault
-  - from: fault_recovery
-    event: status_error
-    guard: recovery_budget_exhausted
-    actions: [cancel_status_timer, record_fault, emit_alarm, close_transport, clear_session, emit_state_event]
-    primary_action: close_transport
-    to: disconnected
+  - from: fault
+    from_fault_substate: recovering
+    event: workflow_fail
+    guard: in_fault_recovering_budget_exhausted
+    actions: [record_fault, emit_alarm, latch_recovery_exhausted, emit_state_event]
+    primary_action: latch_recovery_exhausted
+    to: fault
+    to_fault_substate: latched
     health: fault
-  - from: fault_recovery
-    event: status_timeout
-    guard: recovery_budget_remaining
-    actions: [record_fault, emit_alarm, send_stop, start_status_timer]
-    primary_action: send_stop
-    to: fault_recovery
+  - from: fault
+    from_fault_substate: recovering
+    event: workflow_timeout
+    guard: in_fault_recovering_budget_remaining
+    actions: [record_fault, emit_alarm, retry_recover_workflow]
+    primary_action: retry_recover_workflow
+    to: fault
+    to_fault_substate: recovering
     health: fault
-  - from: fault_recovery
-    event: status_timeout
-    guard: recovery_budget_exhausted
-    actions: [record_fault, emit_alarm, close_transport, clear_session, emit_state_event]
-    primary_action: close_transport
-    to: disconnected
+  - from: fault
+    from_fault_substate: recovering
+    event: workflow_timeout
+    guard: in_fault_recovering_budget_exhausted
+    actions: [record_fault, emit_alarm, latch_recovery_exhausted, emit_state_event]
+    primary_action: latch_recovery_exhausted
+    to: fault
+    to_fault_substate: latched
     health: fault
-  - from: fault_recovery
-    event: recovery_retry_exhausted
-    guard: none
-    actions: [record_fault, emit_alarm, close_transport, clear_session, emit_state_event]
-    primary_action: close_transport
-    to: disconnected
+  - from: fault
+    from_fault_substate: recovering
+    event: storage_full
+    guard: in_fault_recovering
+    actions: [record_fault, emit_alarm, latch_storage_fault, emit_state_event]
+    primary_action: latch_storage_fault
+    to: fault
+    to_fault_substate: latched
     health: fault
-  - from: fault_recovery
+  - from: fault
+    from_fault_substate: recovering
     event: disconnect_req
-    guard: none
-    actions: [cancel_status_timer, close_transport, clear_session, emit_state_event]
+    guard: in_fault_recovering
+    actions: [close_transport, clear_session, emit_state_event]
     primary_action: close_transport
     to: disconnected
+    to_fault_substate: none
     health: preserve
-  - from: fault_recovery
+  - from: fault
+    from_fault_substate: recovering
     event: transport_lost
-    guard: none
-    actions: [cancel_status_timer, record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
+    guard: in_fault_recovering
+    actions: [record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
     primary_action: close_transport
     to: disconnected
+    to_fault_substate: none
+    health: fault
+
+  # --- fault (latched) ---
+  - from: fault
+    from_fault_substate: latched
+    event: reset_req
+    guard: in_fault_latched
+    actions: [begin_recover_workflow, emit_state_event]
+    primary_action: begin_recover_workflow
+    to: fault
+    to_fault_substate: recovering
+    health: fault
+  - from: fault
+    from_fault_substate: latched
+    event: disconnect_req
+    guard: in_fault_latched
+    actions: [close_transport, clear_session, emit_state_event]
+    primary_action: close_transport
+    to: disconnected
+    to_fault_substate: none
+    health: preserve
+  - from: fault
+    from_fault_substate: latched
+    event: transport_lost
+    guard: in_fault_latched
+    actions: [record_fault, close_transport, clear_session, emit_alarm, emit_state_event]
+    primary_action: close_transport
+    to: disconnected
+    to_fault_substate: none
     health: fault
 
 degraded_mode:
-  model: orthogonal_flag
-  field: degraded
+  model: orthogonal_dimension
+  field: consumer_degraded
   transitions:
     - from_degraded: false
       event: consumer_degraded
@@ -571,80 +700,103 @@ degraded_mode:
       to_degraded: false
 
 command_acceptance:
-  disconnected:
-    connect_req: accept
-    check_req: reject
-    config_req: reject
-    start_req: reject
-    stop_req: reject
-    disconnect_req: reject
-  connecting:
-    connect_req: reject
-    check_req: reject
-    config_req: reject
-    start_req: reject
-    stop_req: reject
-    disconnect_req: accept
-  idle:
-    connect_req: reject
-    check_req: accept
-    config_req: reject
-    start_req: reject
-    stop_req: reject
-    disconnect_req: accept
-  checking:
-    connect_req: reject
-    check_req: reject
-    config_req: reject
-    start_req: reject
-    stop_req: reject
-    disconnect_req: accept
-  link_ready:
-    connect_req: reject
-    check_req: accept
-    config_req: accept
-    start_req: reject
-    stop_req: reject
-    disconnect_req: accept
-  configuring:
-    connect_req: reject
-    check_req: reject
-    config_req: reject
-    start_req: reject
-    stop_req: accept
-    disconnect_req: reject
-  ready:
-    connect_req: reject
-    check_req: reject
-    config_req: accept
-    start_req: accept
-    stop_req: accept
-    disconnect_req: accept
-  starting:
-    connect_req: reject
-    check_req: reject
-    config_req: reject
-    start_req: reject
-    stop_req: accept
-    disconnect_req: reject
-  acquiring:
-    connect_req: reject
-    check_req: reject
-    config_req: reject
-    start_req: reject
-    stop_req: accept
-    disconnect_req: reject
-  stopping:
-    connect_req: reject
-    check_req: reject
-    config_req: reject
-    start_req: reject
-    stop_req: reject
-    disconnect_req: reject
-  fault_recovery:
-    connect_req: reject
-    check_req: reject
-    config_req: reject
-    start_req: reject
-    stop_req: reject
-    disconnect_req: accept
+  - state: disconnected
+    fault_substate: none
+    commands:
+      connect_req: accept
+      disconnect_req: reject
+      config_req: reject
+      start_req: reject
+      stop_req: reject
+      abort_req: reject
+      reset_req: reject
+  - state: initializing
+    fault_substate: none
+    commands:
+      connect_req: reject
+      disconnect_req: accept
+      config_req: reject
+      start_req: reject
+      stop_req: reject
+      abort_req: reject
+      reset_req: reject
+  - state: standby
+    fault_substate: none
+    commands:
+      connect_req: reject
+      disconnect_req: accept
+      config_req: accept
+      start_req: reject
+      stop_req: reject
+      abort_req: reject
+      reset_req: reject
+  - state: configuring
+    fault_substate: none
+    commands:
+      connect_req: reject
+      disconnect_req: reject
+      config_req: reject
+      start_req: reject
+      stop_req: reject
+      abort_req: accept
+      reset_req: reject
+  - state: ready
+    fault_substate: none
+    commands:
+      connect_req: reject
+      disconnect_req: accept
+      config_req: accept
+      start_req: accept
+      stop_req: reject
+      abort_req: reject
+      reset_req: accept
+  - state: starting
+    fault_substate: none
+    commands:
+      connect_req: reject
+      disconnect_req: reject
+      config_req: reject
+      start_req: reject
+      stop_req: accept
+      abort_req: accept
+      reset_req: reject
+  - state: running
+    fault_substate: none
+    commands:
+      connect_req: reject
+      disconnect_req: reject
+      config_req: reject
+      start_req: reject
+      stop_req: accept
+      abort_req: accept
+      reset_req: reject
+  - state: stopping
+    fault_substate: none
+    commands:
+      connect_req: reject
+      disconnect_req: reject
+      config_req: reject
+      start_req: reject
+      stop_req: reject
+      abort_req: reject
+      reset_req: reject
+  - state: fault
+    fault_substate: recovering
+    commands:
+      connect_req: reject
+      disconnect_req: accept
+      config_req: reject
+      start_req: reject
+      stop_req: reject
+      abort_req: reject
+      reset_req: reject
+  - state: fault
+    fault_substate: latched
+    commands:
+      connect_req: reject
+      disconnect_req: accept
+      config_req: reject
+      start_req: reject
+      stop_req: reject
+      abort_req: reject
+      reset_req: accept
