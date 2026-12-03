@@ -45,9 +45,20 @@ status_validation:
     frontend_ack_requires_selected_board_bits: true
     backend_ack_requires_nonzero_value: true
 
+command_framing:
+  header_u32_be: 0x55AAFF80
+  tail_u16_be: 0x805A
+
 stream_framing:
-  usb_header_u32_be: 0x55AAFF80
-  usb_tail_marker_u16_be: 0x805A
+  usb_frame_header_prefix_u24_be: 0xFFAB53
+  usb_mode_cosmic: 0x0B
+  usb_mode_baseline: 0x0F
+  usb_dw1_marker_u8: 0xD4
+  usb_frame_trailer_u32_be: 0xFFCC0000
+  adm_frame_header_prefix_u16_be: 0xAC0F
+  adm_frame_trailer_u32_be: 0xFFFEAAAA
+  chip_frame_header_u8: 0xFA
+  chip_temp_prefix_u16_be: 0x000A
   crc32_variant: CRC-32/MPEG-2
   frame_index_modulus: 65536
   device_timestamp_tick_ns: 8

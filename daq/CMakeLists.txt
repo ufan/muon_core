@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(muon_daq_core
   src/core/device_state_machine.cc
   src/core/command_dispatcher.cc
+  src/hardware/fx3_stream_demuxer.cc
   src/stream/raw_frame_bus.cc
 )
 
@@ -72,12 +73,80 @@ target_link_libraries(muon_daq_state_machine_smoke
     muon_daq_core
 )
 
+set(MUON_DAQ_GOLDEN_YAML
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden.yml"
+)
+set(MUON_DAQ_GOLDEN_GENERATOR
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_golden_expectations_header.py"
+)
+set(MUON_DAQ_GOLDEN_HEADER
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/fx3_golden_expectations.hh"
+)
+
+add_custom_command(
+  OUTPUT "${MUON_DAQ_GOLDEN_HEADER}"
+  COMMAND "${Python3_EXECUTABLE}"
+          "${MUON_DAQ_GOLDEN_GENERATOR}"
+          "${MUON_DAQ_GOLDEN_YAML}"
+          "${MUON_DAQ_GOLDEN_HEADER}"
+  DEPENDS "${MUON_DAQ_GOLDEN_YAML}"
+          "${MUON_DAQ_GOLDEN_GENERATOR}"
+          "${MUON_DAQ_FSM_CONTRACT_GENERATOR}"
+  COMMENT "Generating FX3 golden & T0 expectations header from golden.yml"
+  VERBATIM
+)
+
+add_custom_target(muon_daq_golden_header DEPENDS "${MUON_DAQ_GOLDEN_HEADER}")
+
+add_executable(muon_daq_fx3_stream_demux_t0
+  tests/fx3_stream_demux_t0.cc
+)
+add_dependencies(muon_daq_fx3_stream_demux_t0 muon_daq_golden_header)
+target_include_directories(muon_daq_fx3_stream_demux_t0
+  PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+)
+target_compile_definitions(muon_daq_fx3_stream_demux_t0
+  PRIVATE
+    MUON_DAQ_TESTS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
+)
+target_link_libraries(muon_daq_fx3_stream_demux_t0
+  PRIVATE
+    muon_daq_core
+)
+
+add_executable(muon_daq_fx3_golden_replay
+  tests/fx3_golden_replay.cc
+)
+add_dependencies(muon_daq_fx3_golden_replay muon_daq_golden_header)
+target_include_directories(muon_daq_fx3_golden_replay
+  PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/generated"
+)
+target_compile_definitions(muon_daq_fx3_golden_replay
+  PRIVATE
+    MUON_DEFAULT_DATA_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../../testdata/golden"
+)
+target_link_libraries(muon_daq_fx3_golden_replay
+  PRIVATE
+    muon_daq_core
+)
+
 add_library(Muon::DaqCore ALIAS muon_daq_core)
 set_target_properties(muon_daq_core PROPERTIES EXPORT_NAME DaqCore)
 target_compile_features(muon_daq_core PUBLIC cxx_std_17)
 if(BUILD_TESTING)
   add_test(NAME daq.state_machine_smoke COMMAND muon_daq_state_machine_smoke)
   set_tests_properties(daq.state_machine_smoke PROPERTIES LABELS "WS-003;daq:FR-001;daq:FR-002")
+
+  add_test(NAME daq.fx3_stream_demux_t0 COMMAND muon_daq_fx3_stream_demux_t0)
+  set_tests_properties(daq.fx3_stream_demux_t0 PROPERTIES LABELS "daq:FR-004;daq:FR-005;daq:FR-009")
+
+  add_test(NAME daq.fx3_golden_replay COMMAND muon_daq_fx3_golden_replay)
+  set_tests_properties(daq.fx3_golden_replay PROPERTIES
+    LABELS "golden;daq:FR-004;daq:FR-005;daq:FR-009"
+    SKIP_RETURN_CODE 77
+  )
 endif()
 install(TARGETS muon_daq_core EXPORT MuonCoreTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -87,6 +156,7 @@ install(TARGETS muon_daq_core EXPORT MuonCoreTargets
 install(FILES include/muon/daq/core/device_state_machine.hh
   include/muon/daq/core/command_dispatcher.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/core)
 install(FILES include/muon/daq/hardware/board_adapter.hh
-  include/muon/daq/hardware/fx3_protocol.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/hardware)
+  include/muon/daq/hardware/fx3_protocol.hh
+  include/muon/daq/hardware/fx3_stream_demuxer.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/hardware)
 install(FILES include/muon/daq/stream/raw_frame_bus.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/stream)
 install(FILES include/muon/daq/types/common.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/types)

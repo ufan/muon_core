@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -7,7 +8,7 @@
 
 namespace muon::daq {
 
-// Target-specific FX3 Gen1 wire constants & status validation rules.
+// Target-specific FX3 Gen1 wire constants, CRC-32/MPEG-2, & status validation rules.
 // Authoritative reference: core/daq/ref/fx3/gen1/formal_protocol_spec.md and profile.yaml.
 inline constexpr std::size_t kFx3StatusFrameBytes = 4;
 inline constexpr std::uint8_t kFx3StatusHeaderByte = 0xFA;
@@ -15,6 +16,59 @@ inline constexpr std::uint8_t kFx3StatusTailByte = 0xFE;
 inline constexpr std::uint8_t kFx3DecodeErrorOp = 0x00;
 inline constexpr std::uint8_t kFx3UnsupportedFilterOp = 0x08;
 inline constexpr std::size_t kFx3CommandAlignAvoidBytes = 512;
+
+inline constexpr std::uint32_t kFx3CommandHeaderBe = 0x55AAFF80U;
+inline constexpr std::uint16_t kFx3CommandTailBe = 0x805AU;
+
+inline constexpr std::uint8_t kFx3UsbHeaderByte0 = 0xFF;
+inline constexpr std::uint8_t kFx3UsbHeaderByte1 = 0xAB;
+inline constexpr std::uint8_t kFx3UsbHeaderByte2 = 0x53;
+inline constexpr std::uint8_t kFx3UsbModeCosmic = 0x0B;
+inline constexpr std::uint8_t kFx3UsbModeBaseline = 0x0F;
+inline constexpr std::uint8_t kFx3UsbDw1Marker = 0xD4;
+inline constexpr std::uint32_t kFx3UsbTrailerBe = 0xFFCC0000U;
+inline constexpr std::uint16_t kFx3AdmHeaderPrefixBe = 0xAC0FU;
+inline constexpr std::uint32_t kFx3AdmTrailerBe = 0xFFFEAAAAU;
+inline constexpr std::uint8_t kFx3ChipHeaderByte = 0xFA;
+inline constexpr std::uint16_t kFx3ChipTempPrefixBe = 0x000AU;
+
+inline constexpr std::uint32_t kCrc32Mpeg2Poly = 0x04C11DB7U;
+inline constexpr std::uint32_t kCrc32Mpeg2Init = 0xFFFFFFFFU;
+
+namespace detail {
+
+[[nodiscard]] constexpr std::array<std::uint32_t, 256> MakeCrc32Mpeg2Table() noexcept {
+  std::array<std::uint32_t, 256> table{};
+  for (std::size_t i = 0; i < 256; ++i) {
+    std::uint32_t c = static_cast<std::uint32_t>(i) << 24U;
+    for (int bit = 0; bit < 8; ++bit) {
+      if ((c & 0x80000000U) != 0U) {
+        c = (c << 1U) ^ kCrc32Mpeg2Poly;
+      } else {
+        c <<= 1U;
+      }
+    }
+    table[i] = c;
+  }
+  return table;
+}
+
+inline constexpr std::array<std::uint32_t, 256> kCrc32Mpeg2Table = MakeCrc32Mpeg2Table();
+
+}  // namespace detail
+
+[[nodiscard]] inline std::uint32_t UpdateCrc32Mpeg2(std::uint32_t crc,
+                                                    ByteSpan bytes) noexcept {
+  for (std::size_t i = 0; i < bytes.size; ++i) {
+    const auto b = static_cast<std::uint8_t>(bytes.data[i]);
+    crc = (crc << 8U) ^ detail::kCrc32Mpeg2Table[((crc >> 24U) ^ b) & 0xFFU];
+  }
+  return crc;
+}
+
+[[nodiscard]] inline std::uint32_t ComputeCrc32Mpeg2(ByteSpan bytes) noexcept {
+  return UpdateCrc32Mpeg2(kCrc32Mpeg2Init, bytes);
+}
 
 [[nodiscard]] constexpr BoardCapabilities Fx3Gen1Capabilities() noexcept {
   BoardCapabilities caps{};
