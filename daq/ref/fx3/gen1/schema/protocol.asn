@@ -35,10 +35,11 @@ AcquisitionRamId     ::= INTEGER (0..3)
 -- Working hardware (legacy/usb_app2) passes integer chip index 0..N-1
 -- (distinct from AcquisitionRamId). Open firmware confirmation: D2.
 ThresholdRamSelect   ::= Byte
--- Nominal ADAS1128 channels are 0..127 (0x00..0x7F); hardware captures
--- (150only@v1/run-30.dat) also emit occasional 0x80 diagnostic words in the
--- hit region prior to 0x81/0x82/0x83 trailers, so wire decoders accept 0..128.
-ChannelId            ::= INTEGER (0..128)
+-- Command threshold channel index in op_type=0x04 (.docx Table 4): 0-based 0x00..0x7F (CH0..CH127).
+CommandChannelId     ::= INTEGER (0..127)
+-- Acquisition ChipFrame hit channel index (.docx Table 12 & baseline captures): 1-based 0x01..0x80 (1..128),
+-- sitting cleanly between 0x00 (TEMP) and 0x81/0x82/0x83 (SR+VT / CR0 / CR1).
+DataChannelId        ::= INTEGER (1..128)
 ThresholdCount       ::= Byte
 TriggerLayers        ::= Byte
 TriggerId            ::= Word32
@@ -66,11 +67,11 @@ CommandOpType ::= ENUMERATED {
     writeThresholdCount(5),  -- 0x05
     setAcquisitionMode(6),   -- 0x06
     startStop(7),            -- 0x07
-    setTriggerLayers(129),   -- 0x81
-    backendEvent82(130),     -- 0x82: observed mid-stream (FA 82 07 FE) in 150only@v1/run-30.dat
-    ...
+    setTriggerLayers(129)    -- 0x81
 }
 
+-- Extensible (...) so replay demuxers tolerate retired legacy opcodes in historical archives
+-- (e.g. 0x82 from removed usb_app2 main@ac475a7 send_stop_trigger in 150only/v1).
 StatusOpType ::= ENUMERATED {
     commandDecodeError(0),   -- 0x00: BE failed to decode; host resends command
     checkLink(1),            -- 0x01
@@ -80,8 +81,7 @@ StatusOpType ::= ENUMERATED {
     writeThresholdCount(5),  -- 0x05
     setAcquisitionMode(6),   -- 0x06
     startStop(7),            -- 0x07
-    setTriggerLayers(129),   -- 0x81
-    backendEvent82(130),     -- 0x82: observed mid-stream (FA 82 07 FE) in 150only@v1/run-30.dat
+    setTriggerLayers(129),   -- 0x81 (any non-zero value = accepted, e.g. 0x01 or 0x04)
     ...
 }
 
@@ -106,13 +106,13 @@ RegisterEntry ::= SEQUENCE {
 }
 
 ThresholdEntry ::= SEQUENCE {
-    channelId   ChannelId,   -- 0x00..0x7F
-    threshold   UInt24       -- big-endian 24-bit threshold (firmware-dependent abs/rel)
+    channelId   CommandChannelId, -- 0x00..0x7F (0-based in op_type=0x04)
+    threshold   UInt24            -- big-endian 24-bit threshold (firmware-dependent abs/rel)
 }
 
 HitSample ::= SEQUENCE {
-    channelId   ChannelId,   -- 0x00..0x7F
-    adcValue    UInt24       -- big-endian 24-bit ADC reading
+    channelId   DataChannelId,    -- 0x01..0x80 (1-based in ChipFrame Table 12)
+    adcValue    UInt24            -- big-endian 24-bit ADC reading
 }
 
 -- =========================================================

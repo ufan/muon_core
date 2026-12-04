@@ -124,6 +124,12 @@ struct ProbeResult {
       return false;
     }
     const std::size_t tr_off = cpos + (ee - 2U) * 4U;
+    for (std::size_t hit_off = cpos + 8U; hit_off < tr_off; hit_off += 4U) {
+      const std::uint8_t chn_id = ByteAt(usb_frame.data, hit_off);
+      if (chn_id < 0x01U || chn_id > 0x80U) {
+        return false;
+      }
+    }
     if (ByteAt(usb_frame.data, tr_off) != 0x81U ||
         ByteAt(usb_frame.data, tr_off + 4U) != 0x82U ||
         ByteAt(usb_frame.data, tr_off + 8U) != 0x83U) {

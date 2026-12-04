@@ -192,8 +192,8 @@ Fixed 4-byte frame returned on `EP 0x81` within `0..2 s` of every host command:
 
 - `return_op_type = 0x00`: back-end command decode error; host shall **resend** the command (bounded retry before escalating to recovery).
 - `return_op_type in {0x01..0x07}` (front-end commands): `value` is an 8-bit ADM acknowledgement bitmap (`bit i = 1` means ADM `i` received the command). For `Check (0x01)`, `value` is the discovered online ADM bitmap.
-- `return_op_type = 0x81` (back-end command): `value = 0x00` means back-end rejected/error; any non-zero `value` (`.docx` table shows `0x01`) means accepted.
-- **Hardware-observed undocumented back-end status op (`0x82`, observed 2026-12-04 in `F2` `150only@v1/run-30.dat`):** An interleaved mid-stream status frame `FA 82 07 FE` appears between USB frames `1952` and `1953`. Wire demuxers MUST accept any 8-bit `return_op_type` inside `0xFA .. 0xFE` frames, log them to `/daq/status_frames`, and reject mismatched opcodes only during active command-transaction validation (`DAQ-9`).
+- `return_op_type = 0x81` (back-end command): `value = 0x00` means back-end rejected/error; any non-zero `value` (`.docx` table shows `0x01`; `shentie/v1/device_3` captures observe `FA 81 04 FE`) means accepted.
+- **Retired legacy command echo in `150only/v1` archives (`0x82`):** Historical `150only/v1` captures contain `FA 82 07 FE` once every `600 s` (49/50 files). Git archaeology of `legacy/usb_app2` proves this is the echo of an obsolete `main@ac475a7` command `FA 00 82 01` (`send_stop_trigger`, sent 30 s before file rotation) that was subsequently removed in `daemon-dev` (`3a00ac2`) and `deploy` (`f9ba4e0`, `5659534`); `0x82` does **not** appear in `nankeda/v1`, `150fullsys/v1`, or `shentie/v1`. New DAQ software must **not** emit `0x82`, while wire demuxers should still demultiplex any 4-byte `0xFA <op> <val> 0xFE` frame cleanly for historical replay (`DAQ-10`) and enforce expected-opcode matching during active command transactions (`DAQ-9`).
 
 ## 6. DCM to Host Acquisition Data
 
@@ -242,7 +242,7 @@ Rules:
 | --- | --- | --- |
 | 0 | `FA xx yy ee` | `0xFA` header; `xx = chip_id` (from 0); `yy = acquisition_ram_id` (`0..3`, 4-bank ping-pong buffer aligning view windows across layers); `ee = word_count` (8-bit unsigned) |
 | 1 | `00 0A zz zz` | Temperature word: `xx = 0x00`, `yy = 0x0A`, `zzzz = TEMP` (16-bit raw ADAS1128 temperature) |
-| `2 .. O + 1` | `xx yy yy yy` | Hit channel records (`0..128` entries): `xx = channel_id` (`0x00..0x7F`), `yyyyyy = adc_data` (24-bit unsigned) |
+| `2 .. O + 1` | `xx yy yy yy` | Hit channel records (`0..128` entries): `xx = chn_id` (**1-based `0x01..0x80` = `1..128`**; distinct from `0x00` TEMP and `0x81..0x83` trailers), `yyyyyy = adc_data` (24-bit unsigned) |
 | `O + 2` | `81 yy zz zz` | `0x81` tag, `yy = SR` (ADAS1128 status register), `zzzz = VT` (voltage test input) |
 | `O + 3` | `82 yy yy yy` | `0x82` tag, `yyyyyy = CR0` (24-bit configuration register 0) |
 | `O + 4` | `83 yy yy yy` | `0x83` tag, `yyyyyy = CR1` (24-bit configuration register 1) |
@@ -252,7 +252,7 @@ Rules and proven clarifications:
 - **`ee` (`word_count`, hardware-verified):** `.docx` leaves the base of `word_nr` implicit. Golden captures prove `ee = num_hits + 4` (excludes DW 0 header; includes 1 temperature word + `num_hits` channel words + 3 trailer telemetry words). Total Chip Frame size is `ee + 1` words (`5` words when `num_hits = 0`; `133` words / `ee = 0x84` in baseline mode with all 128 channels).
 - **Empty chip frames (`.docx`):** Even if a chip has zero over-threshold hits, its 5-word empty `Chip Frame` is still uploaded so the 3-layer frame structure stays invariant.
 - **Zero suppression:** Cosmic mode (`0x0B`) uploads only over-threshold channels; baseline mode (`0x0F`) uploads all 128 channels.
-- **Hardware-observed channel ID `0x80` (verified 2026-12-04 in `F2` `150only@v1/run-30.dat`):** Real cosmic captures contain occasional hit-region words with `xx = 0x80` (e.g. `80 00 3C 50` in `f2_cosmic_midstatus_t0.dat` USB frame `#0`, Chip `#1`, Hit `#18`, immediately preceding the `0x81`/`0x82`/`0x83` ADAS1128 trailer words). Wire-level `ChipFrame` decoders MUST accept `xx <= 0x80` (or full `uint8_t`) without aborting frame validation and defer channel filtering (`0..127` vs `0x80` diagnostic word) to `muon_preprocess`.
+- **1-based `chn_id` (`0x01..0x80`) vs 0-based `Th_data` (`0x00..0x7F`) (`.docx` Table 12 & hardware-verified):** Every high byte in a `Chip Frame` carries a distinct non-overlapping tag: `0x00` (`0`) is the `TEMP` word (`00 0A zzzz`), **`0x01..0x80` (`1..128`)** are the 128 ADAS1128 ADC channels (confirmed in `F1` baseline captures where `min=0x01, max=0x80, count=128`, and in `legacy/usb_app2/baseline.py:144`), `0x81` (`129`) is `SR`/`VT`, `0x82` (`130`) is `CR0`, and `0x83` (`131`) is `CR1`. Note that host `Th_data` commands (`0x04`, `.docx` Table 4) index the same 128 channels as 0-based `0x00..0x7F` (`CH0..CH127`).
 
 ## 7. Event Aggregation Guidance (Wire-Level)
 
