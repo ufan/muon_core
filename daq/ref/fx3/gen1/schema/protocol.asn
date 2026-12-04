@@ -35,7 +35,10 @@ AcquisitionRamId     ::= INTEGER (0..3)
 -- Working hardware (legacy/usb_app2) passes integer chip index 0..N-1
 -- (distinct from AcquisitionRamId). Open firmware confirmation: D2.
 ThresholdRamSelect   ::= Byte
-ChannelId            ::= INTEGER (0..127)
+-- Nominal ADAS1128 channels are 0..127 (0x00..0x7F); hardware captures
+-- (150only@v1/run-30.dat) also emit occasional 0x80 diagnostic words in the
+-- hit region prior to 0x81/0x82/0x83 trailers, so wire decoders accept 0..128.
+ChannelId            ::= INTEGER (0..128)
 ThresholdCount       ::= Byte
 TriggerLayers        ::= Byte
 TriggerId            ::= Word32
@@ -63,7 +66,9 @@ CommandOpType ::= ENUMERATED {
     writeThresholdCount(5),  -- 0x05
     setAcquisitionMode(6),   -- 0x06
     startStop(7),            -- 0x07
-    setTriggerLayers(129)    -- 0x81
+    setTriggerLayers(129),   -- 0x81
+    backendEvent82(130),     -- 0x82: observed mid-stream (FA 82 07 FE) in 150only@v1/run-30.dat
+    ...
 }
 
 StatusOpType ::= ENUMERATED {
@@ -75,7 +80,9 @@ StatusOpType ::= ENUMERATED {
     writeThresholdCount(5),  -- 0x05
     setAcquisitionMode(6),   -- 0x06
     startStop(7),            -- 0x07
-    setTriggerLayers(129)    -- 0x81
+    setTriggerLayers(129),   -- 0x81
+    backendEvent82(130),     -- 0x82: observed mid-stream (FA 82 07 FE) in 150only@v1/run-30.dat
+    ...
 }
 
 AcquisitionMode ::= ENUMERATED {

@@ -1,0 +1,256 @@
+openapi: "3.1.0"
+jsonSchemaDialect: "https://json-schema.org/draft/2020-12/schema"
+info:
+  title: "Muon DAQ Domain Service API"
+  version: "0.2.0"
+  summary: "Control, query, SSE, and OpenMetrics HTTP contract for muon_daqd."
+  description: >
+    Authoritative OpenAPI 3.1.0 specification for muon_daqd (daq:FR-007, daq:FR-008,
+    daq:FR-009, daq:FR-010, daq:ADR-010, platform ADR-016). Maps 1-to-1 to the 7 user
+    commands of ../fsm/daq_device.yaml (schema_version: 2), uses IETF RFC 9457
+    application/problem+json for all error responses, and exposes OpenMetrics 1.0 on /metrics.
+x-muon-domain: daq
+x-muon-fsm-contract-ref: ../fsm/daq_device.yaml
+x-muon-asyncapi-ref: asyncapi.yaml
+servers:
+  - url: "http://127.0.0.1:8080"
+    description: "Default local muon_daqd HTTP control & observability server (libhv v1.3.4)"
+tags:
+  - name: control
+    description: "Mutating lifecycle commands (role: control, audited)."
+  - name: observe
+    description: "Read-only status, run manifest, OpenMetrics, and SSE endpoints (role: observe)."
+paths:
+  /api/v1/daq/commands/connect:
+    post:
+      operationId: commandConnect
+      summary: "Connect and initialize the configured DAQ board (connect_req)"
+      tags: [control]
+      x-muon-fsm-command: connect_req
+      x-muon-role: control
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../../system/domain_service/domain_service.schema.json#/$defs/CommandRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/CommandAccepted"
+        "400":
+          $ref: "#/components/responses/ProblemBadRequest"
+        "409":
+          $ref: "#/components/responses/ProblemConflict"
+  /api/v1/daq/commands/disconnect:
+    post:
+      operationId: commandDisconnect
+      summary: "Disconnect the DAQ board cleanly (disconnect_req)"
+      tags: [control]
+      x-muon-fsm-command: disconnect_req
+      x-muon-role: control
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../../system/domain_service/domain_service.schema.json#/$defs/CommandRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/CommandAccepted"
+        "400":
+          $ref: "#/components/responses/ProblemBadRequest"
+        "409":
+          $ref: "#/components/responses/ProblemConflict"
+  /api/v1/daq/commands/configure:
+    post:
+      operationId: commandConfigure
+      summary: "Apply a full detector/board configuration snapshot (config_req)"
+      tags: [control]
+      x-muon-fsm-command: config_req
+      x-muon-role: control
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../../system/domain_service/domain_service.schema.json#/$defs/CommandRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/CommandAccepted"
+        "400":
+          $ref: "#/components/responses/ProblemBadRequest"
+        "409":
+          $ref: "#/components/responses/ProblemConflict"
+  /api/v1/daq/commands/start:
+    post:
+      operationId: commandStart
+      summary: "Start acquisition from ready state (start_req)"
+      tags: [control]
+      x-muon-fsm-command: start_req
+      x-muon-role: control
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../../system/domain_service/domain_service.schema.json#/$defs/CommandRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/CommandAccepted"
+        "400":
+          $ref: "#/components/responses/ProblemBadRequest"
+        "409":
+          $ref: "#/components/responses/ProblemConflict"
+  /api/v1/daq/commands/stop:
+    post:
+      operationId: commandStop
+      summary: "Stop active acquisition cleanly and return to ready (stop_req)"
+      tags: [control]
+      x-muon-fsm-command: stop_req
+      x-muon-role: control
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../../system/domain_service/domain_service.schema.json#/$defs/CommandRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/CommandAccepted"
+        "400":
+          $ref: "#/components/responses/ProblemBadRequest"
+        "409":
+          $ref: "#/components/responses/ProblemConflict"
+  /api/v1/daq/commands/abort:
+    post:
+      operationId: commandAbort
+      summary: "Supervisory abort into fault::recovering (abort_req)"
+      tags: [control]
+      x-muon-fsm-command: abort_req
+      x-muon-role: control
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../../system/domain_service/domain_service.schema.json#/$defs/CommandRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/CommandAccepted"
+        "400":
+          $ref: "#/components/responses/ProblemBadRequest"
+        "409":
+          $ref: "#/components/responses/ProblemConflict"
+  /api/v1/daq/commands/reset:
+    post:
+      operationId: commandReset
+      summary: "Reset from ready to standby or release fault::latched (reset_req)"
+      tags: [control]
+      x-muon-fsm-command: reset_req
+      x-muon-role: control
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "../../system/domain_service/domain_service.schema.json#/$defs/CommandRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/CommandAccepted"
+        "400":
+          $ref: "#/components/responses/ProblemBadRequest"
+        "409":
+          $ref: "#/components/responses/ProblemConflict"
+  /api/v1/daq/status:
+    get:
+      operationId: getStatus
+      summary: "Get authoritative 9-state DaqStatus snapshot"
+      tags: [observe]
+      x-muon-role: observe
+      responses:
+        "200":
+          description: "Authoritative DaqStatus snapshot"
+          content:
+            application/json:
+              schema:
+                $ref: "daq_status.schema.json"
+  /api/v1/daq/runs/current:
+    get:
+      operationId: getCurrentRun
+      summary: "Get active or most recent RunManifest"
+      tags: [observe]
+      x-muon-role: observe
+      responses:
+        "200":
+          description: "Active or latest RunManifest"
+          content:
+            application/json:
+              schema:
+                $ref: "../persistence/run_manifest.schema.json"
+        "404":
+          $ref: "#/components/responses/ProblemNotFound"
+  /api/v1/daq/metrics:
+    get:
+      operationId: getMetricsJson
+      summary: "Get 1 Hz kDaq metrics JSON snapshot"
+      tags: [observe]
+      x-muon-role: observe
+      responses:
+        "200":
+          description: "Structured JSON metrics snapshot"
+          content:
+            application/json:
+              schema:
+                type: object
+  /metrics:
+    get:
+      operationId: getOpenMetrics
+      summary: "Scrape OpenMetrics 1.0 telemetry exposition"
+      tags: [observe]
+      x-muon-role: observe
+      responses:
+        "200":
+          description: "OpenMetrics 1.0 text exposition terminated by # EOF"
+          content:
+            "application/openmetrics-text; version=1.0.0; charset=utf-8":
+              schema:
+                type: string
+  /api/v1/daq/events/status:
+    get:
+      operationId: streamStatusSse
+      summary: "Server-Sent Events stream of CloudEvents 1.0 DaqStatus updates"
+      tags: [observe]
+      x-muon-role: observe
+      responses:
+        "200":
+          description: "Continuous text/event-stream of CloudEvent envelopes"
+          content:
+            text/event-stream:
+              schema:
+                $ref: "../../system/domain_service/domain_service.schema.json#/$defs/CloudEvent"
+components:
+  responses:
+    CommandAccepted:
+      description: "FSM command accepted and state transition initiated/completed"
+      content:
+        application/json:
+          schema:
+            $ref: "../../system/domain_service/domain_service.schema.json#/$defs/CommandResponse"
+    ProblemBadRequest:
+      description: "Malformed request payload or invalid parameters (RFC 9457)"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "../../system/domain_service/domain_service.schema.json#/$defs/ProblemDetails"
+    ProblemConflict:
+      description: "Command rejected by DeviceStateMachine in current state (RFC 9457)"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "../../system/domain_service/domain_service.schema.json#/$defs/ProblemDetails"
+    ProblemNotFound:
+      description: "Requested resource not found (RFC 9457)"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "../../system/domain_service/domain_service.schema.json#/$defs/ProblemDetails"

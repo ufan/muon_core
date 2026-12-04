@@ -1,0 +1,75 @@
+# Machine-readable container profile for Foxglove MCAP raw segments (mcap.v1, DAQ-2 approved).
+# Consumed by muon::daq::McapRawSegmentWriter / McapRawSegmentReader
+# (core/daq/include/muon/daq/persistence/raw_segment.hh) and offline muon_preprocess.
+# See daq:ADR-010 and platform ADR-016.
+
+schema_version: 1
+contract: mcap_segment_profile
+format_id: mcap.v1
+container_standard: "Foxglove MCAP 1.0"
+reference_library: "foxglove/mcap v2.2.0 (MIT)"
+file_extension: ".mcap"
+legacy_fallback_format_id: "legacy.fx3.dat"
+p2_fallback_format_id: "muon.rawseg.v1"
+
+compression:
+  default_codec: zstd
+  zstd_level: 1
+  chunk_size_bytes: 262144
+  lz4_enabled: false
+
+durability_guardrails:
+  posix_fdatasync: true
+  chunk_flush_hz: 1
+  verify_chunk_crc: true
+  recover_unsealed_crash_tail: true
+
+metadata_records:
+  - name: muon.run_provenance
+    required_keys:
+      - format_id
+      - run_id
+      - target_id
+      - device_id
+      - boot_id
+      - core_git_sha
+      - conditions_snapshot_id
+      - conditions_content_sha256
+      - started_utc_ns
+      - started_mono_ns
+      - started_sync_state
+
+channels:
+  - topic: /daq/raw_frames
+    message_encoding: raw
+    schema_name: muon.daq.raw_bytes.v1
+    schema_encoding: ""
+    description: >
+      Immutable byte-exact acquisition data slices (4-byte FA..FE control/status
+      frames demultiplexed out per DAQ-10). Arbitrary non-frame-aligned chunk
+      boundaries supported (DAQ-12).
+  - topic: /daq/parse_diag
+    message_encoding: json
+    schema_name: muon.daq.ParseDiagnostics.v1
+    schema_encoding: jsonschema
+    schema_ref: parse_diagnostics.schema.json
+    description: >
+      Realtime inline frame-parsing diagnostics emitted by muon_daqd (CRC/sync
+      flags, chip count, hit count, board registers TEMP/VT/SR/CR0/CR1) so
+      offline muon_preprocess and QA tools inspect data quality without
+      altering /daq/raw_frames.
+  - topic: /daq/status_frames
+    message_encoding: raw
+    schema_name: muon.daq.status_frame.v1
+    schema_encoding: ""
+    description: >
+      Demultiplexed 4-byte FA..FE control/status frames observed on the shared
+      transport (DAQ-10), isolated from /daq/raw_frames.
+  - topic: /daq/clock_corr
+    message_encoding: json
+    schema_name: muon.system.ClockCorrelation.v1
+    schema_encoding: jsonschema
+    schema_ref: ../../system/time/clock_correlation.schema.json
+    description: >
+      Periodic device-clock to edge host CLOCK_MONOTONIC/UTC correlation records
+      (DAQ-4, DAQ-5) for monotonic 32-bit wrap unwrapping.

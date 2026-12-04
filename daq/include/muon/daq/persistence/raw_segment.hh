@@ -3,7 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "muon/daq/types/common.hh"
@@ -11,29 +13,31 @@
 
 namespace muon::daq {
 
-// Binary constants defined by core/contracts/science/persistence/raw_segment_format.yaml.
-inline constexpr char kRawSegFilePreamble[8] = {'M', 'R', 'A', 'W', 'S', 'E', 'G', '1'};
-inline constexpr std::size_t kRawSegFilePreambleBytes = 8;
-inline constexpr std::size_t kRawSegRecordHeaderBytes = 32;
-inline constexpr std::uint32_t kRawSegRecordMagicLe = 0x4753524DU;  // "MRSG"
+// Format identifiers defined by core/contracts/science/persistence/mcap_segment_profile.yaml.
+inline constexpr std::string_view kMcapFormatId = "mcap.v1";
+inline constexpr std::string_view kLegacyFx3FormatId = "legacy.fx3.dat";
 
-enum class RawSegRecordType : std::uint8_t {
-  kSegmentHeader = 1,
-  kRawDataChunk = 2,
-  kStatusLogRecord = 3,
-  kClockCorrelation = 4,
-  kSegmentFooter = 5,
-};
-
-enum class RawSegCodec : std::uint8_t {
-  kNone = 0,
-  kZstd = 1,
-};
+inline constexpr std::string_view kMcapTopicRawFrames = "/daq/raw_frames";
+inline constexpr std::string_view kMcapTopicParseDiag = "/daq/parse_diag";
+inline constexpr std::string_view kMcapTopicStatusFrames = "/daq/status_frames";
+inline constexpr std::string_view kMcapTopicClockCorr = "/daq/clock_corr";
+inline constexpr std::string_view kMcapMetadataProvenance = "muon.run_provenance";
 
 enum RawSegFlags : std::uint16_t {
   kRawSegFlagNone = 0,
   kRawSegFlagStartsOnFrameBoundary = 1U << 0U,
   kRawSegFlagEndsOnFrameBoundary = 1U << 1U,
+};
+
+enum class McapCompressionMode : std::uint8_t {
+  kNone = 0,
+  kZstd = 1,
+};
+
+struct McapSegmentOptions {
+  McapCompressionMode compression{McapCompressionMode::kZstd};
+  std::uint64_t chunk_size_bytes{256U * 1024U};
+  bool enable_fdatasync{true};
 };
 
 struct RunProvenance {
@@ -47,12 +51,33 @@ struct RunProvenance {
   HostTimestamp started_at{};
 };
 
+// Realtime inline parsing diagnostic record emitted on /daq/parse_diag
+// (matches core/contracts/science/persistence/parse_diagnostics.schema.json).
+struct ParseDiagnosticsRecord {
+  std::uint16_t frame_index{0};
+  std::uint32_t device_timestamp_ticks{0};
+  std::uint64_t unwrapped_ticks{0};
+  std::uint32_t byte_length{0};
+  bool crc_ok{true};
+  bool sync_ok{true};
+  std::uint32_t chip_frame_count{0};
+  std::uint32_t hit_count{0};
+  std::uint16_t temp_raw{0};
+  std::uint16_t vt_raw{0};
+  std::uint16_t sr_raw{0};
+  std::uint16_t cr0_raw{0};
+  std::uint16_t cr1_raw{0};
+  std::uint32_t error_flags{0};
+  std::uint64_t observed_at_mono_ns{0};
+};
+
 struct RawSegmentSummary {
-  bool is_rawseg_container{false};
+  bool is_mcap_container{false};
   bool cleanly_sealed{false};
   bool truncated_tail{false};
   std::uint64_t data_chunks{0};
   std::uint64_t total_raw_bytes{0};
+  std::uint64_t parse_diag_records{0};
   std::uint32_t status_records{0};
   std::uint32_t clock_records{0};
   std::uint64_t crc_errors{0};
@@ -70,6 +95,7 @@ class IRawSegmentSink {
                               std::uint16_t flags) = 0;
   virtual void OnStatusRecord(ByteSpan bytes, std::uint64_t host_mono_ns) = 0;
   virtual void OnClockCorrelation(const ClockCorrelationRecord& record) = 0;
+  virtual void OnParseDiagnostics(const ParseDiagnosticsRecord&) {}
 };
 
 class IRawSegmentWriter {
@@ -81,15 +107,24 @@ class IRawSegmentWriter {
                               std::uint16_t first_frame_index = 0,
                               std::uint16_t frame_count = 0,
                               std::uint16_t flags = kRawSegFlagNone) = 0;
+  virtual bool WriteParseDiagnostics(const ParseDiagnosticsRecord& diag) = 0;
   virtual bool WriteStatusRecord(ByteSpan bytes, std::uint64_t host_mono_ns) = 0;
   virtual bool WriteClockCorrelation(const ClockCorrelationRecord& record) = 0;
+  // Closes active MCAP chunk and flushes/fdatasyncs underlying sink (1 Hz durability guardrail).
+  virtual bool FlushChunk() = 0;
   virtual bool SealSegment(std::uint64_t host_mono_ns) = 0;
 };
 
-// Stream-backed writer for muon.rawseg.v1 (daq:FR-004, DAQ-2, DAQ-4, DAQ-10..12).
-class RawSegmentWriter final : public IRawSegmentWriter {
+// Multi-channel Foxglove MCAP writer (mcap.v1, DAQ-2 approved, daq:ADR-010).
+// Supports both POSIX file-path persistence (with ::fdatasync) and std::ostream targets.
+class McapRawSegmentWriter final : public IRawSegmentWriter {
  public:
-  explicit RawSegmentWriter(std::ostream& out) noexcept : out_(out) {}
+  explicit McapRawSegmentWriter(std::ostream& out, McapSegmentOptions options = {});
+  explicit McapRawSegmentWriter(std::string file_path, McapSegmentOptions options = {});
+  ~McapRawSegmentWriter() override;
+
+  McapRawSegmentWriter(const McapRawSegmentWriter&) = delete;
+  McapRawSegmentWriter& operator=(const McapRawSegmentWriter&) = delete;
 
   bool BeginSegment(const RunProvenance& provenance, std::uint64_t host_mono_ns) override;
   bool WriteDataChunk(ByteSpan bytes,
@@ -97,36 +132,34 @@ class RawSegmentWriter final : public IRawSegmentWriter {
                       std::uint16_t first_frame_index = 0,
                       std::uint16_t frame_count = 0,
                       std::uint16_t flags = kRawSegFlagNone) override;
+  bool WriteParseDiagnostics(const ParseDiagnosticsRecord& diag) override;
   bool WriteStatusRecord(ByteSpan bytes, std::uint64_t host_mono_ns) override;
   bool WriteClockCorrelation(const ClockCorrelationRecord& record) override;
+  bool FlushChunk() override;
   bool SealSegment(std::uint64_t host_mono_ns) override;
 
   [[nodiscard]] std::uint64_t data_chunks() const noexcept { return data_chunks_; }
   [[nodiscard]] std::uint64_t total_raw_bytes() const noexcept { return total_raw_bytes_; }
+  [[nodiscard]] std::uint64_t parse_diag_records() const noexcept { return parse_diag_records_; }
 
  private:
-  bool WriteRecord(RawSegRecordType type,
-                   RawSegCodec codec,
-                   std::uint16_t flags,
-                   ByteSpan payload,
-                   std::uint32_t uncompressed_bytes,
-                   std::uint64_t host_mono_ns,
-                   std::uint16_t first_frame_index,
-                   std::uint16_t frame_count);
-
-  std::ostream& out_;
-  bool started_{false};
-  bool sealed_{false};
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
   std::uint64_t data_chunks_{0};
   std::uint64_t total_raw_bytes_{0};
+  std::uint64_t parse_diag_records_{0};
   std::uint32_t status_records_{0};
   std::uint32_t clock_records_{0};
 };
 
-// Reader supporting both muon.rawseg.v1 (.rawseg) and legacy bare FX3 .dat streams (daq:FR-005).
-class RawSegmentReader {
+// Reader supporting multi-channel Foxglove MCAP (.mcap, with onChunk CRC-32 verification and
+// unsealed power-cut tail recovery) and transparent legacy bare FX3 .dat fallback (daq:FR-005).
+class McapRawSegmentReader {
  public:
   [[nodiscard]] static RawSegmentSummary ReplayBytes(ByteSpan input, IRawSegmentSink& sink);
 };
+
+using RawSegmentWriter = McapRawSegmentWriter;
+using RawSegmentReader = McapRawSegmentReader;
 
 }  // namespace muon::daq

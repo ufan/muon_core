@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://muon.local/contracts/science/pipeline/raw_stream_chunk.schema.json",
   "title": "RawStreamChunk",
-  "description": "Metadata descriptor accompanying an ordered raw acquisition byte slice across the live SHM/RAM ring tap or segment replay reader (daq:ADR-009, daq:FR-011).",
+  "description": "Metadata descriptor accompanying an ordered raw acquisition byte slice across the formalized ZeroMQ ipc:// / tcp:// live tap or MCAP segment replay reader (daq:ADR-009, daq:ADR-010, daq:FR-011).",
   "type": "object",
   "additionalProperties": false,
   "required": [

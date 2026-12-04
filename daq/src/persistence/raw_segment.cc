@@ -1,143 +1,390 @@
 #include "muon/daq/persistence/raw_segment.hh"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <array>
+#include <cerrno>
 #include <cstring>
 #include <ostream>
 #include <sstream>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
-#include "muon/daq/hardware/fx3_protocol.hh"
+#include <nlohmann/json.hpp>
+
+#define MCAP_IMPLEMENTATION
+#include <mcap/mcap.hpp>
+
 #include "muon/daq/hardware/fx3_stream_demuxer.hh"
 
 namespace muon::daq {
 
 namespace {
 
-inline void PutLe16(std::byte* dst, std::uint16_t v) noexcept {
-  dst[0] = static_cast<std::byte>(v & 0xFFU);
-  dst[1] = static_cast<std::byte>((v >> 8U) & 0xFFU);
-}
+// POSIX file writer guardrail: Foxglove's built-in mcap::FileWriter::flush() only calls
+// std::fflush(), NOT ::fdatasync(). PosixSyncFileWriter persists chunks durably to storage.
+class PosixSyncFileWriter final : public mcap::IWritable {
+ public:
+  explicit PosixSyncFileWriter(bool enable_fdatasync) noexcept
+      : enable_fdatasync_(enable_fdatasync) {}
 
-inline void PutLe32(std::byte* dst, std::uint32_t v) noexcept {
-  dst[0] = static_cast<std::byte>(v & 0xFFU);
-  dst[1] = static_cast<std::byte>((v >> 8U) & 0xFFU);
-  dst[2] = static_cast<std::byte>((v >> 16U) & 0xFFU);
-  dst[3] = static_cast<std::byte>((v >> 24U) & 0xFFU);
-}
+  ~PosixSyncFileWriter() override { end(); }
 
-inline void PutLe64(std::byte* dst, std::uint64_t v) noexcept {
-  for (std::size_t i = 0; i < 8; ++i) {
-    dst[i] = static_cast<std::byte>((v >> (8U * i)) & 0xFFU);
+  bool Open(const std::string& path) {
+    fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    written_ = 0;
+    io_error_ = (fd_ < 0);
+    return fd_ >= 0;
   }
-}
 
-[[nodiscard]] inline std::uint16_t GetLe16(const std::byte* src) noexcept {
-  return static_cast<std::uint16_t>(
-      static_cast<std::uint16_t>(static_cast<std::uint8_t>(src[0])) |
-      (static_cast<std::uint16_t>(static_cast<std::uint8_t>(src[1])) << 8U));
-}
-
-[[nodiscard]] inline std::uint32_t GetLe32(const std::byte* src) noexcept {
-  return static_cast<std::uint32_t>(static_cast<std::uint8_t>(src[0])) |
-         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(src[1])) << 8U) |
-         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(src[2])) << 16U) |
-         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(src[3])) << 24U);
-}
-
-[[nodiscard]] inline std::uint64_t GetLe64(const std::byte* src) noexcept {
-  std::uint64_t out = 0;
-  for (std::size_t i = 0; i < 8; ++i) {
-    out |= static_cast<std::uint64_t>(static_cast<std::uint8_t>(src[i])) << (8U * i);
+  void handleWrite(const std::byte* data, std::uint64_t size) override {
+    if (fd_ < 0 || io_error_ || size == 0) {
+      return;
+    }
+    const auto* ptr = reinterpret_cast<const std::uint8_t*>(data);
+    std::uint64_t remaining = size;
+    while (remaining > 0) {
+      const ssize_t n = ::write(fd_, ptr, static_cast<std::size_t>(remaining));
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        io_error_ = true;
+        return;
+      }
+      ptr += n;
+      remaining -= static_cast<std::uint64_t>(n);
+      written_ += static_cast<std::uint64_t>(n);
+    }
   }
-  return out;
-}
 
-std::string EncodeProvenancePayload(const RunProvenance& p) {
+  void flush() override {
+    if (fd_ >= 0 && enable_fdatasync_) {
+      if (::fdatasync(fd_) != 0) {
+        io_error_ = true;
+      }
+    }
+  }
+
+  void end() override {
+    if (fd_ >= 0) {
+      flush();
+      ::close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  [[nodiscard]] std::uint64_t size() const override { return written_; }
+  [[nodiscard]] bool ok() const noexcept { return !io_error_; }
+
+ private:
+  int fd_{-1};
+  std::uint64_t written_{0};
+  bool enable_fdatasync_{true};
+  bool io_error_{false};
+};
+
+class OstreamWritable final : public mcap::IWritable {
+ public:
+  explicit OstreamWritable(std::ostream& out) noexcept : out_(out) {}
+
+  void handleWrite(const std::byte* data, std::uint64_t size) override {
+    if (size == 0) {
+      return;
+    }
+    out_.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    if (out_) {
+      written_ += size;
+    }
+  }
+
+  void flush() override { out_.flush(); }
+  void end() override { out_.flush(); }
+  [[nodiscard]] std::uint64_t size() const override { return written_; }
+  [[nodiscard]] bool ok() const noexcept { return static_cast<bool>(out_); }
+
+ private:
+  std::ostream& out_;
+  std::uint64_t written_{0};
+};
+
+class SpanReadable final : public mcap::IReadable {
+ public:
+  explicit SpanReadable(ByteSpan span) noexcept : span_(span) {}
+
+  [[nodiscard]] std::uint64_t size() const override { return span_.size; }
+
+  std::uint64_t read(std::byte** output, std::uint64_t offset, std::uint64_t read_size) override {
+    if (offset >= span_.size || read_size == 0) {
+      *output = nullptr;
+      return 0;
+    }
+    const std::uint64_t avail = span_.size - offset;
+    const std::uint64_t n = (read_size < avail) ? read_size : avail;
+    *output = const_cast<std::byte*>(span_.data + offset);
+    return n;
+  }
+
+ private:
+  ByteSpan span_;
+};
+
+std::string EncodeProvenanceSummary(const mcap::KeyValueMap& kv) {
   std::ostringstream oss;
-  oss << "format=muon.rawseg.v1\n"
-      << "run_id=" << p.run_id << "\n"
-      << "target=" << p.target_id << "\n"
-      << "device_id=" << p.device_id << "\n"
-      << "boot_id=" << p.boot_id << "\n"
-      << "core_git_sha=" << p.core_git_sha << "\n"
-      << "conditions_snapshot_id=" << p.conditions_snapshot_id << "\n"
-      << "conditions_content_sha256=" << p.conditions_content_sha256 << "\n"
-      << "started_utc_ns=" << p.started_at.utc_ns << "\n"
-      << "started_mono_ns=" << p.started_at.mono_ns << "\n"
-      << "started_sync_state=" << static_cast<std::uint32_t>(p.started_at.sync_state) << "\n";
+  const std::array<const char*, 11> ordered_keys = {
+      "format_id",
+      "run_id",
+      "target_id",
+      "device_id",
+      "boot_id",
+      "core_git_sha",
+      "conditions_snapshot_id",
+      "conditions_content_sha256",
+      "started_utc_ns",
+      "started_mono_ns",
+      "started_sync_state",
+  };
+  for (const char* key : ordered_keys) {
+    auto it = kv.find(key);
+    if (it != kv.end()) {
+      oss << key << "=" << it->second << "\n";
+    }
+  }
   return oss.str();
+}
+
+nlohmann::json EncodeParseDiagnosticsJson(const ParseDiagnosticsRecord& d) {
+  return nlohmann::json{
+      {"schema_version", 1},
+      {"frame_index", d.frame_index},
+      {"device_timestamp_ticks", d.device_timestamp_ticks},
+      {"unwrapped_ticks", d.unwrapped_ticks},
+      {"byte_length", d.byte_length},
+      {"crc_ok", d.crc_ok},
+      {"sync_ok", d.sync_ok},
+      {"chip_frame_count", d.chip_frame_count},
+      {"hit_count", d.hit_count},
+      {"temp_raw", d.temp_raw},
+      {"vt_raw", d.vt_raw},
+      {"sr_raw", d.sr_raw},
+      {"cr0_raw", d.cr0_raw},
+      {"cr1_raw", d.cr1_raw},
+      {"error_flags", d.error_flags},
+      {"observed_at_mono_ns", d.observed_at_mono_ns},
+  };
+}
+
+bool DecodeParseDiagnosticsJson(ByteSpan payload, ParseDiagnosticsRecord& out) {
+  try {
+    const auto j = nlohmann::json::parse(
+        reinterpret_cast<const char*>(payload.data),
+        reinterpret_cast<const char*>(payload.data + payload.size));
+    out.frame_index = j.value("frame_index", std::uint16_t{0});
+    out.device_timestamp_ticks = j.value("device_timestamp_ticks", std::uint32_t{0});
+    out.unwrapped_ticks = j.value("unwrapped_ticks", std::uint64_t{0});
+    out.byte_length = j.value("byte_length", std::uint32_t{0});
+    out.crc_ok = j.value("crc_ok", false);
+    out.sync_ok = j.value("sync_ok", false);
+    out.chip_frame_count = j.value("chip_frame_count", std::uint32_t{0});
+    out.hit_count = j.value("hit_count", std::uint32_t{0});
+    out.temp_raw = j.value("temp_raw", std::uint16_t{0});
+    out.vt_raw = j.value("vt_raw", std::uint16_t{0});
+    out.sr_raw = j.value("sr_raw", std::uint16_t{0});
+    out.cr0_raw = j.value("cr0_raw", std::uint16_t{0});
+    out.cr1_raw = j.value("cr1_raw", std::uint16_t{0});
+    out.error_flags = j.value("error_flags", std::uint32_t{0});
+    out.observed_at_mono_ns = j.value("observed_at_mono_ns", std::uint64_t{0});
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+nlohmann::json EncodeClockCorrelationJson(const ClockCorrelationRecord& r) {
+  return nlohmann::json{
+      {"source_ticks", r.source_ticks},
+      {"tick_period_ns", r.tick_period_ns},
+      {"wrap_bits", r.wrap_bits},
+      {"utc_ns", r.utc_ns},
+      {"mono_ns", r.mono_ns},
+      {"uncertainty_ns", r.uncertainty_ns},
+      {"sync_state", static_cast<std::uint32_t>(r.sync_state)},
+  };
+}
+
+bool DecodeClockCorrelationJson(ByteSpan payload, ClockCorrelationRecord& out) {
+  try {
+    const auto j = nlohmann::json::parse(
+        reinterpret_cast<const char*>(payload.data),
+        reinterpret_cast<const char*>(payload.data + payload.size));
+    out.source_ticks = j.at("source_ticks").get<std::uint64_t>();
+    out.tick_period_ns = j.at("tick_period_ns").get<std::uint32_t>();
+    out.wrap_bits = j.at("wrap_bits").get<std::uint32_t>();
+    out.utc_ns = j.at("utc_ns").get<std::uint64_t>();
+    out.mono_ns = j.at("mono_ns").get<std::uint64_t>();
+    out.uncertainty_ns = j.at("uncertainty_ns").get<std::uint32_t>();
+    out.sync_state = static_cast<SyncState>(j.at("sync_state").get<std::uint32_t>());
+    return true;
+  } catch (...) {
+    return false;
+  }
 }
 
 }  // namespace
 
-bool RawSegmentWriter::WriteRecord(RawSegRecordType type,
-                                   RawSegCodec codec,
-                                   std::uint16_t flags,
-                                   ByteSpan payload,
-                                   std::uint32_t uncompressed_bytes,
-                                   std::uint64_t host_mono_ns,
-                                   std::uint16_t first_frame_index,
-                                   std::uint16_t frame_count) {
-  std::array<std::byte, kRawSegRecordHeaderBytes> hdr{};
-  PutLe32(hdr.data() + 0, kRawSegRecordMagicLe);
-  hdr[4] = static_cast<std::byte>(type);
-  hdr[5] = static_cast<std::byte>(codec);
-  PutLe16(hdr.data() + 6, flags);
-  PutLe32(hdr.data() + 8, static_cast<std::uint32_t>(payload.size));
-  PutLe32(hdr.data() + 12, uncompressed_bytes);
-  PutLe64(hdr.data() + 16, host_mono_ns);
-  PutLe16(hdr.data() + 24, first_frame_index);
-  PutLe16(hdr.data() + 26, frame_count);
-  PutLe32(hdr.data() + 28, ComputeCrc32Mpeg2(payload));
+struct McapRawSegmentWriter::Impl {
+  std::ostream* out_stream{nullptr};
+  std::string file_path{};
+  McapSegmentOptions options{};
 
-  out_.write(reinterpret_cast<const char*>(hdr.data()),
-             static_cast<std::streamsize>(hdr.size()));
-  if (payload.size > 0) {
-    out_.write(reinterpret_cast<const char*>(payload.data),
-               static_cast<std::streamsize>(payload.size));
+  std::unique_ptr<PosixSyncFileWriter> posix_sink;
+  std::unique_ptr<OstreamWritable> ostream_sink;
+  mcap::McapWriter writer;
+
+  bool started{false};
+  bool sealed{false};
+
+  mcap::ChannelId raw_channel_id{0};
+  mcap::ChannelId diag_channel_id{0};
+  mcap::ChannelId status_channel_id{0};
+  mcap::ChannelId clock_channel_id{0};
+  std::uint32_t raw_seq{0};
+  std::uint32_t diag_seq{0};
+  std::uint32_t status_seq{0};
+  std::uint32_t clock_seq{0};
+
+  [[nodiscard]] mcap::IWritable* ActiveSink() noexcept {
+    if (posix_sink) {
+      return posix_sink.get();
+    }
+    return ostream_sink.get();
   }
-  return static_cast<bool>(out_);
+
+  [[nodiscard]] bool SinkOk() const noexcept {
+    if (posix_sink) {
+      return posix_sink->ok();
+    }
+    if (ostream_sink) {
+      return ostream_sink->ok();
+    }
+    return false;
+  }
+};
+
+McapRawSegmentWriter::McapRawSegmentWriter(std::ostream& out, McapSegmentOptions options)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->out_stream = &out;
+  impl_->options = options;
 }
 
-bool RawSegmentWriter::BeginSegment(const RunProvenance& provenance, std::uint64_t host_mono_ns) {
-  if (started_) {
+McapRawSegmentWriter::McapRawSegmentWriter(std::string file_path, McapSegmentOptions options)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->file_path = std::move(file_path);
+  impl_->options = options;
+}
+
+McapRawSegmentWriter::~McapRawSegmentWriter() {
+  if (impl_ && impl_->started && !impl_->sealed) {
+    impl_->writer.close();
+  }
+}
+
+bool McapRawSegmentWriter::BeginSegment(const RunProvenance& provenance,
+                                        std::uint64_t /*host_mono_ns*/) {
+  if (impl_->started) {
     return false;
   }
-  out_.write(kRawSegFilePreamble, static_cast<std::streamsize>(kRawSegFilePreambleBytes));
-  if (!out_) {
+
+  if (impl_->out_stream != nullptr) {
+    impl_->ostream_sink = std::make_unique<OstreamWritable>(*impl_->out_stream);
+  } else {
+    impl_->posix_sink = std::make_unique<PosixSyncFileWriter>(impl_->options.enable_fdatasync);
+    if (!impl_->posix_sink->Open(impl_->file_path)) {
+      return false;
+    }
+  }
+
+  mcap::McapWriterOptions wopts("muon.daq.v1");
+  wopts.chunkSize = impl_->options.chunk_size_bytes;
+  wopts.compression = (impl_->options.compression == McapCompressionMode::kZstd)
+                          ? mcap::Compression::Zstd
+                          : mcap::Compression::None;
+  wopts.compressionLevel = mcap::CompressionLevel::Fastest;
+  wopts.noChunkCRC = false;
+  wopts.noSummaryCRC = false;
+  wopts.noSummary = false;
+  wopts.noMessageIndex = false;
+
+  impl_->writer.open(*impl_->ActiveSink(), wopts);
+
+  // Register schemas and channels matching mcap_segment_profile.yaml.
+  mcap::Schema raw_schema("muon.daq.raw_bytes.v1", "", "");
+  impl_->writer.addSchema(raw_schema);
+  mcap::Channel raw_ch(std::string(kMcapTopicRawFrames), "raw", raw_schema.id);
+  impl_->writer.addChannel(raw_ch);
+  impl_->raw_channel_id = raw_ch.id;
+
+  mcap::Schema diag_schema("muon.daq.ParseDiagnostics.v1", "jsonschema", "");
+  impl_->writer.addSchema(diag_schema);
+  mcap::Channel diag_ch(std::string(kMcapTopicParseDiag), "json", diag_schema.id);
+  impl_->writer.addChannel(diag_ch);
+  impl_->diag_channel_id = diag_ch.id;
+
+  mcap::Schema status_schema("muon.daq.status_frame.v1", "", "");
+  impl_->writer.addSchema(status_schema);
+  mcap::Channel status_ch(std::string(kMcapTopicStatusFrames), "raw", status_schema.id);
+  impl_->writer.addChannel(status_ch);
+  impl_->status_channel_id = status_ch.id;
+
+  mcap::Schema clock_schema("muon.system.ClockCorrelation.v1", "jsonschema", "");
+  impl_->writer.addSchema(clock_schema);
+  mcap::Channel clock_ch(std::string(kMcapTopicClockCorr), "json", clock_schema.id);
+  impl_->writer.addChannel(clock_ch);
+  impl_->clock_channel_id = clock_ch.id;
+
+  // Write muon.run_provenance metadata record.
+  mcap::Metadata meta{};
+  meta.name = std::string(kMcapMetadataProvenance);
+  meta.metadata = {
+      {"format_id", std::string(kMcapFormatId)},
+      {"run_id", provenance.run_id},
+      {"target_id", provenance.target_id},
+      {"device_id", provenance.device_id},
+      {"boot_id", provenance.boot_id},
+      {"core_git_sha", provenance.core_git_sha},
+      {"conditions_snapshot_id", provenance.conditions_snapshot_id},
+      {"conditions_content_sha256", provenance.conditions_content_sha256},
+      {"started_utc_ns", std::to_string(provenance.started_at.utc_ns)},
+      {"started_mono_ns", std::to_string(provenance.started_at.mono_ns)},
+      {"started_sync_state", std::to_string(static_cast<std::uint32_t>(provenance.started_at.sync_state))},
+  };
+  if (!impl_->writer.write(meta).ok() || !impl_->SinkOk()) {
     return false;
   }
-  const std::string meta = EncodeProvenancePayload(provenance);
-  const ByteSpan span{reinterpret_cast<const std::byte*>(meta.data()), meta.size()};
-  if (!WriteRecord(RawSegRecordType::kSegmentHeader,
-                   RawSegCodec::kNone,
-                   kRawSegFlagNone,
-                   span,
-                   static_cast<std::uint32_t>(meta.size()),
-                   host_mono_ns,
-                   0,
-                   0)) {
-    return false;
-  }
-  started_ = true;
+
+  impl_->started = true;
   return true;
 }
 
-bool RawSegmentWriter::WriteDataChunk(ByteSpan bytes,
-                                      std::uint64_t host_mono_ns,
-                                      std::uint16_t first_frame_index,
-                                      std::uint16_t frame_count,
-                                      std::uint16_t flags) {
-  if (!started_ || sealed_) {
+bool McapRawSegmentWriter::WriteDataChunk(ByteSpan bytes,
+                                          std::uint64_t host_mono_ns,
+                                          std::uint16_t /*first_frame_index*/,
+                                          std::uint16_t /*frame_count*/,
+                                          std::uint16_t /*flags*/) {
+  if (!impl_->started || impl_->sealed) {
     return false;
   }
-  if (!WriteRecord(RawSegRecordType::kRawDataChunk,
-                   RawSegCodec::kNone,
-                   flags,
-                   bytes,
-                   static_cast<std::uint32_t>(bytes.size),
-                   host_mono_ns,
-                   first_frame_index,
-                   frame_count)) {
+  mcap::Message msg{};
+  msg.channelId = impl_->raw_channel_id;
+  msg.sequence = ++impl_->raw_seq;
+  msg.logTime = host_mono_ns;
+  msg.publishTime = host_mono_ns;
+  msg.data = bytes.data;
+  msg.dataSize = bytes.size;
+  if (!impl_->writer.write(msg).ok() || !impl_->SinkOk()) {
     return false;
   }
   ++data_chunks_;
@@ -145,88 +392,94 @@ bool RawSegmentWriter::WriteDataChunk(ByteSpan bytes,
   return true;
 }
 
-bool RawSegmentWriter::WriteStatusRecord(ByteSpan bytes, std::uint64_t host_mono_ns) {
-  if (!started_ || sealed_) {
+bool McapRawSegmentWriter::WriteParseDiagnostics(const ParseDiagnosticsRecord& diag) {
+  if (!impl_->started || impl_->sealed) {
     return false;
   }
-  if (!WriteRecord(RawSegRecordType::kStatusLogRecord,
-                   RawSegCodec::kNone,
-                   kRawSegFlagNone,
-                   bytes,
-                   static_cast<std::uint32_t>(bytes.size),
-                   host_mono_ns,
-                   0,
-                   0)) {
+  const std::string encoded = EncodeParseDiagnosticsJson(diag).dump();
+  mcap::Message msg{};
+  msg.channelId = impl_->diag_channel_id;
+  msg.sequence = ++impl_->diag_seq;
+  msg.logTime = diag.observed_at_mono_ns;
+  msg.publishTime = diag.observed_at_mono_ns;
+  msg.data = reinterpret_cast<const std::byte*>(encoded.data());
+  msg.dataSize = encoded.size();
+  if (!impl_->writer.write(msg).ok() || !impl_->SinkOk()) {
+    return false;
+  }
+  ++parse_diag_records_;
+  return true;
+}
+
+bool McapRawSegmentWriter::WriteStatusRecord(ByteSpan bytes, std::uint64_t host_mono_ns) {
+  if (!impl_->started || impl_->sealed) {
+    return false;
+  }
+  mcap::Message msg{};
+  msg.channelId = impl_->status_channel_id;
+  msg.sequence = ++impl_->status_seq;
+  msg.logTime = host_mono_ns;
+  msg.publishTime = host_mono_ns;
+  msg.data = bytes.data;
+  msg.dataSize = bytes.size;
+  if (!impl_->writer.write(msg).ok() || !impl_->SinkOk()) {
     return false;
   }
   ++status_records_;
   return true;
 }
 
-bool RawSegmentWriter::WriteClockCorrelation(const ClockCorrelationRecord& record) {
-  if (!started_ || sealed_) {
+bool McapRawSegmentWriter::WriteClockCorrelation(const ClockCorrelationRecord& record) {
+  if (!impl_->started || impl_->sealed) {
     return false;
   }
-  std::array<std::byte, 40> buf{};
-  PutLe64(buf.data() + 0, record.source_ticks);
-  PutLe32(buf.data() + 8, record.tick_period_ns);
-  PutLe32(buf.data() + 12, record.wrap_bits);
-  PutLe64(buf.data() + 16, record.utc_ns);
-  PutLe64(buf.data() + 24, record.mono_ns);
-  PutLe32(buf.data() + 32, record.uncertainty_ns);
-  PutLe32(buf.data() + 36, static_cast<std::uint32_t>(record.sync_state));
-
-  if (!WriteRecord(RawSegRecordType::kClockCorrelation,
-                   RawSegCodec::kNone,
-                   kRawSegFlagNone,
-                   ByteSpan{buf.data(), buf.size()},
-                   static_cast<std::uint32_t>(buf.size()),
-                   record.mono_ns,
-                   0,
-                   0)) {
+  const std::string encoded = EncodeClockCorrelationJson(record).dump();
+  mcap::Message msg{};
+  msg.channelId = impl_->clock_channel_id;
+  msg.sequence = ++impl_->clock_seq;
+  msg.logTime = record.mono_ns;
+  msg.publishTime = record.mono_ns;
+  msg.data = reinterpret_cast<const std::byte*>(encoded.data());
+  msg.dataSize = encoded.size();
+  if (!impl_->writer.write(msg).ok() || !impl_->SinkOk()) {
     return false;
   }
   ++clock_records_;
   return true;
 }
 
-bool RawSegmentWriter::SealSegment(std::uint64_t host_mono_ns) {
-  if (!started_ || sealed_) {
+bool McapRawSegmentWriter::FlushChunk() {
+  if (!impl_->started || impl_->sealed) {
     return false;
   }
-  std::array<std::byte, 24> footer{};
-  PutLe64(footer.data() + 0, data_chunks_);
-  PutLe64(footer.data() + 8, total_raw_bytes_);
-  PutLe32(footer.data() + 16, status_records_);
-  PutLe32(footer.data() + 20, clock_records_);
-
-  if (!WriteRecord(RawSegRecordType::kSegmentFooter,
-                   RawSegCodec::kNone,
-                   kRawSegFlagNone,
-                   ByteSpan{footer.data(), footer.size()},
-                   static_cast<std::uint32_t>(footer.size()),
-                   host_mono_ns,
-                   0,
-                   0)) {
-    return false;
+  impl_->writer.closeLastChunk();
+  if (auto* sink = impl_->ActiveSink(); sink != nullptr) {
+    sink->flush();
   }
-  out_.flush();
-  sealed_ = static_cast<bool>(out_);
-  return sealed_;
+  return impl_->SinkOk();
 }
 
-RawSegmentSummary RawSegmentReader::ReplayBytes(ByteSpan input, IRawSegmentSink& sink) {
+bool McapRawSegmentWriter::SealSegment(std::uint64_t /*host_mono_ns*/) {
+  if (!impl_->started || impl_->sealed) {
+    return false;
+  }
+  impl_->writer.close();
+  impl_->sealed = impl_->SinkOk();
+  return impl_->sealed;
+}
+
+RawSegmentSummary McapRawSegmentReader::ReplayBytes(ByteSpan input, IRawSegmentSink& sink) {
   RawSegmentSummary summary{};
   if (input.data == nullptr || input.size == 0) {
     return summary;
   }
 
-  // Auto-detect muon.rawseg.v1 preamble vs legacy bare FX3 .dat stream.
-  const bool has_preamble =
-      (input.size >= kRawSegFilePreambleBytes) &&
-      (std::memcmp(input.data, kRawSegFilePreamble, kRawSegFilePreambleBytes) == 0);
+  // Auto-detect Foxglove MCAP magic (\x89MCAP0\r\n) vs legacy bare FX3 .dat stream.
+  const bool is_mcap =
+      (input.size >= sizeof(mcap::Magic)) &&
+      (std::memcmp(input.data, mcap::Magic, sizeof(mcap::Magic)) == 0);
 
-  if (!has_preamble) {
+  if (!is_mcap) {
     struct LegacyDemuxAdapter final : IDemuxSink {
       IRawSegmentSink& target;
       RawSegmentSummary& sum;
@@ -258,87 +511,135 @@ RawSegmentSummary RawSegmentReader::ReplayBytes(ByteSpan input, IRawSegmentSink&
     return summary;
   }
 
-  summary.is_rawseg_container = true;
-  std::size_t pos = kRawSegFilePreambleBytes;
-  while (pos < input.size) {
-    if (pos + kRawSegRecordHeaderBytes > input.size) {
-      summary.truncated_tail = true;
-      break;
-    }
-    const std::byte* hdr = input.data + pos;
-    const std::uint32_t magic = GetLe32(hdr + 0);
-    if (magic != kRawSegRecordMagicLe) {
-      summary.truncated_tail = true;
-      break;
-    }
-    const auto rec_type = static_cast<RawSegRecordType>(static_cast<std::uint8_t>(hdr[4]));
-    const auto codec = static_cast<RawSegCodec>(static_cast<std::uint8_t>(hdr[5]));
-    const std::uint16_t flags = GetLe16(hdr + 6);
-    const std::uint32_t payload_bytes = GetLe32(hdr + 8);
-    const std::uint64_t host_mono_ns = GetLe64(hdr + 16);
-    const std::uint16_t first_frame_idx = GetLe16(hdr + 24);
-    const std::uint16_t frame_count = GetLe16(hdr + 26);
-    const std::uint32_t expected_crc = GetLe32(hdr + 28);
+  summary.is_mcap_container = true;
+  SpanReadable readable(input);
+  mcap::TypedRecordReader reader(readable, sizeof(mcap::Magic), input.size);
+  reader.endOfInput = mcap::TypedRecordReader::EndOfInput::AnyRecordBoundary;
 
-    if (pos + kRawSegRecordHeaderBytes + payload_bytes > input.size) {
-      summary.truncated_tail = true;
-      break;
-    }
+  std::unordered_map<mcap::ChannelId, std::string> channel_topics;
+  bool current_chunk_corrupt = false;
+  bool saw_footer = false;
+  bool saw_header = false;
 
-    const ByteSpan payload{hdr + kRawSegRecordHeaderBytes, payload_bytes};
-    if (ComputeCrc32Mpeg2(payload) != expected_crc || codec != RawSegCodec::kNone) {
+  reader.onHeader = [&](const mcap::Header&, mcap::ByteOffset) { saw_header = true; };
+
+  reader.onChannel = [&](const mcap::ChannelPtr ch, mcap::ByteOffset, std::optional<mcap::ByteOffset>) {
+    channel_topics[ch->id] = ch->topic;
+  };
+
+  reader.onMetadata = [&](const mcap::Metadata& meta, mcap::ByteOffset) {
+    if (meta.name == kMcapMetadataProvenance) {
+      summary.header_metadata = EncodeProvenanceSummary(meta.metadata);
+      sink.OnSegmentHeader(summary.header_metadata);
+    }
+  };
+
+  // Mandatory Stage-2 guardrail: verify uncompressedCrc inside onChunk because foxglove/mcap
+  // parses uncompressedCrc without checking it during chunk iteration.
+  reader.onChunk = [&](const mcap::Chunk& chunk, mcap::ByteOffset) {
+    current_chunk_corrupt = false;
+    if (chunk.uncompressedCrc == 0) {
+      return;
+    }
+    const std::byte* payload_ptr = chunk.records;
+    std::uint64_t payload_size = chunk.compressedSize;
+    mcap::ByteArray decompressed;
+
+    if (chunk.compression == "zstd") {
+      const mcap::Status st = mcap::ZStdReader::DecompressAll(
+          chunk.records, chunk.compressedSize, chunk.uncompressedSize, &decompressed);
+      if (!st.ok()) {
+        ++summary.crc_errors;
+        current_chunk_corrupt = true;
+        return;
+      }
+      payload_ptr = decompressed.data();
+      payload_size = decompressed.size();
+    } else if (!chunk.compression.empty() && chunk.compression != "none") {
       ++summary.crc_errors;
-      pos += kRawSegRecordHeaderBytes + payload_bytes;
-      continue;
+      current_chunk_corrupt = true;
+      return;
     }
 
-    switch (rec_type) {
-      case RawSegRecordType::kSegmentHeader:
-        summary.header_metadata.assign(reinterpret_cast<const char*>(payload.data), payload.size);
-        sink.OnSegmentHeader(summary.header_metadata);
-        break;
-      case RawSegRecordType::kRawDataChunk:
-        ++summary.data_chunks;
-        summary.total_raw_bytes += payload.size;
-        sink.OnRawDataChunk(payload, host_mono_ns, first_frame_idx, frame_count, flags);
-        break;
-      case RawSegRecordType::kStatusLogRecord:
-        ++summary.status_records;
-        sink.OnStatusRecord(payload, host_mono_ns);
-        break;
-      case RawSegRecordType::kClockCorrelation:
-        if (payload.size == 40U) {
-          ClockCorrelationRecord cc{};
-          cc.source_ticks = GetLe64(payload.data + 0);
-          cc.tick_period_ns = GetLe32(payload.data + 8);
-          cc.wrap_bits = GetLe32(payload.data + 12);
-          cc.utc_ns = GetLe64(payload.data + 16);
-          cc.mono_ns = GetLe64(payload.data + 24);
-          cc.uncertainty_ns = GetLe32(payload.data + 32);
-          cc.sync_state = static_cast<SyncState>(GetLe32(payload.data + 36));
-          ++summary.clock_records;
-          sink.OnClockCorrelation(cc);
-        }
-        break;
-      case RawSegRecordType::kSegmentFooter:
-        if (payload.size == 24U) {
-          const std::uint64_t foot_chunks = GetLe64(payload.data + 0);
-          const std::uint64_t foot_bytes = GetLe64(payload.data + 8);
-          const std::uint32_t foot_status = GetLe32(payload.data + 16);
-          const std::uint32_t foot_clock = GetLe32(payload.data + 20);
-          if (foot_chunks == summary.data_chunks &&
-              foot_bytes == summary.total_raw_bytes &&
-              foot_status == summary.status_records &&
-              foot_clock == summary.clock_records) {
-            summary.cleanly_sealed = true;
-          }
-        }
-        break;
+    const std::uint32_t actual_crc = mcap::internal::crc32Final(
+        mcap::internal::crc32Update(mcap::internal::CRC32_INIT, payload_ptr, payload_size));
+    if (actual_crc != chunk.uncompressedCrc) {
+      ++summary.crc_errors;
+      current_chunk_corrupt = true;
     }
+  };
 
-    pos += kRawSegRecordHeaderBytes + payload_bytes;
+  reader.onChunkEnd = [&](mcap::ByteOffset) { current_chunk_corrupt = false; };
+
+  reader.onMessage = [&](const mcap::Message& msg, mcap::ByteOffset, std::optional<mcap::ByteOffset>) {
+    if (current_chunk_corrupt) {
+      return;
+    }
+    auto it = channel_topics.find(msg.channelId);
+    if (it == channel_topics.end()) {
+      return;
+    }
+    const std::string& topic = it->second;
+    const ByteSpan span{msg.data, static_cast<std::size_t>(msg.dataSize)};
+
+    if (topic == kMcapTopicRawFrames) {
+      ++summary.data_chunks;
+      summary.total_raw_bytes += span.size;
+      sink.OnRawDataChunk(span, msg.logTime, 0, 0, kRawSegFlagNone);
+    } else if (topic == kMcapTopicParseDiag) {
+      ParseDiagnosticsRecord diag{};
+      if (DecodeParseDiagnosticsJson(span, diag)) {
+        ++summary.parse_diag_records;
+        sink.OnParseDiagnostics(diag);
+      } else {
+        ++summary.crc_errors;
+      }
+    } else if (topic == kMcapTopicStatusFrames) {
+      ++summary.status_records;
+      sink.OnStatusRecord(span, msg.logTime);
+    } else if (topic == kMcapTopicClockCorr) {
+      ClockCorrelationRecord cc{};
+      if (DecodeClockCorrelationJson(span, cc)) {
+        ++summary.clock_records;
+        sink.OnClockCorrelation(cc);
+      } else {
+        ++summary.crc_errors;
+      }
+    }
+  };
+
+  reader.onFooter = [&](const mcap::Footer&, mcap::ByteOffset) { saw_footer = true; };
+
+  while (reader.next()) {
+    if (saw_footer) {
+      break;
+    }
   }
 
+  const bool trailing_magic_ok =
+      saw_footer && (input.size >= sizeof(mcap::Magic) * 2) &&
+      (std::memcmp(input.data + input.size - sizeof(mcap::Magic),
+                   mcap::Magic,
+                   sizeof(mcap::Magic)) == 0);
+
+  if (!reader.status().ok() && !saw_footer) {
+    if (reader.status().code == mcap::StatusCode::DecompressionFailed ||
+        reader.status().code == mcap::StatusCode::InvalidRecord) {
+      // Distinguish bit-flip corruption inside a complete chunk from abrupt power-cut truncation.
+      if (reader.offset() < input.size && summary.crc_errors > 0) {
+        // Already counted in onChunk.
+      } else {
+        summary.truncated_tail = true;
+      }
+    } else {
+      summary.truncated_tail = true;
+    }
+  } else if (!saw_footer || !trailing_magic_ok) {
+    summary.truncated_tail = true;
+  }
+
+  summary.cleanly_sealed = saw_header && saw_footer && trailing_magic_ok &&
+                           !summary.truncated_tail && (summary.crc_errors == 0);
   return summary;
 }
 

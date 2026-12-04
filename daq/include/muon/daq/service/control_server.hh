@@ -1,0 +1,72 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+
+#include "muon/daq/core/device_state_machine.hh"
+
+namespace muon::daq {
+
+struct ControlServerConfig {
+  std::string bind_host{"127.0.0.1"};
+  int port{8080};
+  int worker_threads{2};
+  std::string instance_id{"muon-daqd-0"};
+  std::string target_id{"fx3/gen1"};
+  std::string core_git_sha{"dev0000"};
+};
+
+struct ControlMetricsSnapshot {
+  std::uint64_t valid_frames{0};
+  std::uint64_t dropped_frames{0};
+  std::uint64_t crc_errors{0};
+  std::uint64_t bytes_recorded{0};
+  std::uint64_t slab_active_slots{0};
+  std::uint64_t tap_published_chunks{0};
+  std::uint64_t tap_dropped_chunks{0};
+};
+
+// Boundary interface for the embedded HTTP/WS/SSE/OpenMetrics DAQ control plane
+// (core/contracts/science/api/{openapi.yaml,asyncapi.yaml}, daq:ADR-010).
+// P1: LibhvControlServer (libhv v1.3.4); P2: Boost.Beast + Asio; P3: uWebSockets / CivetWeb v1.16.
+class IControlServer {
+ public:
+  virtual ~IControlServer() = default;
+  virtual bool Start() = 0;
+  virtual void Stop() noexcept = 0;
+
+  // Broadcasts the latest DaqStatus as a CNCF CloudEvents 1.0 envelope to all connected
+  // WebSocket (/ws/v1/daq/status) and SSE (/api/v1/daq/events/status) subscribers.
+  virtual void PublishStatusUpdate() = 0;
+  virtual void UpdateMetrics(const ControlMetricsSnapshot& metrics) = 0;
+
+  [[nodiscard]] virtual int bound_port() const noexcept = 0;
+};
+
+class LibhvControlServer final : public IControlServer {
+ public:
+  using CommandCallback = std::function<TransitionResult(Event command, const std::string& request_id)>;
+
+  LibhvControlServer(ControlServerConfig config,
+                     DeviceStateMachine& fsm,
+                     CommandCallback command_hook = {});
+  ~LibhvControlServer() override;
+
+  LibhvControlServer(const LibhvControlServer&) = delete;
+  LibhvControlServer& operator=(const LibhvControlServer&) = delete;
+
+  bool Start() override;
+  void Stop() noexcept override;
+  void PublishStatusUpdate() override;
+  void UpdateMetrics(const ControlMetricsSnapshot& metrics) override;
+  [[nodiscard]] int bound_port() const noexcept override;
+
+ private:
+  struct Impl;
+  ControlServerConfig config_;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace muon::daq

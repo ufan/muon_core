@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://muon.local/contracts/system/domain_service/domain_service.schema.json",
   "title": "DomainServicePattern",
-  "description": "Reusable domain-service control, health, alarm, capability, and watch-stream envelopes (ADR-003, ADR-015, ADR-016).",
+  "description": "Reusable domain-service control, health, alarm, capability, RFC 9457 problem details, and CNCF CloudEvents 1.0 envelopes (ADR-003, ADR-015, ADR-016, daq:ADR-010).",
   "$defs": {
     "Health": {
       "type": "string",
@@ -173,6 +173,95 @@
           "$ref": "../time/timestamp.schema.json"
         },
         "payload": {
+          "type": "object"
+        }
+      }
+    },
+    "ProblemDetails": {
+      "description": "IETF RFC 9457 application/problem+json error envelope for all 4xx/5xx domain service responses.",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "type",
+        "title",
+        "status"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "format": "uri-reference"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "integer",
+          "minimum": 400,
+          "maximum": 599
+        },
+        "detail": {
+          "type": "string"
+        },
+        "instance": {
+          "type": "string",
+          "format": "uri-reference"
+        },
+        "error_code": {
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        }
+      }
+    },
+    "CloudEvent": {
+      "description": "CNCF CloudEvents 1.0 JSON structured-mode event envelope for WebSocket and SSE watch streams.",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "specversion",
+        "id",
+        "source",
+        "type",
+        "time",
+        "datacontenttype",
+        "data"
+      ],
+      "properties": {
+        "specversion": {
+          "type": "string",
+          "const": "1.0"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": "string",
+          "format": "uri-reference",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subject": {
+          "type": "string"
+        },
+        "time": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "datacontenttype": {
+          "type": "string",
+          "const": "application/json"
+        },
+        "muonseqno": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "data": {
           "type": "object"
         }
       }

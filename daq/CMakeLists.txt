@@ -7,7 +7,18 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+find_package(zstd REQUIRED)
+find_package(nlohmann_json REQUIRED)
+find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBZMQ REQUIRED IMPORTED_TARGET libzmq)
+
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libhv"
+                 "${CMAKE_CURRENT_BINARY_DIR}/third_party/libhv"
+                 EXCLUDE_FROM_ALL)
+
 add_library(muon_daq_core
+  src/buffer/slab_store.cc
   src/core/device_state_machine.cc
   src/core/command_dispatcher.cc
   src/hardware/fx3_stream_demuxer.cc
@@ -15,10 +26,45 @@ add_library(muon_daq_core
   src/stream/raw_frame_bus.cc
 )
 
+target_compile_definitions(muon_daq_core
+  PRIVATE
+    MCAP_COMPRESSION_NO_LZ4
+)
+
 target_include_directories(muon_daq_core
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../third_party/mcap/include>
+)
+
+target_link_libraries(muon_daq_core
+  PRIVATE
+    zstd::libzstd_shared
+    nlohmann_json::nlohmann_json
+)
+
+add_library(muon_daq_ipc STATIC
+  src/stream/zmq_stream_tap.cc
+)
+target_link_libraries(muon_daq_ipc
+  PUBLIC
+    muon_daq_core
+  PRIVATE
+    PkgConfig::LIBZMQ
+)
+
+add_library(muon_daq_http STATIC
+  src/service/libhv_control_server.cc
+)
+target_link_libraries(muon_daq_http
+  PUBLIC
+    muon_daq_core
+  PRIVATE
+    muon_hv_static
+    nlohmann_json::nlohmann_json
+    Threads::Threads
 )
 
 add_executable(muon_daqd
@@ -28,6 +74,8 @@ add_executable(muon_daqd
 target_link_libraries(muon_daqd
   PRIVATE
     muon_daq_core
+    muon_daq_ipc
+    muon_daq_http
 )
 
 set(MUON_DAQ_FSM_CONTRACT_YAML
@@ -145,6 +193,34 @@ target_link_libraries(muon_daq_raw_segment_roundtrip
     muon_daq_core
 )
 
+add_executable(muon_daq_slab_store_test
+  tests/slab_store_test.cc
+)
+target_link_libraries(muon_daq_slab_store_test
+  PRIVATE
+    muon_daq_core
+    Threads::Threads
+)
+
+add_executable(muon_daq_zmq_slab_tap_test
+  tests/zmq_slab_tap_test.cc
+)
+target_link_libraries(muon_daq_zmq_slab_tap_test
+  PRIVATE
+    muon_daq_ipc
+    Threads::Threads
+)
+
+add_executable(muon_daq_control_server_smoke
+  tests/control_server_smoke.cc
+)
+target_link_libraries(muon_daq_control_server_smoke
+  PRIVATE
+    muon_daq_http
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+)
+
 add_library(Muon::DaqCore ALIAS muon_daq_core)
 set_target_properties(muon_daq_core PROPERTIES EXPORT_NAME DaqCore)
 target_compile_features(muon_daq_core PUBLIC cxx_std_17)
@@ -164,6 +240,15 @@ if(BUILD_TESTING)
   add_test(NAME daq.raw_segment_roundtrip COMMAND muon_daq_raw_segment_roundtrip)
   set_tests_properties(daq.raw_segment_roundtrip PROPERTIES LABELS "daq:FR-004;daq:FR-005;daq:FR-011")
 
+  add_test(NAME daq.slab_store_test COMMAND muon_daq_slab_store_test)
+  set_tests_properties(daq.slab_store_test PROPERTIES LABELS "daq:FR-006;daq:FR-011")
+
+  add_test(NAME daq.zmq_slab_tap_test COMMAND muon_daq_zmq_slab_tap_test)
+  set_tests_properties(daq.zmq_slab_tap_test PROPERTIES LABELS "daq:FR-006;daq:FR-011")
+
+  add_test(NAME daq.control_server_smoke COMMAND muon_daq_control_server_smoke)
+  set_tests_properties(daq.control_server_smoke PROPERTIES LABELS "daq:FR-007;daq:FR-009")
+
   add_test(
     NAME daq.contracts_schema_check
     COMMAND "${Python3_EXECUTABLE}"
@@ -177,6 +262,7 @@ install(TARGETS muon_daq_core EXPORT MuonCoreTargets
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 # Only the implemented prototype interfaces are exported.
+install(FILES include/muon/daq/buffer/slab_store.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/buffer)
 install(FILES include/muon/daq/core/device_state_machine.hh
   include/muon/daq/core/command_dispatcher.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/core)
 install(FILES include/muon/daq/hardware/board_adapter.hh

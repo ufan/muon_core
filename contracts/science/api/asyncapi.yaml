@@ -1,0 +1,93 @@
+asyncapi: "3.0.0"
+info:
+  title: "Muon DAQ Watch Streams API"
+  version: "0.2.0"
+  description: >
+    Authoritative AsyncAPI 3.0.0 specification for muon_daqd WebSocket and SSE
+    watch channels (daq:FR-007, daq:FR-009, daq:ADR-010). Every event is framed
+    as a CNCF CloudEvents 1.0 JSON structured-mode envelope.
+defaultContentType: application/json
+servers:
+  localWs:
+    host: "127.0.0.1:8080"
+    protocol: ws
+    description: "Local muon_daqd WebSocket endpoint (libhv v1.3.4)"
+  localHttp:
+    host: "127.0.0.1:8080"
+    protocol: http
+    description: "Local muon_daqd SSE endpoint (libhv v1.3.4)"
+channels:
+  wsStatus:
+    address: /ws/v1/daq/status
+    servers:
+      - $ref: "#/servers/localWs"
+    description: "Live DaqStatus transitions, health updates, and active alarms over WebSocket."
+    messages:
+      daqStatusEvent:
+        $ref: "#/components/messages/DaqStatusCloudEvent"
+  wsMetrics:
+    address: /ws/v1/daq/metrics
+    servers:
+      - $ref: "#/servers/localWs"
+    description: "1 Hz kDaq telemetry metrics snapshots over WebSocket."
+    messages:
+      daqMetricsEvent:
+        $ref: "#/components/messages/DaqMetricsCloudEvent"
+  sseStatus:
+    address: /api/v1/daq/events/status
+    servers:
+      - $ref: "#/servers/localHttp"
+    description: "Live DaqStatus updates over HTTP Server-Sent Events (text/event-stream)."
+    messages:
+      daqStatusEvent:
+        $ref: "#/components/messages/DaqStatusCloudEvent"
+operations:
+  receiveStatusWs:
+    action: receive
+    channel:
+      $ref: "#/channels/wsStatus"
+    summary: "Subscribe to live DaqStatus CloudEvents over WebSocket"
+    messages:
+      - $ref: "#/channels/wsStatus/messages/daqStatusEvent"
+  receiveMetricsWs:
+    action: receive
+    channel:
+      $ref: "#/channels/wsMetrics"
+    summary: "Subscribe to 1 Hz DaqMetrics CloudEvents over WebSocket"
+    messages:
+      - $ref: "#/channels/wsMetrics/messages/daqMetricsEvent"
+  receiveStatusSse:
+    action: receive
+    channel:
+      $ref: "#/channels/sseStatus"
+    summary: "Subscribe to live DaqStatus CloudEvents over SSE"
+    messages:
+      - $ref: "#/channels/sseStatus/messages/daqStatusEvent"
+components:
+  messages:
+    DaqStatusCloudEvent:
+      name: DaqStatusCloudEvent
+      title: "DaqStatus CloudEvent (1.0)"
+      contentType: application/json
+      payload:
+        allOf:
+          - $ref: "../../system/domain_service/domain_service.schema.json#/$defs/CloudEvent"
+          - type: object
+            properties:
+              type:
+                const: "org.muon.daq.status.v1"
+              data:
+                $ref: "daq_status.schema.json"
+    DaqMetricsCloudEvent:
+      name: DaqMetricsCloudEvent
+      title: "DaqMetrics CloudEvent (1.0)"
+      contentType: application/json
+      payload:
+        allOf:
+          - $ref: "../../system/domain_service/domain_service.schema.json#/$defs/CloudEvent"
+          - type: object
+            properties:
+              type:
+                const: "org.muon.daq.metrics.v1"
+              data:
+                type: object

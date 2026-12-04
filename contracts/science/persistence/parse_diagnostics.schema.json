@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/persistence/parse_diagnostics.schema.json",
+  "title": "ParseDiagnostics",
+  "description": "Realtime inline frame-parsing diagnostic summary emitted on MCAP channel /daq/parse_diag alongside immutable /daq/raw_frames (daq:ADR-010, daq:FR-004, daq:FR-009).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "frame_index",
+    "device_timestamp_ticks",
+    "unwrapped_ticks",
+    "byte_length",
+    "crc_ok",
+    "sync_ok",
+    "chip_frame_count",
+    "hit_count",
+    "observed_at_mono_ns"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "frame_index": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "device_timestamp_ticks": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "unwrapped_ticks": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "byte_length": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "crc_ok": {
+      "type": "boolean"
+    },
+    "sync_ok": {
+      "type": "boolean"
+    },
+    "chip_frame_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "hit_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "temp_raw": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "vt_raw": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "sr_raw": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "cr0_raw": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "cr1_raw": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "error_flags": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "observed_at_mono_ns": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

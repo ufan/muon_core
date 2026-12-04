@@ -193,6 +193,7 @@ Fixed 4-byte frame returned on `EP 0x81` within `0..2 s` of every host command:
 - `return_op_type = 0x00`: back-end command decode error; host shall **resend** the command (bounded retry before escalating to recovery).
 - `return_op_type in {0x01..0x07}` (front-end commands): `value` is an 8-bit ADM acknowledgement bitmap (`bit i = 1` means ADM `i` received the command). For `Check (0x01)`, `value` is the discovered online ADM bitmap.
 - `return_op_type = 0x81` (back-end command): `value = 0x00` means back-end rejected/error; any non-zero `value` (`.docx` table shows `0x01`) means accepted.
+- **Hardware-observed undocumented back-end status op (`0x82`, observed 2026-12-04 in `F2` `150only@v1/run-30.dat`):** An interleaved mid-stream status frame `FA 82 07 FE` appears between USB frames `1952` and `1953`. Wire demuxers MUST accept any 8-bit `return_op_type` inside `0xFA .. 0xFE` frames, log them to `/daq/status_frames`, and reject mismatched opcodes only during active command-transaction validation (`DAQ-9`).
 
 ## 6. DCM to Host Acquisition Data
 
@@ -251,6 +252,7 @@ Rules and proven clarifications:
 - **`ee` (`word_count`, hardware-verified):** `.docx` leaves the base of `word_nr` implicit. Golden captures prove `ee = num_hits + 4` (excludes DW 0 header; includes 1 temperature word + `num_hits` channel words + 3 trailer telemetry words). Total Chip Frame size is `ee + 1` words (`5` words when `num_hits = 0`; `133` words / `ee = 0x84` in baseline mode with all 128 channels).
 - **Empty chip frames (`.docx`):** Even if a chip has zero over-threshold hits, its 5-word empty `Chip Frame` is still uploaded so the 3-layer frame structure stays invariant.
 - **Zero suppression:** Cosmic mode (`0x0B`) uploads only over-threshold channels; baseline mode (`0x0F`) uploads all 128 channels.
+- **Hardware-observed channel ID `0x80` (verified 2026-12-04 in `F2` `150only@v1/run-30.dat`):** Real cosmic captures contain occasional hit-region words with `xx = 0x80` (e.g. `80 00 3C 50` in `f2_cosmic_midstatus_t0.dat` USB frame `#0`, Chip `#1`, Hit `#18`, immediately preceding the `0x81`/`0x82`/`0x83` ADAS1128 trailer words). Wire-level `ChipFrame` decoders MUST accept `xx <= 0x80` (or full `uint8_t`) without aborting frame validation and defer channel filtering (`0..127` vs `0x80` diagnostic word) to `muon_preprocess`.
 
 ## 7. Event Aggregation Guidance (Wire-Level)
 

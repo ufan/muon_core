@@ -109,6 +109,7 @@
           "format_id": {
             "type": "string",
             "enum": [
+              "mcap.v1",
               "muon.rawseg.v1",
               "legacy.fx3.dat"
             ]
