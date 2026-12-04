@@ -1121,6 +1121,14 @@ void DqmAnalyzer::OnDecodedFrame(const DecodedBoardFrame& frame) {
       }
     }
 
+    // Baseline calibration frames (0x0F) intentionally read out all 2,304 channels per frame;
+    // keep DAQ + chip telemetry active above, but do not feed 0x0F frames into cosmic trigger
+    // rate, hot-strip, or TBM microphonics EXCAVATING classifiers.
+    if (frame.trigger_mode == 0x0FU) {
+      d.UpdateRegistryHealthAndAlertCountsLocked();
+      return;
+    }
+
     // Assemble trigger by event_key.
     auto it = d.active_triggers.find(frame.event_key);
     if (it == d.active_triggers.end()) {
