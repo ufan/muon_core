@@ -566,9 +566,16 @@ struct MockFx3BoardAdapter::Impl {
 
     callbacks.OnStepProgress({"load_thresholds_0x04", 3U, 6U});
     std::vector<std::byte> cmd;
-    std::size_t flat_chip = 0;
     for (std::uint8_t board_bit : boards) {
-      for (std::size_t chip = 0; chip < cfg.board.chips_per_adm; ++chip, ++flat_chip) {
+      std::size_t adm_index = 0;
+      for (unsigned bit = 0; bit < 8U; ++bit) {
+        if (board_bit == static_cast<std::uint8_t>(1U << bit)) {
+          adm_index = bit;
+          break;
+        }
+      }
+      for (std::size_t chip = 0; chip < cfg.board.chips_per_adm; ++chip) {
+        const std::size_t flat_chip = adm_index * cfg.board.chips_per_adm + chip;
         const auto abs_ths = SelectChipThresholds(cfg.board, flat_chip);
         if (!EncodeThresholdDataCommand(board_bit, static_cast<std::uint8_t>(chip),
                                         abs_ths, cfg.board.threshold_convention, cmd)) {

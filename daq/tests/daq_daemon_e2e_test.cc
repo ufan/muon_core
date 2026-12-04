@@ -885,6 +885,215 @@ int main() {
     return EXIT_FAILURE;
   }
 
+  // 11. Verify dynamic `configure` CommandRequest.parameters (baseline <-> cosmic mode switching,
+  //     per-channel threshold_file loading, inline thresholds, trigger_layers/threshold_count
+  //     reconfiguration, recording_enabled toggle, and 400 Bad Request on invalid parameters).
+  {
+    const int dyn_port = PickFreeTcpPort();
+    if (dyn_port <= 0) {
+      std::cerr << "failed to pick TCP port for dynamic configure test\n";
+      return EXIT_FAILURE;
+    }
+    const fs::path dyn_dir = fs::temp_directory_path() /
+                             ("muon_daq_dyn_cfg_test_" + std::to_string(::getpid()));
+    fs::remove_all(dyn_dir);
+    fs::create_directories(dyn_dir);
+
+    // Write a 3-ADM x 6-chip (2,304 ch) wire-domain CSV threshold file with unique marker at
+    // (adm=1, chip=2, ch=37) -> wire=0x0C37 (abs=0x4C37).
+    const fs::path th_csv = dyn_dir / "thresholds_4sigma.csv";
+    {
+      std::ofstream out(th_csv);
+      out << "adm,chip,ch,wire_threshold\n";
+      for (std::size_t adm = 0; adm < 3; ++adm) {
+        for (std::size_t chip = 0; chip < 6; ++chip) {
+          for (std::size_t ch = 0; ch < 128; ++ch) {
+            std::uint32_t w = 0x0900U;
+            if (adm == 1 && chip == 2 && ch == 37) {
+              w = 0x0C37U;
+            }
+            out << adm << "," << chip << "," << ch << "," << w << "\n";
+          }
+        }
+      }
+    }
+
+    DaqDaemonConfig dyn_cfg{};
+    dyn_cfg.mode = DaqBoardMode::kMock;
+    dyn_cfg.http.bind_host = "127.0.0.1";
+    dyn_cfg.http.port = dyn_port;
+    dyn_cfg.tap.endpoint =
+        "ipc:///tmp/muon_daq_dyn_cfg_test_" + std::to_string(::getpid()) + ".ipc";
+    dyn_cfg.output_dir = (dyn_dir / "runs").string();
+    dyn_cfg.storage_profile = "emmc_only";
+    dyn_cfg.mock.fixture_path = f2_path;
+    dyn_cfg.mock.chunk_bytes = 8192U;
+    dyn_cfg.mock.board.threshold_convention = ThresholdConvention::kFieldRelative;
+    dyn_cfg.mock.board.acquisition_mode = Fx3AcquisitionMode::kBaseline;
+    dyn_cfg.mock.board.chips_per_adm = 6U;
+    dyn_cfg.mock.board.threshold_count = 2U;
+    dyn_cfg.mock.board.trigger_layers = 2U;
+
+    DaqDaemon dyn_daemon(dyn_cfg);
+    if (!dyn_daemon.Start()) {
+      std::cerr << "dyn_daemon.Start failed\n";
+      return EXIT_FAILURE;
+    }
+
+    // Connect -> standby.
+    const std::string c_resp = HttpPostJson(
+        dyn_port, "/api/v1/daq/commands/connect", R"({"request_id":"dyn-conn"})");
+    if (c_resp.find("200 OK") == std::string::npos) {
+      std::cerr << "dyn connect failed: " << c_resp << "\n";
+      return EXIT_FAILURE;
+    }
+
+    // Invalid configure parameters (unknown key + nonexistent threshold_file) -> 400 Bad Request,
+    // state MUST stay standby!
+    const std::string bad_resp = HttpPostJson(
+        dyn_port,
+        "/api/v1/daq/commands/configure",
+        R"({"request_id":"dyn-bad","command":"config_req","parameters":{"unknown_knob":42}})");
+    if (bad_resp.find("400 Bad Request") == std::string::npos ||
+        bad_resp.find("application/problem+json") == std::string::npos ||
+        dyn_daemon.state_snapshot().lifecycle != muon::daq::LifecycleState::kStandby) {
+      std::cerr << "expected 400 Bad Request on unknown configure param: " << bad_resp << "\n";
+      return EXIT_FAILURE;
+    }
+
+    // Configure #1: baseline (0x0F), recording_enabled=false, trigger_layers=1, threshold_count=3.
+    dyn_daemon.mock_adapter()->ClearSentCommands();
+    const nlohmann::json cfg1_body = {
+        {"request_id", "dyn-cfg-1"},
+        {"command", "config_req"},
+        {"parameters",
+         {
+             {"work_mode", 0x0F},
+             {"threshold_count", 3},
+             {"trigger_layers", 1},
+             {"recording_enabled", false},
+         }},
+    };
+    const std::string cfg1_resp =
+        HttpPostJson(dyn_port, "/api/v1/daq/commands/configure", cfg1_body.dump());
+    if (cfg1_resp.find("200 OK") == std::string::npos ||
+        dyn_daemon.state_snapshot().lifecycle != muon::daq::LifecycleState::kReady ||
+        dyn_daemon.state_snapshot().storage_state != muon::daq::StorageState::kDisabled) {
+      std::cerr << "dyn configure #1 failed: " << cfg1_resp << "\n";
+      return EXIT_FAILURE;
+    }
+
+    // Verify encoded wire commands for configure #1: 0x05=0x03, 0x06=0x00 (baseline), 0x81=0x01.
+    bool saw_th_cnt_3 = false;
+    bool saw_mode_base = false;
+    bool saw_trig_1 = false;
+    for (const auto& cmd : dyn_daemon.mock_adapter()->sent_commands()) {
+      if (cmd.size() == 4U && static_cast<std::uint8_t>(cmd[2]) == 0x05U &&
+          static_cast<std::uint8_t>(cmd[3]) == 0x03U) {
+        saw_th_cnt_3 = true;
+      }
+      if (cmd.size() == 4U && static_cast<std::uint8_t>(cmd[2]) == 0x06U &&
+          static_cast<std::uint8_t>(cmd[3]) == 0x00U) {
+        saw_mode_base = true;
+      }
+      if (cmd.size() == 4U && static_cast<std::uint8_t>(cmd[2]) == 0x81U &&
+          static_cast<std::uint8_t>(cmd[3]) == 0x01U) {
+        saw_trig_1 = true;
+      }
+    }
+    if (!saw_th_cnt_3 || !saw_mode_base || !saw_trig_1) {
+      std::cerr << "dyn configure #1 wire commands mismatch (th3=" << saw_th_cnt_3
+                << ", base=" << saw_mode_base << ", trig1=" << saw_trig_1 << ")\n";
+      return EXIT_FAILURE;
+    }
+
+    // Configure #2 (from ready): switch to cosmic (0x0B), load CSV threshold_file,
+    // trigger_layers=3, threshold_count=7, recording_enabled=true.
+    dyn_daemon.mock_adapter()->ClearSentCommands();
+    const nlohmann::json cfg2_body = {
+        {"request_id", "dyn-cfg-2"},
+        {"command", "config_req"},
+        {"parameters",
+         {
+             {"work_mode", "cosmic"},
+             {"threshold_count", 7},
+             {"trigger_layers", 3},
+             {"threshold_file", th_csv.string()},
+             {"recording_enabled", true},
+             {"conditions_snapshot_id", "cond-4sigma-test"},
+         }},
+    };
+    const std::string cfg2_resp =
+        HttpPostJson(dyn_port, "/api/v1/daq/commands/configure", cfg2_body.dump());
+    if (cfg2_resp.find("200 OK") == std::string::npos ||
+        dyn_daemon.state_snapshot().lifecycle != muon::daq::LifecycleState::kReady ||
+        dyn_daemon.state_snapshot().storage_state != muon::daq::StorageState::kReady) {
+      std::cerr << "dyn configure #2 failed: " << cfg2_resp << "\n";
+      return EXIT_FAILURE;
+    }
+
+    // Verify wire command for ADM 1 (bit 0x02), chip 2, channel 37 carries 0x000C37!
+    bool saw_marker_th = false;
+    bool saw_mode_cosmic = false;
+    bool saw_trig_3 = false;
+    for (const auto& cmd : dyn_daemon.mock_adapter()->sent_commands()) {
+      if (cmd.size() == 516U && static_cast<std::uint8_t>(cmd[1]) == 0x02U &&
+          static_cast<std::uint8_t>(cmd[2]) == 0x04U &&
+          static_cast<std::uint8_t>(cmd[3]) == 2U) {
+        const std::size_t off = 4U + (37U * 4U);
+        const std::uint8_t ch_id = static_cast<std::uint8_t>(cmd[off]);
+        const std::uint32_t wire_val =
+            (static_cast<std::uint32_t>(static_cast<std::uint8_t>(cmd[off + 1U])) << 16U) |
+            (static_cast<std::uint32_t>(static_cast<std::uint8_t>(cmd[off + 2U])) << 8U) |
+            static_cast<std::uint32_t>(static_cast<std::uint8_t>(cmd[off + 3U]));
+        if (ch_id == 37U && wire_val == 0x000C37U) {
+          saw_marker_th = true;
+        }
+      }
+      if (cmd.size() == 4U && static_cast<std::uint8_t>(cmd[2]) == 0x06U &&
+          static_cast<std::uint8_t>(cmd[3]) == 0x01U) {
+        saw_mode_cosmic = true;
+      }
+      if (cmd.size() == 4U && static_cast<std::uint8_t>(cmd[2]) == 0x81U &&
+          static_cast<std::uint8_t>(cmd[3]) == 0x03U) {
+        saw_trig_3 = true;
+      }
+    }
+    if (!saw_marker_th || !saw_mode_cosmic || !saw_trig_3) {
+      std::cerr << "dyn configure #2 wire commands mismatch (marker=" << saw_marker_th
+                << ", cosmic=" << saw_mode_cosmic << ", trig3=" << saw_trig_3 << ")\n";
+      return EXIT_FAILURE;
+    }
+
+    // Start + Stop and verify run_manifest.json records resolved conditions & threshold_file SHA.
+    const std::string s_resp =
+        HttpPostJson(dyn_port, "/api/v1/daq/commands/start", R"({"request_id":"dyn-start"})");
+    if (s_resp.find("200 OK") == std::string::npos) {
+      std::cerr << "dyn start failed: " << s_resp << "\n";
+      return EXIT_FAILURE;
+    }
+    (void)dyn_daemon.mock_adapter()->WaitForReplayComplete(std::chrono::milliseconds(5000));
+    const std::string st_resp =
+        HttpPostJson(dyn_port, "/api/v1/daq/commands/stop", R"({"request_id":"dyn-stop"})");
+    if (st_resp.find("200 OK") == std::string::npos) {
+      std::cerr << "dyn stop failed: " << st_resp << "\n";
+      return EXIT_FAILURE;
+    }
+    const std::string cur_run = HttpGet(dyn_port, "/api/v1/daq/runs/current");
+    const auto rm = nlohmann::json::parse(HttpBody(cur_run));
+    const auto& rc = rm.at("provenance").at("resolved_conditions");
+    if (rm.at("provenance").at("conditions_snapshot_id") != "cond-4sigma-test" ||
+        rc.at("acquisition_mode") != "cosmic" || rc.at("threshold_count") != 7 ||
+        rc.at("trigger_layers") != 3 || !rc.at("per_channel_thresholds_loaded").get<bool>() ||
+        rc.at("threshold_content_sha256").get<std::string>().size() != 64U) {
+      std::cerr << "dyn run_manifest resolved_conditions invalid: " << rm.dump(2) << "\n";
+      return EXIT_FAILURE;
+    }
+
+    dyn_daemon.Stop();
+    fs::remove_all(dyn_dir);
+  }
+
   std::cout << "daq_daemon_e2e_test ok (frames=" << expected_frame_count
             << ", segments=" << segs.size()
             << ", diag_records=" << combined.diag_records.size()

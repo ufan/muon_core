@@ -24,6 +24,7 @@ add_library(muon_daq_core
   src/core/device_state_machine.cc
   src/core/command_dispatcher.cc
   src/hardware/fx3_stream_demuxer.cc
+  src/hardware/fx3_threshold_loader.cc
   src/hardware/fx3_wire_codec.cc
   src/persistence/raw_segment.cc
   src/stream/raw_frame_bus.cc
@@ -253,6 +254,15 @@ target_link_libraries(muon_daq_control_server_smoke
     Threads::Threads
 )
 
+add_executable(muon_daq_fx3_threshold_loader_test
+  tests/fx3_threshold_loader_test.cc
+)
+target_link_libraries(muon_daq_fx3_threshold_loader_test
+  PRIVATE
+    muon_daq_core
+    nlohmann_json::nlohmann_json
+)
+
 add_executable(muon_daq_fx3_wire_codec_test
   tests/fx3_wire_codec_test.cc
 )
@@ -324,6 +334,9 @@ if(BUILD_TESTING)
   add_test(NAME daq.control_server_smoke COMMAND muon_daq_control_server_smoke)
   set_tests_properties(daq.control_server_smoke PROPERTIES LABELS "daq:FR-007;daq:FR-009")
 
+  add_test(NAME daq.fx3_threshold_loader_test COMMAND muon_daq_fx3_threshold_loader_test)
+  set_tests_properties(daq.fx3_threshold_loader_test PROPERTIES LABELS "daq:FR-003;daq:FR-007")
+
   add_test(NAME daq.fx3_wire_codec_test COMMAND muon_daq_fx3_wire_codec_test)
   set_tests_properties(daq.fx3_wire_codec_test PROPERTIES LABELS "daq:FR-003;daq:FR-004;daq:FR-009")
 
@@ -353,6 +366,7 @@ install(FILES include/muon/daq/core/device_state_machine.hh
 install(FILES include/muon/daq/hardware/board_adapter.hh
   include/muon/daq/hardware/fx3_protocol.hh
   include/muon/daq/hardware/fx3_stream_demuxer.hh
+  include/muon/daq/hardware/fx3_threshold_loader.hh
   include/muon/daq/hardware/fx3_wire_codec.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/hardware)
 install(FILES include/muon/daq/persistence/raw_segment.hh
   include/muon/daq/persistence/sha256.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/persistence)

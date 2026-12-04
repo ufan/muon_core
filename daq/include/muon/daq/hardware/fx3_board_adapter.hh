@@ -66,7 +66,7 @@ struct Fx3BoardConfig {
 
   // Default absolute threshold applied to all 128 channels when `chip_thresholds` has no entry.
   std::uint32_t default_absolute_threshold{kFx3DefaultAbsoluteThreshold};
-  // Optional per-chip absolute thresholds indexed by (online_board_ordinal * chips_per_adm + chip).
+  // Optional per-chip absolute thresholds indexed by (adm_index * chips_per_adm + chip).
   std::vector<std::array<std::uint32_t, kFx3ChannelsPerChip>> chip_thresholds{};
 
   std::uint32_t status_timeout_ms{kFx3DefaultStatusTimeoutMs};

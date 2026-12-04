@@ -4,21 +4,26 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <utility>
 
 #include <nlohmann/json.hpp>
 
 #include "muon/daq/buffer/monotonic_event_signal.hh"
+#include "muon/daq/hardware/fx3_threshold_loader.hh"
 #include "muon/daq/hardware/fx3_wire_codec.hh"
 #include "muon/daq/persistence/sha256.hh"
 #include "readerwriterqueue.h"
@@ -218,6 +223,7 @@ struct DaqDaemon::Impl {
   // Active recording session state (guarded by recorder_mu).
   bool run_active{false};
   bool recording_enabled{false};
+  bool recording_disabled_override{false};
   std::uint64_t active_run_generation{0};
   std::string active_run_dir;
   std::string active_manifest_path;
@@ -312,16 +318,23 @@ struct DaqDaemon::Impl {
     control_server = std::make_unique<LibhvControlServer>(
         config.http,
         fsm,
-        [this](Event cmd, const std::string& req_id) { return HandleCommandHook(cmd, req_id); });
+        [this](Event cmd, const std::string& req_id, const std::string& params_json) {
+          return HandleCommandHook(cmd, req_id, params_json);
+        });
   }
 
   const Fx3BoardConfig& ActiveBoardConfig() const noexcept {
     return (config.mode == DaqBoardMode::kMock) ? config.mock.board : config.fx3;
   }
 
+  bool IsRecordingConfigured() const noexcept {
+    return !config.output_dir.empty() && config.storage_profile != "disabled" &&
+           !recording_disabled_override;
+  }
+
   nlohmann::json BuildResolvedConditionsJson() const {
     const auto& bcfg = ActiveBoardConfig();
-    return nlohmann::json{
+    nlohmann::json cond = {
         {"mode", config.mode == DaqBoardMode::kMock ? "mock" : "fx3"},
         {"threshold_convention",
          bcfg.threshold_convention == ThresholdConvention::kFieldRelative ? "field_relative"
@@ -334,7 +347,18 @@ struct DaqDaemon::Impl {
         {"threshold_count", bcfg.threshold_count},
         {"trigger_layers", bcfg.trigger_layers},
         {"adm_select_override", bcfg.adm_select_override},
+        {"default_absolute_threshold", bcfg.default_absolute_threshold},
+        {"per_channel_thresholds_loaded", !bcfg.chip_thresholds.empty()},
+        {"threshold_chip_slots", bcfg.chip_thresholds.size()},
+        {"recording_enabled", IsRecordingConfigured()},
     };
+    if (!config.threshold_file.empty()) {
+      cond["threshold_file"] = config.threshold_file;
+    }
+    if (!config.threshold_content_sha256.empty()) {
+      cond["threshold_content_sha256"] = config.threshold_content_sha256;
+    }
+    return cond;
   }
 
   void OnRawSlabProduced(SlabLease lease) noexcept {
@@ -611,7 +635,7 @@ struct DaqDaemon::Impl {
     active_manifest_path.clear();
     last_segment_paths.clear();
 
-    recording_enabled = !config.output_dir.empty() && config.storage_profile != "disabled";
+    recording_enabled = IsRecordingConfigured();
 
     const std::uint64_t seq = run_seq.fetch_add(1U, std::memory_order_relaxed) + 1U;
     const std::string run_id = FormatRunId(seq);
@@ -1078,18 +1102,427 @@ struct DaqDaemon::Impl {
     }
   }
 
+  static bool ParseParamUint32(const nlohmann::json& v, std::uint32_t& out) {
+    if (v.is_number_unsigned()) {
+      const auto u = v.get<std::uint64_t>();
+      if (u > 0xFFFFFFFFULL) {
+        return false;
+      }
+      out = static_cast<std::uint32_t>(u);
+      return true;
+    }
+    if (v.is_number_integer()) {
+      const auto i = v.get<std::int64_t>();
+      if (i < 0 || i > 0xFFFFFFFFLL) {
+        return false;
+      }
+      out = static_cast<std::uint32_t>(i);
+      return true;
+    }
+    if (v.is_string()) {
+      const std::string s = v.get<std::string>();
+      if (s.empty() || s[0] == '-' || s[0] == '+') {
+        return false;
+      }
+      errno = 0;
+      char* end = nullptr;
+      const unsigned long long val = std::strtoull(s.c_str(), &end, 0);
+      if (errno != 0 || end == nullptr || *end != '\0' || val > 0xFFFFFFFFULL) {
+        return false;
+      }
+      out = static_cast<std::uint32_t>(val);
+      return true;
+    }
+    return false;
+  }
+
+  static bool ParseWorkModeParam(const nlohmann::json& v, Fx3AcquisitionMode& out) {
+    if (v.is_string()) {
+      std::string s = v.get<std::string>();
+      for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+      if (s == "baseline" || s == "0x0f" || s == "0x00") {
+        out = Fx3AcquisitionMode::kBaseline;
+        return true;
+      }
+      if (s == "cosmic" || s == "0x0b" || s == "0x01") {
+        out = Fx3AcquisitionMode::kCosmic;
+        return true;
+      }
+      return false;
+    }
+    std::uint32_t num = 0;
+    if (ParseParamUint32(v, num)) {
+      if (num == 0x0FU || num == 0x00U) {
+        out = Fx3AcquisitionMode::kBaseline;
+        return true;
+      }
+      if (num == 0x0BU || num == 0x01U) {
+        out = Fx3AcquisitionMode::kCosmic;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Must be called with control_mu held. Validates and applies primitive per-run hardware
+  // parameters from CommandRequest.parameters on `configure` atomically (no partial mutation).
+  bool ApplyConfigureParametersLocked(const std::string& parameters_json, std::string& out_error) {
+    nlohmann::json params;
+    try {
+      params = nlohmann::json::parse(parameters_json);
+    } catch (const std::exception& e) {
+      out_error = std::string("failed to parse configure parameters JSON: ") + e.what();
+      return false;
+    }
+    if (!params.is_object()) {
+      out_error = "configure parameters must be a JSON object";
+      return false;
+    }
+    if (params.empty()) {
+      return true;
+    }
+
+    static const std::set<std::string> kAllowedKeys = {
+        "work_mode",
+        "acquisition_mode",
+        "threshold_mode",
+        "threshold_convention",
+        "threshold_count",
+        "trigger_layers",
+        "chips_per_adm",
+        "adm_select",
+        "adm_select_override",
+        "reg0",
+        "reg0_default",
+        "reg1",
+        "reg1_default",
+        "default_absolute_threshold",
+        "clear_chip_thresholds",
+        "threshold_file",
+        "thresholds",
+        "channels",
+        "chips",
+        "value_domain",
+        "recording_enabled",
+        "conditions_snapshot_id",
+    };
+    for (auto it = params.begin(); it != params.end(); ++it) {
+      if (kAllowedKeys.count(it.key()) == 0U) {
+        out_error = "unknown configure parameter '" + it.key() + "'";
+        return false;
+      }
+    }
+
+    Fx3BoardConfig next_board = ActiveBoardConfig();
+    bool next_recording_disabled = recording_disabled_override;
+    std::string next_snapshot_id = config.conditions_snapshot_id;
+    std::string next_th_file = config.threshold_file;
+    std::string next_th_sha = config.threshold_content_sha256;
+
+    if (params.contains("work_mode") && params.contains("acquisition_mode")) {
+      out_error = "specify only one of 'work_mode' or 'acquisition_mode'";
+      return false;
+    }
+    if (params.contains("work_mode") || params.contains("acquisition_mode")) {
+      const auto& wm =
+          params.contains("work_mode") ? params["work_mode"] : params["acquisition_mode"];
+      if (!ParseWorkModeParam(wm, next_board.acquisition_mode)) {
+        out_error =
+            "invalid work_mode/acquisition_mode (expected 'baseline'|'cosmic'|0x0F|0x0B|0x00|0x01)";
+        return false;
+      }
+    }
+
+    if (params.contains("threshold_mode") && params.contains("threshold_convention")) {
+      out_error = "specify only one of 'threshold_mode' or 'threshold_convention'";
+      return false;
+    }
+    if (params.contains("threshold_mode") || params.contains("threshold_convention")) {
+      const auto& tm = params.contains("threshold_mode") ? params["threshold_mode"]
+                                                         : params["threshold_convention"];
+      if (!tm.is_string()) {
+        out_error = "threshold_mode/threshold_convention must be a string";
+        return false;
+      }
+      std::string s = tm.get<std::string>();
+      for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+      if (s == "field_relative") {
+        next_board.threshold_convention = ThresholdConvention::kFieldRelative;
+      } else if (s == "lab_absolute") {
+        next_board.threshold_convention = ThresholdConvention::kLabAbsolute;
+      } else {
+        out_error = "invalid threshold_convention '" + s +
+                    "' (expected 'field_relative' or 'lab_absolute')";
+        return false;
+      }
+    }
+
+    if (params.contains("chips_per_adm")) {
+      std::uint32_t v = 0;
+      if (!ParseParamUint32(params["chips_per_adm"], v) || v == 0U || v > kFx3MaxRegisterChips ||
+          !IsValidFx3CommandLength(kFx3ShortCommandBytes + (static_cast<std::size_t>(v) * 4U))) {
+        out_error = "invalid chips_per_adm (must be in [1, 255] and avoid 512-byte command length)";
+        return false;
+      }
+      next_board.chips_per_adm = static_cast<std::size_t>(v);
+    }
+
+    if (params.contains("threshold_count")) {
+      std::uint32_t v = 0;
+      if (!ParseParamUint32(params["threshold_count"], v) || v > 255U) {
+        out_error = "invalid threshold_count (must be uint8 in [0, 255])";
+        return false;
+      }
+      next_board.threshold_count = static_cast<std::uint8_t>(v);
+    }
+
+    if (params.contains("trigger_layers")) {
+      std::uint32_t v = 0;
+      if (!ParseParamUint32(params["trigger_layers"], v) || v > 255U) {
+        out_error = "invalid trigger_layers (must be uint8 in [0, 255])";
+        return false;
+      }
+      next_board.trigger_layers = static_cast<std::uint8_t>(v);
+    }
+
+    if (params.contains("adm_select") && params.contains("adm_select_override")) {
+      out_error = "specify only one of 'adm_select' or 'adm_select_override'";
+      return false;
+    }
+    if (params.contains("adm_select") || params.contains("adm_select_override")) {
+      const auto& am =
+          params.contains("adm_select") ? params["adm_select"] : params["adm_select_override"];
+      std::uint32_t v = 0;
+      if (!ParseParamUint32(am, v) || v > 255U) {
+        out_error = "invalid adm_select_override (must be uint8 in [0, 255])";
+        return false;
+      }
+      next_board.adm_select_override = static_cast<std::uint8_t>(v);
+    }
+
+    if (params.contains("reg0") || params.contains("reg0_default")) {
+      const auto& r0 = params.contains("reg0") ? params["reg0"] : params["reg0_default"];
+      std::uint32_t v = 0;
+      if (!ParseParamUint32(r0, v) || v > kFx3MaxUInt24) {
+        out_error = "invalid reg0_default (must be 24-bit unsigned)";
+        return false;
+      }
+      next_board.reg0_default = v;
+    }
+
+    if (params.contains("reg1") || params.contains("reg1_default")) {
+      const auto& r1 = params.contains("reg1") ? params["reg1"] : params["reg1_default"];
+      std::uint32_t v = 0;
+      if (!ParseParamUint32(r1, v) || v > kFx3MaxUInt24) {
+        out_error = "invalid reg1_default (must be 24-bit unsigned)";
+        return false;
+      }
+      next_board.reg1_default = v;
+    }
+
+    const bool has_default_th = params.contains("default_absolute_threshold");
+    if (has_default_th) {
+      std::uint32_t v = 0;
+      if (!ParseParamUint32(params["default_absolute_threshold"], v)) {
+        out_error = "invalid default_absolute_threshold";
+        return false;
+      }
+      next_board.default_absolute_threshold = v;
+    }
+
+    const bool has_th_file = params.contains("threshold_file");
+    const bool has_inline_th =
+        params.contains("thresholds") || params.contains("channels") || params.contains("chips");
+    if (has_th_file && has_inline_th) {
+      out_error = "specify either 'threshold_file' or inline 'thresholds'/'channels'/'chips', not both";
+      return false;
+    }
+
+    bool explicit_clear = false;
+    bool explicit_keep = false;
+    if (params.contains("clear_chip_thresholds")) {
+      if (!params["clear_chip_thresholds"].is_boolean()) {
+        out_error = "clear_chip_thresholds must be a boolean";
+        return false;
+      }
+      explicit_clear = params["clear_chip_thresholds"].get<bool>();
+      explicit_keep = !explicit_clear;
+    }
+
+    if (explicit_clear || (has_default_th && !has_th_file && !has_inline_th && !explicit_keep)) {
+      next_board.chip_thresholds.clear();
+      next_th_file.clear();
+      next_th_sha.clear();
+    }
+
+    if (has_th_file) {
+      if (!params["threshold_file"].is_string()) {
+        out_error = "threshold_file must be a string path";
+        return false;
+      }
+      const std::string path = params["threshold_file"].get<std::string>();
+      if (path.empty()) {
+        next_board.chip_thresholds.clear();
+        next_th_file.clear();
+        next_th_sha.clear();
+      } else {
+        const auto loaded = LoadFx3ThresholdsFromFile(
+            path, next_board.chips_per_adm, next_board.threshold_convention,
+            next_board.default_absolute_threshold);
+        if (!loaded.ok) {
+          out_error = loaded.error;
+          return false;
+        }
+        next_board.chip_thresholds = loaded.chip_thresholds;
+        next_th_file = path;
+        next_th_sha = loaded.content_sha256;
+      }
+    } else if (has_inline_th) {
+      nlohmann::json th_obj;
+      if (params.contains("thresholds")) {
+        if (!params["thresholds"].is_object()) {
+          out_error = "'thresholds' parameter must be a JSON object";
+          return false;
+        }
+        th_obj = params["thresholds"];
+      } else {
+        th_obj = nlohmann::json::object();
+        if (params.contains("channels")) {
+          th_obj["channels"] = params["channels"];
+        }
+        if (params.contains("chips")) {
+          th_obj["chips"] = params["chips"];
+        }
+        if (params.contains("value_domain")) {
+          th_obj["value_domain"] = params["value_domain"];
+        }
+      }
+      const auto loaded = LoadFx3ThresholdsFromJson(
+          th_obj.dump(), next_board.chips_per_adm, next_board.threshold_convention,
+          next_board.default_absolute_threshold);
+      if (!loaded.ok) {
+        out_error = loaded.error;
+        return false;
+      }
+      next_board.chip_thresholds = loaded.chip_thresholds;
+      next_th_file = "<inline>";
+      next_th_sha = loaded.content_sha256;
+    }
+
+    // Re-validate default and any retained chip_thresholds against the effective convention.
+    std::uint32_t check_wire = 0;
+    if (!ConvertFx3ThresholdToWire(
+            next_board.default_absolute_threshold, next_board.threshold_convention, check_wire)) {
+      out_error = "default_absolute_threshold out of valid range for active threshold_convention";
+      return false;
+    }
+    for (std::size_t idx = 0; idx < next_board.chip_thresholds.size(); ++idx) {
+      for (std::size_t ch = 0; ch < kFx3ChannelsPerChip; ++ch) {
+        if (!ConvertFx3ThresholdToWire(
+                next_board.chip_thresholds[idx][ch], next_board.threshold_convention, check_wire)) {
+          out_error = "existing per-channel thresholds incompatible with new threshold_convention "
+                      "(pass clear_chip_thresholds=true or reload thresholds)";
+          return false;
+        }
+      }
+    }
+
+    if (params.contains("recording_enabled")) {
+      if (!params["recording_enabled"].is_boolean()) {
+        out_error = "recording_enabled must be a boolean";
+        return false;
+      }
+      const bool want_rec = params["recording_enabled"].get<bool>();
+      if (want_rec && (config.output_dir.empty() || config.storage_profile == "disabled")) {
+        out_error =
+            "cannot enable recording_enabled=true when daemon has no output_dir or storage_profile=disabled";
+        return false;
+      }
+      next_recording_disabled = !want_rec;
+    }
+
+    if (params.contains("conditions_snapshot_id")) {
+      if (!params["conditions_snapshot_id"].is_string() ||
+          params["conditions_snapshot_id"].get<std::string>().empty()) {
+        out_error = "conditions_snapshot_id must be a non-empty string";
+        return false;
+      }
+      next_snapshot_id = params["conditions_snapshot_id"].get<std::string>();
+    }
+
+    // Commit validated configuration atomically while preserving adapter callbacks.
+    if (config.mode == DaqBoardMode::kMock) {
+      config.mock.board = next_board;
+      if (mock_adapter_owned) {
+        MockFx3BoardConfig mcfg = mock_adapter_owned->config();
+        const auto saved_raw = mcfg.board.on_raw_slab;
+        const auto saved_lost = mcfg.board.on_transport_lost;
+        const auto saved_status = mcfg.board.on_status_frame;
+        mcfg.board = next_board;
+        mcfg.board.on_raw_slab = saved_raw;
+        mcfg.board.on_transport_lost = saved_lost;
+        mcfg.board.on_status_frame = saved_status;
+        mock_adapter_owned->UpdateConfig(mcfg);
+      }
+    } else {
+      config.fx3 = next_board;
+      if (fx3_adapter_owned) {
+        Fx3BoardConfig fcfg = fx3_adapter_owned->config();
+        const auto saved_raw = fcfg.on_raw_slab;
+        const auto saved_lost = fcfg.on_transport_lost;
+        const auto saved_status = fcfg.on_status_frame;
+        fcfg = next_board;
+        fcfg.on_raw_slab = saved_raw;
+        fcfg.on_transport_lost = saved_lost;
+        fcfg.on_status_frame = saved_status;
+        fx3_adapter_owned->UpdateConfig(fcfg);
+      }
+    }
+
+    recording_disabled_override = next_recording_disabled;
+    config.conditions_snapshot_id = std::move(next_snapshot_id);
+    config.threshold_file = std::move(next_th_file);
+    config.threshold_content_sha256 = std::move(next_th_sha);
+    fsm.SetStorageState(IsRecordingConfigured() ? StorageState::kReady : StorageState::kDisabled);
+    return true;
+  }
+
   // Invoked by LibhvControlServer while holding LibhvControlServer::Impl::state_mu.
   // MUST NEVER call control_server->UpdateMetrics() or PublishStatusUpdate() directly!
-  TransitionResult HandleCommandHook(Event cmd_event, const std::string& request_id) {
+  CommandHookResult HandleCommandHook(Event cmd_event,
+                                      const std::string& request_id,
+                                      const std::string& parameters_json) {
     std::lock_guard<std::mutex> lk(control_mu);
 
     const LifecycleState before_state = fsm.snapshot().lifecycle;
     const FaultSubstate before_sub = fsm.snapshot().fault_substate;
     const bool was_rearm_only = fsm.snapshot().rearm_volatile_only;
 
+    if (cmd_event == Event::kConfigRequested && !parameters_json.empty()) {
+      if (before_state != LifecycleState::kStandby && before_state != LifecycleState::kReady) {
+        CommandHookResult rej{};
+        rej.transition = fsm.Handle(cmd_event);
+        return rej;
+      }
+      std::string param_err;
+      if (!ApplyConfigureParametersLocked(parameters_json, param_err)) {
+        CommandHookResult bad{};
+        bad.invalid_parameters = true;
+        bad.error_code = "INVALID_PARAMETERS";
+        bad.error_detail = std::move(param_err);
+        return bad;
+      }
+    }
+
     TransitionResult res = fsm.Handle(cmd_event);
     if (!res.accepted) {
-      return res;
+      CommandHookResult rej{};
+      rej.transition = std::move(res);
+      return rej;
     }
 
     CommandContext ctx{};
@@ -1130,7 +1563,7 @@ struct DaqDaemon::Impl {
           final_summary = fsm.Handle(Event::kStorageFull).action_summary;
           break;
         }
-        if (!config.output_dir.empty() && config.storage_profile != "disabled") {
+        if (IsRecordingConfigured()) {
           fsm.SetStorageState(StorageState::kRecording);
         }
         const WorkflowKind start_kind =
@@ -1140,7 +1573,7 @@ struct DaqDaemon::Impl {
           final_summary = fsm.Handle(Event::kWorkflowSucceeded).action_summary;
         } else {
           RequestPipelineDrainAndWait();
-          if (!config.output_dir.empty() && config.storage_profile != "disabled") {
+          if (IsRecordingConfigured()) {
             fsm.SetStorageState(StorageState::kReady);
           }
           (void)fsm.Handle(wf.kind == WorkflowOutcome::Kind::kTimeout ? Event::kWorkflowTimeout
@@ -1154,7 +1587,7 @@ struct DaqDaemon::Impl {
       case LifecycleState::kStopping: {
         const WorkflowOutcome wf = RunBoardWorkflowLocked(WorkflowKind::kStop);
         RequestPipelineDrainAndWait();
-        if (!config.output_dir.empty() && config.storage_profile != "disabled") {
+        if (IsRecordingConfigured()) {
           fsm.SetStorageState(StorageState::kReady);
         }
         if (wf.kind == WorkflowOutcome::Kind::kSucceeded) {
@@ -1182,7 +1615,7 @@ struct DaqDaemon::Impl {
               stop_wf->Start(noop);
             }
             RequestPipelineDrainAndWait();
-            if (!config.output_dir.empty() && config.storage_profile != "disabled") {
+            if (IsRecordingConfigured()) {
               fsm.SetStorageState(StorageState::kReady);
             }
           }
@@ -1195,7 +1628,7 @@ struct DaqDaemon::Impl {
       case LifecycleState::kDisconnected: {
         DisconnectAdapterLocked();
         RequestPipelineDrainAndWait();
-        if (!config.output_dir.empty() && config.storage_profile != "disabled") {
+        if (IsRecordingConfigured()) {
           fsm.SetStorageState(StorageState::kReady);
         } else {
           fsm.SetStorageState(StorageState::kDisabled);
@@ -1211,15 +1644,15 @@ struct DaqDaemon::Impl {
     metrics_dirty.store(true, std::memory_order_release);
     telemetry_cv.notify_one();
 
-    TransitionResult out{};
-    out.accepted = true;
-    out.previous = before_state;
-    out.previous_fault_substate = before_sub;
-    out.next = fsm.snapshot().lifecycle;
-    out.next_fault_substate = fsm.snapshot().fault_substate;
-    out.health = fsm.snapshot().CompositeHealth();
-    out.action_summary = std::move(final_summary);
-    return out;
+    CommandHookResult hook_out{};
+    hook_out.transition.accepted = true;
+    hook_out.transition.previous = before_state;
+    hook_out.transition.previous_fault_substate = before_sub;
+    hook_out.transition.next = fsm.snapshot().lifecycle;
+    hook_out.transition.next_fault_substate = fsm.snapshot().fault_substate;
+    hook_out.transition.health = fsm.snapshot().CompositeHealth();
+    hook_out.transition.action_summary = std::move(final_summary);
+    return hook_out;
   }
 };
 

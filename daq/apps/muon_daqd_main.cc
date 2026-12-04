@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "muon/daq/core/daq_daemon.hh"
+#include "muon/daq/hardware/fx3_threshold_loader.hh"
 
 namespace {
 
@@ -26,6 +27,8 @@ void PrintUsage(std::ostream& out, const char* prog) {
       << "  --storage-profile=<profile>           disabled|emmc_only|external_ssd (default: emmc_only when --output-dir set)\n"
       << "  --threshold-mode=field_relative|lab_absolute\n"
       << "                                        Threshold wire convention (default: field_relative)\n"
+      << "  --threshold-file=<path>               Optional JSON/CSV per-channel threshold table (adm,chip,ch,threshold)\n"
+      << "  --default-threshold=<val>             Default absolute ADC threshold (decimal or 0x hex, default: 0x4A00)\n"
       << "  --acq-mode=cosmic|baseline            Acquisition mode (default: cosmic)\n"
       << "  --trigger-layers=<n>                  Back-end trigger layer count for opcode 0x81 (default: 3)\n"
       << "  --chips-per-adm=<n>                   Chips per ADM board (default: 6)\n"
@@ -95,6 +98,7 @@ int main(int argc, char** argv) {
   cfg.mock.board.threshold_convention = ThresholdConvention::kFieldRelative;
   cfg.mock.board.acquisition_mode = Fx3AcquisitionMode::kCosmic;
   bool storage_profile_explicit = false;
+  std::string threshold_file_arg;
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -160,6 +164,18 @@ int main(int argc, char** argv) {
       }
       cfg.fx3.threshold_convention = conv;
       cfg.mock.board.threshold_convention = conv;
+    } else if (MatchesOption(arg, "--threshold-file")) {
+      if (!ExtractOption(argc, argv, i, "--threshold-file", val)) return EXIT_FAILURE;
+      threshold_file_arg = val;
+    } else if (MatchesOption(arg, "--default-threshold")) {
+      if (!ExtractOption(argc, argv, i, "--default-threshold", val)) return EXIT_FAILURE;
+      unsigned long th = 0;
+      if (!ParseUnsigned(val, th) || th > 0xFFFFFFFFUL) {
+        std::cerr << "error: invalid --default-threshold '" << val << "'\n";
+        return EXIT_FAILURE;
+      }
+      cfg.fx3.default_absolute_threshold = static_cast<std::uint32_t>(th);
+      cfg.mock.board.default_absolute_threshold = static_cast<std::uint32_t>(th);
     } else if (MatchesOption(arg, "--acq-mode")) {
       if (!ExtractOption(argc, argv, i, "--acq-mode", val)) return EXIT_FAILURE;
       Fx3AcquisitionMode mode = Fx3AcquisitionMode::kCosmic;
@@ -242,6 +258,28 @@ int main(int argc, char** argv) {
   }
   if (!storage_profile_explicit) {
     cfg.storage_profile = cfg.output_dir.empty() ? "disabled" : "emmc_only";
+  }
+  {
+    std::uint32_t wire_check = 0;
+    if (!ConvertFx3ThresholdToWire(
+            cfg.fx3.default_absolute_threshold, cfg.fx3.threshold_convention, wire_check)) {
+      std::cerr << "error: --default-threshold is out of valid range for --threshold-mode\n";
+      return EXIT_FAILURE;
+    }
+  }
+  if (!threshold_file_arg.empty()) {
+    const auto loaded = LoadFx3ThresholdsFromFile(
+        threshold_file_arg, cfg.fx3.chips_per_adm, cfg.fx3.threshold_convention,
+        cfg.fx3.default_absolute_threshold);
+    if (!loaded.ok) {
+      std::cerr << "error: failed to load --threshold-file '" << threshold_file_arg
+                << "': " << loaded.error << "\n";
+      return EXIT_FAILURE;
+    }
+    cfg.fx3.chip_thresholds = loaded.chip_thresholds;
+    cfg.mock.board.chip_thresholds = loaded.chip_thresholds;
+    cfg.threshold_file = threshold_file_arg;
+    cfg.threshold_content_sha256 = loaded.content_sha256;
   }
 
   std::signal(SIGINT, HandleShutdownSignal);

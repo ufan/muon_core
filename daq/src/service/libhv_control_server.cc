@@ -325,6 +325,7 @@ struct LibhvControlServer::Impl {
                             Event cmd_event,
                             const char* endpoint_path) {
     std::string request_id = "req-auto";
+    std::string parameters_json;
     if (!req->body.empty()) {
       try {
         const auto body_json = Json::parse(req->body);
@@ -338,6 +339,19 @@ struct LibhvControlServer::Impl {
                                     "BAD_REQUEST");
         }
         request_id = body_json.value("request_id", std::string("req-auto"));
+        if (body_json.contains("parameters")) {
+          if (!body_json["parameters"].is_object()) {
+            return SetProblemResponse(resp,
+                                      400,
+                                      "https://muon.local/problems/bad-request",
+                                      "Invalid command parameters",
+                                      "Field 'parameters' must be a JSON object.",
+                                      endpoint_path,
+                                      "INVALID_PARAMETERS",
+                                      request_id);
+          }
+          parameters_json = body_json["parameters"].dump();
+        }
       } catch (const std::exception& e) {
         return SetProblemResponse(resp,
                                   400,
@@ -349,18 +363,33 @@ struct LibhvControlServer::Impl {
       }
     }
 
-    TransitionResult res{};
+    CommandHookResult hook_res{};
     Health health_after{Health::kOk};
     {
       std::lock_guard<std::mutex> lk(state_mu);
       if (command_hook) {
-        res = command_hook(cmd_event, request_id);
+        hook_res = command_hook(cmd_event, request_id, parameters_json);
       } else {
-        res = fsm.Handle(cmd_event);
+        hook_res.transition = fsm.Handle(cmd_event);
       }
       health_after = fsm.snapshot().CompositeHealth();
     }
 
+    if (hook_res.invalid_parameters) {
+      return SetProblemResponse(resp,
+                                400,
+                                "https://muon.local/problems/bad-request",
+                                "Invalid command parameters",
+                                hook_res.error_detail.empty()
+                                    ? "One or more command parameters failed validation."
+                                    : hook_res.error_detail,
+                                endpoint_path,
+                                hook_res.error_code.empty() ? "INVALID_PARAMETERS"
+                                                            : hook_res.error_code,
+                                request_id);
+    }
+
+    const TransitionResult& res = hook_res.transition;
     if (!res.accepted) {
       return SetProblemResponse(resp,
                                 409,

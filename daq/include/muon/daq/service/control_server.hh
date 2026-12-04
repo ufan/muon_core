@@ -48,9 +48,19 @@ class IControlServer {
   [[nodiscard]] virtual int bound_port() const noexcept = 0;
 };
 
+struct CommandHookResult {
+  TransitionResult transition{};
+  bool invalid_parameters{false};
+  std::string error_code{};
+  std::string error_detail{};
+};
+
 class LibhvControlServer final : public IControlServer {
  public:
-  using CommandCallback = std::function<TransitionResult(Event command, const std::string& request_id)>;
+  using CommandCallback = std::function<CommandHookResult(
+      Event command,
+      const std::string& request_id,
+      const std::string& parameters_json)>;
 
   LibhvControlServer(ControlServerConfig config,
                      DeviceStateMachine& fsm,

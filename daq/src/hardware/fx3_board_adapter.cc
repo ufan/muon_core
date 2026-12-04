@@ -1158,13 +1158,13 @@ struct Fx3BoardAdapter::Impl {
     }
 
     callbacks.OnStepProgress({"flush_stale_bulk_in", 2U, 3U});
-    // Flush stale EP 0x81 bytes first. Only if orphan traffic was actually present on the bus
-    // do we issue broadcast Stop (FA FF 07 00) -> drain -> post_stop_settle_ms so the ADM/FPGA
-    // reset settles before Check (0x01). On an idle bus (0 stale bytes), skip Stop and proceed
-    // straight to Check (0x01) (shentie-device-3 hardware-verified).
-    const std::size_t stale_bytes = FlushStaleBulkInSync(cfg.drain_quiet_window_ms, cancelled);
-    if (stale_bytes > 0U &&
-        !cancelled.load(std::memory_order_acquire) &&
+    // Hardware-verified on shentie-device-3 (2026-12-04): Check (0x01) succeeds even when ADMs
+    // remain silently armed from a prior SIGKILLed low-rate/0-Hz cosmic run (0 stale bytes during
+    // a 50 ms flush), causing the subsequent WriteReg1 (0x02) during configure to return FA 02 00 FE.
+    // Therefore always flush EP 0x81, issue broadcast Stop (FA FF 07 00), drain any residual tail,
+    // and wait post_stop_settle_ms before Check (0x01) to guarantee a true quiescent standby state.
+    (void)FlushStaleBulkInSync(cfg.drain_quiet_window_ms, cancelled);
+    if (!cancelled.load(std::memory_order_acquire) &&
         !transport_lost_.load(std::memory_order_acquire)) {
       std::vector<std::byte> stop_cmd;
       if (EncodeStopCommand(stop_cmd, kFx3StopBroadcastAdmSelect)) {
@@ -1244,9 +1244,16 @@ struct Fx3BoardAdapter::Impl {
 
     callbacks.OnStepProgress({"load_thresholds_0x04", 3U, 6U});
     std::vector<std::byte> cmd;
-    std::size_t flat_chip = 0;
     for (std::uint8_t board_bit : boards) {
-      for (std::size_t chip = 0; chip < cfg.chips_per_adm; ++chip, ++flat_chip) {
+      std::size_t adm_index = 0;
+      for (unsigned bit = 0; bit < 8U; ++bit) {
+        if (board_bit == static_cast<std::uint8_t>(1U << bit)) {
+          adm_index = bit;
+          break;
+        }
+      }
+      for (std::size_t chip = 0; chip < cfg.chips_per_adm; ++chip) {
+        const std::size_t flat_chip = adm_index * cfg.chips_per_adm + chip;
         const auto abs_ths = SelectChipThresholds(cfg, flat_chip);
         if (!EncodeThresholdDataCommand(board_bit, static_cast<std::uint8_t>(chip),
                                         abs_ths, cfg.threshold_convention, cmd)) {
