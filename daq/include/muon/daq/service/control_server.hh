@@ -41,6 +41,9 @@ class IControlServer {
   // WebSocket (/ws/v1/daq/status) and SSE (/api/v1/daq/events/status) subscribers.
   virtual void PublishStatusUpdate() = 0;
   virtual void UpdateMetrics(const ControlMetricsSnapshot& metrics) = 0;
+  // Sets the active or most recent RunManifest JSON served on GET /api/v1/daq/runs/current
+  // (empty string clears it back to RFC 9457 404 NO_ACTIVE_RUN).
+  virtual void SetCurrentRunManifest(std::string /*manifest_json*/) {}
 
   [[nodiscard]] virtual int bound_port() const noexcept = 0;
 };
@@ -61,6 +64,7 @@ class LibhvControlServer final : public IControlServer {
   void Stop() noexcept override;
   void PublishStatusUpdate() override;
   void UpdateMetrics(const ControlMetricsSnapshot& metrics) override;
+  void SetCurrentRunManifest(std::string manifest_json) override;
   [[nodiscard]] int bound_port() const noexcept override;
 
  private:

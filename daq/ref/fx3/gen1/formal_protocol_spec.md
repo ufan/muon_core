@@ -157,12 +157,14 @@ Stop behavior (Upstream `.docx`):
 - All other front-end configuration (`REG1`, `REG0`, `Th_num`, acquisition mode) is **cleared**.
 - Back-end resets only its front-end communication path; its PC USB link remains active.
 
-Hardware-verified stop & reset semantics (`legacy/usb_app2` + owner clarification 2026-12-02):
+Hardware-verified stop & reset semantics (`legacy/usb_app2` + owner clarification 2026-12-02 + live `shentie-device-3` FX3 bench 2026-12-04):
 
 - **No dedicated hardware `Reset` command exists.** On `fx3/gen1`, `Stop` (`0x07`, `0x00`) is the only wire command that triggers front-end reset.
+- **`Start` vs. `Stop` status-frame asymmetry (hardware-verified on `shentie-device-3`, 2026-12-04):** Whereas `Start` (`0x07`, `0x01`) emits a 4-byte status ACK (`FA 07 <mask> FE`), **`Stop` (`0x07`, `0x00`) emits NO 4-byte status ACK frame** — neither when idle (`0 B`) nor while streaming (the DCM finishes any in-flight `USBFrame` cleanly and goes silent, matching `legacy/usb_app2/main.py:704-707`, which skips `read_from_usb()` on `"Stop"`). Host `Stop` and `Recover` workflows must therefore complete via quiet-window FIFO drain on `EP 0x81` rather than awaiting a `0x07` status frame.
+- **Post-`Stop` FPGA reset settle window (hardware-verified on `shentie-device-3`, 2026-12-04):** `Stop` (`0x07`, `0x00`) triggers an ADM/FPGA reset that requires **`~1.0 s` (`post_stop_settle_ms: 1000`)** to settle before subsequent `Check` (`0x01`) or volatile re-arm `Start` (`0x07`, `0x01`): probing `Check` (`0x01`) at `100..500 ms` returns `FA 01 00 FE` (`0` online boards) and starting at `~50 ms` yields `FA 07 07 FE` with zero acquisition frames, whereas waiting `1000 ms` from `Stop` yields `FA 01 07 FE` and full streaming immediately. During idle initialization (`connect`), host software should flush `EP 0x81` first and **skip** pre-`Stop` unless stale bytes are actually arriving on `EP 0x81` (orphan stream).
 - `legacy/usb_app2` uses `Stop` (`FA FF 07 00`, broadcast `0xFF`, `D14` open) for two distinct host-level purposes:
-  1. **Reset / recovery:** sending `Stop` to force the front-end back to its reset baseline (without an active acquisition run).
-  2. **Real acquisition stop:** a composite host operation combining `Stop`, halting async capture, draining buffered USB frames from `EP 0x81` (because in-flight frames in the FX3/FPGA FIFO may arrive ahead of or interleaved with the `Stop` status frame), and closing run files.
+  1. **Reset / recovery:** sending `Stop` to force the front-end back to its reset baseline (without an active acquisition run), draining any stale FIFO bytes, and re-probing with `Check` (`0x01`).
+  2. **Real acquisition stop:** a composite host operation combining `Stop` (`FA FF 07 00`), draining buffered in-flight `USBFrame`s from `EP 0x81` until the quiet window elapses, halting async capture, and closing run files.
 - Synthesizing a clean "reset" capability (distinct from a composite acquisition stop) is an **upper-layer DAQ software responsibility**, not a separate wire opcode.
 
 ### 4.8 Configure Trigger Layers (`0x81`, Back-End)
@@ -188,10 +190,11 @@ Fixed 4-byte frame returned on `EP 0x81` within `0..2 s` of every host command:
 | 2 | `value` | 8 bit | Status payload (front-end ACK bitmap or back-end status byte) |
 | 3 | `frame_tail` | 8 bit | Fixed `0xFE` |
 
-### 5.1 Status Interpretation (Upstream `.docx`)
+### 5.1 Status Interpretation (Upstream `.docx` + Hardware-Verified Exception)
 
 - `return_op_type = 0x00`: back-end command decode error; host shall **resend** the command (bounded retry before escalating to recovery).
 - `return_op_type in {0x01..0x07}` (front-end commands): `value` is an 8-bit ADM acknowledgement bitmap (`bit i = 1` means ADM `i` received the command). For `Check (0x01)`, `value` is the discovered online ADM bitmap.
+  - **Hardware-verified `Stop (0x07, 0x00)` exception (`shentie-device-3`, 2026-12-04):** `Start (0x07, 0x01)` returns `FA 07 <mask> FE` as documented, but `Stop (0x07, 0x00)` emits **no** 4-byte `StatusFrame` (matching `legacy/usb_app2/main.py:704-707`); host stop/recovery workflows complete via quiet-window drain on `EP 0x81` instead of waiting for a `0x07` ACK.
 - `return_op_type = 0x81` (back-end command): `value = 0x00` means back-end rejected/error; any non-zero `value` (`.docx` table shows `0x01`; `shentie/v1/device_3` captures observe `FA 81 04 FE`) means accepted.
 
 ## 6. DCM to Host Acquisition Data

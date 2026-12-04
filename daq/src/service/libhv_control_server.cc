@@ -204,6 +204,11 @@ struct LibhvControlServer::Impl {
   mutable std::mutex state_mu;
   ControlMetricsSnapshot metrics{};
 
+  // Leaf lock for active/latest RunManifest JSON (kept separate from state_mu so
+  // command hooks and pipeline threads can update it without deadlock).
+  mutable std::mutex manifest_mu;
+  std::string current_run_manifest_json{};
+
   std::mutex watch_mu;
   std::unordered_set<WebSocketChannelPtr> ws_status_clients;
   std::unordered_set<WebSocketChannelPtr> ws_metrics_clients;
@@ -439,14 +444,24 @@ LibhvControlServer::LibhvControlServer(ControlServerConfig config,
                      return SetJsonResponse(resp, 200, kMediaJson, self->SnapshotMetricsJson());
                    });
   self->router.GET("/api/v1/daq/runs/current",
-                   [](HttpRequest*, HttpResponse* resp) {
-                     return SetProblemResponse(resp,
-                                               404,
-                                               "https://muon.local/problems/not-found",
-                                               "No active run",
-                                               "No run manifest is currently active.",
-                                               "/api/v1/daq/runs/current",
-                                               "NO_ACTIVE_RUN");
+                   [self](HttpRequest*, HttpResponse* resp) {
+                     std::string manifest_json;
+                     {
+                       std::lock_guard<std::mutex> lk(self->manifest_mu);
+                       manifest_json = self->current_run_manifest_json;
+                     }
+                     if (manifest_json.empty()) {
+                       return SetProblemResponse(resp,
+                                                 404,
+                                                 "https://muon.local/problems/not-found",
+                                                 "No active run",
+                                                 "No run manifest is currently active.",
+                                                 "/api/v1/daq/runs/current",
+                                                 "NO_ACTIVE_RUN");
+                     }
+                     resp->SetHeader("Content-Type", kMediaJson);
+                     resp->SetBody(manifest_json);
+                     return 200;
                    });
   self->router.GET("/metrics", [self](HttpRequest*, HttpResponse* resp) {
     resp->SetHeader("Content-Type", kMediaOpenMetrics);
@@ -570,6 +585,11 @@ void LibhvControlServer::PublishStatusUpdate() {
 void LibhvControlServer::UpdateMetrics(const ControlMetricsSnapshot& metrics) {
   std::lock_guard<std::mutex> lk(impl_->state_mu);
   impl_->metrics = metrics;
+}
+
+void LibhvControlServer::SetCurrentRunManifest(std::string manifest_json) {
+  std::lock_guard<std::mutex> lk(impl_->manifest_mu);
+  impl_->current_run_manifest_json = std::move(manifest_json);
 }
 
 int LibhvControlServer::bound_port() const noexcept { return config_.port; }

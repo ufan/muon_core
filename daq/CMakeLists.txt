@@ -12,6 +12,7 @@ find_package(nlohmann_json REQUIRED)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBZMQ REQUIRED IMPORTED_TARGET libzmq)
+pkg_check_modules(LIBUSB REQUIRED IMPORTED_TARGET libusb-1.0)
 
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libhv"
                  "${CMAKE_CURRENT_BINARY_DIR}/third_party/libhv"
@@ -22,6 +23,7 @@ add_library(muon_daq_core
   src/core/device_state_machine.cc
   src/core/command_dispatcher.cc
   src/hardware/fx3_stream_demuxer.cc
+  src/hardware/fx3_wire_codec.cc
   src/persistence/raw_segment.cc
   src/stream/raw_frame_bus.cc
 )
@@ -37,6 +39,7 @@ target_include_directories(muon_daq_core
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../third_party/mcap/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../third_party/comms/include>
 )
 
 target_link_libraries(muon_daq_core
@@ -67,15 +70,43 @@ target_link_libraries(muon_daq_http
     Threads::Threads
 )
 
+add_library(muon_daq_hw STATIC
+  src/hardware/fx3_board_adapter.cc
+  src/hardware/mock_fx3_board_adapter.cc
+)
+target_link_libraries(muon_daq_hw
+  PUBLIC
+    muon_daq_core
+  PRIVATE
+    PkgConfig::LIBUSB
+    Threads::Threads
+)
+
+add_library(muon_daq_runtime STATIC
+  src/core/daq_daemon.cc
+)
+target_include_directories(muon_daq_runtime
+  PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../third_party/readerwriterqueue>
+)
+target_link_libraries(muon_daq_runtime
+  PUBLIC
+    muon_daq_core
+    muon_daq_hw
+    muon_daq_ipc
+    muon_daq_http
+  PRIVATE
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+)
+
 add_executable(muon_daqd
   apps/muon_daqd_main.cc
 )
 
 target_link_libraries(muon_daqd
   PRIVATE
-    muon_daq_core
-    muon_daq_ipc
-    muon_daq_http
+    muon_daq_runtime
 )
 
 set(MUON_DAQ_FSM_CONTRACT_YAML
@@ -221,6 +252,49 @@ target_link_libraries(muon_daq_control_server_smoke
     Threads::Threads
 )
 
+add_executable(muon_daq_fx3_wire_codec_test
+  tests/fx3_wire_codec_test.cc
+)
+target_compile_definitions(muon_daq_fx3_wire_codec_test
+  PRIVATE
+    MUON_DAQ_TESTS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
+)
+target_link_libraries(muon_daq_fx3_wire_codec_test
+  PRIVATE
+    muon_daq_core
+)
+
+add_executable(muon_daq_fx3_board_adapter_test
+  tests/fx3_board_adapter_test.cc
+)
+target_compile_definitions(muon_daq_fx3_board_adapter_test
+  PRIVATE
+    MUON_DAQ_TESTS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
+)
+target_link_libraries(muon_daq_fx3_board_adapter_test
+  PRIVATE
+    muon_daq_hw
+    Threads::Threads
+)
+
+add_executable(muon_daq_daemon_e2e_test
+  tests/daq_daemon_e2e_test.cc
+)
+target_include_directories(muon_daq_daemon_e2e_test
+  PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../third_party/readerwriterqueue>
+)
+target_compile_definitions(muon_daq_daemon_e2e_test
+  PRIVATE
+    MUON_DAQ_TESTS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
+)
+target_link_libraries(muon_daq_daemon_e2e_test
+  PRIVATE
+    muon_daq_runtime
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+)
+
 add_library(Muon::DaqCore ALIAS muon_daq_core)
 set_target_properties(muon_daq_core PROPERTIES EXPORT_NAME DaqCore)
 target_compile_features(muon_daq_core PUBLIC cxx_std_17)
@@ -249,6 +323,15 @@ if(BUILD_TESTING)
   add_test(NAME daq.control_server_smoke COMMAND muon_daq_control_server_smoke)
   set_tests_properties(daq.control_server_smoke PROPERTIES LABELS "daq:FR-007;daq:FR-009")
 
+  add_test(NAME daq.fx3_wire_codec_test COMMAND muon_daq_fx3_wire_codec_test)
+  set_tests_properties(daq.fx3_wire_codec_test PROPERTIES LABELS "daq:FR-003;daq:FR-004;daq:FR-009")
+
+  add_test(NAME daq.fx3_board_adapter_test COMMAND muon_daq_fx3_board_adapter_test)
+  set_tests_properties(daq.fx3_board_adapter_test PROPERTIES LABELS "daq:FR-001;daq:FR-002;daq:FR-003")
+
+  add_test(NAME daq.daemon_e2e_test COMMAND muon_daq_daemon_e2e_test)
+  set_tests_properties(daq.daemon_e2e_test PROPERTIES LABELS "daq:FR-001;daq:FR-004;daq:FR-006;daq:FR-007;daq:FR-011")
+
   add_test(
     NAME daq.contracts_schema_check
     COMMAND "${Python3_EXECUTABLE}"
@@ -267,7 +350,8 @@ install(FILES include/muon/daq/core/device_state_machine.hh
   include/muon/daq/core/command_dispatcher.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/core)
 install(FILES include/muon/daq/hardware/board_adapter.hh
   include/muon/daq/hardware/fx3_protocol.hh
-  include/muon/daq/hardware/fx3_stream_demuxer.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/hardware)
+  include/muon/daq/hardware/fx3_stream_demuxer.hh
+  include/muon/daq/hardware/fx3_wire_codec.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/hardware)
 install(FILES include/muon/daq/persistence/raw_segment.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/persistence)
 install(FILES include/muon/daq/stream/raw_frame_bus.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/stream)
 install(FILES include/muon/daq/types/common.hh

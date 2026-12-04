@@ -30,6 +30,11 @@ transaction_policy:
   max_decode_error_resends: 2
   default_recovery_budget: 3
   drain_quiet_window_ms: 50
+  # Hardware-verified on shentie-device-3 (2026-12-04): Stop (0x07, 0x00) triggers an
+  # ADM/FPGA reset requiring ~1.0 s to settle before Check (0x01) (returns fa0100fe at
+  # 100..500 ms, fa0107fe at 1.0 s) or volatile re-arm Start; idle connect skips pre-Stop
+  # unless stale bytes arrive on EP 0x81.
+  post_stop_settle_ms: 1000
 
 status_validation:
   frame_bytes: 4
@@ -44,6 +49,10 @@ status_validation:
     check_op_requires_nonzero_board_bitmap: true
     frontend_ack_requires_selected_board_bits: true
     backend_ack_requires_nonzero_value: true
+    # Hardware-verified on shentie-device-3 (2026-12-04) & legacy/usb_app2/main.py:704-707:
+    # Start (0x07, 0x01) emits FA 07 <mask> FE, whereas Stop (0x07, 0x00) emits NO 4-byte
+    # status ACK frame; stop/recover workflows complete via quiet-window EP 0x81 FIFO drain.
+    stop_emits_status_ack: false
 
 command_framing:
   header_u32_be: 0x55AAFF80

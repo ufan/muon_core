@@ -1,0 +1,293 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  CommsDSL v8.2 wire schema for Cypress FX3 Gen1 (DCM <-> ADM/FEC) protocol.
+  Authoritative spec: core/daq/ref/fx3/gen1/formal_protocol_spec.md
+  Companion ASN.1 schema: core/daq/ref/fx3/gen1/schema/protocol.asn
+  Runtime codec: core/daq/include/muon/daq/hardware/fx3_wire_codec.hh (CommsChampion comms v5.6)
+
+  Normative constraints documented here:
+  - Big-endian byte order for all multi-byte acquisition words and command payloads.
+  - Normative host command opcodes ONLY: 0x01..0x07 (front-end) and 0x81 (back-end).
+    Unsupported prototype opcode 0x08 and deprecated 0x82 are intentionally omitted.
+  - Host command total serialized byte length MUST NOT be an integer multiple of 512 bytes
+    (len % 512 != 0; e.g., 127-chip Reg0/Reg1 = 512 B is forbidden).
+  - Host Th_data (0x04) indexes 128 channels 0-based (0x00..0x7F, total 516 B).
+  - Acquisition ChipFrame HitSample indexes 128 channels strictly 1-based (0x01..0x80),
+    sitting between 0x00 (TEMP prefix 0x000A) and 0x81/0x82/0x83 (SR+VT / CR0 / CR1).
+  - USBFrame carries CRC-32/MPEG-2 (poly=0x04C11DB7, init=0xFFFFFFFF, refin=false,
+    refout=false, xorout=0x00000000) over DW 0 (FF AB 53 xx) .. DW N+1 (FF CC 00 00) inclusive.
+-->
+<schema name="fx3_gen1" endian="big" version="1" dslVersion="8">
+    <description>
+        MUON DAQ Cypress FX3 Gen1 binary wire protocol (Host->DCM commands,
+        DCM->Host 4-byte StatusFrame, and DCM->Host USBFrame->ADMFrame->ChipFrame[]).
+    </description>
+
+    <fields>
+        <!-- Common scalars & sentinels -->
+        <int name="CmdSyncByte" type="uint8" defaultValue="0xFA" validValue="0xFA" failOnInvalid="true" />
+        <int name="StatusTailByte" type="uint8" defaultValue="0xFE" validValue="0xFE" failOnInvalid="true" />
+        <int name="AdmSelectMask" type="uint8">
+            <description>8-bit active-high ADM board selection bitmap (bit0=ADM0 .. bit7=ADM7; 0x00 for back-end commands).</description>
+        </int>
+
+        <enum name="CommandOpType" type="uint8" semanticType="messageId">
+            <description>Normative Host->DCM opcodes (0x01..0x07 front-end, 0x81 back-end).</description>
+            <validValue name="CheckLink" val="0x01" />
+            <validValue name="WriteReg1" val="0x02" />
+            <validValue name="WriteReg0" val="0x03" />
+            <validValue name="WriteThresholdData" val="0x04" />
+            <validValue name="WriteThresholdCount" val="0x05" />
+            <validValue name="SetAcquisitionMode" val="0x06" />
+            <validValue name="StartStop" val="0x07" />
+            <validValue name="SetTriggerLayers" val="0x81" />
+        </enum>
+
+        <enum name="StatusOpType" type="uint8">
+            <description>DCM->Host StatusFrame return_op_type (0x00 = command decode error, resend).</description>
+            <validValue name="CommandDecodeError" val="0x00" />
+            <validValue name="CheckLink" val="0x01" />
+            <validValue name="WriteReg1" val="0x02" />
+            <validValue name="WriteReg0" val="0x03" />
+            <validValue name="WriteThresholdData" val="0x04" />
+            <validValue name="WriteThresholdCount" val="0x05" />
+            <validValue name="SetAcquisitionMode" val="0x06" />
+            <validValue name="StartStop" val="0x07" />
+            <validValue name="SetTriggerLayers" val="0x81" />
+        </enum>
+
+        <enum name="AcquisitionMode" type="uint8">
+            <validValue name="Baseline" val="0x00" />
+            <validValue name="Cosmic" val="0x01" />
+        </enum>
+
+        <enum name="StartStopValue" type="uint8">
+            <validValue name="StopReset" val="0x00" />
+            <validValue name="Start" val="0x01" />
+        </enum>
+
+        <enum name="UsbTriggerMode" type="uint8" semanticType="messageId">
+            <validValue name="NormalCosmic" val="0x0B" />
+            <validValue name="Baseline" val="0x0F" />
+        </enum>
+
+        <!-- Command payload entry types -->
+        <bundle name="RegisterEntry">
+            <description>4-byte ADAS1128 register write entry (chip_id + 24-bit big-endian reg_value).</description>
+            <members>
+                <int name="ChipId" type="uint8" />
+                <int name="RegValue" type="uint32" length="3" />
+            </members>
+        </bundle>
+
+        <bundle name="ThresholdEntry">
+            <description>4-byte Th_data (0x04) entry: 0-based channel_id (0x00..0x7F) + 24-bit threshold.</description>
+            <members>
+                <int name="ChannelId" type="uint8" validRange="[0x00, 0x7F]" failOnInvalid="true" />
+                <int name="ThresholdValue" type="uint32" length="3" />
+            </members>
+        </bundle>
+
+        <!-- USBFrame / ADMFrame / ChipFrame wire types -->
+        <int name="UsbHeaderPrefix" type="uint32" length="3" defaultValue="0xFFAB53" validValue="0xFFAB53" failOnInvalid="true" />
+        <int name="AdmHeaderPrefix" type="uint16" defaultValue="0xAC0F" validValue="0xAC0F" failOnInvalid="true" />
+        <int name="AdmLengthWords" type="uint16">
+            <description>ADM frame length in 32-bit words: byteLength / 4 + 5.</description>
+        </int>
+        <int name="AdmTrailer" type="uint32" defaultValue="0xFFFEAAAA" validValue="0xFFFEAAAA" failOnInvalid="true" />
+        <int name="UsbTrailer" type="uint32" defaultValue="0xFFCC0000" validValue="0xFFCC0000" failOnInvalid="true" />
+        <int name="Crc32Mpeg2" type="uint32">
+            <description>CRC-32/MPEG-2 (poly=0x04C11DB7, init=0xFFFFFFFF, non-reflected, xorout=0).</description>
+        </int>
+
+        <bundle name="UsbPreAdmHeader">
+            <description>USBFrame DW 0..2 fields following 0xFFAB53 sync prefix.</description>
+            <members>
+                <ref name="TriggerMode" field="UsbTriggerMode" />
+                <int name="FrameIndex" type="uint16" />
+                <int name="Dw1Marker" type="uint8" defaultValue="0xD4" validValue="0xD4" failOnInvalid="true" />
+                <int name="AdmIndex" type="uint8" validRange="[0, 7]" failOnInvalid="true" />
+                <int name="DcmSyncId" type="uint32" />
+            </members>
+        </bundle>
+
+        <bundle name="HitSample">
+            <description>4-byte ChipFrame ADC hit word: strict 1-based channel_id (0x01..0x80) + 24-bit ADC.</description>
+            <members>
+                <int name="ChannelId" type="uint8" validRange="[0x01, 0x80]" failOnInvalid="true" />
+                <int name="AdcData" type="uint32" length="3" />
+            </members>
+        </bundle>
+
+        <bundle name="ChipFrame">
+            <description>
+                ADAS1128 ChipFrame: DW0=FA chip_id ram_id(0..3) word_count(num_hits+4),
+                DW1=00 0A temp16, DW2..O+1=HitSample[num_hits],
+                DW O+2=81 SR VT16, DW O+3=82 CR0_24, DW O+4=83 CR1_24.
+            </description>
+            <members>
+                <int name="HeaderFa" type="uint8" defaultValue="0xFA" validValue="0xFA" failOnInvalid="true" />
+                <int name="ChipId" type="uint8" />
+                <int name="AcquisitionRamId" type="uint8" validRange="[0, 3]" failOnInvalid="true" />
+                <int name="NumHits" type="uint8" serOffset="4" validRange="[0, 128]" failOnInvalid="true">
+                    <description>Wire byte ee = num_hits + 4 (4..132); excludes DW0 header.</description>
+                </int>
+                <int name="TempPrefix" type="uint16" defaultValue="0x000A" validValue="0x000A" failOnInvalid="true" />
+                <int name="TempRaw" type="uint16" />
+                <list name="Hits" countPrefix="$NumHits">
+                    <element>
+                        <ref name="Hit" field="HitSample" />
+                    </element>
+                </list>
+                <int name="TagSrVt" type="uint8" defaultValue="0x81" validValue="0x81" failOnInvalid="true" />
+                <int name="StatusRegister" type="uint8" />
+                <int name="VoltageTest" type="uint16" />
+                <int name="TagCr0" type="uint8" defaultValue="0x82" validValue="0x82" failOnInvalid="true" />
+                <int name="ConfigRegister0" type="uint32" length="3" />
+                <int name="TagCr1" type="uint8" defaultValue="0x83" validValue="0x83" failOnInvalid="true" />
+                <int name="ConfigRegister1" type="uint32" length="3" />
+            </members>
+        </bundle>
+    </fields>
+
+    <interface name="Fx3Message">
+        <ref name="AdmSelect" field="AdmSelectMask" />
+        <ref name="UsbHeader" field="UsbPreAdmHeader" />
+    </interface>
+
+    <!-- ================================================================== -->
+    <!-- Host -> DCM Normative Command Messages (EP 0x01, len % 512 != 0)   -->
+    <!-- ================================================================== -->
+
+    <message name="CheckCommand" id="CommandOpType.CheckLink" sender="client">
+        <description>0x01 Check Link (FA FF 01 00, 4 bytes).</description>
+        <fields>
+            <int name="OpValue" type="uint8" defaultValue="0x00" validValue="0x00" failOnInvalid="true" />
+        </fields>
+    </message>
+
+    <message name="WriteReg1Command" id="CommandOpType.WriteReg1" sender="client">
+        <description>0x02 Write ADAS1128 REG1 (4 + 4*N bytes; len % 512 != 0).</description>
+        <fields>
+            <int name="OpValue" type="uint8" defaultValue="0x00" validValue="0x00" failOnInvalid="true" />
+            <list name="Registers">
+                <element>
+                    <ref name="Entry" field="RegisterEntry" />
+                </element>
+            </list>
+        </fields>
+    </message>
+
+    <message name="WriteReg0Command" id="CommandOpType.WriteReg0" sender="client">
+        <description>0x03 Write ADAS1128 REG0 (4 + 4*N bytes; len % 512 != 0).</description>
+        <fields>
+            <int name="OpValue" type="uint8" defaultValue="0x00" validValue="0x00" failOnInvalid="true" />
+            <list name="Registers">
+                <element>
+                    <ref name="Entry" field="RegisterEntry" />
+                </element>
+            </list>
+        </fields>
+    </message>
+
+    <message name="WriteThresholdDataCommand" id="CommandOpType.WriteThresholdData" sender="client">
+        <description>0x04 Write 128-channel Threshold RAM (516 bytes; 0-based channel_id 0x00..0x7F).</description>
+        <fields>
+            <int name="ThresholdRamSelect" type="uint8" />
+            <list name="Thresholds" count="128">
+                <element>
+                    <ref name="Entry" field="ThresholdEntry" />
+                </element>
+            </list>
+        </fields>
+    </message>
+
+    <message name="WriteThresholdCountCommand" id="CommandOpType.WriteThresholdCount" sender="client">
+        <description>0x05 Write Threshold Count Th_num (4 bytes).</description>
+        <fields>
+            <int name="ThresholdCount" type="uint8" />
+        </fields>
+    </message>
+
+    <message name="SetAcquisitionModeCommand" id="CommandOpType.SetAcquisitionMode" sender="client">
+        <description>0x06 Set Acquisition Mode Th_en (0x00=baseline, 0x01=cosmic; 4 bytes).</description>
+        <fields>
+            <ref name="Mode" field="AcquisitionMode" />
+        </fields>
+    </message>
+
+    <message name="StartStopCommand" id="CommandOpType.StartStop" sender="client">
+        <description>0x07 Start (0x01) or Stop+Reset (0x00, broadcast adm_select=0xFF; 4 bytes).</description>
+        <fields>
+            <ref name="Action" field="StartStopValue" />
+        </fields>
+    </message>
+
+    <message name="SetTriggerLayersCommand" id="CommandOpType.SetTriggerLayers" sender="client">
+        <description>0x81 Set Back-End Trigger Layers (adm_select=0x00; 4 bytes).</description>
+        <fields>
+            <int name="TriggerLayers" type="uint8" />
+        </fields>
+    </message>
+
+    <!-- ================================================================== -->
+    <!-- DCM -> Host Messages (EP 0x81: StatusFrame + USBFrame)             -->
+    <!-- ================================================================== -->
+
+    <message name="StatusMessage" id="0xFA" sender="server">
+        <description>4-byte DCM->Host StatusFrame (FA return_op_type value FE) multiplexed on EP 0x81.</description>
+        <fields>
+            <ref name="ReturnOpType" field="StatusOpType" />
+            <int name="StatusValue" type="uint8" />
+        </fields>
+    </message>
+
+    <message name="UsbAcquisitionMessage" id="UsbTriggerMode.NormalCosmic" sender="server">
+        <description>Embedded ADMFrame + device_timestamp inside a USBFrame (cosmic 0x0B or baseline 0x0F).</description>
+        <fields>
+            <int name="TriggerId" type="uint32" />
+            <int name="AdmSyncId" type="uint32" />
+            <list name="ChipFrames">
+                <lengthPrefix>
+                    <int name="ByteLength" type="uint32" />
+                </lengthPrefix>
+                <element>
+                    <ref name="Chip" field="ChipFrame" />
+                </element>
+            </list>
+            <ref name="AdmTrailer" field="AdmTrailer" />
+            <int name="DeviceTimestampTicks" type="uint32">
+                <description>32-bit unsigned timestamp (8 ns LSB, wraps every ~34.3597 s).</description>
+            </int>
+        </fields>
+    </message>
+
+    <!-- ================================================================== -->
+    <!-- Framing Stacks                                                     -->
+    <!-- ================================================================== -->
+
+    <frame name="HostCommandFrame">
+        <sync name="Sync" field="CmdSyncByte" />
+        <value name="AdmSelect" field="AdmSelectMask" interfaceFieldName="AdmSelect" />
+        <id name="OpType" field="CommandOpType" />
+        <payload name="Payload" />
+    </frame>
+
+    <frame name="StatusFrame">
+        <sync name="Header" field="CmdSyncByte" />
+        <payload name="Body" />
+        <sync name="Tail" field="StatusTailByte" />
+    </frame>
+
+    <frame name="UsbAcquisitionFrame">
+        <sync name="UsbSync" field="UsbHeaderPrefix" />
+        <value name="PreAdm" field="UsbPreAdmHeader" interfaceFieldName="UsbHeader" />
+        <sync name="AdmSync" field="AdmHeaderPrefix" />
+        <custom name="AdmSizeWords" field="AdmLengthWords" semanticLayerType="size">
+            <description>Remaining payload bytes = (adm_length_words + 1) * 4 (includes timestamp + 0xFFCC0000).</description>
+        </custom>
+        <payload name="AdmBody" />
+        <sync name="UsbTail" field="UsbTrailer" />
+        <checksum name="Crc32" from="UsbSync" field="Crc32Mpeg2" alg="custom" algName="Crc32Mpeg2" />
+    </frame>
+</schema>

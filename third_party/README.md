@@ -9,3 +9,5 @@ Phase 2 ARM64 Buildroot targets.
 |---|---|---|---|---|
 | `mcap/` | `foxglove/mcap` | `v2.2.0` (`ce83d8e`) | MIT | Multi-channel raw segment container (`DAQ-2`, `mcap.v1`, Zstd) |
 | `libhv/` | `ithewei/libhv` | `v1.3.4` (`b1a6cbd`) | BSD-3-Clause | Multi-loop epoll HTTP/WS/SSE/OpenMetrics control server (`IControlServer`) |
+| `comms/` | `commschamp/comms` | `v5.6` (`74476d7`) | MPL-2.0 | FX3 Gen1 wire command encoding & zero-allocation inline diagnostics (`fx3_wire_codec`) |
+| `readerwriterqueue/` | `cameron314/readerwriterqueue` | `07abad5` (patched: Linux `CLOCK_MONOTONIC` `sem_clockwait`) | BSD-2-Clause (+ zlib semaphore) | Bounded blocking SPSC `SlabLease` ring buffer (`BlockingReaderWriterCircularBuffer`) |
