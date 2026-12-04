@@ -19,6 +19,7 @@
 #include <mcap/mcap.hpp>
 
 #include "muon/daq/hardware/fx3_stream_demuxer.hh"
+#include "muon/daq/persistence/sha256.hh"
 
 namespace muon::daq {
 
@@ -37,6 +38,7 @@ class PosixSyncFileWriter final : public mcap::IWritable {
     fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     written_ = 0;
     io_error_ = (fd_ < 0);
+    hasher_.Reset();
     return fd_ >= 0;
   }
 
@@ -55,6 +57,7 @@ class PosixSyncFileWriter final : public mcap::IWritable {
         io_error_ = true;
         return;
       }
+      hasher_.Update(ptr, static_cast<std::size_t>(n));
       ptr += n;
       remaining -= static_cast<std::uint64_t>(n);
       written_ += static_cast<std::uint64_t>(n);
@@ -79,12 +82,14 @@ class PosixSyncFileWriter final : public mcap::IWritable {
 
   [[nodiscard]] std::uint64_t size() const override { return written_; }
   [[nodiscard]] bool ok() const noexcept { return !io_error_; }
+  [[nodiscard]] const std::string& FinalizeSha256Hex() { return hasher_.FinalHex(); }
 
  private:
   int fd_{-1};
   std::uint64_t written_{0};
   bool enable_fdatasync_{true};
   bool io_error_{false};
+  Sha256Hasher hasher_{};
 };
 
 class OstreamWritable final : public mcap::IWritable {
@@ -97,6 +102,7 @@ class OstreamWritable final : public mcap::IWritable {
     }
     out_.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
     if (out_) {
+      hasher_.Update(data, static_cast<std::size_t>(size));
       written_ += size;
     }
   }
@@ -105,10 +111,12 @@ class OstreamWritable final : public mcap::IWritable {
   void end() override { out_.flush(); }
   [[nodiscard]] std::uint64_t size() const override { return written_; }
   [[nodiscard]] bool ok() const noexcept { return static_cast<bool>(out_); }
+  [[nodiscard]] const std::string& FinalizeSha256Hex() { return hasher_.FinalHex(); }
 
  private:
   std::ostream& out_;
   std::uint64_t written_{0};
+  Sha256Hasher hasher_{};
 };
 
 class SpanReadable final : public mcap::IReadable {
@@ -246,6 +254,8 @@ struct McapRawSegmentWriter::Impl {
 
   bool started{false};
   bool sealed{false};
+  std::uint64_t stored_bytes{0};
+  std::string sealed_sha256{};
 
   mcap::ChannelId raw_channel_id{0};
   mcap::ChannelId diag_channel_id{0};
@@ -465,7 +475,39 @@ bool McapRawSegmentWriter::SealSegment(std::uint64_t /*host_mono_ns*/) {
   }
   impl_->writer.close();
   impl_->sealed = impl_->SinkOk();
+  if (impl_->posix_sink) {
+    impl_->stored_bytes = impl_->posix_sink->size();
+    if (impl_->sealed) {
+      impl_->sealed_sha256 = impl_->posix_sink->FinalizeSha256Hex();
+    }
+  } else if (impl_->ostream_sink) {
+    impl_->stored_bytes = impl_->ostream_sink->size();
+    if (impl_->sealed) {
+      impl_->sealed_sha256 = impl_->ostream_sink->FinalizeSha256Hex();
+    }
+  }
   return impl_->sealed;
+}
+
+std::uint64_t McapRawSegmentWriter::stored_bytes() const noexcept {
+  if (!impl_) {
+    return 0;
+  }
+  if (impl_->sealed) {
+    return impl_->stored_bytes;
+  }
+  if (impl_->posix_sink) {
+    return impl_->posix_sink->size();
+  }
+  if (impl_->ostream_sink) {
+    return impl_->ostream_sink->size();
+  }
+  return 0;
+}
+
+const std::string& McapRawSegmentWriter::sealed_sha256() const noexcept {
+  static const std::string kEmpty;
+  return impl_ ? impl_->sealed_sha256 : kEmpty;
 }
 
 RawSegmentSummary McapRawSegmentReader::ReplayBytes(ByteSpan input, IRawSegmentSink& sink) {

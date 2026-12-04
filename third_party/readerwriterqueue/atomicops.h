@@ -562,16 +562,10 @@ namespace moodycamel
 				struct timespec ts;
 				const int usecs_in_1_sec = 1000000;
 				const int nsecs_in_1_sec = 1000000000;
-#if defined(__linux__)
-				// Altered for Muon DAQ (daq:ADR-010): use CLOCK_MONOTONIC + sem_clockwait on Linux
-				// so NTP backward wall-clock jumps never hang timed ring-buffer waits.
-				clock_gettime(CLOCK_MONOTONIC, &ts);
-#else
 				clock_gettime(CLOCK_REALTIME, &ts);
-#endif
 				ts.tv_sec += static_cast<time_t>(usecs / usecs_in_1_sec);
 				ts.tv_nsec += static_cast<long>(usecs % usecs_in_1_sec) * 1000;
-				// sem_clockwait / sem_timedwait bombs if you have more than 1e9 in tv_nsec
+				// sem_timedwait bombs if you have more than 1e9 in tv_nsec
 				// so we have to clean things up before passing it in
 				if (ts.tv_nsec >= nsecs_in_1_sec) {
 					ts.tv_nsec -= nsecs_in_1_sec;
@@ -580,11 +574,7 @@ namespace moodycamel
 
 				int rc;
 				do {
-#if defined(__linux__)
-					rc = sem_clockwait(&m_sema, CLOCK_MONOTONIC, &ts);
-#else
 					rc = sem_timedwait(&m_sema, &ts);
-#endif
 				} while (rc == -1 && errno == EINTR);
 				return rc == 0;
 			}

@@ -35,8 +35,10 @@ struct DaqDaemonConfig {
 
   ControlServerConfig http{};
   RawStreamTapConfig tap{};
-  SlabStoreConfig slab{};
-  std::size_t ring_capacity{256U};
+  // 512 x 64 KiB (32 MiB, <0.8% of 4 GB OK3568-C RAM) absorbs >40 ms of eMMC/NVMe fdatasync
+  // jitter even during 11.5 kHz single-frame cosmic USB bursts.
+  SlabStoreConfig slab{512U, 64U * 1024U, 75U, 95U};
+  std::size_t ring_capacity{512U};
 
   // Output directory for sealed .mcap segments + run_manifest.json.
   // Empty string disables disk recording (StorageState::kDisabled, zero eMMC writes).
@@ -46,6 +48,10 @@ struct DaqDaemonConfig {
   std::uint64_t segment_max_raw_bytes{64ULL * 1024ULL * 1024ULL};
   std::uint32_t flush_interval_ms{1000U};
   std::uint32_t clock_corr_interval_frames{256U};
+  // Sampled + anomaly /daq/parse_diag cadence: always emitted on frame 1 and immediately on any
+  // CRC/sync/continuity/parse anomaly; otherwise emitted every N valid frames or interval_ms.
+  std::uint32_t parse_diag_sample_interval_frames{256U};
+  std::uint32_t parse_diag_interval_ms{1000U};
 
   // Run provenance metadata (must satisfy run_manifest.schema.json).
   std::string device_id{"shentie-device-3"};
@@ -55,9 +61,11 @@ struct DaqDaemonConfig {
 // End-to-end muon_daqd runtime coordinator (daq:ADR-008, daq:ADR-009, daq:ADR-010).
 // Owns:
 // - DeviceStateMachine + IBoardAdapter (Fx3BoardAdapter or MockFx3BoardAdapter)
-// - Fixed pre-allocated SlabStore + BlockingReaderWriterCircularBuffer<SlabLease>
-// - Pipeline thread: Fx3StreamDemuxer + DecodeUsbFrameDiagnostics + McapRawSegmentWriter
-//   (1 Hz FlushChunk(), segment rotation, SHA-256 run_manifest.json) + zero-copy ZmqStreamTap
+// - Fixed pre-allocated SlabStore + unpatched moodycamel::ReaderWriterQueue<SlabLease> +
+//   MonotonicEventSignal (Linux eventfd/poll monotonic wake)
+// - Pipeline thread: Fx3StreamDemuxer + DecodeUsbFrameDiagnostics (sampled + immediate anomaly) +
+//   McapRawSegmentWriter (1 Hz FlushChunk(), incremental SHA-256, async background sealer_thread
+//   for sub-ms segment rotation & run_manifest.json) + zero-copy ZmqStreamTap
 // - LibhvControlServer (HTTP/WS/SSE/OpenMetrics) wired to FSM & board workflows.
 class DaqDaemon {
  public:

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -17,8 +18,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include "muon/daq/buffer/monotonic_event_signal.hh"
 #include "muon/daq/hardware/fx3_wire_codec.hh"
-#include "readerwritercircularbuffer.h"
+#include "muon/daq/persistence/sha256.hh"
+#include "readerwriterqueue.h"
 
 namespace muon::daq {
 
@@ -116,160 +119,6 @@ std::string FormatSegmentFilename(std::uint32_t index) {
   return oss.str();
 }
 
-// Self-contained FIPS 180-4 SHA-256 (avoids OpenSSL dependency on ARM64 Buildroot).
-class Sha256 {
- public:
-  Sha256() noexcept { Reset(); }
-
-  void Reset() noexcept {
-    state_ = {0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
-              0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
-    total_bits_ = 0;
-    buffer_len_ = 0;
-  }
-
-  void Update(const void* data, std::size_t len) noexcept {
-    const auto* bytes = static_cast<const std::uint8_t*>(data);
-    while (len > 0) {
-      const std::size_t space = 64U - buffer_len_;
-      const std::size_t take = (len < space) ? len : space;
-      std::memcpy(buffer_.data() + buffer_len_, bytes, take);
-      buffer_len_ += take;
-      bytes += take;
-      len -= take;
-      total_bits_ += static_cast<std::uint64_t>(take) * 8ULL;
-      if (buffer_len_ == 64U) {
-        Transform(buffer_.data());
-        buffer_len_ = 0;
-      }
-    }
-  }
-
-  std::string FinalHex() {
-    buffer_[buffer_len_++] = 0x80U;
-    if (buffer_len_ > 56U) {
-      std::memset(buffer_.data() + buffer_len_, 0, 64U - buffer_len_);
-      Transform(buffer_.data());
-      buffer_len_ = 0;
-    }
-    std::memset(buffer_.data() + buffer_len_, 0, 56U - buffer_len_);
-    for (int i = 0; i < 8; ++i) {
-      buffer_[56 + i] = static_cast<std::uint8_t>((total_bits_ >> (56 - i * 8)) & 0xFFU);
-    }
-    Transform(buffer_.data());
-
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(64);
-    for (std::uint32_t w : state_) {
-      for (int shift = 28; shift >= 0; shift -= 4) {
-        out.push_back(kHex[(w >> shift) & 0xFU]);
-      }
-    }
-    return out;
-  }
-
- private:
-  static constexpr std::uint32_t Rotr(std::uint32_t x, unsigned n) noexcept {
-    return (x >> n) | (x << (32U - n));
-  }
-
-  void Transform(const std::uint8_t block[64]) noexcept {
-    static constexpr std::array<std::uint32_t, 64> kK = {
-        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U,
-        0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU,
-        0x9bdc06a7U, 0xc19bf174U, 0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU,
-        0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU, 0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
-        0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U, 0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU,
-        0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U, 0xa2bfe8a1U, 0xa81a664bU,
-        0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U, 0x19a4c116U,
-        0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
-        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U,
-        0xc67178f2U};
-
-    std::array<std::uint32_t, 64> w{};
-    for (int i = 0; i < 16; ++i) {
-      w[i] = (static_cast<std::uint32_t>(block[i * 4 + 0]) << 24U) |
-             (static_cast<std::uint32_t>(block[i * 4 + 1]) << 16U) |
-             (static_cast<std::uint32_t>(block[i * 4 + 2]) << 8U) |
-             static_cast<std::uint32_t>(block[i * 4 + 3]);
-    }
-    for (int i = 16; i < 64; ++i) {
-      const std::uint32_t s0 = Rotr(w[i - 15], 7) ^ Rotr(w[i - 15], 18) ^ (w[i - 15] >> 3U);
-      const std::uint32_t s1 = Rotr(w[i - 2], 17) ^ Rotr(w[i - 2], 19) ^ (w[i - 2] >> 10U);
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-
-    std::uint32_t a = state_[0];
-    std::uint32_t b = state_[1];
-    std::uint32_t c = state_[2];
-    std::uint32_t d = state_[3];
-    std::uint32_t e = state_[4];
-    std::uint32_t f = state_[5];
-    std::uint32_t g = state_[6];
-    std::uint32_t h = state_[7];
-
-    for (int i = 0; i < 64; ++i) {
-      const std::uint32_t S1 = Rotr(e, 6) ^ Rotr(e, 11) ^ Rotr(e, 25);
-      const std::uint32_t ch = (e & f) ^ ((~e) & g);
-      const std::uint32_t temp1 = h + S1 + ch + kK[i] + w[i];
-      const std::uint32_t S0 = Rotr(a, 2) ^ Rotr(a, 13) ^ Rotr(a, 22);
-      const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-      const std::uint32_t temp2 = S0 + maj;
-
-      h = g;
-      g = f;
-      f = e;
-      e = d + temp1;
-      d = c;
-      c = b;
-      b = a;
-      a = temp1 + temp2;
-    }
-
-    state_[0] += a;
-    state_[1] += b;
-    state_[2] += c;
-    state_[3] += d;
-    state_[4] += e;
-    state_[5] += f;
-    state_[6] += g;
-    state_[7] += h;
-  }
-
-  std::array<std::uint32_t, 8> state_{};
-  std::uint64_t total_bits_{0};
-  std::array<std::uint8_t, 64> buffer_{};
-  std::size_t buffer_len_{0};
-};
-
-std::string Sha256String(std::string_view text) {
-  Sha256 hasher;
-  hasher.Update(text.data(), text.size());
-  return hasher.FinalHex();
-}
-
-bool Sha256File(const std::string& path, std::string& hex_out, std::uint64_t& size_out) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    return false;
-  }
-  Sha256 hasher;
-  std::array<char, 65536> buf{};
-  std::uint64_t total = 0;
-  while (in) {
-    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-    const std::streamsize got = in.gcount();
-    if (got > 0) {
-      hasher.Update(buf.data(), static_cast<std::size_t>(got));
-      total += static_cast<std::uint64_t>(got);
-    }
-  }
-  hex_out = hasher.FinalHex();
-  size_out = total;
-  return true;
-}
-
 bool WriteTextFileAtomic(const std::string& target_path, const std::string& content) {
   const std::string tmp_path = target_path + ".tmp";
   {
@@ -303,6 +152,16 @@ struct ManifestSegmentEntry {
   bool backup_committed{false};
 };
 
+struct PendingSealJob {
+  std::uint64_t run_generation{0};
+  std::uint32_t segment_index{0};
+  std::string filename;
+  std::string full_path;
+  std::uint64_t raw_data_bytes{0};
+  std::uint64_t seal_mono_ns{0};
+  std::unique_ptr<McapRawSegmentWriter> writer;
+};
+
 }  // namespace
 
 struct DaqDaemon::Impl {
@@ -311,7 +170,8 @@ struct DaqDaemon::Impl {
   std::string host_id;
 
   SlabStore slab_store;
-  moodycamel::BlockingReaderWriterCircularBuffer<SlabLease> ring_buffer;
+  moodycamel::ReaderWriterQueue<SlabLease> ring_buffer;
+  MonotonicEventSignal pipeline_signal;
   DeviceStateMachine fsm;
   Fx3StreamDemuxer demuxer;
   WrappingTickUnwrapper32 tick_unwrapper;
@@ -327,25 +187,38 @@ struct DaqDaemon::Impl {
   std::atomic<bool> stop_threads{false};
   std::atomic<std::uint64_t> run_seq{0};
 
-  // Lock order: LibhvControlServer::state_mu -> control_mu -> recorder_mu -> drain_mu.
-  // pipeline_thread NEVER acquires control_mu or calls control_server!
+  // Lock order: LibhvControlServer::state_mu -> control_mu -> recorder_mu -> (sealer_mu | drain_mu)
+  //             -> LibhvControlServer::manifest_mu.
+  // pipeline_thread NEVER acquires control_mu or calls control_server (except manifest_mu via WriteManifestLocked).
+  // sealer_thread NEVER holds sealer_mu while calling SealSegment() or acquiring recorder_mu.
   mutable std::mutex control_mu;
   mutable std::mutex recorder_mu;
   std::mutex drain_mu;
   std::condition_variable drain_cv;
+  std::atomic<bool> drain_pending{false};
   bool drain_requested{false};
   std::uint64_t drain_generation{0};
   std::uint64_t drained_generation{0};
 
+  // Background MCAP segment sealer (offloads SealSegment() + fdatasync() + manifest update).
+  std::mutex sealer_mu;
+  std::condition_variable sealer_cv;
+  std::condition_variable sealer_done_cv;
+  std::deque<PendingSealJob> pending_seals;
+  std::size_t inflight_seals{0};
+  bool stop_sealer{false};
+
   std::mutex telemetry_mu;
   std::condition_variable telemetry_cv;
 
+  std::thread sealer_thread;
   std::thread pipeline_thread;
   std::thread telemetry_thread;
 
   // Active recording session state (guarded by recorder_mu).
   bool run_active{false};
   bool recording_enabled{false};
+  std::uint64_t active_run_generation{0};
   std::string active_run_dir;
   std::string active_manifest_path;
   RunProvenance active_provenance{};
@@ -376,6 +249,8 @@ struct DaqDaemon::Impl {
   std::uint64_t run_frames{0};
   std::uint64_t last_clock_corr_frame{0};
   std::uint64_t last_clock_corr_wrap{0};
+  std::uint64_t last_parse_diag_frame{0};
+  std::uint64_t last_parse_diag_mono_ns{0};
   bool tap_currently_shed{false};
 
   // Async flags raised by pipeline_thread / USB callback and applied to FSM by telemetry_thread.
@@ -470,7 +345,10 @@ struct DaqDaemon::Impl {
       ring_drop_chunks.fetch_add(1U, std::memory_order_relaxed);
       dropped_frames.fetch_add(1U, std::memory_order_relaxed);
       metrics_dirty.store(true, std::memory_order_release);
+      return;
     }
+    // Wait-free when PipelineLoop is awake; writes once to eventfd only when sleeping.
+    pipeline_signal.Notify();
   }
 
   void OnControlStatusObserved(ByteSpan frame) {
@@ -575,44 +453,157 @@ struct DaqDaemon::Impl {
     return true;
   }
 
-  // Must be called with recorder_mu held.
-  bool SealActiveSegmentLocked() {
+  // Must be called with recorder_mu held. Records a sealed segment in strict segment_index order.
+  void RecordSealedSegmentLocked(ManifestSegmentEntry entry) {
+    auto it = std::lower_bound(
+        active_segments.begin(),
+        active_segments.end(),
+        entry.segment_index,
+        [](const ManifestSegmentEntry& a, std::uint32_t idx) { return a.segment_index < idx; });
+    active_segments.insert(it, std::move(entry));
+
+    last_segment_paths.clear();
+    last_segment_paths.reserve(active_segments.size());
+    for (const auto& s : active_segments) {
+      last_segment_paths.push_back(s.full_path);
+    }
+  }
+
+  // Must be called with recorder_mu held. Detaches active_writer and hands it to sealer_thread
+  // (or seals synchronously if sealer_thread is not running).
+  bool EnqueueActiveSegmentForSealLocked() {
     if (!active_writer) {
       return true;
     }
-    const std::uint64_t raw_bytes = active_writer->total_raw_bytes();
-    const bool sealed = active_writer->SealSegment(NowMonoNs());
-    active_writer.reset();
+    PendingSealJob job{};
+    job.run_generation = active_run_generation;
+    job.segment_index = next_segment_index++;
+    job.filename = std::move(active_segment_filename);
+    job.full_path = std::move(active_segment_path);
+    job.raw_data_bytes = active_writer->total_raw_bytes();
+    job.seal_mono_ns = NowMonoNs();
+    job.writer = std::move(active_writer);
 
-    std::string sha256_hex(64, '0');
-    std::uint64_t stored_bytes = 0;
-    const bool hashed = Sha256File(active_segment_path, sha256_hex, stored_bytes);
-
-    ManifestSegmentEntry entry{};
-    entry.segment_index = next_segment_index++;
-    entry.filename = active_segment_filename;
-    entry.full_path = active_segment_path;
-    entry.raw_data_bytes = raw_bytes;
-    entry.stored_bytes = stored_bytes;
-    entry.sha256 = sha256_hex;
-    entry.cleanly_sealed = sealed && hashed;
-    entry.backup_committed = false;
-
-    active_segments.push_back(std::move(entry));
-    last_segment_paths.push_back(active_segment_path);
     active_segment_filename.clear();
     active_segment_path.clear();
     dirty_since_flush = false;
-    return sealed && hashed;
+
+    if (!sealer_thread.joinable()) {
+      const bool sealed = job.writer->SealSegment(job.seal_mono_ns);
+      const std::string sha256_hex =
+          sealed ? job.writer->sealed_sha256() : std::string(64, '0');
+      const std::uint64_t stored_bytes = job.writer->stored_bytes();
+      job.writer.reset();
+
+      ManifestSegmentEntry entry{};
+      entry.segment_index = job.segment_index;
+      entry.filename = std::move(job.filename);
+      entry.full_path = std::move(job.full_path);
+      entry.raw_data_bytes = job.raw_data_bytes;
+      entry.stored_bytes = stored_bytes;
+      entry.sha256 = sha256_hex;
+      entry.cleanly_sealed = sealed && (sha256_hex.size() == 64U);
+      entry.backup_committed = false;
+      RecordSealedSegmentLocked(std::move(entry));
+      return sealed;
+    }
+
+    {
+      std::lock_guard<std::mutex> slk(sealer_mu);
+      pending_seals.push_back(std::move(job));
+      ++inflight_seals;
+    }
+    sealer_cv.notify_one();
+    return true;
+  }
+
+  // Must be called with recorder_mu held. Rotates to a fresh MCAP segment in < 1 ms on the hot
+  // pipeline thread while sealer_thread asynchronously runs SealSegment() + fdatasync() + manifest.
+  bool RotateSegmentAsyncLocked() {
+    if (!EnqueueActiveSegmentForSealLocked()) {
+      return false;
+    }
+    return OpenNextSegmentLocked();
+  }
+
+  // Must NOT be called while holding recorder_mu (sealer_thread acquires recorder_mu to record
+  // sealed entries before decrementing inflight_seals).
+  void WaitForPendingSeals() {
+    std::unique_lock<std::mutex> slk(sealer_mu);
+    sealer_done_cv.wait(slk, [&]() {
+      return pending_seals.empty() && inflight_seals == 0U;
+    });
+  }
+
+  void SealerLoop() {
+    for (;;) {
+      PendingSealJob job{};
+      {
+        std::unique_lock<std::mutex> slk(sealer_mu);
+        sealer_cv.wait(slk, [&]() { return !pending_seals.empty() || stop_sealer; });
+        if (pending_seals.empty() && stop_sealer) {
+          break;
+        }
+        job = std::move(pending_seals.front());
+        pending_seals.pop_front();
+      }
+
+      // Blocking MCAP close + fdatasync + incremental SHA-256 finalization off the hot path
+      // with ZERO mutexes held.
+      const bool sealed = job.writer && job.writer->SealSegment(job.seal_mono_ns);
+      const std::string sha256_hex =
+          (sealed && job.writer) ? job.writer->sealed_sha256() : std::string(64, '0');
+      const std::uint64_t stored_bytes = job.writer ? job.writer->stored_bytes() : 0U;
+      job.writer.reset();
+
+      bool manifest_ok = true;
+      {
+        std::lock_guard<std::mutex> rlk(recorder_mu);
+        if (job.run_generation == active_run_generation) {
+          ManifestSegmentEntry entry{};
+          entry.segment_index = job.segment_index;
+          entry.filename = std::move(job.filename);
+          entry.full_path = std::move(job.full_path);
+          entry.raw_data_bytes = job.raw_data_bytes;
+          entry.stored_bytes = stored_bytes;
+          entry.sha256 = sha256_hex;
+          entry.cleanly_sealed = sealed && (sha256_hex.size() == 64U);
+          entry.backup_committed = false;
+          RecordSealedSegmentLocked(std::move(entry));
+          manifest_ok = WriteManifestLocked(nullptr);
+        }
+      }
+
+      if (!sealed || !manifest_ok) {
+        pending_storage_full.store(true, std::memory_order_release);
+        status_dirty.store(true, std::memory_order_release);
+        telemetry_cv.notify_one();
+      }
+
+      {
+        std::lock_guard<std::mutex> slk(sealer_mu);
+        if (inflight_seals > 0U) {
+          --inflight_seals;
+        }
+        if (pending_seals.empty() && inflight_seals == 0U) {
+          sealer_done_cv.notify_all();
+        }
+      }
+    }
   }
 
   bool OpenRunArtifacts() {
+    WaitForPendingSeals();
+
     std::lock_guard<std::mutex> lk(recorder_mu);
     demuxer.Reset();
     tick_unwrapper.Reset();
     run_frames = 0;
     last_clock_corr_frame = 0;
     last_clock_corr_wrap = 0;
+    last_parse_diag_frame = 0;
+    last_parse_diag_mono_ns = 0;
+    ++active_run_generation;
     active_segments.clear();
     next_segment_index = 0;
     active_writer.reset();
@@ -635,7 +626,7 @@ struct DaqDaemon::Impl {
     active_provenance.boot_id = boot_id;
     active_provenance.core_git_sha = config.http.core_git_sha;
     active_provenance.conditions_snapshot_id = config.conditions_snapshot_id;
-    active_provenance.conditions_content_sha256 = Sha256String(cond_str);
+    active_provenance.conditions_content_sha256 = ComputeSha256Hex(cond_str);
     active_provenance.started_at = MakeHostTimestamp(boot_id);
 
     if (!recording_enabled) {
@@ -670,17 +661,30 @@ struct DaqDaemon::Impl {
 
   // Called by pipeline_thread after draining every SlabLease in ring_buffer.
   void FinalizeRunOnPipelineThread() {
-    std::lock_guard<std::mutex> lk(recorder_mu);
-    if (!run_active) {
-      return;
+    {
+      std::lock_guard<std::mutex> lk(recorder_mu);
+      if (!run_active) {
+        return;
+      }
+      demuxer.FinishStream();
+      if (recording_enabled) {
+        (void)EnqueueActiveSegmentForSealLocked();
+      }
     }
-    demuxer.FinishStream();
-    if (recording_enabled) {
-      (void)SealActiveSegmentLocked();
+
+    // Wait for every background seal (including earlier mid-run rotations and the final segment)
+    // to finish cleanly before stamping ended_at into run_manifest.json.
+    WaitForPendingSeals();
+
+    {
+      std::lock_guard<std::mutex> lk(recorder_mu);
+      if (!run_active) {
+        return;
+      }
+      const HostTimestamp ended_at = MakeHostTimestamp(boot_id);
+      (void)WriteManifestLocked(&ended_at);
+      run_active = false;
     }
-    const HostTimestamp ended_at = MakeHostTimestamp(boot_id);
-    (void)WriteManifestLocked(&ended_at);
-    run_active = false;
     metrics_dirty.store(true, std::memory_order_release);
     telemetry_cv.notify_one();
   }
@@ -695,6 +699,8 @@ struct DaqDaemon::Impl {
     }
     const std::uint64_t target_gen = ++drain_generation;
     drain_requested = true;
+    drain_pending.store(true, std::memory_order_release);
+    pipeline_signal.Notify();
     drain_cv.wait(lk, [&]() {
       return drained_generation >= target_gen || stop_threads.load(std::memory_order_acquire);
     });
@@ -705,10 +711,9 @@ struct DaqDaemon::Impl {
       return;
     }
 
-    const std::uint64_t now_mono = NowMonoNs();
-    if (lease.meta().host_mono_ns == 0) {
-      lease.meta().host_mono_ns = now_mono;
-    }
+    const std::uint64_t rx_mono_ns =
+        (lease.meta().host_mono_ns != 0U) ? lease.meta().host_mono_ns : NowMonoNs();
+    lease.meta().host_mono_ns = rx_mono_ns;
     lease.meta().sequence_no = tap_seq.fetch_add(1U, std::memory_order_relaxed) + 1U;
 
     // 1. Live ZeroMQ zero-copy fan-out with soft-watermark shedding (daq:ADR-009, ADR-010).
@@ -730,15 +735,18 @@ struct DaqDaemon::Impl {
       (void)tap.TryPublish(lease.Share());
     }
 
-    // 2. Inline Level-1 demux + CommsChampion ParseDiagnosticsRecord + multi-channel MCAP write.
+    // 2. Inline Level-1 demux + CommsChampion ParseDiagnosticsRecord (sampled + anomaly) +
+    //    multi-channel MCAP write with RX-time host_mono_ns stamping.
     struct PipelineDemuxSink final : IDemuxSink {
       Impl& self;
-      explicit PipelineDemuxSink(Impl& s) : self(s) {}
+      std::uint64_t rx_mono_ns;
+      PipelineDemuxSink(Impl& s, std::uint64_t rx_ns) noexcept : self(s), rx_mono_ns(rx_ns) {}
 
       void OnControlStatusBytes(ByteSpan frame, TimePoint) override {
+        const std::uint64_t mono_ns = (rx_mono_ns != 0U) ? rx_mono_ns : NowMonoNs();
         std::lock_guard<std::mutex> lk(self.recorder_mu);
         if (self.active_writer) {
-          if (!self.active_writer->WriteStatusRecord(frame, NowMonoNs())) {
+          if (!self.active_writer->WriteStatusRecord(frame, mono_ns)) {
             self.pending_storage_full.store(true, std::memory_order_release);
             self.status_dirty.store(true, std::memory_order_release);
             self.telemetry_cv.notify_one();
@@ -749,7 +757,7 @@ struct DaqDaemon::Impl {
       }
 
       void OnAcquisitionFrame(ByteSpan frame, const DemuxFrameMeta& meta, TimePoint) override {
-        const std::uint64_t mono_ns = NowMonoNs();
+        const std::uint64_t mono_ns = (rx_mono_ns != 0U) ? rx_mono_ns : NowMonoNs();
         const std::uint64_t unwrapped = self.tick_unwrapper.Unwrap(meta.device_timestamp_ticks);
         const std::uint64_t wraps = self.tick_unwrapper.wrap_count();
         ++self.run_frames;
@@ -763,8 +771,25 @@ struct DaqDaemon::Impl {
           self.pending_continuity_gap.store(true, std::memory_order_release);
         }
 
+        // Run zero-allocation inline diagnostics on every frame so inner ChipFrame/sync/CRC
+        // anomalies are always caught, while only serializing JSON to /daq/parse_diag on frame 1,
+        // immediately on any anomaly, or at the sampled frame/time cadence.
         ParseDiagnosticsRecord diag{};
-        (void)DecodeUsbFrameDiagnostics(frame, unwrapped, mono_ns, diag);
+        const bool diag_ok = DecodeUsbFrameDiagnostics(frame, unwrapped, mono_ns, diag);
+        const bool is_anomaly = (!meta.crc_ok) || meta.index_gap || !diag_ok ||
+                                !diag.crc_ok || !diag.sync_ok ||
+                                (diag.error_flags != kFx3ParseErrNone);
+        const bool due_frame =
+            (self.config.parse_diag_sample_interval_frames > 0U) &&
+            (self.run_frames - self.last_parse_diag_frame >=
+             self.config.parse_diag_sample_interval_frames);
+        const bool due_time =
+            (self.config.parse_diag_interval_ms > 0U) &&
+            (mono_ns >= self.last_parse_diag_mono_ns) &&
+            ((mono_ns - self.last_parse_diag_mono_ns) >=
+             static_cast<std::uint64_t>(self.config.parse_diag_interval_ms) * 1000000ULL);
+        const bool need_parse_diag =
+            (self.run_frames == 1U) || is_anomaly || due_frame || due_time;
 
         std::lock_guard<std::mutex> lk(self.recorder_mu);
         if (!self.active_writer) {
@@ -779,7 +804,13 @@ struct DaqDaemon::Impl {
             kRawSegFlagStartsOnFrameBoundary | kRawSegFlagEndsOnFrameBoundary);
         if (ok) {
           self.bytes_recorded.fetch_add(frame.size, std::memory_order_relaxed);
-          ok = self.active_writer->WriteParseDiagnostics(diag);
+          if (need_parse_diag) {
+            ok = self.active_writer->WriteParseDiagnostics(diag);
+            if (ok) {
+              self.last_parse_diag_frame = self.run_frames;
+              self.last_parse_diag_mono_ns = mono_ns;
+            }
+          }
         }
 
         const bool need_clock_corr =
@@ -788,11 +819,14 @@ struct DaqDaemon::Impl {
              (self.run_frames - self.last_clock_corr_frame) >=
                  self.config.clock_corr_interval_frames);
         if (ok && need_clock_corr) {
+          const std::uint64_t now_mono = NowMonoNs();
+          const std::uint64_t now_utc = NowUtcNs();
+          const std::uint64_t dwell_ns = (now_mono > mono_ns) ? (now_mono - mono_ns) : 0U;
           ClockCorrelationRecord cc{};
           cc.source_ticks = unwrapped;
           cc.tick_period_ns = 8U;
           cc.wrap_bits = 32U;
-          cc.utc_ns = NowUtcNs();
+          cc.utc_ns = (now_utc > dwell_ns) ? (now_utc - dwell_ns) : now_utc;
           cc.mono_ns = mono_ns;
           cc.uncertainty_ns = 5000000U;
           cc.sync_state = SyncState::kUnsynced;
@@ -805,8 +839,7 @@ struct DaqDaemon::Impl {
           self.dirty_since_flush = true;
           if (self.config.segment_max_raw_bytes > 0U &&
               self.active_writer->total_raw_bytes() >= self.config.segment_max_raw_bytes) {
-            ok = self.SealActiveSegmentLocked() && self.WriteManifestLocked(nullptr) &&
-                 self.OpenNextSegmentLocked();
+            ok = self.RotateSegmentAsyncLocked();
           }
         }
 
@@ -818,8 +851,10 @@ struct DaqDaemon::Impl {
       }
     };
 
-    PipelineDemuxSink sink(*this);
-    demuxer.IngestChunk(lease.valid_span(), Clock::now(), sink);
+    const TimePoint rx_tp{
+        std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(rx_mono_ns))};
+    PipelineDemuxSink sink(*this, rx_mono_ns);
+    demuxer.IngestChunk(lease.valid_span(), rx_tp, sink);
     metrics_dirty.store(true, std::memory_order_release);
   }
 
@@ -847,36 +882,48 @@ struct DaqDaemon::Impl {
   void PipelineLoop() {
     while (!stop_threads.load(std::memory_order_acquire)) {
       SlabLease lease;
-      if (ring_buffer.wait_dequeue_timed(lease, std::chrono::milliseconds(20))) {
+      if (ring_buffer.try_dequeue(lease)) {
         ProcessOneSlabLease(std::move(lease));
+      } else {
+        (void)pipeline_signal.WaitFor(std::chrono::milliseconds(20), [&]() {
+          return ring_buffer.peek() != nullptr ||
+                 drain_pending.load(std::memory_order_acquire) ||
+                 stop_threads.load(std::memory_order_acquire);
+        });
+        if (ring_buffer.try_dequeue(lease)) {
+          ProcessOneSlabLease(std::move(lease));
+        }
       }
 
       MaybeFlushPeriodicChunk();
 
       // Check if stop/abort requested a complete drain + MCAP seal.
-      bool do_drain = false;
-      std::uint64_t target_gen = 0;
-      {
-        std::lock_guard<std::mutex> lk(drain_mu);
-        if (drain_requested) {
-          do_drain = true;
-          target_gen = drain_generation;
-        }
-      }
-      if (do_drain) {
-        SlabLease tail;
-        while (ring_buffer.try_dequeue(tail)) {
-          ProcessOneSlabLease(std::move(tail));
-        }
-        FinalizeRunOnPipelineThread();
+      if (drain_pending.load(std::memory_order_acquire)) {
+        bool do_drain = false;
+        std::uint64_t target_gen = 0;
         {
           std::lock_guard<std::mutex> lk(drain_mu);
-          drained_generation = target_gen;
-          if (drain_generation == target_gen) {
-            drain_requested = false;
+          if (drain_requested) {
+            do_drain = true;
+            target_gen = drain_generation;
           }
         }
-        drain_cv.notify_all();
+        if (do_drain) {
+          SlabLease tail;
+          while (ring_buffer.try_dequeue(tail)) {
+            ProcessOneSlabLease(std::move(tail));
+          }
+          FinalizeRunOnPipelineThread();
+          {
+            std::lock_guard<std::mutex> lk(drain_mu);
+            drained_generation = target_gen;
+            if (drain_generation == target_gen) {
+              drain_requested = false;
+              drain_pending.store(false, std::memory_order_release);
+            }
+          }
+          drain_cv.notify_all();
+        }
       }
     }
 
@@ -890,6 +937,7 @@ struct DaqDaemon::Impl {
       std::lock_guard<std::mutex> lk(drain_mu);
       drained_generation = drain_generation;
       drain_requested = false;
+      drain_pending.store(false, std::memory_order_release);
     }
     drain_cv.notify_all();
   }
@@ -1201,6 +1249,11 @@ bool DaqDaemon::Start() {
   }
 
   impl_->stop_threads.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> slk(impl_->sealer_mu);
+    impl_->stop_sealer = false;
+  }
+  impl_->sealer_thread = std::thread([this]() { impl_->SealerLoop(); });
   impl_->pipeline_thread = std::thread([this]() { impl_->PipelineLoop(); });
   impl_->telemetry_thread = std::thread([this]() { impl_->TelemetryLoop(); });
 
@@ -1249,13 +1302,25 @@ void DaqDaemon::Stop() noexcept {
     impl_->DisconnectAdapterLocked();
   }
 
-  // 4. Join pipeline thread (drains remaining ring_buffer leases and seals any open MCAP).
+  // 4. Join pipeline thread (drains remaining ring_buffer leases and waits for sealer_thread
+  //    to seal any open MCAP segments cleanly).
+  impl_->pipeline_signal.Notify();
   impl_->drain_cv.notify_all();
   if (impl_->pipeline_thread.joinable()) {
     impl_->pipeline_thread.join();
   }
 
-  // 5. Stop ZeroMQ tap (joins libzmq I/O thread and returns all ExternalFreeCallback slab slots).
+  // 5. Stop and join background MCAP sealer thread (all queued seals already drained).
+  {
+    std::lock_guard<std::mutex> slk(impl_->sealer_mu);
+    impl_->stop_sealer = true;
+  }
+  impl_->sealer_cv.notify_all();
+  if (impl_->sealer_thread.joinable()) {
+    impl_->sealer_thread.join();
+  }
+
+  // 6. Stop ZeroMQ tap (joins libzmq I/O thread and returns all ExternalFreeCallback slab slots).
   impl_->tap.Stop();
 }
 

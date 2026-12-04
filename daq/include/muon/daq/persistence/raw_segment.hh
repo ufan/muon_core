@@ -141,6 +141,10 @@ class McapRawSegmentWriter final : public IRawSegmentWriter {
   [[nodiscard]] std::uint64_t data_chunks() const noexcept { return data_chunks_; }
   [[nodiscard]] std::uint64_t total_raw_bytes() const noexcept { return total_raw_bytes_; }
   [[nodiscard]] std::uint64_t parse_diag_records() const noexcept { return parse_diag_records_; }
+  // Populated incrementally as bytes are written (zero post-close disk re-read).
+  [[nodiscard]] std::uint64_t stored_bytes() const noexcept;
+  // Lowercase 64-character SHA-256 hex digest finalized during SealSegment() (empty before seal).
+  [[nodiscard]] const std::string& sealed_sha256() const noexcept;
 
  private:
   struct Impl;

@@ -57,7 +57,10 @@ channels:
       Realtime inline frame-parsing diagnostics emitted by muon_daqd (CRC/sync
       flags, chip count, hit count, board registers TEMP/VT/SR/CR0/CR1) so
       offline muon_preprocess and QA tools inspect data quality without
-      altering /daq/raw_frames.
+      altering /daq/raw_frames. Emitted on frame 1, immediately on any
+      CRC/sync/continuity/parse anomaly, and periodically at a sampled frame or
+      time heartbeat cadence so high-rate cosmic segments retain Zstd
+      compression efficiency.
   - topic: /daq/status_frames
     message_encoding: raw
     schema_name: muon.daq.status_frame.v1

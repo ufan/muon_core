@@ -48,6 +48,9 @@ struct MockFx3BoardConfig {
   std::uint8_t simulated_online_boards{0x07U};     // ADMs 0, 1, 2 (matches F1/F2 fixtures)
   std::uint8_t trigger_layers_ack_value{0x04U};    // Non-zero ACK (matches F2 FA 81 04 FE)
   std::uint32_t simulated_step_delay_ms{0U};
+  // Optional deterministic RX timestamp stamping for tests (0 = live Clock::now()).
+  std::uint64_t synthetic_mono_start_ns{0U};
+  std::uint64_t synthetic_mono_step_ns{0U};
   MockFx3FaultInjection faults{};
 };
 

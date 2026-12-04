@@ -702,6 +702,11 @@ struct Fx3BoardAdapter::Impl {
   }
 
   void HandleTransferComplete(TransferSlot& slot, libusb_transfer* xfer) {
+    // Capture host monotonic RX timestamp immediately upon libusb bulk-IN completion
+    // so downstream /daq/clock_corr and MCAP logTime have zero queue-dwell bias.
+    const TimePoint rx_now = Clock::now();
+    const std::uint64_t rx_mono_ns = ToMonotonicNs(rx_now);
+
     slot.in_flight = false;
     in_flight_transfers_.fetch_sub(1U, std::memory_order_acq_rel);
 
@@ -721,15 +726,13 @@ struct Fx3BoardAdapter::Impl {
 
     if (has_data && slot.lease.valid()) {
       const auto n = static_cast<std::size_t>(xfer->actual_length);
-      const TimePoint now = Clock::now();
-      const std::uint64_t mono_ns = ToMonotonicNs(now);
-      last_chunk_mono_ns_.store(mono_ns, std::memory_order_release);
+      last_chunk_mono_ns_.store(rx_mono_ns, std::memory_order_release);
       bytes_received_.fetch_add(n, std::memory_order_relaxed);
 
       // Keep frame synchronization across the run and surface status frames to waiters.
       async_scanner_.Ingest(
           ByteSpan{slot.lease.data(), n},
-          now,
+          rx_now,
           [this](ByteSpan raw_status, TimePoint ts) {
             status_frames_received_.fetch_add(1U, std::memory_order_relaxed);
             if (active_status_cb_) {
@@ -752,7 +755,7 @@ struct Fx3BoardAdapter::Impl {
           slot.lease = std::move(replacement);
           ready.meta().valid_bytes = static_cast<std::uint32_t>(n);
           ready.meta().sequence_no = next_slab_seq_.fetch_add(1U, std::memory_order_relaxed);
-          ready.meta().host_mono_ns = mono_ns;
+          ready.meta().host_mono_ns = rx_mono_ns;
           slabs_emitted_.fetch_add(1U, std::memory_order_relaxed);
           if (active_raw_slab_cb_) {
             active_raw_slab_cb_(std::move(ready));
@@ -767,7 +770,7 @@ struct Fx3BoardAdapter::Impl {
         SlabLease ready = std::move(slot.lease);
         ready.meta().valid_bytes = static_cast<std::uint32_t>(n);
         ready.meta().sequence_no = next_slab_seq_.fetch_add(1U, std::memory_order_relaxed);
-        ready.meta().host_mono_ns = mono_ns;
+        ready.meta().host_mono_ns = rx_mono_ns;
         slabs_emitted_.fetch_add(1U, std::memory_order_relaxed);
         if (active_raw_slab_cb_) {
           active_raw_slab_cb_(std::move(ready));

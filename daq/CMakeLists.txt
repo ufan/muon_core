@@ -19,6 +19,7 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../third_party/libhv"
                  EXCLUDE_FROM_ALL)
 
 add_library(muon_daq_core
+  src/buffer/monotonic_event_signal.cc
   src/buffer/slab_store.cc
   src/core/device_state_machine.cc
   src/core/command_dispatcher.cc
@@ -345,14 +346,16 @@ install(TARGETS muon_daq_core EXPORT MuonCoreTargets
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 # Only the implemented prototype interfaces are exported.
-install(FILES include/muon/daq/buffer/slab_store.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/buffer)
+install(FILES include/muon/daq/buffer/monotonic_event_signal.hh
+  include/muon/daq/buffer/slab_store.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/buffer)
 install(FILES include/muon/daq/core/device_state_machine.hh
   include/muon/daq/core/command_dispatcher.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/core)
 install(FILES include/muon/daq/hardware/board_adapter.hh
   include/muon/daq/hardware/fx3_protocol.hh
   include/muon/daq/hardware/fx3_stream_demuxer.hh
   include/muon/daq/hardware/fx3_wire_codec.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/hardware)
-install(FILES include/muon/daq/persistence/raw_segment.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/persistence)
+install(FILES include/muon/daq/persistence/raw_segment.hh
+  include/muon/daq/persistence/sha256.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/persistence)
 install(FILES include/muon/daq/stream/raw_frame_bus.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/stream)
 install(FILES include/muon/daq/types/common.hh
   include/muon/daq/types/time.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/types)

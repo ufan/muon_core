@@ -13,6 +13,7 @@
 
 #include "muon/daq/hardware/fx3_stream_demuxer.hh"
 #include "muon/daq/persistence/raw_segment.hh"
+#include "muon/daq/persistence/sha256.hh"
 #include "muon/daq/types/time.hh"
 
 namespace {
@@ -127,6 +128,8 @@ int main() {
   WrappingTickUnwrapper32 unwrapper;
   std::size_t frames_seen = 0;
 
+  std::string incremental_sha256;
+  std::uint64_t incremental_stored_bytes = 0;
   {
     McapRawSegmentWriter writer(tmp_mcap, opts);
     const RunProvenance prov = MakeTestProvenance();
@@ -218,6 +221,8 @@ int main() {
       std::remove(tmp_mcap.c_str());
       return EXIT_FAILURE;
     }
+    incremental_sha256 = writer.sealed_sha256();
+    incremental_stored_bytes = writer.stored_bytes();
   }
 
   const std::vector<std::byte> mcap_bytes = ReadFileBytes(tmp_mcap);
@@ -225,6 +230,22 @@ int main() {
   if (mcap_bytes.empty()) {
     std::cerr << "failed to read written MCAP file\n";
     return EXIT_FAILURE;
+  }
+
+  // Verify incremental SHA-256 and stored_bytes computed in PosixSyncFileWriter::handleWrite()
+  // match an independent full-file SHA-256 over the on-disk MCAP bytes.
+  {
+    muon::daq::Sha256Hasher full_hasher;
+    full_hasher.Update(mcap_bytes.data(), mcap_bytes.size());
+    const std::string expected_sha256 = full_hasher.FinalHex();
+    if (incremental_stored_bytes != mcap_bytes.size() ||
+        incremental_sha256 != expected_sha256 || incremental_sha256.size() != 64U) {
+      std::cerr << "incremental SHA-256 mismatch: got=" << incremental_sha256
+                << " expected=" << expected_sha256
+                << " stored_bytes=" << incremental_stored_bytes
+                << " file_bytes=" << mcap_bytes.size() << "\n";
+      return EXIT_FAILURE;
+    }
   }
 
   // Verify Zstd compression actually compressed the cosmic raw data.

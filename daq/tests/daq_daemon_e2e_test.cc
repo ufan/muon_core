@@ -18,11 +18,14 @@
 
 #include <nlohmann/json.hpp>
 
+#include "muon/daq/buffer/monotonic_event_signal.hh"
 #include "muon/daq/core/daq_daemon.hh"
 #include "muon/daq/hardware/fx3_stream_demuxer.hh"
+#include "muon/daq/hardware/fx3_wire_codec.hh"
 #include "muon/daq/persistence/raw_segment.hh"
+#include "muon/daq/persistence/sha256.hh"
 #include "muon/daq/stream/raw_stream_tap.hh"
-#include "readerwritercircularbuffer.h"
+#include "readerwriterqueue.h"
 
 namespace {
 
@@ -149,24 +152,87 @@ std::vector<std::byte> ReadFileBytes(const std::string& path) {
   return buf;
 }
 
-bool VerifyPatchedReaderWriterQueue() {
-  moodycamel::BlockingReaderWriterCircularBuffer<std::uint64_t> q(4);
-  std::uint64_t out = 0;
+bool VerifyMonotonicSignalAndSpscQueue() {
+  muon::daq::MonotonicEventSignal sig;
+  if (!sig.valid()) {
+    std::cerr << "MonotonicEventSignal eventfd creation failed\n";
+    return false;
+  }
+  moodycamel::ReaderWriterQueue<std::uint64_t> q(128);
+
+  // 1. Timed wait expires monotonically when queue remains empty.
   const auto t0 = std::chrono::steady_clock::now();
-  const bool timed_out_got = q.wait_dequeue_timed(out, std::chrono::milliseconds(15));
+  const bool timed_out_got =
+      sig.WaitFor(std::chrono::milliseconds(15), [&]() { return q.peek() != nullptr; });
   const auto elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
           .count();
   if (timed_out_got || elapsed_ms < 10) {
-    std::cerr << "patched readerwriterqueue timed wait failed (got=" << timed_out_got
+    std::cerr << "MonotonicEventSignal timed wait failed (got=" << timed_out_got
               << ", elapsed_ms=" << elapsed_ms << ")\n";
     return false;
   }
-  if (!q.try_enqueue(0xDEADBEEFULL)) {
+
+  // 2. Awake fast path: enqueueing a burst of 64 items while consumer is NOT sleeping triggers
+  //    ZERO eventfd syscalls (strictly wait-free hot path on producer).
+  const std::uint64_t syscalls_before_awake = sig.syscall_notify_count();
+  for (std::uint64_t i = 1; i <= 64; ++i) {
+    if (!q.try_enqueue(i)) {
+      std::cerr << "ReaderWriterQueue try_enqueue failed during awake burst\n";
+      return false;
+    }
+    sig.Notify();
+  }
+  if (sig.syscall_notify_count() != syscalls_before_awake) {
+    std::cerr << "expected 0 eventfd writes while consumer awake, got "
+              << (sig.syscall_notify_count() - syscalls_before_awake) << "\n";
     return false;
   }
-  if (!q.wait_dequeue_timed(out, std::chrono::milliseconds(50)) || out != 0xDEADBEEFULL) {
+  for (std::uint64_t i = 1; i <= 64; ++i) {
+    std::uint64_t val = 0;
+    if (!q.try_dequeue(val) || val != i) {
+      std::cerr << "ReaderWriterQueue FIFO mismatch during awake burst\n";
+      return false;
+    }
+  }
+
+  // 3. Instant wake + burst coalescing: consumer sleeps on 500 ms timeout; producer enqueues a
+  //    burst of 64 items after 10 ms -> consumer wakes almost immediately (< 150 ms) with at
+  //    most 1 eventfd write coalescing the entire burst!
+  const std::uint64_t syscalls_before_sleep = sig.syscall_notify_count();
+  std::atomic<bool> consumer_entering{false};
+  std::thread producer([&]() {
+    while (!consumer_entering.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (std::uint64_t i = 100; i < 164; ++i) {
+      (void)q.try_enqueue(i);
+      sig.Notify();
+    }
+  });
+
+  consumer_entering.store(true, std::memory_order_release);
+  const auto wake_t0 = std::chrono::steady_clock::now();
+  const bool woke =
+      sig.WaitFor(std::chrono::milliseconds(500), [&]() { return q.peek() != nullptr; });
+  const auto wake_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - wake_t0)
+                           .count();
+  producer.join();
+
+  const std::uint64_t wake_syscalls = sig.syscall_notify_count() - syscalls_before_sleep;
+  if (!woke || wake_ms >= 200 || wake_syscalls > 1U) {
+    std::cerr << "MonotonicEventSignal instant wake / burst coalescing failed (woke=" << woke
+              << ", wake_ms=" << wake_ms << ", syscalls=" << wake_syscalls << ")\n";
     return false;
+  }
+  for (std::uint64_t i = 100; i < 164; ++i) {
+    std::uint64_t val = 0;
+    if (!q.try_dequeue(val) || val != i) {
+      std::cerr << "ReaderWriterQueue FIFO mismatch after coalesced wake\n";
+      return false;
+    }
   }
   return true;
 }
@@ -174,6 +240,7 @@ bool VerifyPatchedReaderWriterQueue() {
 struct ReplayCollector final : IRawSegmentSink {
   std::string header;
   std::vector<std::byte> data_bytes;
+  std::vector<std::uint64_t> data_log_times;
   std::vector<ParseDiagnosticsRecord> diag_records;
   std::vector<std::vector<std::byte>> status_frames;
   std::vector<ClockCorrelationRecord> clock_records;
@@ -181,11 +248,12 @@ struct ReplayCollector final : IRawSegmentSink {
   void OnSegmentHeader(std::string_view metadata) override { header = std::string(metadata); }
 
   void OnRawDataChunk(ByteSpan bytes,
-                      std::uint64_t,
+                      std::uint64_t host_mono_ns,
                       std::uint16_t,
                       std::uint16_t,
                       std::uint16_t) override {
     data_bytes.insert(data_bytes.end(), bytes.data, bytes.data + bytes.size);
+    data_log_times.push_back(host_mono_ns);
   }
 
   void OnParseDiagnostics(const ParseDiagnosticsRecord& diag) override {
@@ -200,6 +268,157 @@ struct ReplayCollector final : IRawSegmentSink {
     clock_records.push_back(record);
   }
 };
+
+std::string ComputeBytesSha256(const std::vector<std::byte>& bytes) {
+  muon::daq::Sha256Hasher h;
+  h.Update(bytes.data(), bytes.size());
+  return h.FinalHex();
+}
+
+bool VerifyAnomalyImmediateParseDiag(const std::vector<std::byte>& raw_f2,
+                                     std::size_t expected_frame_count) {
+  // Locate the 42nd USB frame in raw_f2 and flip 1 bit in its payload so its CRC fails,
+  // well away from the 256-frame sample interval.
+  std::vector<std::byte> corrupted = raw_f2;
+  std::size_t frames_found = 0;
+  std::uint16_t corrupted_frame_index = 0;
+  for (std::size_t pos = 0; pos + 28U <= corrupted.size();) {
+    const auto b0 = static_cast<std::uint8_t>(corrupted[pos]);
+    if (b0 == 0xFAU && pos + 4U <= corrupted.size() &&
+        static_cast<std::uint8_t>(corrupted[pos + 3U]) == 0xFEU) {
+      pos += 4U;
+      continue;
+    }
+    if (b0 == 0xFFU && static_cast<std::uint8_t>(corrupted[pos + 1U]) == 0xABU &&
+        static_cast<std::uint8_t>(corrupted[pos + 2U]) == 0x53U) {
+      const std::uint16_t adm_len_words = static_cast<std::uint16_t>(
+          (static_cast<std::uint16_t>(static_cast<std::uint8_t>(corrupted[pos + 14U])) << 8U) |
+          static_cast<std::uint16_t>(static_cast<std::uint8_t>(corrupted[pos + 15U])));
+      const std::size_t frame_bytes = (6U + static_cast<std::size_t>(adm_len_words)) * 4U;
+      if (pos + frame_bytes <= corrupted.size()) {
+        ++frames_found;
+        if (frames_found == 42U) {
+          corrupted_frame_index = static_cast<std::uint16_t>(
+              (static_cast<std::uint16_t>(static_cast<std::uint8_t>(corrupted[pos + 4U])) << 8U) |
+              static_cast<std::uint16_t>(static_cast<std::uint8_t>(corrupted[pos + 5U])));
+          // Flip a bit in the CRC word (8 bytes before end of USB frame) so structure stays
+          // intact and demuxer/decoder both detect CRC mismatch on frame #42.
+          corrupted[pos + frame_bytes - 8U] = static_cast<std::byte>(
+              static_cast<std::uint8_t>(corrupted[pos + frame_bytes - 8U]) ^ 0x01U);
+          break;
+        }
+        pos += frame_bytes;
+        continue;
+      }
+    }
+    ++pos;
+  }
+  if (frames_found != 42U) {
+    std::cerr << "failed to locate frame #42 in f2_cosmic_t0.dat for anomaly test\n";
+    return false;
+  }
+
+  const std::string pid_str = std::to_string(static_cast<long>(::getpid()));
+  const std::string bad_fixture = "/tmp/muon_daq_anomaly_fixture_" + pid_str + ".dat";
+  const std::string ipc_path = "/tmp/muon_daq_anomaly_" + pid_str + ".ipc";
+  const std::string out_dir = "/tmp/muon_daq_anomaly_out_" + pid_str;
+  {
+    std::ofstream out(bad_fixture, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(corrupted.data()),
+              static_cast<std::streamsize>(corrupted.size()));
+  }
+  struct LocalCleanup {
+    std::string f;
+    std::string ipc;
+    std::string dir;
+    ~LocalCleanup() {
+      std::remove(f.c_str());
+      std::remove(ipc.c_str());
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  } local_cleanup{bad_fixture, ipc_path, out_dir};
+
+  const int port = PickFreeTcpPort();
+  if (port <= 0) {
+    return false;
+  }
+
+  DaqDaemonConfig cfg{};
+  cfg.mode = DaqBoardMode::kMock;
+  cfg.mock.fixture_path = bad_fixture;
+  cfg.mock.chunk_bytes = 4096U;
+  cfg.mock.chunk_interval_ms = 0U;
+  cfg.http.bind_host = "127.0.0.1";
+  cfg.http.port = port;
+  cfg.http.worker_threads = 1;
+  cfg.http.core_git_sha = "anom001";
+  cfg.tap.endpoint = "ipc://" + ipc_path;
+  cfg.output_dir = out_dir;
+  cfg.storage_profile = "emmc_only";
+  cfg.segment_max_raw_bytes = 0U;  // Single segment
+  cfg.parse_diag_sample_interval_frames = 256U;
+  cfg.parse_diag_interval_ms = 60000U;
+
+  DaqDaemon daemon(cfg);
+  if (!daemon.Start()) {
+    return false;
+  }
+  for (int i = 0; i < 40; ++i) {
+    int fd = ConnectLoopback(port);
+    if (fd >= 0) {
+      ::close(fd);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+
+  (void)HttpPostJson(port, "/api/v1/daq/commands/connect", R"({"request_id":"a1"})");
+  (void)HttpPostJson(port, "/api/v1/daq/commands/configure", R"({"request_id":"a2"})");
+  (void)HttpPostJson(port, "/api/v1/daq/commands/start", R"({"request_id":"a3"})");
+  if (!daemon.mock_adapter()->WaitForReplayComplete(std::chrono::seconds(5))) {
+    daemon.Stop();
+    return false;
+  }
+  (void)HttpPostJson(port, "/api/v1/daq/commands/stop", R"({"request_id":"a4"})");
+  const auto metrics = daemon.metrics_snapshot();
+  const auto seg_paths = daemon.last_segment_paths();
+  daemon.Stop();
+
+  if (metrics.crc_errors != 1U || seg_paths.empty()) {
+    std::cerr << "anomaly test expected crc_errors=1, got " << metrics.crc_errors << "\n";
+    return false;
+  }
+
+  ReplayCollector col;
+  const auto bytes = ReadFileBytes(seg_paths[0]);
+  const RawSegmentSummary sum =
+      McapRawSegmentReader::ReplayBytes(ByteSpan{bytes.data(), bytes.size()}, col);
+  if (!sum.cleanly_sealed || sum.crc_errors != 0U) {
+    std::cerr << "anomaly test MCAP container unexpectedly failed replay\n";
+    return false;
+  }
+  // Clean frames must remain sampled (far fewer records than total frames), yet the corrupted
+  // frame #42 MUST be emitted immediately with !crc_ok and kFx3ParseErrCrcMismatch!
+  if (col.diag_records.size() >= expected_frame_count / 4U) {
+    std::cerr << "anomaly test expected sampled /daq/parse_diag, got " << col.diag_records.size()
+              << " of " << expected_frame_count << "\n";
+    return false;
+  }
+  bool saw_corrupted = false;
+  for (const auto& d : col.diag_records) {
+    if (d.frame_index == corrupted_frame_index && !d.crc_ok &&
+        (d.error_flags & muon::daq::kFx3ParseErrCrcMismatch) != 0U) {
+      saw_corrupted = true;
+    }
+  }
+  if (!saw_corrupted) {
+    std::cerr << "anomaly test did NOT immediately emit /daq/parse_diag for corrupted frame_index="
+              << corrupted_frame_index << " (total diag=" << col.diag_records.size() << ")\n";
+    return false;
+  }
+  return true;
+}
 
 struct CleanupGuard {
   std::string ipc_path;
@@ -218,8 +437,9 @@ struct CleanupGuard {
 }  // namespace
 
 int main() {
-  // 1. Verify patched moodycamel::BlockingReaderWriterCircularBuffer (CLOCK_MONOTONIC sem_clockwait).
-  if (!VerifyPatchedReaderWriterQueue()) {
+  // 1. Verify MonotonicEventSignal + unpatched moodycamel::ReaderWriterQueue handoff
+  //    (monotonic timed wait, instant wake, awake zero-syscall fast path, burst coalescing).
+  if (!VerifyMonotonicSignalAndSpscQueue()) {
     return EXIT_FAILURE;
   }
 
@@ -275,12 +495,19 @@ int main() {
   CleanupGuard cleanup{ipc_path, out_dir};
 
   // 2. Configure & start DaqDaemon with MockFx3BoardAdapter replaying f2_cosmic_t0.dat.
+  //    Stamp deterministic synthetic RX timestamps so we verify exact RX-time host_mono_ns
+  //    propagation into /daq/raw_frames, /daq/parse_diag, and /daq/clock_corr.
+  constexpr std::uint64_t kSynthMonoStartNs = 9000000000ULL;
+  constexpr std::uint64_t kSynthMonoStepNs = 2500000ULL;
+
   DaqDaemonConfig cfg{};
   cfg.mode = DaqBoardMode::kMock;
   cfg.mock.fixture_path = f2_path;
   cfg.mock.chunk_bytes = 4096U;
   cfg.mock.chunk_interval_ms = 2U;
   cfg.mock.loop_fixture = false;
+  cfg.mock.synthetic_mono_start_ns = kSynthMonoStartNs;
+  cfg.mock.synthetic_mono_step_ns = kSynthMonoStepNs;
   cfg.mock.board.threshold_convention = ThresholdConvention::kFieldRelative;
   cfg.mock.board.acquisition_mode = Fx3AcquisitionMode::kCosmic;
   cfg.mock.board.trigger_layers = 2U;
@@ -304,10 +531,12 @@ int main() {
   cfg.mcap.compression = McapCompressionMode::kZstd;
   cfg.mcap.chunk_size_bytes = 32U * 1024U;
   cfg.mcap.enable_fdatasync = true;
-  // Rotate mid-fixture (~129 KiB -> 2 segments) to exercise multi-segment rotation + manifest.
-  cfg.segment_max_raw_bytes = 64U * 1024U;
+  // Rotate aggressively (~129 KiB -> >= 4 segments) to stress background sealer FIFO ordering.
+  cfg.segment_max_raw_bytes = 32U * 1024U;
   cfg.flush_interval_ms = 1000U;
   cfg.clock_corr_interval_frames = 128U;
+  cfg.parse_diag_sample_interval_frames = 128U;
+  cfg.parse_diag_interval_ms = 60000U;
 
   DaqDaemon daemon(cfg);
   if (!daemon.Start()) {
@@ -530,13 +759,14 @@ int main() {
   }
 
   const auto& segs = manifest.at("segments");
-  if (!segs.is_array() || segs.size() < 2U) {
-    std::cerr << "expected >= 2 rotated MCAP segments in manifest, got " << segs.size() << "\n";
+  if (!segs.is_array() || segs.size() < 4U) {
+    std::cerr << "expected >= 4 rotated MCAP segments in manifest, got " << segs.size() << "\n";
     return EXIT_FAILURE;
   }
 
-  // 8. Replay every sealed MCAP segment and verify byte-exact /daq/raw_frames,
-  //    /daq/parse_diag, /daq/status_frames, and /daq/clock_corr.
+  // 8. Replay every sealed MCAP segment and verify exact incremental SHA-256 parity, ordered
+  //    segment_index, byte-exact /daq/raw_frames, sampled /daq/parse_diag, /daq/status_frames,
+  //    and RX-time /daq/clock_corr.
   ReplayCollector combined;
   std::uint64_t total_manifest_raw_bytes = 0;
   for (std::size_t idx = 0; idx < segs.size(); ++idx) {
@@ -553,6 +783,12 @@ int main() {
     const std::vector<std::byte> mcap_bytes = ReadFileBytes(seg_path);
     if (mcap_bytes.size() != seg.at("stored_bytes").get<std::uint64_t>()) {
       std::cerr << "segment file size mismatch for " << seg_path << "\n";
+      return EXIT_FAILURE;
+    }
+    const std::string actual_file_sha256 = ComputeBytesSha256(mcap_bytes);
+    if (actual_file_sha256 != seg.at("sha256").get<std::string>()) {
+      std::cerr << "incremental SHA-256 mismatch for " << seg_path << ": manifest="
+                << seg.at("sha256").get<std::string>() << " actual=" << actual_file_sha256 << "\n";
       return EXIT_FAILURE;
     }
 
@@ -576,15 +812,30 @@ int main() {
     return EXIT_FAILURE;
   }
 
-  if (combined.diag_records.size() != expected_frame_count) {
-    std::cerr << "MCAP /daq/parse_diag count mismatch: got=" << combined.diag_records.size()
-              << " expected=" << expected_frame_count << "\n";
+  // Clean stream emits /daq/parse_diag on frame 1 + every 128 frames (strictly < total frames).
+  if (combined.diag_records.size() < 2U || combined.diag_records.size() >= expected_frame_count) {
+    std::cerr << "MCAP /daq/parse_diag sampled count unexpected: got="
+              << combined.diag_records.size() << " total_frames=" << expected_frame_count << "\n";
     return EXIT_FAILURE;
   }
+  auto is_on_synth_rx_grid = [&](std::uint64_t ts_ns) {
+    return ts_ns >= kSynthMonoStartNs &&
+           ((ts_ns - kSynthMonoStartNs) % kSynthMonoStepNs) == 0U &&
+           ts_ns < kSynthMonoStartNs + 1000ULL * kSynthMonoStepNs;
+  };
+  for (std::uint64_t log_ts : combined.data_log_times) {
+    if (!is_on_synth_rx_grid(log_ts)) {
+      std::cerr << "MCAP /daq/raw_frames logTime did not propagate RX host_mono_ns: " << log_ts
+                << "\n";
+      return EXIT_FAILURE;
+    }
+  }
   for (const auto& d : combined.diag_records) {
-    if (!d.crc_ok || !d.sync_ok || d.error_flags != 0U || d.chip_frame_count == 0U) {
+    if (!d.crc_ok || !d.sync_ok || d.error_flags != 0U || d.chip_frame_count == 0U ||
+        !is_on_synth_rx_grid(d.observed_at_mono_ns)) {
       std::cerr << "invalid ParseDiagnosticsRecord in MCAP (frame_index=" << d.frame_index
-                << ", error_flags=" << d.error_flags << ")\n";
+                << ", error_flags=" << d.error_flags
+                << ", observed_at_mono_ns=" << d.observed_at_mono_ns << ")\n";
       return EXIT_FAILURE;
     }
   }
@@ -600,6 +851,13 @@ int main() {
     std::cerr << "MCAP /daq/clock_corr verification failed (count="
               << combined.clock_records.size() << ")\n";
     return EXIT_FAILURE;
+  }
+  for (const auto& cc : combined.clock_records) {
+    if (!is_on_synth_rx_grid(cc.mono_ns)) {
+      std::cerr << "MCAP /daq/clock_corr mono_ns did not propagate RX host_mono_ns: " << cc.mono_ns
+                << "\n";
+      return EXIT_FAILURE;
+    }
   }
 
   // 9. Drive HTTP disconnect, stop daemon, and verify SlabStore::active_slots() == 0.
@@ -622,8 +880,14 @@ int main() {
     return EXIT_FAILURE;
   }
 
+  // 10. Verify immediate /daq/parse_diag anomaly emission while clean frames stay sampled.
+  if (!VerifyAnomalyImmediateParseDiag(raw_f2, expected_frame_count)) {
+    return EXIT_FAILURE;
+  }
+
   std::cout << "daq_daemon_e2e_test ok (frames=" << expected_frame_count
             << ", segments=" << segs.size()
+            << ", diag_records=" << combined.diag_records.size()
             << ", zmq_chunks=" << sub_chunks.load()
             << ", status_records=" << combined.status_frames.size()
             << ", clock_records=" << combined.clock_records.size()

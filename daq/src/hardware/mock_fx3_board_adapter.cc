@@ -342,7 +342,13 @@ struct MockFx3BoardAdapter::Impl {
         std::memcpy(lease.mutable_data(), data.data() + offset, to_send);
         lease.meta().valid_bytes = static_cast<std::uint32_t>(to_send);
         lease.meta().sequence_no = next_slab_seq_.fetch_add(1U, std::memory_order_relaxed);
-        lease.meta().host_mono_ns = ToMonotonicNs(Clock::now());
+        if (cfg.synthetic_mono_start_ns != 0U) {
+          lease.meta().host_mono_ns =
+              cfg.synthetic_mono_start_ns +
+              static_cast<std::uint64_t>(emitted_this_run) * cfg.synthetic_mono_step_ns;
+        } else {
+          lease.meta().host_mono_ns = ToMonotonicNs(Clock::now());
+        }
 
         offset += to_send;
         ++emitted_this_run;
