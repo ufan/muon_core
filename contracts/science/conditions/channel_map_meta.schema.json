@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/conditions/channel_map_meta.schema.json",
+  "title": "ChannelMapMeta",
+  "description": "Metadata envelope for an immutable authoritative electronic-to-detector ChannelMap paired with its canonical RFC 4180 CSV payload (ADR-017, Q5).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "map_id",
+    "detector_model",
+    "layer_count",
+    "adm_count",
+    "chips_per_adm",
+    "channels_per_chip",
+    "mapped_count",
+    "unconnected_count",
+    "payload_format",
+    "payload_sha256"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "map_id": { "type": "string", "minLength": 1 },
+    "detector_model": { "type": "string", "minLength": 1 },
+    "site_id": { "type": "string" },
+    "layer_count": { "type": "integer", "minimum": 1, "maximum": 16 },
+    "adm_count": { "type": "integer", "minimum": 1, "maximum": 8 },
+    "chips_per_adm": { "type": "integer", "minimum": 1, "maximum": 24 },
+    "channels_per_chip": { "type": "integer", "const": 128 },
+    "mapped_count": { "type": "integer", "minimum": 1 },
+    "unconnected_count": { "type": "integer", "minimum": 0 },
+    "payload_format": { "type": "string", "enum": ["csv.v1", "csv.zst.v1"] },
+    "payload_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

@@ -73,7 +73,8 @@ class HttpClient {
   HttpResponse Request(const std::string& method,
                        const std::string& path,
                        const std::string& body = {},
-                       const std::string& content_type = {}) const;
+                       const std::string& content_type = {},
+                       const std::map<std::string, std::string>& extra_headers = {}) const;
 
   // Streams text/event-stream from `path`, invoking `on_event` for each
   // complete SSE event. Returning false from `on_event` stops the stream.

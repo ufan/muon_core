@@ -58,6 +58,9 @@ struct DaqDaemonConfig {
   std::string conditions_snapshot_id{"cond-fx3-gen1-v1"};
   std::string threshold_file{};
   std::string threshold_content_sha256{};
+  std::string campaign_id{};
+  std::string run_type{};
+  std::string trigger_threshold_config_sha256{};
 };
 
 // End-to-end muon_daqd runtime coordinator (daq:ADR-008, daq:ADR-009, daq:ADR-010).

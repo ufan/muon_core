@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/conditions/pedestal_calibration_meta.schema.json",
+  "title": "PedestalCalibrationMeta",
+  "description": "Metadata envelope for an immutable PedestalCalibration snapshot paired with its canonical RFC 4180 CSV (.csv or .csv.zst) tabular channel payload (ADR-017, Q3, Q4).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "snapshot_id",
+    "device_id",
+    "source_baseline_run_id",
+    "created_at",
+    "hv_state",
+    "regime",
+    "estimator",
+    "channel_count",
+    "good_count",
+    "unconnected_count",
+    "masked_candidate_count",
+    "payload_format",
+    "payload_sha256"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "device_id": { "type": "string", "minLength": 1 },
+    "campaign_id": { "type": "string" },
+    "source_baseline_run_id": { "type": "string", "minLength": 1 },
+    "channel_map_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "created_at": { "$ref": "../../system/time/timestamp.schema.json" },
+    "hv_state": { "type": "string", "enum": ["on_nominal", "on_reduced", "off", "unknown"] },
+    "regime": { "type": "string", "enum": ["QUIET", "EXCAVATING"] },
+    "estimator": {
+      "type": "string",
+      "enum": ["guo_lm_3x3", "clipped_3sigma_corrected", "median_mad"]
+    },
+    "frames_per_adm_min": { "type": "integer", "minimum": 0 },
+    "channel_count": { "type": "integer", "minimum": 1 },
+    "good_count": { "type": "integer", "minimum": 0 },
+    "unconnected_count": { "type": "integer", "minimum": 0 },
+    "masked_candidate_count": { "type": "integer", "minimum": 0 },
+    "possible_open_bond_count": { "type": "integer", "minimum": 0 },
+    "unexpected_unconnected_noise_count": { "type": "integer", "minimum": 0 },
+    "payload_format": { "type": "string", "enum": ["csv.v1", "csv.zst.v1"] },
+    "payload_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

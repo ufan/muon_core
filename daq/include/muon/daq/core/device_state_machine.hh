@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -91,7 +92,12 @@ struct TransitionResult {
 
 class DeviceStateMachine {
  public:
-  DeviceStateMachine() = default;
+  DeviceStateMachine();
+  ~DeviceStateMachine();
+  DeviceStateMachine(const DeviceStateMachine& other);
+  DeviceStateMachine& operator=(const DeviceStateMachine& other);
+  DeviceStateMachine(DeviceStateMachine&& other) noexcept;
+  DeviceStateMachine& operator=(DeviceStateMachine&& other) noexcept;
 
   [[nodiscard]] const StateSnapshot& snapshot() const noexcept { return snapshot_; }
   [[nodiscard]] TransitionResult Handle(Event event);
@@ -126,9 +132,11 @@ class DeviceStateMachine {
   static std::optional<Event> ParseEvent(std::string_view id) noexcept;
 
  private:
+  struct Impl;
   void RefreshHealth() noexcept;
 
   StateSnapshot snapshot_{};
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace muon::daq

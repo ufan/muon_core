@@ -229,6 +229,7 @@ struct DaqDaemon::Impl {
   std::string active_manifest_path;
   RunProvenance active_provenance{};
   nlohmann::json resolved_conditions_json{};
+  std::string active_trigger_config_attachment_json{};
   std::uint32_t next_segment_index{0};
   std::string active_segment_filename;
   std::string active_segment_path;
@@ -344,6 +345,7 @@ struct DaqDaemon::Impl {
         {"reg1_default", bcfg.reg1_default},
         {"reg0_default", bcfg.reg0_default},
         {"chips_per_adm", bcfg.chips_per_adm},
+        {"fired_strips", bcfg.threshold_count},
         {"threshold_count", bcfg.threshold_count},
         {"trigger_layers", bcfg.trigger_layers},
         {"adm_select_override", bcfg.adm_select_override},
@@ -358,7 +360,68 @@ struct DaqDaemon::Impl {
     if (!config.threshold_content_sha256.empty()) {
       cond["threshold_content_sha256"] = config.threshold_content_sha256;
     }
+    if (!config.campaign_id.empty()) {
+      cond["campaign_id"] = config.campaign_id;
+    }
+    if (!config.run_type.empty()) {
+      cond["run_type"] = config.run_type;
+    }
+    if (!config.trigger_threshold_config_sha256.empty()) {
+      cond["trigger_threshold_config_sha256"] = config.trigger_threshold_config_sha256;
+    }
     return cond;
+  }
+
+  // Builds the self-describing muon.trigger_threshold_config MCAP attachment JSON and
+  // computes a deterministic trigger_threshold_config_sha256 when not explicitly supplied.
+  std::string BuildTriggerThresholdConfigAttachmentJson(RunProvenance& prov) const {
+    const auto& bcfg = ActiveBoardConfig();
+    std::uint32_t default_wire = 0;
+    (void)ConvertFx3ThresholdToWire(
+        bcfg.default_absolute_threshold, bcfg.threshold_convention, default_wire);
+
+    nlohmann::json th_data = nlohmann::json::array();
+    const std::size_t chips_per_adm = std::max<std::size_t>(bcfg.chips_per_adm, 1U);
+    for (std::size_t idx = 0; idx < bcfg.chip_thresholds.size(); ++idx) {
+      nlohmann::json wire_vals = nlohmann::json::array();
+      for (std::size_t ch = 0; ch < kFx3ChannelsPerChip; ++ch) {
+        std::uint32_t w = 0;
+        (void)ConvertFx3ThresholdToWire(
+            bcfg.chip_thresholds[idx][ch], bcfg.threshold_convention, w);
+        wire_vals.push_back(w);
+      }
+      th_data.push_back({
+          {"adm", idx / chips_per_adm},
+          {"chip", idx % chips_per_adm},
+          {"wire_values", std::move(wire_vals)},
+      });
+    }
+
+    nlohmann::json doc = {
+        {"schema_version", 1},
+        {"fired_strips", bcfg.threshold_count},
+        {"trigger_layers", bcfg.trigger_layers},
+        {"firmware_convention",
+         bcfg.threshold_convention == ThresholdConvention::kFieldRelative ? "field_relative"
+                                                                          : "lab_absolute"},
+        {"acquisition_mode",
+         bcfg.acquisition_mode == Fx3AcquisitionMode::kCosmic ? "cosmic" : "baseline"},
+        {"campaign_id", prov.campaign_id},
+        {"run_type", prov.run_type},
+        {"chips_per_adm", bcfg.chips_per_adm},
+        {"default_absolute_threshold", bcfg.default_absolute_threshold},
+        {"default_wire_threshold", default_wire},
+        {"th_data", std::move(th_data)},
+    };
+    if (prov.trigger_threshold_config_sha256.empty()) {
+      if (!config.threshold_content_sha256.empty()) {
+        prov.trigger_threshold_config_sha256 = config.threshold_content_sha256;
+      } else {
+        prov.trigger_threshold_config_sha256 = ComputeSha256Hex(doc.dump());
+      }
+    }
+    doc["trigger_threshold_config_sha256"] = prov.trigger_threshold_config_sha256;
+    return doc.dump();
   }
 
   void OnRawSlabProduced(SlabLease lease) noexcept {
@@ -421,6 +484,25 @@ struct DaqDaemon::Impl {
       });
     }
 
+    nlohmann::json provenance_json = {
+        {"boot_id", active_provenance.boot_id},
+        {"host_id", host_id},
+        {"core_git_sha", active_provenance.core_git_sha},
+        {"conditions_snapshot_id", active_provenance.conditions_snapshot_id},
+        {"conditions_content_sha256", active_provenance.conditions_content_sha256},
+        {"resolved_conditions", resolved_conditions_json},
+    };
+    if (!active_provenance.campaign_id.empty()) {
+      provenance_json["campaign_id"] = active_provenance.campaign_id;
+    }
+    if (!active_provenance.run_type.empty()) {
+      provenance_json["run_type"] = active_provenance.run_type;
+    }
+    if (!active_provenance.trigger_threshold_config_sha256.empty()) {
+      provenance_json["trigger_threshold_config_sha256"] =
+          active_provenance.trigger_threshold_config_sha256;
+    }
+
     const std::string effective_profile =
         recording_enabled ? config.storage_profile : std::string("disabled");
     nlohmann::json manifest = {
@@ -430,15 +512,7 @@ struct DaqDaemon::Impl {
         {"device_id", active_provenance.device_id},
         {"storage_profile", effective_profile},
         {"started_at", TimestampToJson(active_provenance.started_at)},
-        {"provenance",
-         {
-             {"boot_id", active_provenance.boot_id},
-             {"host_id", host_id},
-             {"core_git_sha", active_provenance.core_git_sha},
-             {"conditions_snapshot_id", active_provenance.conditions_snapshot_id},
-             {"conditions_content_sha256", active_provenance.conditions_content_sha256},
-             {"resolved_conditions", resolved_conditions_json},
-         }},
+        {"provenance", std::move(provenance_json)},
         {"segments", std::move(segs)},
     };
     if (ended_at != nullptr) {
@@ -465,9 +539,19 @@ struct DaqDaemon::Impl {
     const std::string filename = FormatSegmentFilename(idx);
     const std::string full_path = (fs::path(active_run_dir) / filename).string();
 
+    const std::uint64_t open_mono_ns = NowMonoNs();
     auto writer = std::make_unique<McapRawSegmentWriter>(full_path, config.mcap);
-    if (!writer->BeginSegment(active_provenance, NowMonoNs())) {
+    if (!writer->BeginSegment(active_provenance, open_mono_ns)) {
       return false;
+    }
+    if (!active_trigger_config_attachment_json.empty()) {
+      const ByteSpan att_span{
+          reinterpret_cast<const std::byte*>(active_trigger_config_attachment_json.data()),
+          active_trigger_config_attachment_json.size()};
+      if (!writer->WriteAttachment(
+              kMcapAttachmentTriggerThresholdConfig, "application/json", att_span, open_mono_ns)) {
+        return false;
+      }
     }
     active_writer = std::move(writer);
     active_segment_filename = filename;
@@ -651,7 +735,16 @@ struct DaqDaemon::Impl {
     active_provenance.core_git_sha = config.http.core_git_sha;
     active_provenance.conditions_snapshot_id = config.conditions_snapshot_id;
     active_provenance.conditions_content_sha256 = ComputeSha256Hex(cond_str);
+    active_provenance.campaign_id = config.campaign_id;
+    active_provenance.run_type = config.run_type;
+    active_provenance.trigger_threshold_config_sha256 = config.trigger_threshold_config_sha256;
     active_provenance.started_at = MakeHostTimestamp(boot_id);
+    active_trigger_config_attachment_json =
+        BuildTriggerThresholdConfigAttachmentJson(active_provenance);
+    if (!active_provenance.trigger_threshold_config_sha256.empty()) {
+      resolved_conditions_json["trigger_threshold_config_sha256"] =
+          active_provenance.trigger_threshold_config_sha256;
+    }
 
     if (!recording_enabled) {
       (void)WriteManifestLocked(nullptr);
@@ -1189,6 +1282,7 @@ struct DaqDaemon::Impl {
         "acquisition_mode",
         "threshold_mode",
         "threshold_convention",
+        "fired_strips",
         "threshold_count",
         "trigger_layers",
         "chips_per_adm",
@@ -1207,6 +1301,9 @@ struct DaqDaemon::Impl {
         "value_domain",
         "recording_enabled",
         "conditions_snapshot_id",
+        "campaign_id",
+        "run_type",
+        "trigger_threshold_config_sha256",
     };
     for (auto it = params.begin(); it != params.end(); ++it) {
       if (kAllowedKeys.count(it.key()) == 0U) {
@@ -1220,6 +1317,9 @@ struct DaqDaemon::Impl {
     std::string next_snapshot_id = config.conditions_snapshot_id;
     std::string next_th_file = config.threshold_file;
     std::string next_th_sha = config.threshold_content_sha256;
+    std::string next_campaign_id = config.campaign_id;
+    std::string next_run_type = config.run_type;
+    std::string next_trig_cfg_sha = config.trigger_threshold_config_sha256;
 
     if (params.contains("work_mode") && params.contains("acquisition_mode")) {
       out_error = "specify only one of 'work_mode' or 'acquisition_mode'";
@@ -1271,10 +1371,16 @@ struct DaqDaemon::Impl {
       next_board.chips_per_adm = static_cast<std::size_t>(v);
     }
 
-    if (params.contains("threshold_count")) {
+    if (params.contains("fired_strips") && params.contains("threshold_count")) {
+      out_error = "specify only one of 'fired_strips' or 'threshold_count'";
+      return false;
+    }
+    if (params.contains("fired_strips") || params.contains("threshold_count")) {
+      const auto& fs_val =
+          params.contains("fired_strips") ? params["fired_strips"] : params["threshold_count"];
       std::uint32_t v = 0;
-      if (!ParseParamUint32(params["threshold_count"], v) || v > 255U) {
-        out_error = "invalid threshold_count (must be uint8 in [0, 255])";
+      if (!ParseParamUint32(fs_val, v) || v > 255U) {
+        out_error = "invalid fired_strips/threshold_count (must be uint8 in [0, 255])";
         return false;
       }
       next_board.threshold_count = static_cast<std::uint8_t>(v);
@@ -1454,6 +1560,53 @@ struct DaqDaemon::Impl {
       next_snapshot_id = params["conditions_snapshot_id"].get<std::string>();
     }
 
+    if (params.contains("campaign_id")) {
+      if (!params["campaign_id"].is_string()) {
+        out_error = "campaign_id must be a string";
+        return false;
+      }
+      next_campaign_id = params["campaign_id"].get<std::string>();
+    }
+
+    if (params.contains("run_type")) {
+      if (!params["run_type"].is_string()) {
+        out_error = "run_type must be a string";
+        return false;
+      }
+      std::string rt = params["run_type"].get<std::string>();
+      for (char& c : rt) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      }
+      if (!rt.empty() && rt != "cosmic" && rt != "baseline_calib" && rt != "canary") {
+        out_error = "invalid run_type '" + rt +
+                    "' (expected 'cosmic', 'baseline_calib', 'canary', or empty)";
+        return false;
+      }
+      next_run_type = std::move(rt);
+    }
+
+    if (params.contains("trigger_threshold_config_sha256")) {
+      if (!params["trigger_threshold_config_sha256"].is_string()) {
+        out_error = "trigger_threshold_config_sha256 must be a string";
+        return false;
+      }
+      std::string sha = params["trigger_threshold_config_sha256"].get<std::string>();
+      if (!sha.empty()) {
+        if (sha.size() != 64U) {
+          out_error = "trigger_threshold_config_sha256 must be a 64-character hex string";
+          return false;
+        }
+        for (char& c : sha) {
+          if (!std::isxdigit(static_cast<unsigned char>(c))) {
+            out_error = "trigger_threshold_config_sha256 contains non-hex characters";
+            return false;
+          }
+          c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+      }
+      next_trig_cfg_sha = std::move(sha);
+    }
+
     // Commit validated configuration atomically while preserving adapter callbacks.
     if (config.mode == DaqBoardMode::kMock) {
       config.mock.board = next_board;
@@ -1487,6 +1640,9 @@ struct DaqDaemon::Impl {
     config.conditions_snapshot_id = std::move(next_snapshot_id);
     config.threshold_file = std::move(next_th_file);
     config.threshold_content_sha256 = std::move(next_th_sha);
+    config.campaign_id = std::move(next_campaign_id);
+    config.run_type = std::move(next_run_type);
+    config.trigger_threshold_config_sha256 = std::move(next_trig_cfg_sha);
     fsm.SetStorageState(IsRecordingConfigured() ? StorageState::kReady : StorageState::kDisabled);
     return true;
   }

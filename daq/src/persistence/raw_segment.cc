@@ -242,7 +242,7 @@ struct LegacyDemuxAdapter final : IDemuxSink {
 
 std::string EncodeProvenanceSummary(const mcap::KeyValueMap& kv) {
   std::ostringstream oss;
-  const std::array<const char*, 11> ordered_keys = {
+  const std::array<const char*, 14> ordered_keys = {
       "format_id",
       "run_id",
       "target_id",
@@ -251,6 +251,9 @@ std::string EncodeProvenanceSummary(const mcap::KeyValueMap& kv) {
       "core_git_sha",
       "conditions_snapshot_id",
       "conditions_content_sha256",
+      "campaign_id",
+      "run_type",
+      "trigger_threshold_config_sha256",
       "started_utc_ns",
       "started_mono_ns",
       "started_sync_state",
@@ -373,6 +376,17 @@ RawSegmentSummary ReplayMcapReadable(mcap::IReadable& readable, IRawSegmentSink&
       summary.header_metadata = EncodeProvenanceSummary(meta.metadata);
       sink.OnSegmentHeader(summary.header_metadata);
     }
+  };
+
+  reader.onAttachment = [&](const mcap::Attachment& att, mcap::ByteOffset) {
+    if (sink.ShouldStop()) {
+      stopped_early = true;
+      return;
+    }
+    ++summary.attachment_records;
+    sink.OnAttachment(att.name,
+                      att.mediaType,
+                      ByteSpan{att.data, static_cast<std::size_t>(att.dataSize)});
   };
 
   // Mandatory Stage-2 guardrail: verify uncompressedCrc inside onChunk because foxglove/mcap
@@ -633,6 +647,15 @@ bool McapRawSegmentWriter::BeginSegment(const RunProvenance& provenance,
       {"started_mono_ns", std::to_string(provenance.started_at.mono_ns)},
       {"started_sync_state", std::to_string(static_cast<std::uint32_t>(provenance.started_at.sync_state))},
   };
+  if (!provenance.campaign_id.empty()) {
+    meta.metadata["campaign_id"] = provenance.campaign_id;
+  }
+  if (!provenance.run_type.empty()) {
+    meta.metadata["run_type"] = provenance.run_type;
+  }
+  if (!provenance.trigger_threshold_config_sha256.empty()) {
+    meta.metadata["trigger_threshold_config_sha256"] = provenance.trigger_threshold_config_sha256;
+  }
   if (!impl_->writer.write(meta).ok() || !impl_->SinkOk()) {
     return false;
   }
@@ -717,6 +740,28 @@ bool McapRawSegmentWriter::WriteClockCorrelation(const ClockCorrelationRecord& r
     return false;
   }
   ++clock_records_;
+  return true;
+}
+
+bool McapRawSegmentWriter::WriteAttachment(std::string_view name,
+                                           std::string_view media_type,
+                                           ByteSpan payload,
+                                           std::uint64_t host_mono_ns) {
+  if (!impl_->started || impl_->sealed || name.empty()) {
+    return false;
+  }
+  mcap::Attachment att{};
+  att.logTime = host_mono_ns;
+  att.createTime = host_mono_ns;
+  att.name = std::string(name);
+  att.mediaType = std::string(media_type);
+  att.dataSize = payload.size;
+  att.data = payload.data;
+  att.crc = 0;  // Computed automatically by mcap::McapWriter::write(Attachment&).
+  if (!impl_->writer.write(att).ok() || !impl_->SinkOk()) {
+    return false;
+  }
+  ++attachment_records_;
   return true;
 }
 

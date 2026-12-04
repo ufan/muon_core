@@ -1,0 +1,35 @@
+asyncapi: 3.0.0
+info:
+  title: Muon Online DQM Async Event Stream
+  version: 0.1.0
+  description: CNCF CloudEvents 1.0 DQM alarm, hot-strip, chip-drift, and QUIET/EXCAVATING regime notifications.
+channels:
+  dqmEventsSse:
+    address: /api/v1/dqm/events
+    description: Server-Sent Events stream carrying CloudEvents 1.0 envelopes
+    messages:
+      regimeChanged:
+        name: muon.dqm.regime.changed
+        contentType: application/cloudevents+json
+        payload:
+          $ref: '../../system/domain_service/domain_service.schema.json#/$defs/CloudEvent'
+      hotStripDetected:
+        name: muon.dqm.hot_strip.detected
+        contentType: application/cloudevents+json
+        payload:
+          $ref: '../../system/domain_service/domain_service.schema.json#/$defs/CloudEvent'
+      rateAnomaly:
+        name: muon.dqm.rate.anomaly
+        contentType: application/cloudevents+json
+        payload:
+          $ref: '../../system/domain_service/domain_service.schema.json#/$defs/CloudEvent'
+      chipDrift:
+        name: muon.dqm.chip.drift
+        contentType: application/cloudevents+json
+        payload:
+          $ref: '../../system/domain_service/domain_service.schema.json#/$defs/CloudEvent'
+      seuMismatch:
+        name: muon.dqm.seu.mismatch
+        contentType: application/cloudevents+json
+        payload:
+          $ref: '../../system/domain_service/domain_service.schema.json#/$defs/CloudEvent'

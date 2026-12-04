@@ -687,23 +687,56 @@ bool TestLiveDaemonE2E(const std::string& cli_bin, const std::string& daqd_bin) 
           "connect transitions to standby: " + r.stdout_str);
   }
 
-  // 5. configure with full CLI flags + --params-json -> ready.
+  // 5. Exercise control lease (acquire, 423 Locked rejection without --lease-id,
+  //    configure with --lease-id + --fired-strips + --trigger-layers + --campaign-id + --run-type,
+  //    start, renew, release).
+  std::string cli_lease_id;
   {
+    const CmdResult r_st0 =
+        RunSubprocess(cli_bin, {"--endpoint", endpoint, "lease", "status", "--json"});
+    CHECK(r_st0.exit_code == 0, "lease status exit 0: " + r_st0.stderr_str);
+    CHECK(!nlohmann::json::parse(r_st0.stdout_str).at("active").get<bool>(),
+          "lease initially inactive");
+
+    const CmdResult r_acq = RunSubprocess(
+        cli_bin,
+        {"--endpoint", endpoint, "lease", "acquire", "--owner", "cli-e2e", "--ttl", "60", "--json"});
+    CHECK(r_acq.exit_code == 0, "lease acquire exit 0: " + r_acq.stderr_str);
+    const auto aj = nlohmann::json::parse(r_acq.stdout_str);
+    CHECK(aj.at("active").get<bool>() && aj.at("owner") == "cli-e2e", "lease acquired");
+    cli_lease_id = aj.at("lease_id").get<std::string>();
+    CHECK(!cli_lease_id.empty(), "lease_id non-empty");
+
+    // Without --lease-id, configure must be rejected with HTTP 423 CONTROL_LEASE_LOCKED.
+    const CmdResult r_locked = RunSubprocess(
+        cli_bin, {"--endpoint", endpoint, "configure", "--fired-strips", "2", "--json"});
+    CHECK(r_locked.exit_code == 1, "locked configure returns exit 1");
+    const auto prob = nlohmann::json::parse(r_locked.stdout_str);
+    CHECK(prob.at("status") == 423 && prob.at("error_code") == "CONTROL_LEASE_LOCKED",
+          "locked configure emits 423 CONTROL_LEASE_LOCKED: " + r_locked.stdout_str);
+
+    // With --lease-id, configure with --fired-strips, --trigger-layers, --campaign-id, --run-type succeeds.
     const CmdResult r = RunSubprocess(
         cli_bin,
         {"--endpoint",
          endpoint,
+         "--lease-id",
+         cli_lease_id,
          "configure",
          "--work-mode",
          "cosmic",
-         "--threshold-count",
+         "--fired-strips",
          "2",
-         "--trigger-mode",
+         "--trigger-layers",
          "3",
          "--default-threshold",
          "0x4A00",
          "--recording",
          "true",
+         "--campaign-id",
+         "camp-cli-test",
+         "--run-type",
+         "cosmic",
          "--params-json",
          R"({"chips_per_adm":6})",
          "--json"});
@@ -713,13 +746,26 @@ bool TestLiveDaemonE2E(const std::string& cli_bin, const std::string& daqd_bin) 
           "configure transitions to ready: " + r.stdout_str);
   }
 
-  // 6. start -> running.
+  // 6. start (with --lease-id) -> running, then renew & release lease.
   {
-    const CmdResult r = RunSubprocess(cli_bin, {"--endpoint", endpoint, "start", "--json"});
+    const CmdResult r = RunSubprocess(
+        cli_bin, {"--endpoint", endpoint, "--lease-id", cli_lease_id, "start", "--json"});
     CHECK(r.exit_code == 0, "start exit 0: " + r.stderr_str);
     const auto j = nlohmann::json::parse(r.stdout_str);
     CHECK(j.at("accepted").get<bool>() && j.at("state") == "running",
           "start transitions to running: " + r.stdout_str);
+
+    const CmdResult r_ren = RunSubprocess(
+        cli_bin,
+        {"--endpoint", endpoint, "--lease-id", cli_lease_id, "lease", "renew", "--ttl", "30",
+         "--json"});
+    CHECK(r_ren.exit_code == 0 && nlohmann::json::parse(r_ren.stdout_str).at("active").get<bool>(),
+          "lease renew exit 0");
+
+    const CmdResult r_rel = RunSubprocess(
+        cli_bin, {"--endpoint", endpoint, "--lease-id", cli_lease_id, "lease", "release", "--json"});
+    CHECK(r_rel.exit_code == 0 && !nlohmann::json::parse(r_rel.stdout_str).at("active").get<bool>(),
+          "lease release exit 0");
   }
 
   // Allow mock loop to emit a few frames.
@@ -739,8 +785,14 @@ bool TestLiveDaemonE2E(const std::string& cli_bin, const std::string& daqd_bin) 
     CHECK(!m.at("run_id").get<std::string>().empty(), "run_id populated");
     const auto& rc = m.at("provenance").at("resolved_conditions");
     CHECK(rc.at("acquisition_mode") == "cosmic", "resolved acquisition_mode == cosmic");
+    CHECK(rc.at("fired_strips") == 2, "resolved fired_strips == 2");
     CHECK(rc.at("threshold_count") == 2, "resolved threshold_count == 2");
     CHECK(rc.at("trigger_layers") == 3, "resolved trigger_layers == 3");
+    CHECK(rc.at("campaign_id") == "camp-cli-test", "resolved campaign_id == camp-cli-test");
+    CHECK(rc.at("run_type") == "cosmic", "resolved run_type == cosmic");
+    CHECK(m.at("provenance").at("campaign_id") == "camp-cli-test",
+          "provenance campaign_id == camp-cli-test");
+    CHECK(m.at("provenance").at("run_type") == "cosmic", "provenance run_type == cosmic");
     CHECK(rc.at("default_absolute_threshold") == 0x4A00,
           "resolved default_absolute_threshold == 0x4A00");
     CHECK(rc.at("chips_per_adm") == 6, "resolved chips_per_adm == 6");

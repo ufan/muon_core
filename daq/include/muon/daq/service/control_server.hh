@@ -28,6 +28,14 @@ struct ControlMetricsSnapshot {
   std::uint64_t tap_dropped_chunks{0};
 };
 
+// Lightweight optional control lease state (daq:ADR-011; policy-free monotonic TTL).
+struct ControlLeaseStatus {
+  bool active{false};
+  std::string owner{};
+  std::string lease_id{};
+  std::uint64_t remaining_seconds{0};
+};
+
 // Boundary interface for the embedded HTTP/WS/SSE/OpenMetrics DAQ control plane
 // (core/contracts/science/api/{openapi.yaml,asyncapi.yaml}, daq:ADR-010).
 // P1: LibhvControlServer (libhv v1.3.4); P2: Boost.Beast + Asio; P3: uWebSockets / CivetWeb v1.16.
@@ -45,6 +53,7 @@ class IControlServer {
   // (empty string clears it back to RFC 9457 404 NO_ACTIVE_RUN).
   virtual void SetCurrentRunManifest(std::string /*manifest_json*/) {}
 
+  [[nodiscard]] virtual ControlLeaseStatus lease_status() const { return {}; }
   [[nodiscard]] virtual int bound_port() const noexcept = 0;
 };
 
@@ -75,6 +84,7 @@ class LibhvControlServer final : public IControlServer {
   void PublishStatusUpdate() override;
   void UpdateMetrics(const ControlMetricsSnapshot& metrics) override;
   void SetCurrentRunManifest(std::string manifest_json) override;
+  [[nodiscard]] ControlLeaseStatus lease_status() const override;
   [[nodiscard]] int bound_port() const noexcept override;
 
  private:

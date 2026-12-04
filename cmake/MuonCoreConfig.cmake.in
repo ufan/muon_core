@@ -2,13 +2,22 @@
 include(CMakeFindDependencyMacro)
 find_dependency(zstd)
 find_dependency(nlohmann_json)
+find_dependency(SQLite3)
+find_dependency(Threads)
 include("${CMAKE_CURRENT_LIST_DIR}/MuonCoreTargets.cmake")
 set(MuonCore_Daq_FOUND TRUE)
 set(MuonCore_Preprocess_FOUND TRUE)
+set(MuonCore_Conditions_FOUND TRUE)
+set(MuonCore_Calibration_FOUND TRUE)
+set(MuonCore_Monitoring_FOUND TRUE)
 foreach(component IN LISTS MuonCore_FIND_COMPONENTS)
-  if(NOT component STREQUAL "Daq" AND NOT component STREQUAL "Preprocess")
+  if(NOT component STREQUAL "Daq"
+     AND NOT component STREQUAL "Preprocess"
+     AND NOT component STREQUAL "Conditions"
+     AND NOT component STREQUAL "Calibration"
+     AND NOT component STREQUAL "Monitoring")
     set(MuonCore_${component}_FOUND FALSE)
-    set(MuonCore_NOT_FOUND_MESSAGE "Unavailable MuonCore component: ${component}. Only Daq and Preprocess are implemented.")
+    set(MuonCore_NOT_FOUND_MESSAGE "Unavailable MuonCore component: ${component}. Only Daq, Preprocess, Conditions, Calibration, and Monitoring are implemented.")
   endif()
 endforeach()
 check_required_components(MuonCore)

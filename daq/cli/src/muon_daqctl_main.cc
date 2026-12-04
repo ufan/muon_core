@@ -53,6 +53,7 @@ struct GlobalOptions {
   std::string endpoint;
   int timeout_ms{15000};
   bool json_output{false};
+  std::string lease_id;
 };
 
 std::string DefaultEndpoint() {
@@ -69,6 +70,7 @@ void PrintUsage(std::ostream& out, const char* prog) {
       << "Global options (accepted before or after <command>):\n"
       << "  --endpoint <url>          Base HTTP URL (default: $MUON_DAQ_URL or http://127.0.0.1:8080)\n"
       << "  --timeout-ms <ms>         HTTP connect/read timeout in ms (default: 15000)\n"
+      << "  --lease-id <id>           Control lease ID sent as X-Muon-Lease-Id header\n"
       << "  --json                    Emit machine-readable JSON (or JSONL for watch)\n"
       << "  -h, --help                Show help and exit\n\n"
       << "Commands:\n"
@@ -80,6 +82,8 @@ void PrintUsage(std::ostream& out, const char* prog) {
       << "  stop                      POST /api/v1/daq/commands/stop\n"
       << "  abort                     POST /api/v1/daq/commands/abort\n"
       << "  reset                     POST /api/v1/daq/commands/reset\n"
+      << "  lease <acquire|renew|release|status>\n"
+      << "                            GET/POST /api/v1/daq/lease\n"
       << "  runs <current|list|get>   GET  /api/v1/daq/runs[/current|/<run_id>]\n"
       << "  metrics [--summary]       GET  /metrics (raw OpenMetrics, --summary, or --json)\n"
       << "  watch [options]           GET  /api/v1/daq/events/status (SSE CloudEvents 1.0)\n\n"
@@ -91,8 +95,8 @@ void PrintUsage(std::ostream& out, const char* prog) {
       << "  --work-mode <mode>        baseline|cosmic|0x0F|0x0B|0x00|0x01\n"
       << "  --threshold-mode <mode>   field_relative|lab_absolute\n"
       << "  --threshold-file <path>   Per-channel threshold file path (JSON/CSV)\n"
-      << "  --threshold-count <n>     Threshold count uint8 (opcode 0x05)\n"
-      << "  --trigger-mode <n>        Trigger layers uint8 (opcode 0x81, alias: --trigger-layers)\n"
+      << "  --fired-strips <n>        Fired strips uint8 (opcode 0x05, alias: --threshold-count)\n"
+      << "  --trigger-layers <n>      Trigger layers uint8 (opcode 0x81, alias: --trigger-mode)\n"
       << "  --chips-per-adm <n>       Chips per ADM board [1..255]\n"
       << "  --adm-select <mask>       ADM bitmask override (e.g. 0x07, 0 = auto)\n"
       << "  --reg0 <val>              24-bit reg0 default (dec or 0x hex)\n"
@@ -102,7 +106,12 @@ void PrintUsage(std::ostream& out, const char* prog) {
       << "  --recording <true|false>  Enable or disable MCAP segment recording\n"
       << "  --conditions-snapshot-id <id>\n"
       << "                            Conditions snapshot provenance ID\n"
+      << "  --campaign-id <id>        Campaign identifier persisted into manifest & MCAP\n"
+      << "  --run-type <type>         Run type: cosmic | baseline_calib | canary\n"
       << "  --params-json <json>      JSON object merged/overlaid into parameters\n\n"
+      << "Lease options:\n"
+      << "  --owner <id>              Lease owner ID for acquire (default: muon_daqctl)\n"
+      << "  --ttl <seconds>           Lease TTL in seconds (default: 60, alias: --ttl-seconds)\n\n"
       << "Watch options:\n"
       << "  --count <N>               Stop after receiving N CloudEvents (0 = unlimited)\n"
       << "  --timeout-s <S>           Stream timeout in seconds (alias: --timeout)\n"
@@ -375,14 +384,18 @@ int HandleLifecycleCommand(const GlobalOptions& opts,
     } else if (is_configure && MatchesFlag(arg, "--threshold-file")) {
       if (!TakeFlagValue(args, i, "--threshold-file", val)) return kExitUsageOrTransport;
       params["threshold_file"] = val;
-    } else if (is_configure && MatchesFlag(arg, "--threshold-count")) {
-      if (!TakeFlagValue(args, i, "--threshold-count", val)) return kExitUsageOrTransport;
+    } else if (is_configure &&
+               (MatchesFlag(arg, "--fired-strips") || MatchesFlag(arg, "--threshold-count"))) {
+      const std::string_view flag = MatchesFlag(arg, "--fired-strips")
+                                        ? std::string_view("--fired-strips")
+                                        : std::string_view("--threshold-count");
+      if (!TakeFlagValue(args, i, flag, val)) return kExitUsageOrTransport;
       std::uint64_t n = 0;
       if (!ParseUint64(val, n) || n > 255ULL) {
-        std::cerr << "error: invalid --threshold-count '" << val << "' (expected 0..255)\n";
+        std::cerr << "error: invalid " << flag << " '" << val << "' (expected 0..255)\n";
         return kExitUsageOrTransport;
       }
-      params["threshold_count"] = static_cast<std::uint32_t>(n);
+      params["fired_strips"] = static_cast<std::uint32_t>(n);
     } else if (is_configure &&
                (MatchesFlag(arg, "--trigger-mode") || MatchesFlag(arg, "--trigger-layers"))) {
       const std::string_view flag = MatchesFlag(arg, "--trigger-mode")
@@ -448,6 +461,12 @@ int HandleLifecycleCommand(const GlobalOptions& opts,
     } else if (is_configure && MatchesFlag(arg, "--conditions-snapshot-id")) {
       if (!TakeFlagValue(args, i, "--conditions-snapshot-id", val)) return kExitUsageOrTransport;
       params["conditions_snapshot_id"] = val;
+    } else if (is_configure && MatchesFlag(arg, "--campaign-id")) {
+      if (!TakeFlagValue(args, i, "--campaign-id", val)) return kExitUsageOrTransport;
+      params["campaign_id"] = val;
+    } else if (is_configure && MatchesFlag(arg, "--run-type")) {
+      if (!TakeFlagValue(args, i, "--run-type", val)) return kExitUsageOrTransport;
+      params["run_type"] = val;
     } else if (is_configure && MatchesFlag(arg, "--params-json")) {
       if (!TakeFlagValue(args, i, "--params-json", val)) return kExitUsageOrTransport;
       params_json_str = val;
@@ -493,7 +512,12 @@ int HandleLifecycleCommand(const GlobalOptions& opts,
 
   const HttpClient client = MakeClient(opts);
   const std::string path = "/api/v1/daq/commands/" + subcmd;
-  const HttpResponse resp = client.Request("POST", path, body.dump(), "application/json");
+  std::map<std::string, std::string> headers;
+  if (!opts.lease_id.empty()) {
+    headers["X-Muon-Lease-Id"] = opts.lease_id;
+  }
+  const HttpResponse resp =
+      client.Request("POST", path, body.dump(), "application/json", headers);
   const int rc = CheckHttpResponse(resp, opts.json_output);
   if (rc != kExitOk) {
     return rc;
@@ -514,6 +538,118 @@ int HandleLifecycleCommand(const GlobalOptions& opts,
               << "  action_summary  : " << j.value("action_summary", "") << "\n";
   } catch (const std::exception& e) {
     std::cerr << "error: failed to parse command response JSON: " << e.what() << "\n";
+    return kExitUsageOrTransport;
+  }
+  return kExitOk;
+}
+
+int HandleLease(const GlobalOptions& opts, const std::vector<std::string>& args) {
+  if (args.empty()) {
+    std::cerr << "error: 'lease' requires a subcommand: acquire | renew | release | status\n";
+    return kExitUsageOrTransport;
+  }
+  const std::string& action = args[0];
+  const HttpClient client = MakeClient(opts);
+
+  if (action == "status") {
+    if (args.size() > 1U) {
+      std::cerr << "error: unexpected argument for 'lease status': " << args[1] << "\n";
+      return kExitUsageOrTransport;
+    }
+    const HttpResponse resp = client.Request("GET", "/api/v1/daq/lease");
+    const int rc = CheckHttpResponse(resp, opts.json_output);
+    if (rc != kExitOk) {
+      return rc;
+    }
+    if (opts.json_output) {
+      std::cout << resp.body << "\n";
+      return kExitOk;
+    }
+    try {
+      const auto j = nlohmann::json::parse(resp.body);
+      std::cout << "Control Lease\n"
+                << "  active            : " << (j.value("active", false) ? "true" : "false") << "\n"
+                << "  owner             : " << j.value("owner", "") << "\n"
+                << "  lease_id          : " << j.value("lease_id", "") << "\n"
+                << "  remaining_seconds : " << j.value("remaining_seconds", 0ULL) << "\n";
+    } catch (const std::exception& e) {
+      std::cerr << "error: failed to parse lease JSON: " << e.what() << "\n";
+      return kExitUsageOrTransport;
+    }
+    return kExitOk;
+  }
+
+  if (action != "acquire" && action != "renew" && action != "release") {
+    std::cerr << "error: unknown 'lease' subcommand '" << action
+              << "' (expected acquire, renew, release, or status)\n";
+    return kExitUsageOrTransport;
+  }
+
+  std::string owner = "muon_daqctl";
+  double ttl_seconds = 60.0;
+  bool has_ttl = false;
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    const std::string_view arg(args[i]);
+    std::string val;
+    if (MatchesFlag(arg, "--owner")) {
+      if (!TakeFlagValue(args, i, "--owner", val)) return kExitUsageOrTransport;
+      owner = val;
+    } else if (MatchesFlag(arg, "--ttl") || MatchesFlag(arg, "--ttl-seconds")) {
+      const std::string_view flag = MatchesFlag(arg, "--ttl") ? std::string_view("--ttl")
+                                                              : std::string_view("--ttl-seconds");
+      if (!TakeFlagValue(args, i, flag, val)) return kExitUsageOrTransport;
+      char* endptr = nullptr;
+      errno = 0;
+      const double secs = std::strtod(val.c_str(), &endptr);
+      if (errno != 0 || val.empty() || endptr == nullptr || *endptr != '\0' ||
+          !std::isfinite(secs) || secs <= 0.0 || secs > 86400.0) {
+        std::cerr << "error: invalid " << flag << " '" << val << "'\n";
+        return kExitUsageOrTransport;
+      }
+      ttl_seconds = secs;
+      has_ttl = true;
+    } else {
+      std::cerr << "error: unknown option '" << arg << "' for command 'lease " << action << "'\n";
+      return kExitUsageOrTransport;
+    }
+  }
+
+  nlohmann::json body = {
+      {"action", action},
+  };
+  if (action == "acquire") {
+    body["owner"] = owner;
+    body["ttl_seconds"] = ttl_seconds;
+  } else if (action == "renew") {
+    body["ttl_seconds"] = has_ttl ? ttl_seconds : 60.0;
+  }
+  if (!opts.lease_id.empty()) {
+    body["lease_id"] = opts.lease_id;
+  }
+
+  std::map<std::string, std::string> headers;
+  if (!opts.lease_id.empty()) {
+    headers["X-Muon-Lease-Id"] = opts.lease_id;
+  }
+  const HttpResponse resp =
+      client.Request("POST", "/api/v1/daq/lease", body.dump(), "application/json", headers);
+  const int rc = CheckHttpResponse(resp, opts.json_output);
+  if (rc != kExitOk) {
+    return rc;
+  }
+  if (opts.json_output) {
+    std::cout << resp.body << "\n";
+    return kExitOk;
+  }
+  try {
+    const auto j = nlohmann::json::parse(resp.body);
+    std::cout << "Lease " << action << " ok\n"
+              << "  active            : " << (j.value("active", false) ? "true" : "false") << "\n"
+              << "  owner             : " << j.value("owner", "") << "\n"
+              << "  lease_id          : " << j.value("lease_id", "") << "\n"
+              << "  remaining_seconds : " << j.value("remaining_seconds", 0ULL) << "\n";
+  } catch (const std::exception& e) {
+    std::cerr << "error: failed to parse lease response JSON: " << e.what() << "\n";
     return kExitUsageOrTransport;
   }
   return kExitOk;
@@ -974,6 +1110,13 @@ int main(int argc, char** argv) {
       }
       continue;
     }
+    if (MatchesFlag(arg, "--lease-id")) {
+      if (!TakeFlagValue(raw_args, i, "--lease-id", val)) {
+        return kExitUsageOrTransport;
+      }
+      global.lease_id = val;
+      continue;
+    }
 
     if (subcommand.empty() && !arg.empty() && arg[0] != '-') {
       subcommand = std::string(arg);
@@ -1018,6 +1161,9 @@ int main(int argc, char** argv) {
   }
   if (subcommand == "reset") {
     return HandleLifecycleCommand(global, "reset", "reset_req", sub_args);
+  }
+  if (subcommand == "lease") {
+    return HandleLease(global, sub_args);
   }
   if (subcommand == "runs") {
     return HandleRuns(global, sub_args);

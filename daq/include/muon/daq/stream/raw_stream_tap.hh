@@ -28,7 +28,7 @@ struct RawTapFrameHeader {
 struct RawStreamTapConfig {
   std::string endpoint{"ipc:///tmp/muon_daq_raw.ipc"};
   std::string topic{"muon.daq.raw"};
-  int sndhwm{64};
+  int sndhwm{512};
   int io_threads{1};
 };
 

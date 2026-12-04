@@ -50,12 +50,19 @@ std::vector<std::byte> ReadFileBytes(const std::string& path) {
   return buf;
 }
 
+struct ReplayAttachment {
+  std::string name;
+  std::string media_type;
+  std::string payload;
+};
+
 struct ReplayCollector final : IRawSegmentSink {
   std::string header;
   std::vector<std::byte> data_bytes;
   std::vector<ParseDiagnosticsRecord> diag_records;
   std::vector<std::array<std::uint8_t, 4>> status_frames;
   std::vector<ClockCorrelationRecord> clock_records;
+  std::vector<ReplayAttachment> attachments;
 
   void OnSegmentHeader(std::string_view metadata) override { header = std::string(metadata); }
 
@@ -85,6 +92,18 @@ struct ReplayCollector final : IRawSegmentSink {
   void OnClockCorrelation(const ClockCorrelationRecord& record) override {
     clock_records.push_back(record);
   }
+
+  void OnAttachment(std::string_view name,
+                    std::string_view media_type,
+                    ByteSpan payload) override {
+    ReplayAttachment att{};
+    att.name = std::string(name);
+    att.media_type = std::string(media_type);
+    if (payload.data != nullptr && payload.size > 0) {
+      att.payload.assign(reinterpret_cast<const char*>(payload.data), payload.size);
+    }
+    attachments.push_back(std::move(att));
+  }
 };
 
 RunProvenance MakeTestProvenance() {
@@ -97,6 +116,10 @@ RunProvenance MakeTestProvenance() {
   prov.conditions_snapshot_id = "cond-shentie3-v1";
   prov.conditions_content_sha256 =
       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  prov.campaign_id = "camp-shentie3-2026";
+  prov.run_type = "cosmic";
+  prov.trigger_threshold_config_sha256 =
+      "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
   prov.started_at.utc_ns = 1796280000000000000ULL;
   prov.started_at.mono_ns = 1000000000ULL;
   prov.started_at.boot_id = prov.boot_id;
@@ -128,6 +151,9 @@ int main() {
   WrappingTickUnwrapper32 unwrapper;
   std::size_t frames_seen = 0;
 
+  const std::string expected_trigger_cfg_attachment =
+      R"({"schema_version":1,"fired_strips":2,"trigger_layers":3,"firmware_convention":"field_relative","campaign_id":"camp-shentie3-2026","run_type":"cosmic"})";
+
   std::string incremental_sha256;
   std::uint64_t incremental_stored_bytes = 0;
   {
@@ -135,6 +161,16 @@ int main() {
     const RunProvenance prov = MakeTestProvenance();
     if (!writer.BeginSegment(prov, prov.started_at.mono_ns)) {
       std::cerr << "BeginSegment failed\n";
+      return EXIT_FAILURE;
+    }
+    if (!writer.WriteAttachment(
+            muon::daq::kMcapAttachmentTriggerThresholdConfig,
+            "application/json",
+            ByteSpan{reinterpret_cast<const std::byte*>(expected_trigger_cfg_attachment.data()),
+                     expected_trigger_cfg_attachment.size()},
+            prov.started_at.mono_ns)) {
+      std::cerr << "WriteAttachment failed\n";
+      std::remove(tmp_mcap.c_str());
       return EXIT_FAILURE;
     }
 
@@ -261,11 +297,20 @@ int main() {
       ByteSpan{mcap_bytes.data(), mcap_bytes.size()}, replayed);
   if (!sum.is_mcap_container || !sum.cleanly_sealed || sum.truncated_tail ||
       sum.crc_errors != 0 || sum.status_records != 3 || sum.clock_records != 2 ||
-      sum.parse_diag_records != 3 || replayed.diag_records.size() != 3 ||
+      sum.parse_diag_records != 3 || sum.attachment_records != 1 ||
+      replayed.diag_records.size() != 3 || replayed.attachments.size() != 1 ||
+      replayed.attachments[0].name != muon::daq::kMcapAttachmentTriggerThresholdConfig ||
+      replayed.attachments[0].media_type != "application/json" ||
+      replayed.attachments[0].payload != expected_trigger_cfg_attachment ||
       replayed.data_bytes != clean_data ||
       replayed.header.find("format_id=mcap.v1") == std::string::npos ||
       replayed.header.find("run_id=run-20261204-mcap-001") == std::string::npos ||
-      replayed.header.find("boot_id=6f1a2b3c-boot-test") == std::string::npos) {
+      replayed.header.find("boot_id=6f1a2b3c-boot-test") == std::string::npos ||
+      replayed.header.find("campaign_id=camp-shentie3-2026") == std::string::npos ||
+      replayed.header.find("run_type=cosmic") == std::string::npos ||
+      replayed.header.find(
+          "trigger_threshold_config_sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210") ==
+          std::string::npos) {
     std::cerr << "MCAP roundtrip verification failed\n";
     return EXIT_FAILURE;
   }

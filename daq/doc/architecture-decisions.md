@@ -78,6 +78,14 @@ Following the two-stage technical stack evaluation gate (platform `engineering_p
 
 Key Stage-2 disqualifications recorded for traceability: `Google Emboss` (rejects variable `ChipFrame[]` arrays, `129×` $O(2^K)$ collapse when chained), `Kaitai` C++ runtime (read-only, JVM, `~14.8k` allocs/file), `Drogon` (Buildroot requires `GCC >= 11`), `Crow` (no SSE streaming), `oatpp-websocket` (stagnant since `2024-05`), `Boost.Interprocess::message_queue` (reproduced permanent `ENOTRECOVERABLE` mutex poisoning on subscriber `SIGKILL`), `eCAL` (`5–8+` background threads/process + `pthread_mutex_t` on SHM), `iceoryx v1` (`RouDi` daemon SPOF + `148.6 MiB` SHM), `Boost.Pool` (unbounded heap growth despite `max_size`), and `rigtorp v2.0+` (dropped C++17).
 
+## ADR-011: Unified `HFSM2` device statechart, optional control lease, trigger naming, MCAP config provenance, and ZMQ burst hardening
+
+Status: Accepted (2026-12-05; aligns with platform `ADR-015`, `ADR-016`, and `ADR-017`).
+
+- **Unified statechart (`HFSM2 v2.12.1`, MIT):** `DeviceStateMachine` adopts the same `HFSM2` single-header engine as `muon_instrumentd` (`ContextT<StateSnapshot&>`, `static_assert`-checked `ChangeTo<S>()`, `HFSM2_ENABLE_TRANSITION_HISTORY` ON / `STRUCTURE_REPORT` OFF), keeping `device_state_machine.hh` API and `daq_device.yaml` contract conformance 100% unchanged.
+- **Primitive lease & provenance:** `muon_daqd` stays strictly policy-free while exposing an optional lightweight control lease (`POST /api/v1/daq/lease` + `X-Muon-Lease-Id`), short trigger parameter names `fired_strips` (FX3 `0x05`, alias `threshold_count`) and `trigger_layers` (FX3 `0x81`), `campaign_id` / `run_type` manifest fields, and self-describing MCAP `muon.trigger_threshold_config` attachments.
+- **Live ZMQ tap resilience (3-hour live soak finding):** Default `RawStreamTapConfig::sndhwm` is raised from `64` to `512` (matching `SlabStore`), and `LiveZmqRawSource` tracks `sequence_no` gaps explicitly in `dropped_chunks_before`.
+
 ## Agreed deployment constraints — 2026-10-21
 
 These constraints guide prototype work; detailed architecture remains provisional pending hardware trials.

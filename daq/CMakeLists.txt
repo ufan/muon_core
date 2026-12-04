@@ -42,6 +42,7 @@ target_include_directories(muon_daq_core
   PRIVATE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../third_party/mcap/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../third_party/comms/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../third_party/hfsm2/include>
 )
 
 target_link_libraries(muon_daq_core

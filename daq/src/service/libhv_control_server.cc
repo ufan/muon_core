@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <iomanip>
 #include <mutex>
@@ -209,6 +210,17 @@ struct LibhvControlServer::Impl {
   mutable std::mutex manifest_mu;
   std::string current_run_manifest_json{};
 
+  // Leaf lock for optional monotonic control lease (daq:ADR-011; never nested with state_mu).
+  struct LeaseRecord {
+    bool active{false};
+    std::string owner{};
+    std::string lease_id{};
+    std::chrono::steady_clock::time_point expires_at{};
+    std::uint64_t seq{0};
+  };
+  mutable std::mutex lease_mu;
+  LeaseRecord lease{};
+
   std::mutex watch_mu;
   std::unordered_set<WebSocketChannelPtr> ws_status_clients;
   std::unordered_set<WebSocketChannelPtr> ws_metrics_clients;
@@ -320,12 +332,244 @@ struct LibhvControlServer::Impl {
     }
   }
 
+  void PruneExpiredLeaseLocked(std::chrono::steady_clock::time_point now) noexcept {
+    if (lease.active && now >= lease.expires_at) {
+      lease.active = false;
+      lease.owner.clear();
+      lease.lease_id.clear();
+    }
+  }
+
+  ControlLeaseStatus SnapshotLeaseLocked(std::chrono::steady_clock::time_point now) {
+    PruneExpiredLeaseLocked(now);
+    ControlLeaseStatus out{};
+    if (!lease.active) {
+      return out;
+    }
+    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            lease.expires_at - now)
+                            .count();
+    out.active = true;
+    out.owner = lease.owner;
+    out.lease_id = lease.lease_id;
+    out.remaining_seconds =
+        (rem_ms > 0) ? static_cast<std::uint64_t>((rem_ms + 999) / 1000) : 0U;
+    return out;
+  }
+
+  static Json LeaseStatusToJson(const ControlLeaseStatus& st) {
+    return Json{
+        {"active", st.active},
+        {"owner", st.owner},
+        {"lease_id", st.lease_id},
+        {"remaining_seconds", st.remaining_seconds},
+    };
+  }
+
+  static std::string ExtractHeaderLeaseId(HttpRequest* req) {
+    if (req == nullptr) {
+      return {};
+    }
+    std::string id = req->GetHeader("X-Muon-Lease-Id");
+    if (id.empty()) {
+      id = req->GetHeader("x-muon-lease-id");
+    }
+    return id;
+  }
+
+  int HandleGetLease(HttpResponse* resp) {
+    ControlLeaseStatus st{};
+    {
+      std::lock_guard<std::mutex> lk(lease_mu);
+      st = SnapshotLeaseLocked(std::chrono::steady_clock::now());
+    }
+    return SetJsonResponse(resp, 200, kMediaJson, LeaseStatusToJson(st));
+  }
+
+  int HandlePostLease(HttpRequest* req, HttpResponse* resp) {
+    Json body_json;
+    try {
+      body_json = req->body.empty() ? Json::object() : Json::parse(req->body);
+    } catch (const std::exception& e) {
+      return SetProblemResponse(resp,
+                                400,
+                                "https://muon.local/problems/bad-request",
+                                "Malformed JSON",
+                                e.what(),
+                                "/api/v1/daq/lease",
+                                "MALFORMED_JSON");
+    }
+    if (!body_json.is_object()) {
+      return SetProblemResponse(resp,
+                                400,
+                                "https://muon.local/problems/bad-request",
+                                "Invalid lease payload",
+                                "Lease request body must be a JSON object.",
+                                "/api/v1/daq/lease",
+                                "BAD_REQUEST");
+    }
+
+    if (!body_json.contains("action") || !body_json["action"].is_string()) {
+      return SetProblemResponse(resp,
+                                400,
+                                "https://muon.local/problems/bad-request",
+                                "Invalid lease action",
+                                "Field 'action' must be 'acquire', 'renew', or 'release'.",
+                                "/api/v1/daq/lease",
+                                "INVALID_PARAMETERS");
+    }
+    const std::string action = body_json["action"].get<std::string>();
+    if (action != "acquire" && action != "renew" && action != "release") {
+      return SetProblemResponse(resp,
+                                400,
+                                "https://muon.local/problems/bad-request",
+                                "Invalid lease action",
+                                "Unsupported lease action '" + action +
+                                    "' (expected 'acquire', 'renew', or 'release').",
+                                "/api/v1/daq/lease",
+                                "INVALID_PARAMETERS");
+    }
+
+    std::string owner;
+    if (body_json.contains("owner")) {
+      if (!body_json["owner"].is_string()) {
+        return SetProblemResponse(resp,
+                                  400,
+                                  "https://muon.local/problems/bad-request",
+                                  "Invalid lease owner",
+                                  "Field 'owner' must be a string.",
+                                  "/api/v1/daq/lease",
+                                  "INVALID_PARAMETERS");
+      }
+      owner = body_json["owner"].get<std::string>();
+    }
+
+    std::string provided_lease_id;
+    if (body_json.contains("lease_id")) {
+      if (!body_json["lease_id"].is_string()) {
+        return SetProblemResponse(resp,
+                                  400,
+                                  "https://muon.local/problems/bad-request",
+                                  "Invalid lease_id",
+                                  "Field 'lease_id' must be a string.",
+                                  "/api/v1/daq/lease",
+                                  "INVALID_PARAMETERS");
+      }
+      provided_lease_id = body_json["lease_id"].get<std::string>();
+    }
+    if (provided_lease_id.empty()) {
+      provided_lease_id = ExtractHeaderLeaseId(req);
+    }
+
+    double ttl_seconds = 60.0;
+    if (body_json.contains("ttl_seconds")) {
+      if (!body_json["ttl_seconds"].is_number()) {
+        return SetProblemResponse(resp,
+                                  400,
+                                  "https://muon.local/problems/bad-request",
+                                  "Invalid ttl_seconds",
+                                  "Field 'ttl_seconds' must be a positive number.",
+                                  "/api/v1/daq/lease",
+                                  "INVALID_PARAMETERS");
+      }
+      ttl_seconds = body_json["ttl_seconds"].get<double>();
+      if (!std::isfinite(ttl_seconds) || ttl_seconds <= 0.0 || ttl_seconds > 86400.0) {
+        return SetProblemResponse(resp,
+                                  400,
+                                  "https://muon.local/problems/bad-request",
+                                  "Invalid ttl_seconds",
+                                  "Field 'ttl_seconds' must be in (0, 86400].",
+                                  "/api/v1/daq/lease",
+                                  "INVALID_PARAMETERS");
+      }
+    }
+    const auto ttl_ms = std::chrono::milliseconds(
+        std::max<long long>(1LL, std::llround(ttl_seconds * 1000.0)));
+
+    std::lock_guard<std::mutex> lk(lease_mu);
+    const auto now = std::chrono::steady_clock::now();
+    PruneExpiredLeaseLocked(now);
+
+    if (action == "acquire") {
+      if (owner.empty()) {
+        return SetProblemResponse(resp,
+                                  400,
+                                  "https://muon.local/problems/bad-request",
+                                  "Missing lease owner",
+                                  "Action 'acquire' requires a non-empty 'owner'.",
+                                  "/api/v1/daq/lease",
+                                  "INVALID_PARAMETERS");
+      }
+      if (lease.active && (provided_lease_id.empty() || provided_lease_id != lease.lease_id)) {
+        return SetProblemResponse(resp,
+                                  423,
+                                  "https://muon.local/problems/control-lease-locked",
+                                  "Control lease locked",
+                                  "Control lease is already held by '" + lease.owner + "'.",
+                                  "/api/v1/daq/lease",
+                                  "CONTROL_LEASE_LOCKED");
+      }
+      if (!lease.active) {
+        lease.active = true;
+        lease.owner = owner;
+        lease.lease_id = provided_lease_id.empty()
+                             ? ("lease-" + cfg.instance_id + "-" + std::to_string(++lease.seq) +
+                                "-" + std::to_string(NowMonoNs()))
+                             : provided_lease_id;
+      }
+      lease.expires_at = now + ttl_ms;
+      return SetJsonResponse(resp, 200, kMediaJson, LeaseStatusToJson(SnapshotLeaseLocked(now)));
+    }
+
+    if (action == "renew") {
+      if (!lease.active) {
+        return SetProblemResponse(resp,
+                                  409,
+                                  "https://muon.local/problems/control-lease-not-active",
+                                  "No active control lease",
+                                  "Cannot renew lease because no control lease is active.",
+                                  "/api/v1/daq/lease",
+                                  "CONTROL_LEASE_NOT_ACTIVE");
+      }
+      if (provided_lease_id.empty() || provided_lease_id != lease.lease_id) {
+        return SetProblemResponse(resp,
+                                  423,
+                                  "https://muon.local/problems/control-lease-locked",
+                                  "Control lease locked",
+                                  "Control lease is held by '" + lease.owner + "'.",
+                                  "/api/v1/daq/lease",
+                                  "CONTROL_LEASE_LOCKED");
+      }
+      lease.expires_at = now + ttl_ms;
+      return SetJsonResponse(resp, 200, kMediaJson, LeaseStatusToJson(SnapshotLeaseLocked(now)));
+    }
+
+    // action == "release"
+    if (!lease.active) {
+      return SetJsonResponse(resp, 200, kMediaJson, LeaseStatusToJson(ControlLeaseStatus{}));
+    }
+    if (provided_lease_id.empty() || provided_lease_id != lease.lease_id) {
+      return SetProblemResponse(resp,
+                                423,
+                                "https://muon.local/problems/control-lease-locked",
+                                "Control lease locked",
+                                "Control lease is held by '" + lease.owner + "'.",
+                                "/api/v1/daq/lease",
+                                "CONTROL_LEASE_LOCKED");
+    }
+    lease.active = false;
+    lease.owner.clear();
+    lease.lease_id.clear();
+    return SetJsonResponse(resp, 200, kMediaJson, LeaseStatusToJson(ControlLeaseStatus{}));
+  }
+
   int HandleCommandEndpoint(HttpRequest* req,
                             HttpResponse* resp,
                             Event cmd_event,
                             const char* endpoint_path) {
     std::string request_id = "req-auto";
     std::string parameters_json;
+    std::string body_lease_id;
     if (!req->body.empty()) {
       try {
         const auto body_json = Json::parse(req->body);
@@ -339,6 +583,9 @@ struct LibhvControlServer::Impl {
                                     "BAD_REQUEST");
         }
         request_id = body_json.value("request_id", std::string("req-auto"));
+        if (body_json.contains("lease_id") && body_json["lease_id"].is_string()) {
+          body_lease_id = body_json["lease_id"].get<std::string>();
+        }
         if (body_json.contains("parameters")) {
           if (!body_json["parameters"].is_object()) {
             return SetProblemResponse(resp,
@@ -360,6 +607,35 @@ struct LibhvControlServer::Impl {
                                   e.what(),
                                   endpoint_path,
                                   "MALFORMED_JSON");
+      }
+    }
+
+    // Optional control lease enforcement (daq:ADR-011): when no lease is active or it has
+    // expired, commands execute identically with zero friction; when active, header
+    // X-Muon-Lease-Id (or JSON "lease_id") must match or RFC 9457 423 Locked is returned.
+    {
+      std::string provided_lease_id = ExtractHeaderLeaseId(req);
+      if (provided_lease_id.empty()) {
+        provided_lease_id = body_lease_id;
+      }
+      std::string locked_owner;
+      {
+        std::lock_guard<std::mutex> lk(lease_mu);
+        PruneExpiredLeaseLocked(std::chrono::steady_clock::now());
+        if (lease.active && provided_lease_id != lease.lease_id) {
+          locked_owner = lease.owner;
+        }
+      }
+      if (!locked_owner.empty()) {
+        return SetProblemResponse(
+            resp,
+            423,
+            "https://muon.local/problems/control-lease-locked",
+            "Control lease locked",
+            "DAQ control plane is locked by active lease owner '" + locked_owner + "'.",
+            endpoint_path,
+            "CONTROL_LEASE_LOCKED",
+            request_id);
       }
     }
 
@@ -462,6 +738,13 @@ LibhvControlServer::LibhvControlServer(ControlServerConfig config,
                       return self->HandleCommandEndpoint(
                           req, resp, Event::kResetRequested, "/api/v1/daq/commands/reset");
                     });
+
+  // Optional monotonic control lease endpoints (daq:ADR-011).
+  self->router.GET("/api/v1/daq/lease",
+                   [self](HttpRequest*, HttpResponse* resp) { return self->HandleGetLease(resp); });
+  self->router.POST("/api/v1/daq/lease", [self](HttpRequest* req, HttpResponse* resp) {
+    return self->HandlePostLease(req, resp);
+  });
 
   // Query & observability endpoints.
   self->router.GET("/api/v1/daq/status",
@@ -619,6 +902,11 @@ void LibhvControlServer::UpdateMetrics(const ControlMetricsSnapshot& metrics) {
 void LibhvControlServer::SetCurrentRunManifest(std::string manifest_json) {
   std::lock_guard<std::mutex> lk(impl_->manifest_mu);
   impl_->current_run_manifest_json = std::move(manifest_json);
+}
+
+ControlLeaseStatus LibhvControlServer::lease_status() const {
+  std::lock_guard<std::mutex> lk(impl_->lease_mu);
+  return impl_->SnapshotLeaseLocked(std::chrono::steady_clock::now());
 }
 
 int LibhvControlServer::bound_port() const noexcept { return config_.port; }

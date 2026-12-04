@@ -22,6 +22,8 @@ inline constexpr std::string_view kMcapTopicParseDiag = "/daq/parse_diag";
 inline constexpr std::string_view kMcapTopicStatusFrames = "/daq/status_frames";
 inline constexpr std::string_view kMcapTopicClockCorr = "/daq/clock_corr";
 inline constexpr std::string_view kMcapMetadataProvenance = "muon.run_provenance";
+inline constexpr std::string_view kMcapAttachmentTriggerThresholdConfig =
+    "muon.trigger_threshold_config";
 
 enum RawSegFlags : std::uint16_t {
   kRawSegFlagNone = 0,
@@ -48,6 +50,9 @@ struct RunProvenance {
   std::string core_git_sha;
   std::string conditions_snapshot_id;
   std::string conditions_content_sha256;
+  std::string campaign_id;
+  std::string run_type;
+  std::string trigger_threshold_config_sha256;
   HostTimestamp started_at{};
 };
 
@@ -80,6 +85,7 @@ struct RawSegmentSummary {
   std::uint64_t parse_diag_records{0};
   std::uint32_t status_records{0};
   std::uint32_t clock_records{0};
+  std::uint32_t attachment_records{0};
   std::uint64_t crc_errors{0};
   std::string header_metadata{};
 };
@@ -96,6 +102,9 @@ class IRawSegmentSink {
   virtual void OnStatusRecord(ByteSpan bytes, std::uint64_t host_mono_ns) = 0;
   virtual void OnClockCorrelation(const ClockCorrelationRecord& record) = 0;
   virtual void OnParseDiagnostics(const ParseDiagnosticsRecord&) {}
+  virtual void OnAttachment(std::string_view /*name*/,
+                            std::string_view /*media_type*/,
+                            ByteSpan /*payload*/) {}
   // Optional early-cancellation hook checked by streaming readers between records/chunks.
   [[nodiscard]] virtual bool ShouldStop() const noexcept { return false; }
 };
@@ -112,6 +121,12 @@ class IRawSegmentWriter {
   virtual bool WriteParseDiagnostics(const ParseDiagnosticsRecord& diag) = 0;
   virtual bool WriteStatusRecord(ByteSpan bytes, std::uint64_t host_mono_ns) = 0;
   virtual bool WriteClockCorrelation(const ClockCorrelationRecord& record) = 0;
+  virtual bool WriteAttachment(std::string_view /*name*/,
+                               std::string_view /*media_type*/,
+                               ByteSpan /*payload*/,
+                               std::uint64_t /*host_mono_ns*/) {
+    return false;
+  }
   // Closes active MCAP chunk and flushes/fdatasyncs underlying sink (1 Hz durability guardrail).
   virtual bool FlushChunk() = 0;
   virtual bool SealSegment(std::uint64_t host_mono_ns) = 0;
@@ -137,12 +152,17 @@ class McapRawSegmentWriter final : public IRawSegmentWriter {
   bool WriteParseDiagnostics(const ParseDiagnosticsRecord& diag) override;
   bool WriteStatusRecord(ByteSpan bytes, std::uint64_t host_mono_ns) override;
   bool WriteClockCorrelation(const ClockCorrelationRecord& record) override;
+  bool WriteAttachment(std::string_view name,
+                       std::string_view media_type,
+                       ByteSpan payload,
+                       std::uint64_t host_mono_ns) override;
   bool FlushChunk() override;
   bool SealSegment(std::uint64_t host_mono_ns) override;
 
   [[nodiscard]] std::uint64_t data_chunks() const noexcept { return data_chunks_; }
   [[nodiscard]] std::uint64_t total_raw_bytes() const noexcept { return total_raw_bytes_; }
   [[nodiscard]] std::uint64_t parse_diag_records() const noexcept { return parse_diag_records_; }
+  [[nodiscard]] std::uint32_t attachment_records() const noexcept { return attachment_records_; }
   // Populated incrementally as bytes are written (zero post-close disk re-read).
   [[nodiscard]] std::uint64_t stored_bytes() const noexcept;
   // Lowercase 64-character SHA-256 hex digest finalized during SealSegment() (empty before seal).
@@ -156,6 +176,7 @@ class McapRawSegmentWriter final : public IRawSegmentWriter {
   std::uint64_t parse_diag_records_{0};
   std::uint32_t status_records_{0};
   std::uint32_t clock_records_{0};
+  std::uint32_t attachment_records_{0};
 };
 
 // Reader supporting multi-channel Foxglove MCAP (.mcap, with onChunk CRC-32 verification and

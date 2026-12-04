@@ -74,6 +74,8 @@ struct LiveZmqRawSource::Impl {
   std::unique_ptr<ZmqStreamSubscriber> sub;
   std::atomic<bool> open{false};
   std::uint64_t stream_offset_bytes{0};
+  bool has_last_seq{false};
+  std::uint64_t last_seq{0};
   std::string last_error;
 };
 
@@ -89,6 +91,8 @@ bool LiveZmqRawSource::Open() {
   }
   impl_->last_error.clear();
   impl_->stream_offset_bytes = 0;
+  impl_->has_last_seq = false;
+  impl_->last_seq = 0;
 
   auto sub = std::make_unique<ZmqStreamSubscriber>(
       config_.endpoint, config_.topic, config_.rcvhwm);
@@ -119,6 +123,13 @@ RawReadStatus LiveZmqRawSource::Read(RawStreamChunk& out, int timeout_ms) {
     return RawReadStatus::kTimeout;
   }
 
+  const std::uint64_t seq_gap =
+      (impl_->has_last_seq && hdr.sequence_no > impl_->last_seq + 1U)
+          ? (hdr.sequence_no - impl_->last_seq - 1U)
+          : 0U;
+  impl_->last_seq = hdr.sequence_no;
+  impl_->has_last_seq = true;
+
   out.schema_version = 1U;
   out.run_id = config_.run_id.empty() ? std::string("live") : config_.run_id;
   out.source_id = config_.source_id.empty() ? std::string("zmq-live") : config_.source_id;
@@ -130,7 +141,7 @@ RawReadStatus LiveZmqRawSource::Read(RawStreamChunk& out, int timeout_ms) {
   out.recorded_mono_ns = 0;
   out.first_frame_index = hdr.first_frame_index;
   out.frame_count = hdr.frame_count;
-  out.dropped_chunks_before = hdr.dropped_before;
+  out.dropped_chunks_before = std::max(hdr.dropped_before, seq_gap);
   out.segment_index = 0;
   out.bytes = std::move(payload);
   return RawReadStatus::kChunk;

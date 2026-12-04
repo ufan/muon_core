@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/conditions/campaign_config.schema.json",
+  "title": "CampaignConfig",
+  "description": "Declarative 7x24 field or lab campaign profile (ADR-017, Q1-Q9). Authored in TOML or JSON and validated against Draft 2020-12 before starting acquisition.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "campaign_name",
+    "deployment_profile",
+    "firmware_convention",
+    "trigger",
+    "thresholds",
+    "baseline_schedule",
+    "health_budgets",
+    "rate_bands",
+    "microphonics",
+    "control_lease"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "campaign_name": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "deployment_profile": {
+      "type": "string",
+      "enum": ["lab_bench", "field_tbm", "field_open_sky", "custom"]
+    },
+    "firmware_convention": {
+      "type": "string",
+      "enum": ["field_relative", "lab_absolute"]
+    },
+    "rethreshold_policy": {
+      "type": "string",
+      "enum": ["drift_deadband", "monitor_only"],
+      "default": "drift_deadband"
+    },
+    "hot_strip_policy": {
+      "type": "string",
+      "enum": ["alert_only", "bounded_mask_overlay"],
+      "default": "bounded_mask_overlay"
+    },
+    "trigger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fired_strips", "trigger_layers"],
+      "properties": {
+        "fired_strips": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "trigger_layers": { "type": "integer", "minimum": 1, "maximum": 8 }
+      }
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preset", "k_sigma", "min_delta_adc", "max_delta_adc"],
+      "properties": {
+        "preset": {
+          "type": "string",
+          "enum": ["lab_3sigma", "field_tbm_4sigma", "custom"]
+        },
+        "k_sigma": { "type": "number", "minimum": 1.0, "maximum": 12.0 },
+        "min_delta_adc": { "type": "integer", "minimum": 0, "maximum": 16384 },
+        "max_delta_adc": { "type": "integer", "minimum": 256, "maximum": 65535 },
+        "field_relative_mask_wire": { "type": "integer", "minimum": 0, "maximum": 16777215, "default": 16384 },
+        "lab_absolute_mask_wire": { "type": "integer", "minimum": 0, "maximum": 16777215, "default": 0 },
+        "drift_deadband_mean_adc": { "type": "number", "minimum": 1.0, "default": 40.0 },
+        "drift_deadband_sigma_ratio": { "type": "number", "minimum": 0.01, "maximum": 2.0, "default": 0.15 },
+        "manual_mask_channels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["adm", "chip", "ch"],
+            "properties": {
+              "adm": { "type": "integer", "minimum": 0, "maximum": 7 },
+              "chip": { "type": "integer", "minimum": 0, "maximum": 23 },
+              "ch": { "type": "integer", "minimum": 0, "maximum": 127 }
+            }
+          }
+        }
+      }
+    },
+    "baseline_schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["startup_baseline", "interval_seconds", "duration_seconds", "min_frames_per_adm", "cooldown_seconds", "max_deadtime_fraction"],
+      "properties": {
+        "startup_baseline": { "type": "boolean" },
+        "interval_seconds": { "type": "integer", "minimum": 60, "maximum": 604800 },
+        "duration_seconds": { "type": "integer", "minimum": 3, "maximum": 120 },
+        "min_frames_per_adm": { "type": "integer", "minimum": 50, "maximum": 100000 },
+        "cooldown_seconds": { "type": "integer", "minimum": 30, "maximum": 86400 },
+        "max_deferral_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 3600 },
+        "max_deadtime_fraction": { "type": "number", "minimum": 0.001, "maximum": 0.2 }
+      }
+    },
+    "health_budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plane_warn_masked_frac", "plane_max_masked_frac", "chi2_ndf_max", "sigma_inflation_max_ratio"],
+      "properties": {
+        "plane_warn_masked_frac": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "plane_max_masked_frac": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "chi2_ndf_max": { "type": "number", "minimum": 1.5, "maximum": 100.0 },
+        "sigma_inflation_max_ratio": { "type": "number", "minimum": 1.05, "maximum": 10.0 }
+      }
+    },
+    "rate_bands": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["abs_min_hz", "abs_max_hz", "canary_duration_seconds", "relative_warn_ratio", "runaway_hz", "runaway_hold_seconds"],
+      "properties": {
+        "abs_min_hz": { "type": "number", "minimum": 0.0 },
+        "abs_max_hz": { "type": "number", "minimum": 0.1 },
+        "canary_duration_seconds": { "type": "integer", "minimum": 5, "maximum": 300 },
+        "relative_warn_ratio": { "type": "number", "minimum": 1.1, "maximum": 20.0 },
+        "runaway_hz": { "type": "number", "minimum": 10.0 },
+        "runaway_hold_seconds": { "type": "integer", "minimum": 5, "maximum": 600 }
+      }
+    },
+    "microphonics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy", "coherent_strip_threshold", "excavating_enter_seconds", "quiet_exit_seconds"],
+      "properties": {
+        "policy": {
+          "type": "string",
+          "enum": ["record_and_tag", "dual_profile", "standby_vibration_backoff"]
+        },
+        "coherent_strip_threshold": { "type": "integer", "minimum": 10, "maximum": 256 },
+        "excavating_burst_rate_hz": { "type": "number", "minimum": 1.0, "default": 5.0 },
+        "excavating_enter_seconds": { "type": "integer", "minimum": 1, "maximum": 600 },
+        "quiet_exit_seconds": { "type": "integer", "minimum": 5, "maximum": 1800 },
+        "excavating_k_sigma": { "type": "number", "minimum": 2.0, "maximum": 12.0, "default": 5.0 },
+        "backoff_max_mb_per_s": { "type": "number", "minimum": 0.1, "default": 2.0 }
+      }
+    },
+    "control_lease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manual_auto_revert_enabled", "manual_auto_revert_seconds", "lease_ttl_seconds"],
+      "properties": {
+        "manual_auto_revert_enabled": { "type": "boolean" },
+        "manual_auto_revert_seconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+        "lease_ttl_seconds": { "type": "integer", "minimum": 5, "maximum": 3600 }
+      }
+    }
+  }
+}

@@ -899,7 +899,8 @@ HttpClient::HttpClient(HttpClientConfig config) : config_(std::move(config)) {}
 HttpResponse HttpClient::Request(const std::string& method,
                                  const std::string& path,
                                  const std::string& body,
-                                 const std::string& content_type) const {
+                                 const std::string& content_type,
+                                 const std::map<std::string, std::string>& extra_headers) const {
   HttpResponse resp{};
   ParsedEndpoint ep{};
   if (!ParseHttpEndpoint(config_.endpoint, ep, resp.transport_error)) {
@@ -917,6 +918,11 @@ HttpResponse HttpClient::Request(const std::string& method,
       << "User-Agent: muon_daqctl/0.2\r\n"
       << "Accept: */*\r\n"
       << "Connection: close\r\n";
+  for (const auto& kv : extra_headers) {
+    if (!kv.first.empty()) {
+      req << kv.first << ": " << kv.second << "\r\n";
+    }
+  }
   if (!content_type.empty()) {
     req << "Content-Type: " << content_type << "\r\n";
   }

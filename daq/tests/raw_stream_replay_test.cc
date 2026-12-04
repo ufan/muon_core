@@ -838,6 +838,99 @@ bool TestReplayToZmqToLiveRoundtrip(const fs::path& tmp_dir, const fs::path& f2_
   return true;
 }
 
+// Test 5: Verify RawStreamTapConfig default sndhwm == 512 (daq:FR-006 soak fix) and
+// LiveZmqRawSource sequence-gap detection in dropped_chunks_before.
+bool TestLiveZmqSequenceGapDetection(const fs::path& tmp_dir) {
+  const RawStreamTapConfig default_cfg{};
+  if (default_cfg.sndhwm != 512) {
+    std::cerr << "[TestSeqGap] expected default RawStreamTapConfig::sndhwm == 512, got "
+              << default_cfg.sndhwm << "\n";
+    return false;
+  }
+
+  const fs::path ipc_file = tmp_dir / "seq_gap.ipc";
+  const std::string endpoint = "ipc://" + ipc_file.string();
+
+  SlabStoreConfig slab_cfg{};
+  slab_cfg.slot_count = 32;
+  slab_cfg.slot_bytes = 1024;
+  SlabStore slab_store(slab_cfg);
+
+  RawStreamTapConfig tap_cfg{};
+  tap_cfg.endpoint = endpoint;
+  tap_cfg.topic = "muon.daq.raw";
+  ZmqStreamTap tap(tap_cfg);
+  if (!tap.Start()) {
+    std::cerr << "[TestSeqGap] ZmqStreamTap::Start failed\n";
+    return false;
+  }
+
+  LiveZmqSourceConfig live_cfg{};
+  live_cfg.endpoint = endpoint;
+  live_cfg.topic = "muon.daq.raw";
+  live_cfg.rcvhwm = 512;
+  LiveZmqRawSource live_src(live_cfg);
+  if (!live_src.Open()) {
+    std::cerr << "[TestSeqGap] LiveZmqRawSource::Open failed: " << live_src.last_error() << "\n";
+    tap.Stop();
+    return false;
+  }
+
+  // Wait for ZeroMQ PUB/SUB handshake.
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+  // Publish chunks with simulated gaps (e.g. from downstream slow consumer or ZMQ HWM drop)
+  // while publisher-side dropped_before remains 0.
+  const std::array<std::uint64_t, 5> pub_seqs = {1U, 2U, 7U, 8U, 12U};
+  const std::array<std::uint64_t, 5> expected_drops = {0U, 0U, 4U, 0U, 3U};
+
+  for (std::size_t i = 0; i < pub_seqs.size(); ++i) {
+    SlabLease lease = slab_store.TryAcquire();
+    if (!lease) {
+      std::cerr << "[TestSeqGap] TryAcquire failed\n";
+      live_src.Close();
+      tap.Stop();
+      return false;
+    }
+    const auto payload = MakePatternBytes(64U, static_cast<std::uint8_t>(i));
+    std::memcpy(lease.mutable_data(), payload.data(), payload.size());
+    lease.meta().valid_bytes = static_cast<std::uint32_t>(payload.size());
+    lease.meta().sequence_no = pub_seqs[i];
+    lease.meta().host_mono_ns = 1000000ULL + pub_seqs[i] * 1000ULL;
+    if (!tap.TryPublish(std::move(lease))) {
+      std::cerr << "[TestSeqGap] TryPublish failed\n";
+      live_src.Close();
+      tap.Stop();
+      return false;
+    }
+  }
+
+  for (std::size_t i = 0; i < pub_seqs.size(); ++i) {
+    RawStreamChunk chunk{};
+    const RawReadStatus st = live_src.Read(chunk, 1000);
+    if (st != RawReadStatus::kChunk) {
+      std::cerr << "[TestSeqGap] Read failed at i=" << i << " status=" << static_cast<int>(st)
+                << "\n";
+      live_src.Close();
+      tap.Stop();
+      return false;
+    }
+    if (chunk.sequence_no != pub_seqs[i] || chunk.dropped_chunks_before != expected_drops[i]) {
+      std::cerr << "[TestSeqGap] mismatch at i=" << i << ": seq=" << chunk.sequence_no
+                << " (expected " << pub_seqs[i]
+                << "), dropped_chunks_before=" << chunk.dropped_chunks_before
+                << " (expected " << expected_drops[i] << ")\n";
+      live_src.Close();
+      tap.Stop();
+      return false;
+    }
+  }
+
+  live_src.Close();
+  tap.Stop();
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -857,6 +950,9 @@ int main() {
     return EXIT_FAILURE;
   }
   if (!TestReplayToZmqToLiveRoundtrip(tmp_dir.path, f2_dat)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestLiveZmqSequenceGapDetection(tmp_dir.path)) {
     return EXIT_FAILURE;
   }
 

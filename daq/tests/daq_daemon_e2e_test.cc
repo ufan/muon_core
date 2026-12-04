@@ -122,12 +122,16 @@ std::string HttpGet(int port, const std::string& path) {
                           " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
 }
 
-std::string HttpPostJson(int port, const std::string& path, const std::string& json_body) {
+std::string HttpPostJson(int port,
+                         const std::string& path,
+                         const std::string& json_body,
+                         const std::string& extra_headers = {}) {
   return HttpExchange(
       port,
       "POST " + path +
           " HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
-          std::to_string(json_body.size()) + "\r\nConnection: close\r\n\r\n" + json_body);
+          std::to_string(json_body.size()) + "\r\n" + extra_headers +
+          "Connection: close\r\n\r\n" + json_body);
 }
 
 std::string HttpBody(const std::string& raw_resp) {
@@ -237,6 +241,12 @@ bool VerifyMonotonicSignalAndSpscQueue() {
   return true;
 }
 
+struct ReplayAttachment {
+  std::string name;
+  std::string media_type;
+  std::string payload;
+};
+
 struct ReplayCollector final : IRawSegmentSink {
   std::string header;
   std::vector<std::byte> data_bytes;
@@ -244,6 +254,7 @@ struct ReplayCollector final : IRawSegmentSink {
   std::vector<ParseDiagnosticsRecord> diag_records;
   std::vector<std::vector<std::byte>> status_frames;
   std::vector<ClockCorrelationRecord> clock_records;
+  std::vector<ReplayAttachment> attachments;
 
   void OnSegmentHeader(std::string_view metadata) override { header = std::string(metadata); }
 
@@ -266,6 +277,18 @@ struct ReplayCollector final : IRawSegmentSink {
 
   void OnClockCorrelation(const ClockCorrelationRecord& record) override {
     clock_records.push_back(record);
+  }
+
+  void OnAttachment(std::string_view name,
+                    std::string_view media_type,
+                    ByteSpan payload) override {
+    ReplayAttachment att{};
+    att.name = std::string(name);
+    att.media_type = std::string(media_type);
+    if (payload.data != nullptr && payload.size > 0) {
+      att.payload.assign(reinterpret_cast<const char*>(payload.data), payload.size);
+    }
+    attachments.push_back(std::move(att));
   }
 };
 
@@ -795,13 +818,30 @@ int main() {
     const RawSegmentSummary sum = McapRawSegmentReader::ReplayBytes(
         ByteSpan{mcap_bytes.data(), mcap_bytes.size()}, combined);
     if (!sum.is_mcap_container || !sum.cleanly_sealed || sum.truncated_tail ||
-        sum.crc_errors != 0) {
+        sum.crc_errors != 0 || sum.attachment_records != 1U) {
       std::cerr << "MCAP replay failed for " << seg_path << " (sealed=" << sum.cleanly_sealed
                 << ", truncated=" << sum.truncated_tail << ", crc_errors=" << sum.crc_errors
-                << ")\n";
+                << ", attachments=" << sum.attachment_records << ")\n";
       return EXIT_FAILURE;
     }
     total_manifest_raw_bytes += seg.at("raw_data_bytes").get<std::uint64_t>();
+  }
+
+  if (combined.attachments.size() != segs.size()) {
+    std::cerr << "expected 1 trigger_threshold_config attachment per segment, got "
+              << combined.attachments.size() << " for " << segs.size() << " segments\n";
+    return EXIT_FAILURE;
+  }
+  for (const auto& att : combined.attachments) {
+    const auto att_json = nlohmann::json::parse(att.payload);
+    if (att.name != muon::daq::kMcapAttachmentTriggerThresholdConfig ||
+        att.media_type != "application/json" || att_json.at("trigger_layers") != 2 ||
+        att_json.at("firmware_convention") != "field_relative" ||
+        !std::regex_match(att_json.at("trigger_threshold_config_sha256").get<std::string>(),
+                          sha256_re)) {
+      std::cerr << "invalid muon.trigger_threshold_config attachment: " << att.payload << "\n";
+      return EXIT_FAILURE;
+    }
   }
 
   if (combined.data_bytes != expected_clean_data ||
@@ -1008,19 +1048,24 @@ int main() {
     }
 
     // Configure #2 (from ready): switch to cosmic (0x0B), load CSV threshold_file,
-    // trigger_layers=3, threshold_count=7, recording_enabled=true.
+    // use short trigger names fired_strips=7 & trigger_layers=3, plus campaign provenance.
     dyn_daemon.mock_adapter()->ClearSentCommands();
+    const std::string kExplicitTrigSha =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const nlohmann::json cfg2_body = {
         {"request_id", "dyn-cfg-2"},
         {"command", "config_req"},
         {"parameters",
          {
              {"work_mode", "cosmic"},
-             {"threshold_count", 7},
+             {"fired_strips", 7},
              {"trigger_layers", 3},
              {"threshold_file", th_csv.string()},
              {"recording_enabled", true},
              {"conditions_snapshot_id", "cond-4sigma-test"},
+             {"campaign_id", "camp-e2e-2026"},
+             {"run_type", "cosmic"},
+             {"trigger_threshold_config_sha256", kExplicitTrigSha},
          }},
     };
     const std::string cfg2_resp =
@@ -1083,11 +1128,160 @@ int main() {
     const auto rm = nlohmann::json::parse(HttpBody(cur_run));
     const auto& rc = rm.at("provenance").at("resolved_conditions");
     if (rm.at("provenance").at("conditions_snapshot_id") != "cond-4sigma-test" ||
-        rc.at("acquisition_mode") != "cosmic" || rc.at("threshold_count") != 7 ||
-        rc.at("trigger_layers") != 3 || !rc.at("per_channel_thresholds_loaded").get<bool>() ||
+        rm.at("provenance").at("campaign_id") != "camp-e2e-2026" ||
+        rm.at("provenance").at("run_type") != "cosmic" ||
+        rm.at("provenance").at("trigger_threshold_config_sha256") != kExplicitTrigSha ||
+        rc.at("acquisition_mode") != "cosmic" || rc.at("fired_strips") != 7 ||
+        rc.at("threshold_count") != 7 || rc.at("trigger_layers") != 3 ||
+        rc.at("campaign_id") != "camp-e2e-2026" || rc.at("run_type") != "cosmic" ||
+        !rc.at("per_channel_thresholds_loaded").get<bool>() ||
         rc.at("threshold_content_sha256").get<std::string>().size() != 64U) {
       std::cerr << "dyn run_manifest resolved_conditions invalid: " << rm.dump(2) << "\n";
       return EXIT_FAILURE;
+    }
+
+    // Verify self-describing MCAP muon.trigger_threshold_config attachment carries exact
+    // fired_strips, trigger_layers, provenance, and per-chip Th_data marker (adm=1, chip=2, ch=37).
+    const auto dyn_segs = dyn_daemon.last_segment_paths();
+    if (dyn_segs.empty()) {
+      std::cerr << "dyn run produced no MCAP segments\n";
+      return EXIT_FAILURE;
+    }
+    ReplayCollector dyn_col;
+    const RawSegmentSummary dyn_sum = McapRawSegmentReader::ReplayFile(dyn_segs[0], dyn_col);
+    if (!dyn_sum.cleanly_sealed || dyn_col.attachments.size() != 1U) {
+      std::cerr << "dyn MCAP attachment missing (count=" << dyn_col.attachments.size() << ")\n";
+      return EXIT_FAILURE;
+    }
+    const auto att_doc = nlohmann::json::parse(dyn_col.attachments[0].payload);
+    if (dyn_col.attachments[0].name != muon::daq::kMcapAttachmentTriggerThresholdConfig ||
+        att_doc.at("fired_strips") != 7 || att_doc.at("trigger_layers") != 3 ||
+        att_doc.at("firmware_convention") != "field_relative" ||
+        att_doc.at("campaign_id") != "camp-e2e-2026" || att_doc.at("run_type") != "cosmic" ||
+        att_doc.at("trigger_threshold_config_sha256") != kExplicitTrigSha ||
+        !att_doc.at("th_data").is_array() || att_doc.at("th_data").size() != 18U) {
+      std::cerr << "dyn MCAP trigger_threshold_config attachment invalid: "
+                << dyn_col.attachments[0].payload << "\n";
+      return EXIT_FAILURE;
+    }
+    // Check marker chip slot adm=1, chip=2 (index 8), channel 37 == wire 0x0C37.
+    const auto& chip8 = att_doc.at("th_data").at(8);
+    if (chip8.at("adm") != 1 || chip8.at("chip") != 2 ||
+        chip8.at("wire_values").at(37) != 0x0C37U) {
+      std::cerr << "dyn MCAP attachment Th_data marker mismatch: " << chip8.dump() << "\n";
+      return EXIT_FAILURE;
+    }
+
+    // 12. Verify optional monotonic Control Lease (423 Locked enforcement, renew, release, expiry).
+    {
+      const auto init_lease = nlohmann::json::parse(HttpBody(HttpGet(dyn_port, "/api/v1/daq/lease")));
+      if (init_lease.at("active").get<bool>()) {
+        std::cerr << "expected inactive lease initially: " << init_lease.dump() << "\n";
+        return EXIT_FAILURE;
+      }
+
+      const std::string acq_resp = HttpPostJson(
+          dyn_port,
+          "/api/v1/daq/lease",
+          R"({"action":"acquire","owner":"muon-instrumentd","ttl_seconds":60})");
+      const auto acq_json = nlohmann::json::parse(HttpBody(acq_resp));
+      if (acq_resp.find("200 OK") == std::string::npos || !acq_json.at("active").get<bool>() ||
+          acq_json.at("owner") != "muon-instrumentd" ||
+          acq_json.at("lease_id").get<std::string>().empty() ||
+          acq_json.at("remaining_seconds").get<std::uint64_t>() == 0U) {
+        std::cerr << "lease acquire failed: " << acq_resp << "\n";
+        return EXIT_FAILURE;
+      }
+      const std::string lease_id = acq_json.at("lease_id").get<std::string>();
+
+      // Competing acquire must fail with RFC 9457 423 Locked.
+      const std::string steal_resp = HttpPostJson(
+          dyn_port,
+          "/api/v1/daq/lease",
+          R"({"action":"acquire","owner":"rogue-client","ttl_seconds":60})");
+      const auto steal_json = nlohmann::json::parse(HttpBody(steal_resp));
+      if (steal_resp.find("423 Locked") == std::string::npos ||
+          steal_resp.find("application/problem+json") == std::string::npos ||
+          steal_json.at("error_code") != "CONTROL_LEASE_LOCKED" ||
+          steal_json.at("detail").get<std::string>().find("muon-instrumentd") ==
+              std::string::npos) {
+        std::cerr << "expected 423 Locked on competing lease acquire: " << steal_resp << "\n";
+        return EXIT_FAILURE;
+      }
+
+      // Mutating command without lease header/body must fail with RFC 9457 423 Locked.
+      const std::string locked_cmd =
+          HttpPostJson(dyn_port, "/api/v1/daq/commands/reset", R"({"request_id":"lease-no-hdr"})");
+      const auto locked_json = nlohmann::json::parse(HttpBody(locked_cmd));
+      if (locked_cmd.find("423 Locked") == std::string::npos ||
+          locked_json.at("error_code") != "CONTROL_LEASE_LOCKED" ||
+          locked_json.at("detail").get<std::string>().find("muon-instrumentd") ==
+              std::string::npos) {
+        std::cerr << "expected 423 Locked on command without lease_id: " << locked_cmd << "\n";
+        return EXIT_FAILURE;
+      }
+
+      // Mutating command WITH matching X-Muon-Lease-Id header must succeed (ready -> standby).
+      const std::string ok_cmd = HttpPostJson(
+          dyn_port,
+          "/api/v1/daq/commands/reset",
+          R"({"request_id":"lease-ok-hdr"})",
+          "X-Muon-Lease-Id: " + lease_id + "\r\n");
+      if (ok_cmd.find("200 OK") == std::string::npos ||
+          nlohmann::json::parse(HttpBody(ok_cmd)).at("state") != "standby") {
+        std::cerr << "command with matching X-Muon-Lease-Id failed: " << ok_cmd << "\n";
+        return EXIT_FAILURE;
+      }
+
+      // Renew & release lease.
+      const std::string ren_resp = HttpPostJson(
+          dyn_port,
+          "/api/v1/daq/lease",
+          nlohmann::json{{"action", "renew"}, {"lease_id", lease_id}, {"ttl_seconds", 30}}.dump());
+      if (ren_resp.find("200 OK") == std::string::npos ||
+          !nlohmann::json::parse(HttpBody(ren_resp)).at("active").get<bool>()) {
+        std::cerr << "lease renew failed: " << ren_resp << "\n";
+        return EXIT_FAILURE;
+      }
+
+      const std::string rel_resp = HttpPostJson(
+          dyn_port,
+          "/api/v1/daq/lease",
+          nlohmann::json{{"action", "release"}, {"lease_id", lease_id}}.dump());
+      if (rel_resp.find("200 OK") == std::string::npos ||
+          nlohmann::json::parse(HttpBody(rel_resp)).at("active").get<bool>()) {
+        std::cerr << "lease release failed: " << rel_resp << "\n";
+        return EXIT_FAILURE;
+      }
+
+      // Verify monotonic TTL expiry automatically unlocks commands.
+      const std::string exp_acq = HttpPostJson(
+          dyn_port,
+          "/api/v1/daq/lease",
+          R"({"action":"acquire","owner":"short-ttl-owner","ttl_seconds":0.2})");
+      if (exp_acq.find("200 OK") == std::string::npos) {
+        std::cerr << "short-TTL lease acquire failed: " << exp_acq << "\n";
+        return EXIT_FAILURE;
+      }
+      const std::string still_locked = HttpPostJson(
+          dyn_port, "/api/v1/daq/commands/disconnect", R"({"request_id":"lease-pre-exp"})");
+      if (still_locked.find("423 Locked") == std::string::npos) {
+        std::cerr << "expected 423 Locked before short-TTL expiry: " << still_locked << "\n";
+        return EXIT_FAILURE;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      const auto post_exp_lease =
+          nlohmann::json::parse(HttpBody(HttpGet(dyn_port, "/api/v1/daq/lease")));
+      if (post_exp_lease.at("active").get<bool>()) {
+        std::cerr << "expected lease to expire after 300ms: " << post_exp_lease.dump() << "\n";
+        return EXIT_FAILURE;
+      }
+      const std::string unlocked_disc = HttpPostJson(
+          dyn_port, "/api/v1/daq/commands/disconnect", R"({"request_id":"lease-post-exp"})");
+      if (unlocked_disc.find("200 OK") == std::string::npos) {
+        std::cerr << "expected command to succeed after lease expiry: " << unlocked_disc << "\n";
+        return EXIT_FAILURE;
+      }
     }
 
     dyn_daemon.Stop();
