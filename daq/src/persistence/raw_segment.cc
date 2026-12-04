@@ -1,11 +1,13 @@
 #include "muon/daq/persistence/raw_segment.hh"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -140,6 +142,104 @@ class SpanReadable final : public mcap::IReadable {
   ByteSpan span_;
 };
 
+class ScopedFd {
+ public:
+  explicit ScopedFd(int fd = -1) noexcept : fd_(fd) {}
+  ~ScopedFd() { Reset(); }
+
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+
+  [[nodiscard]] int get() const noexcept { return fd_; }
+  [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
+
+  void Reset(int fd = -1) noexcept {
+    if (fd_ >= 0) {
+      ::close(fd_);
+    }
+    fd_ = fd;
+  }
+
+ private:
+  int fd_{-1};
+};
+
+// Streaming POSIX pread IReadable wrapper: keeps peak RAM bounded to the largest single MCAP
+// record/chunk instead of loading multi-hundred-MB segments into a contiguous vector.
+class PosixPreadReadable final : public mcap::IReadable {
+ public:
+  PosixPreadReadable(int fd, std::uint64_t file_size) noexcept : fd_(fd), size_(file_size) {}
+
+  [[nodiscard]] std::uint64_t size() const override { return size_; }
+
+  std::uint64_t read(std::byte** output, std::uint64_t offset, std::uint64_t read_size) override {
+    if (fd_ < 0 || offset >= size_ || read_size == 0) {
+      *output = nullptr;
+      return 0;
+    }
+    const std::uint64_t avail = size_ - offset;
+    const std::uint64_t want = (read_size < avail) ? read_size : avail;
+    if (want > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+      *output = nullptr;
+      return 0;
+    }
+    const std::size_t target = static_cast<std::size_t>(want);
+    if (buffer_.size() < target) {
+      buffer_.resize(target);
+    }
+
+    std::size_t got = 0;
+    while (got < target) {
+      const ssize_t n = ::pread(
+          fd_, buffer_.data() + got, target - got, static_cast<off_t>(offset + got));
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (n == 0) {
+        break;
+      }
+      got += static_cast<std::size_t>(n);
+    }
+    *output = (got > 0) ? buffer_.data() : nullptr;
+    return static_cast<std::uint64_t>(got);
+  }
+
+ private:
+  int fd_{-1};
+  std::uint64_t size_{0};
+  std::vector<std::byte> buffer_{};
+};
+
+struct LegacyDemuxAdapter final : IDemuxSink {
+  IRawSegmentSink& target;
+  RawSegmentSummary& sum;
+  explicit LegacyDemuxAdapter(IRawSegmentSink& t, RawSegmentSummary& s) : target(t), sum(s) {}
+
+  void OnControlStatusBytes(ByteSpan frame, TimePoint) override {
+    if (target.ShouldStop()) {
+      return;
+    }
+    ++sum.status_records;
+    target.OnStatusRecord(frame, 0);
+  }
+
+  void OnAcquisitionFrame(ByteSpan frame, const DemuxFrameMeta& meta, TimePoint) override {
+    if (target.ShouldStop()) {
+      return;
+    }
+    ++sum.data_chunks;
+    sum.total_raw_bytes += frame.size;
+    target.OnRawDataChunk(frame,
+                          0,
+                          meta.frame_index,
+                          1,
+                          kRawSegFlagStartsOnFrameBoundary | kRawSegFlagEndsOnFrameBoundary);
+  }
+};
+
 std::string EncodeProvenanceSummary(const mcap::KeyValueMap& kv) {
   std::ostringstream oss;
   const std::array<const char*, 11> ordered_keys = {
@@ -239,6 +339,168 @@ bool DecodeClockCorrelationJson(ByteSpan payload, ClockCorrelationRecord& out) {
   } catch (...) {
     return false;
   }
+}
+
+RawSegmentSummary ReplayMcapReadable(mcap::IReadable& readable, IRawSegmentSink& sink) {
+  RawSegmentSummary summary{};
+  const std::uint64_t total_size = readable.size();
+  if (total_size < sizeof(mcap::Magic)) {
+    return summary;
+  }
+
+  summary.is_mcap_container = true;
+  mcap::TypedRecordReader reader(readable, sizeof(mcap::Magic), total_size);
+  reader.endOfInput = mcap::TypedRecordReader::EndOfInput::AnyRecordBoundary;
+
+  std::unordered_map<mcap::ChannelId, std::string> channel_topics;
+  bool current_chunk_corrupt = false;
+  bool saw_footer = false;
+  bool saw_header = false;
+  bool stopped_early = false;
+
+  reader.onHeader = [&](const mcap::Header&, mcap::ByteOffset) { saw_header = true; };
+
+  reader.onChannel = [&](const mcap::ChannelPtr ch, mcap::ByteOffset, std::optional<mcap::ByteOffset>) {
+    channel_topics[ch->id] = ch->topic;
+  };
+
+  reader.onMetadata = [&](const mcap::Metadata& meta, mcap::ByteOffset) {
+    if (sink.ShouldStop()) {
+      stopped_early = true;
+      return;
+    }
+    if (meta.name == kMcapMetadataProvenance) {
+      summary.header_metadata = EncodeProvenanceSummary(meta.metadata);
+      sink.OnSegmentHeader(summary.header_metadata);
+    }
+  };
+
+  // Mandatory Stage-2 guardrail: verify uncompressedCrc inside onChunk because foxglove/mcap
+  // parses uncompressedCrc without checking it during chunk iteration.
+  reader.onChunk = [&](const mcap::Chunk& chunk, mcap::ByteOffset) {
+    current_chunk_corrupt = false;
+    if (sink.ShouldStop()) {
+      stopped_early = true;
+      return;
+    }
+    if (chunk.uncompressedCrc == 0) {
+      return;
+    }
+    const std::byte* payload_ptr = chunk.records;
+    std::uint64_t payload_size = chunk.compressedSize;
+    mcap::ByteArray decompressed;
+
+    if (chunk.compression == "zstd") {
+      const mcap::Status st = mcap::ZStdReader::DecompressAll(
+          chunk.records, chunk.compressedSize, chunk.uncompressedSize, &decompressed);
+      if (!st.ok()) {
+        ++summary.crc_errors;
+        current_chunk_corrupt = true;
+        return;
+      }
+      payload_ptr = decompressed.data();
+      payload_size = decompressed.size();
+    } else if (!chunk.compression.empty() && chunk.compression != "none") {
+      ++summary.crc_errors;
+      current_chunk_corrupt = true;
+      return;
+    }
+
+    const std::uint32_t actual_crc = mcap::internal::crc32Final(
+        mcap::internal::crc32Update(mcap::internal::CRC32_INIT, payload_ptr, payload_size));
+    if (actual_crc != chunk.uncompressedCrc) {
+      ++summary.crc_errors;
+      current_chunk_corrupt = true;
+    }
+  };
+
+  reader.onChunkEnd = [&](mcap::ByteOffset) { current_chunk_corrupt = false; };
+
+  reader.onMessage = [&](const mcap::Message& msg, mcap::ByteOffset, std::optional<mcap::ByteOffset>) {
+    if (current_chunk_corrupt || sink.ShouldStop()) {
+      if (sink.ShouldStop()) {
+        stopped_early = true;
+      }
+      return;
+    }
+    auto it = channel_topics.find(msg.channelId);
+    if (it == channel_topics.end()) {
+      return;
+    }
+    const std::string& topic = it->second;
+    const ByteSpan span{msg.data, static_cast<std::size_t>(msg.dataSize)};
+
+    if (topic == kMcapTopicRawFrames) {
+      ++summary.data_chunks;
+      summary.total_raw_bytes += span.size;
+      sink.OnRawDataChunk(span, msg.logTime, 0, 0, kRawSegFlagNone);
+    } else if (topic == kMcapTopicParseDiag) {
+      ParseDiagnosticsRecord diag{};
+      if (DecodeParseDiagnosticsJson(span, diag)) {
+        ++summary.parse_diag_records;
+        sink.OnParseDiagnostics(diag);
+      } else {
+        ++summary.crc_errors;
+      }
+    } else if (topic == kMcapTopicStatusFrames) {
+      ++summary.status_records;
+      sink.OnStatusRecord(span, msg.logTime);
+    } else if (topic == kMcapTopicClockCorr) {
+      ClockCorrelationRecord cc{};
+      if (DecodeClockCorrelationJson(span, cc)) {
+        ++summary.clock_records;
+        sink.OnClockCorrelation(cc);
+      } else {
+        ++summary.crc_errors;
+      }
+    }
+  };
+
+  reader.onFooter = [&](const mcap::Footer&, mcap::ByteOffset) { saw_footer = true; };
+
+  while (reader.next()) {
+    if (saw_footer) {
+      break;
+    }
+    if (sink.ShouldStop()) {
+      stopped_early = true;
+      break;
+    }
+  }
+
+  if (stopped_early) {
+    summary.cleanly_sealed = false;
+    return summary;
+  }
+
+  bool trailing_magic_ok = false;
+  if (saw_footer && total_size >= sizeof(mcap::Magic) * 2) {
+    std::byte* tail_ptr = nullptr;
+    const std::uint64_t tail_read =
+        readable.read(&tail_ptr, total_size - sizeof(mcap::Magic), sizeof(mcap::Magic));
+    trailing_magic_ok = (tail_read == sizeof(mcap::Magic) && tail_ptr != nullptr &&
+                         std::memcmp(tail_ptr, mcap::Magic, sizeof(mcap::Magic)) == 0);
+  }
+
+  if (!reader.status().ok() && !saw_footer) {
+    if (reader.status().code == mcap::StatusCode::DecompressionFailed ||
+        reader.status().code == mcap::StatusCode::InvalidRecord) {
+      // Distinguish bit-flip corruption inside a complete chunk from abrupt power-cut truncation.
+      if (reader.offset() < total_size && summary.crc_errors > 0) {
+        // Already counted in onChunk.
+      } else {
+        summary.truncated_tail = true;
+      }
+    } else {
+      summary.truncated_tail = true;
+    }
+  } else if (!saw_footer || !trailing_magic_ok) {
+    summary.truncated_tail = true;
+  }
+
+  summary.cleanly_sealed = saw_header && saw_footer && trailing_magic_ok &&
+                           !summary.truncated_tail && (summary.crc_errors == 0);
+  return summary;
 }
 
 }  // namespace
@@ -522,166 +784,104 @@ RawSegmentSummary McapRawSegmentReader::ReplayBytes(ByteSpan input, IRawSegmentS
       (std::memcmp(input.data, mcap::Magic, sizeof(mcap::Magic)) == 0);
 
   if (!is_mcap) {
-    struct LegacyDemuxAdapter final : IDemuxSink {
-      IRawSegmentSink& target;
-      RawSegmentSummary& sum;
-      explicit LegacyDemuxAdapter(IRawSegmentSink& t, RawSegmentSummary& s) : target(t), sum(s) {}
-
-      void OnControlStatusBytes(ByteSpan frame, TimePoint) override {
-        ++sum.status_records;
-        target.OnStatusRecord(frame, 0);
-      }
-
-      void OnAcquisitionFrame(ByteSpan frame, const DemuxFrameMeta& meta, TimePoint) override {
-        ++sum.data_chunks;
-        sum.total_raw_bytes += frame.size;
-        target.OnRawDataChunk(frame,
-                              0,
-                              meta.frame_index,
-                              1,
-                              kRawSegFlagStartsOnFrameBoundary | kRawSegFlagEndsOnFrameBoundary);
-      }
-    };
-
     LegacyDemuxAdapter adapter(sink, summary);
     Fx3StreamDemuxer demuxer;
     demuxer.IngestChunk(input, Clock::now(), adapter);
     demuxer.FinishStream();
     summary.crc_errors = demuxer.stats().crc_errors;
     summary.truncated_tail = (demuxer.stats().truncated_tail_errors > 0);
-    summary.cleanly_sealed = !summary.truncated_tail;
+    summary.cleanly_sealed = !summary.truncated_tail && !sink.ShouldStop();
     return summary;
   }
 
-  summary.is_mcap_container = true;
   SpanReadable readable(input);
-  mcap::TypedRecordReader reader(readable, sizeof(mcap::Magic), input.size);
-  reader.endOfInput = mcap::TypedRecordReader::EndOfInput::AnyRecordBoundary;
+  return ReplayMcapReadable(readable, sink);
+}
 
-  std::unordered_map<mcap::ChannelId, std::string> channel_topics;
-  bool current_chunk_corrupt = false;
-  bool saw_footer = false;
-  bool saw_header = false;
+RawSegmentSummary McapRawSegmentReader::ReplayFile(const std::string& file_path,
+                                                   IRawSegmentSink& sink) {
+  RawSegmentSummary summary{};
+  if (file_path.empty()) {
+    return summary;
+  }
 
-  reader.onHeader = [&](const mcap::Header&, mcap::ByteOffset) { saw_header = true; };
+  ScopedFd fd(::open(file_path.c_str(), O_RDONLY | O_CLOEXEC));
+  if (!fd.valid()) {
+    return summary;
+  }
 
-  reader.onChannel = [&](const mcap::ChannelPtr ch, mcap::ByteOffset, std::optional<mcap::ByteOffset>) {
-    channel_topics[ch->id] = ch->topic;
-  };
+  struct stat st{};
+  if (::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+    return summary;
+  }
+  const std::uint64_t file_size = static_cast<std::uint64_t>(st.st_size);
 
-  reader.onMetadata = [&](const mcap::Metadata& meta, mcap::ByteOffset) {
-    if (meta.name == kMcapMetadataProvenance) {
-      summary.header_metadata = EncodeProvenanceSummary(meta.metadata);
-      sink.OnSegmentHeader(summary.header_metadata);
-    }
-  };
-
-  // Mandatory Stage-2 guardrail: verify uncompressedCrc inside onChunk because foxglove/mcap
-  // parses uncompressedCrc without checking it during chunk iteration.
-  reader.onChunk = [&](const mcap::Chunk& chunk, mcap::ByteOffset) {
-    current_chunk_corrupt = false;
-    if (chunk.uncompressedCrc == 0) {
-      return;
-    }
-    const std::byte* payload_ptr = chunk.records;
-    std::uint64_t payload_size = chunk.compressedSize;
-    mcap::ByteArray decompressed;
-
-    if (chunk.compression == "zstd") {
-      const mcap::Status st = mcap::ZStdReader::DecompressAll(
-          chunk.records, chunk.compressedSize, chunk.uncompressedSize, &decompressed);
-      if (!st.ok()) {
-        ++summary.crc_errors;
-        current_chunk_corrupt = true;
-        return;
+  // Auto-detect Foxglove MCAP magic (\x89MCAP0\r\n) from the first 8 bytes.
+  std::array<std::byte, sizeof(mcap::Magic)> magic{};
+  std::size_t magic_got = 0;
+  const std::size_t magic_want =
+      (file_size < sizeof(mcap::Magic)) ? static_cast<std::size_t>(file_size) : sizeof(mcap::Magic);
+  while (magic_got < magic_want) {
+    const ssize_t n = ::pread(
+        fd.get(), magic.data() + magic_got, magic_want - magic_got, static_cast<off_t>(magic_got));
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
       }
-      payload_ptr = decompressed.data();
-      payload_size = decompressed.size();
-    } else if (!chunk.compression.empty() && chunk.compression != "none") {
-      ++summary.crc_errors;
-      current_chunk_corrupt = true;
-      return;
+      return summary;
     }
-
-    const std::uint32_t actual_crc = mcap::internal::crc32Final(
-        mcap::internal::crc32Update(mcap::internal::CRC32_INIT, payload_ptr, payload_size));
-    if (actual_crc != chunk.uncompressedCrc) {
-      ++summary.crc_errors;
-      current_chunk_corrupt = true;
-    }
-  };
-
-  reader.onChunkEnd = [&](mcap::ByteOffset) { current_chunk_corrupt = false; };
-
-  reader.onMessage = [&](const mcap::Message& msg, mcap::ByteOffset, std::optional<mcap::ByteOffset>) {
-    if (current_chunk_corrupt) {
-      return;
-    }
-    auto it = channel_topics.find(msg.channelId);
-    if (it == channel_topics.end()) {
-      return;
-    }
-    const std::string& topic = it->second;
-    const ByteSpan span{msg.data, static_cast<std::size_t>(msg.dataSize)};
-
-    if (topic == kMcapTopicRawFrames) {
-      ++summary.data_chunks;
-      summary.total_raw_bytes += span.size;
-      sink.OnRawDataChunk(span, msg.logTime, 0, 0, kRawSegFlagNone);
-    } else if (topic == kMcapTopicParseDiag) {
-      ParseDiagnosticsRecord diag{};
-      if (DecodeParseDiagnosticsJson(span, diag)) {
-        ++summary.parse_diag_records;
-        sink.OnParseDiagnostics(diag);
-      } else {
-        ++summary.crc_errors;
-      }
-    } else if (topic == kMcapTopicStatusFrames) {
-      ++summary.status_records;
-      sink.OnStatusRecord(span, msg.logTime);
-    } else if (topic == kMcapTopicClockCorr) {
-      ClockCorrelationRecord cc{};
-      if (DecodeClockCorrelationJson(span, cc)) {
-        ++summary.clock_records;
-        sink.OnClockCorrelation(cc);
-      } else {
-        ++summary.crc_errors;
-      }
-    }
-  };
-
-  reader.onFooter = [&](const mcap::Footer&, mcap::ByteOffset) { saw_footer = true; };
-
-  while (reader.next()) {
-    if (saw_footer) {
+    if (n == 0) {
       break;
     }
+    magic_got += static_cast<std::size_t>(n);
   }
 
-  const bool trailing_magic_ok =
-      saw_footer && (input.size >= sizeof(mcap::Magic) * 2) &&
-      (std::memcmp(input.data + input.size - sizeof(mcap::Magic),
-                   mcap::Magic,
-                   sizeof(mcap::Magic)) == 0);
+  const bool is_mcap = (magic_got == sizeof(mcap::Magic)) &&
+                       (std::memcmp(magic.data(), mcap::Magic, sizeof(mcap::Magic)) == 0);
 
-  if (!reader.status().ok() && !saw_footer) {
-    if (reader.status().code == mcap::StatusCode::DecompressionFailed ||
-        reader.status().code == mcap::StatusCode::InvalidRecord) {
-      // Distinguish bit-flip corruption inside a complete chunk from abrupt power-cut truncation.
-      if (reader.offset() < input.size && summary.crc_errors > 0) {
-        // Already counted in onChunk.
-      } else {
-        summary.truncated_tail = true;
+  if (is_mcap) {
+    PosixPreadReadable readable(fd.get(), file_size);
+    return ReplayMcapReadable(readable, sink);
+  }
+
+  // Legacy bare FX3 .dat fallback: stream in 64 KiB chunks through Fx3StreamDemuxer.
+  constexpr std::size_t kLegacyReadChunkBytes = 64U * 1024U;
+  std::vector<std::byte> chunk_buf(kLegacyReadChunkBytes);
+  LegacyDemuxAdapter adapter(sink, summary);
+  Fx3StreamDemuxer demuxer;
+
+  std::uint64_t offset = 0;
+  bool io_error = false;
+  while (offset < file_size && !sink.ShouldStop()) {
+    const std::uint64_t remaining = file_size - offset;
+    const std::size_t to_read = (remaining < kLegacyReadChunkBytes)
+                                    ? static_cast<std::size_t>(remaining)
+                                    : kLegacyReadChunkBytes;
+    const ssize_t n = ::pread(fd.get(), chunk_buf.data(), to_read, static_cast<off_t>(offset));
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
       }
-    } else {
-      summary.truncated_tail = true;
+      io_error = true;
+      break;
     }
-  } else if (!saw_footer || !trailing_magic_ok) {
-    summary.truncated_tail = true;
+    if (n == 0) {
+      break;
+    }
+    demuxer.IngestChunk(ByteSpan{chunk_buf.data(), static_cast<std::size_t>(n)}, Clock::now(),
+                        adapter);
+    offset += static_cast<std::uint64_t>(n);
   }
 
-  summary.cleanly_sealed = saw_header && saw_footer && trailing_magic_ok &&
-                           !summary.truncated_tail && (summary.crc_errors == 0);
+  if (sink.ShouldStop()) {
+    summary.cleanly_sealed = false;
+    return summary;
+  }
+
+  demuxer.FinishStream();
+  summary.crc_errors = demuxer.stats().crc_errors;
+  summary.truncated_tail = io_error || (demuxer.stats().truncated_tail_errors > 0);
+  summary.cleanly_sealed = !summary.truncated_tail;
   return summary;
 }
 

@@ -96,6 +96,8 @@ class IRawSegmentSink {
   virtual void OnStatusRecord(ByteSpan bytes, std::uint64_t host_mono_ns) = 0;
   virtual void OnClockCorrelation(const ClockCorrelationRecord& record) = 0;
   virtual void OnParseDiagnostics(const ParseDiagnosticsRecord&) {}
+  // Optional early-cancellation hook checked by streaming readers between records/chunks.
+  [[nodiscard]] virtual bool ShouldStop() const noexcept { return false; }
 };
 
 class IRawSegmentWriter {
@@ -161,6 +163,8 @@ class McapRawSegmentWriter final : public IRawSegmentWriter {
 class McapRawSegmentReader {
  public:
   [[nodiscard]] static RawSegmentSummary ReplayBytes(ByteSpan input, IRawSegmentSink& sink);
+  [[nodiscard]] static RawSegmentSummary ReplayFile(const std::string& file_path,
+                                                    IRawSegmentSink& sink);
 };
 
 using RawSegmentWriter = McapRawSegmentWriter;

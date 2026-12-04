@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/pipeline/decoded_board_frame.schema.json",
+  "title": "DecodedBoardFrame",
+  "description": "Validated Level-2 decoded single-board contribution emitted by the preprocess decode stage toward event building (core/contracts/science/pipeline/README.md, daq:FR-004, daq:FR-011, daq:FR-012).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "stream_id",
+    "event_key",
+    "source_index",
+    "frame_index",
+    "device_timestamp_ticks",
+    "unwrapped_device_ticks",
+    "host_receive_mono_ns",
+    "recorded_mono_ns",
+    "clock_policy",
+    "raw_stream_offset",
+    "crc_ok",
+    "validation_flags",
+    "decode_warnings",
+    "chips"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Acquisition run identity."
+    },
+    "stream_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Source stream or device identity."
+    },
+    "event_key": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Strict event grouping key for the hardware target (trigger_id on fx3/gen1)."
+    },
+    "source_index": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255,
+      "description": "Board/source index contributing this fragment (ADM index 0..7 on fx3/gen1)."
+    },
+    "frame_index": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535,
+      "description": "Per-stream diagnostic sequence counter."
+    },
+    "trigger_mode": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255,
+      "description": "Target acquisition mode byte (0x0B cosmic, 0x0F baseline on fx3/gen1)."
+    },
+    "trigger_id": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "Raw 32-bit target trigger identifier."
+    },
+    "dcm_sync_id": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "Auxiliary DCM synchronization counter (preserved, never a grouping key)."
+    },
+    "adm_sync_id": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "Auxiliary ADM synchronization counter (preserved, never a grouping key)."
+    },
+    "device_timestamp_ticks": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "Raw 32-bit detector-side timestamp ticks (8 ns LSB on fx3/gen1)."
+    },
+    "unwrapped_device_ticks": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonically unwrapped 64-bit detector-side timestamp ticks."
+    },
+    "host_receive_mono_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Host monotonic observation timestamp in nanoseconds per clock_policy."
+    },
+    "recorded_mono_ns": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Original run's host monotonic timestamp in nanoseconds (0 if not replaying)."
+    },
+    "clock_policy": {
+      "type": "string",
+      "enum": [
+        "live_edge",
+        "replay_host_now",
+        "replay_recorded_time"
+      ]
+    },
+    "raw_stream_offset": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Byte offset of this frame within the raw stream for traceability."
+    },
+    "raw_byte_length": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Byte length of the underlying raw wire frame."
+    },
+    "crc_ok": {
+      "type": "boolean",
+      "description": "Whether the transport frame CRC check passed."
+    },
+    "index_gap": {
+      "type": "boolean",
+      "description": "Whether a non-modulo-1 frame_index discontinuity preceded this frame."
+    },
+    "validation_flags": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Bitmask of framing and payload validation errors (0 = clean)."
+    },
+    "decode_warnings": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Count of per-frame non-fatal decode warnings."
+    },
+    "chips": {
+      "type": "array",
+      "description": "Decoded front-end chip payloads in wire order, including empty chip frames.",
+      "items": {
+        "$ref": "#/$defs/DecodedChipFrame"
+      }
+    }
+  },
+  "$defs": {
+    "DecodedHit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "channel_id",
+        "adc_raw",
+        "adc_signed"
+      ],
+      "properties": {
+        "channel_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128,
+          "description": "1-based front-end channel identifier (0x01..0x80)."
+        },
+        "adc_raw": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16777215,
+          "description": "Raw 24-bit unsigned ADC word."
+        },
+        "adc_signed": {
+          "type": "integer",
+          "minimum": -8388608,
+          "maximum": 8388607,
+          "description": "24-bit two's-complement sign-extended ADC count."
+        },
+        "underflow_wrapped": {
+          "type": "boolean",
+          "description": "True when adc_signed < 0 (24-bit underflow wrap)."
+        }
+      }
+    },
+    "DecodedChipFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chip_id",
+        "temp_raw",
+        "vt_raw",
+        "sr_raw",
+        "cr0_raw",
+        "cr1_raw",
+        "hits"
+      ],
+      "properties": {
+        "chip_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "acquisition_ram_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "temp_raw": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "vt_raw": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "sr_raw": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "cr0_raw": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16777215
+        },
+        "cr1_raw": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16777215
+        },
+        "has_temp": {
+          "type": "boolean"
+        },
+        "has_vt": {
+          "type": "boolean"
+        },
+        "has_cr0": {
+          "type": "boolean"
+        },
+        "has_cr1": {
+          "type": "boolean"
+        },
+        "chip_error_flags": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DecodedHit"
+          }
+        }
+      }
+    }
+  }
+}

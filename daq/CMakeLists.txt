@@ -52,12 +52,15 @@ target_link_libraries(muon_daq_core
 
 add_library(muon_daq_ipc STATIC
   src/stream/zmq_stream_tap.cc
+  src/stream/raw_stream_source.cc
 )
 target_link_libraries(muon_daq_ipc
   PUBLIC
     muon_daq_core
   PRIVATE
     PkgConfig::LIBZMQ
+    nlohmann_json::nlohmann_json
+    Threads::Threads
 )
 
 add_library(muon_daq_http STATIC
@@ -109,6 +112,17 @@ add_executable(muon_daqd
 target_link_libraries(muon_daqd
   PRIVATE
     muon_daq_runtime
+)
+
+add_executable(muon_replay
+  apps/muon_replay_main.cc
+)
+
+target_link_libraries(muon_replay
+  PRIVATE
+    muon_daq_ipc
+    nlohmann_json::nlohmann_json
+    Threads::Threads
 )
 
 set(MUON_DAQ_FSM_CONTRACT_YAML
@@ -244,6 +258,20 @@ target_link_libraries(muon_daq_zmq_slab_tap_test
     Threads::Threads
 )
 
+add_executable(muon_daq_raw_stream_replay_test
+  tests/raw_stream_replay_test.cc
+)
+target_compile_definitions(muon_daq_raw_stream_replay_test
+  PRIVATE
+    MUON_DAQ_TESTS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
+)
+target_link_libraries(muon_daq_raw_stream_replay_test
+  PRIVATE
+    muon_daq_ipc
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+)
+
 add_executable(muon_daq_control_server_smoke
   tests/control_server_smoke.cc
 )
@@ -331,6 +359,9 @@ if(BUILD_TESTING)
   add_test(NAME daq.zmq_slab_tap_test COMMAND muon_daq_zmq_slab_tap_test)
   set_tests_properties(daq.zmq_slab_tap_test PROPERTIES LABELS "daq:FR-006;daq:FR-011")
 
+  add_test(NAME daq.raw_stream_replay_test COMMAND muon_daq_raw_stream_replay_test)
+  set_tests_properties(daq.raw_stream_replay_test PROPERTIES LABELS "daq:FR-005;daq:FR-011")
+
   add_test(NAME daq.control_server_smoke COMMAND muon_daq_control_server_smoke)
   set_tests_properties(daq.control_server_smoke PROPERTIES LABELS "daq:FR-007;daq:FR-009")
 
@@ -354,6 +385,7 @@ if(BUILD_TESTING)
   )
   set_tests_properties(daq.contracts_schema_check PROPERTIES LABELS "WS-003;daq:FR-004;daq:FR-007;daq:FR-011")
 endif()
+add_subdirectory(cli)
 install(TARGETS muon_daq_core EXPORT MuonCoreTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -370,6 +402,7 @@ install(FILES include/muon/daq/hardware/board_adapter.hh
   include/muon/daq/hardware/fx3_wire_codec.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/hardware)
 install(FILES include/muon/daq/persistence/raw_segment.hh
   include/muon/daq/persistence/sha256.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/persistence)
-install(FILES include/muon/daq/stream/raw_frame_bus.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/stream)
+install(FILES include/muon/daq/stream/raw_frame_bus.hh
+  include/muon/daq/stream/raw_stream_source.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/stream)
 install(FILES include/muon/daq/types/common.hh
   include/muon/daq/types/time.hh DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/daq/types)
