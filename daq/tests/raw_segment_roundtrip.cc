@@ -108,7 +108,7 @@ RunProvenance MakeTestProvenance() {
 
 int main() {
   const std::string f2_path =
-      std::string(MUON_DAQ_TESTS_SOURCE_DIR) + "/fixtures/f2_cosmic_midstatus_t0.dat";
+      std::string(MUON_DAQ_TESTS_SOURCE_DIR) + "/fixtures/f2_cosmic_t0.dat";
   const std::vector<std::byte> raw_f2 = ReadFileBytes(f2_path);
   if (raw_f2.empty()) {
     std::cerr << "failed to read " << f2_path << "\n";
@@ -172,7 +172,7 @@ int main() {
           seg_writer.WriteParseDiagnostics(diag);
         }
 
-        if (frames == 1 || frames == 150) {
+        if (frames == 1 || frames == 320) {
           ClockCorrelationRecord cc{};
           cc.source_ticks = unwrapped;
           cc.tick_period_ns = 8;
@@ -239,7 +239,7 @@ int main() {
   const RawSegmentSummary sum = McapRawSegmentReader::ReplayBytes(
       ByteSpan{mcap_bytes.data(), mcap_bytes.size()}, replayed);
   if (!sum.is_mcap_container || !sum.cleanly_sealed || sum.truncated_tail ||
-      sum.crc_errors != 0 || sum.status_records != 1 || sum.clock_records != 2 ||
+      sum.crc_errors != 0 || sum.status_records != 3 || sum.clock_records != 2 ||
       sum.parse_diag_records != 3 || replayed.diag_records.size() != 3 ||
       replayed.data_bytes != clean_data ||
       replayed.header.find("format_id=mcap.v1") == std::string::npos ||
@@ -331,7 +331,7 @@ int main() {
       McapRawSegmentReader::ReplayBytes(ByteSpan{raw_f2.data(), raw_f2.size()}, legacy_replayed);
   if (legacy_sum.is_mcap_container || !legacy_sum.cleanly_sealed ||
       legacy_sum.crc_errors != 0 || legacy_replayed.data_bytes != clean_data ||
-      legacy_replayed.status_frames.size() != 1) {
+      legacy_replayed.status_frames.size() != 3) {
     std::cerr << "legacy .dat fallback replay failed\n";
     return EXIT_FAILURE;
   }

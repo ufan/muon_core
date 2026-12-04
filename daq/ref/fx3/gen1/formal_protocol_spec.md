@@ -193,7 +193,6 @@ Fixed 4-byte frame returned on `EP 0x81` within `0..2 s` of every host command:
 - `return_op_type = 0x00`: back-end command decode error; host shall **resend** the command (bounded retry before escalating to recovery).
 - `return_op_type in {0x01..0x07}` (front-end commands): `value` is an 8-bit ADM acknowledgement bitmap (`bit i = 1` means ADM `i` received the command). For `Check (0x01)`, `value` is the discovered online ADM bitmap.
 - `return_op_type = 0x81` (back-end command): `value = 0x00` means back-end rejected/error; any non-zero `value` (`.docx` table shows `0x01`; `shentie/v1/device_3` captures observe `FA 81 04 FE`) means accepted.
-- **Retired legacy command echo in `150only/v1` archives (`0x82`):** Historical `150only/v1` captures contain `FA 82 07 FE` once every `600 s` (49/50 files). Git archaeology of `legacy/usb_app2` proves this is the echo of an obsolete `main@ac475a7` command `FA 00 82 01` (`send_stop_trigger`, sent 30 s before file rotation) that was subsequently removed in `daemon-dev` (`3a00ac2`) and `deploy` (`f9ba4e0`, `5659534`); `0x82` does **not** appear in `nankeda/v1`, `150fullsys/v1`, or `shentie/v1`. New DAQ software must **not** emit `0x82`, while wire demuxers should still demultiplex any 4-byte `0xFA <op> <val> 0xFE` frame cleanly for historical replay (`DAQ-10`) and enforce expected-opcode matching during active command transactions (`DAQ-9`).
 
 ## 6. DCM to Host Acquisition Data
 

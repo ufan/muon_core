@@ -178,7 +178,7 @@ int main() {
   //    truncated tail -> 1 truncated_tail_error; altered adm_sync -> 1 sync_mismatch.
   {
     const std::string f2_path = tests_dir + "/" + std::string(kT0Fixtures[1].relpath);
-    const std::vector<std::byte> clean_f2 = ReadFileBytes(f2_path);
+    const std::vector<std::byte> clean_f2 = StripStatusFramesReference(ReadFileBytes(f2_path));
 
     // (a) Single bit flip inside first USB frame payload -> exactly 1 CRC error.
     {

@@ -43,13 +43,15 @@ def main() -> int:
 
     fixtures = []
     t0_cuts = []
-    for ref, spec in data.items():
+    for ref, entry in data.items():
         if "@" not in ref:
             fail(f"top-level key {ref} must be <id>@<version>")
         ds, ver = ref.split("@", 1)
-        fixtures.append((ref, ds, ver, spec))
-        if "t0_cut" in spec:
-            t0_cuts.append((ref, spec, spec["t0_cut"]))
+        specs = entry["fixtures"] if isinstance(entry, dict) and "fixtures" in entry else [entry]
+        for spec in specs:
+            fixtures.append((ref, ds, ver, spec))
+            if "t0_cut" in spec:
+                t0_cuts.append((ref, spec, spec["t0_cut"]))
 
     lines: list[str] = [
         "// Generated from core/daq/tests/golden.yml. Do not edit.",

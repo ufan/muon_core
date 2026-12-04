@@ -70,8 +70,6 @@ CommandOpType ::= ENUMERATED {
     setTriggerLayers(129)    -- 0x81
 }
 
--- Extensible (...) so replay demuxers tolerate retired legacy opcodes in historical archives
--- (e.g. 0x82 from removed usb_app2 main@ac475a7 send_stop_trigger in 150only/v1).
 StatusOpType ::= ENUMERATED {
     commandDecodeError(0),   -- 0x00: BE failed to decode; host resends command
     checkLink(1),            -- 0x01
@@ -81,8 +79,7 @@ StatusOpType ::= ENUMERATED {
     writeThresholdCount(5),  -- 0x05
     setAcquisitionMode(6),   -- 0x06
     startStop(7),            -- 0x07
-    setTriggerLayers(129),   -- 0x81 (any non-zero value = accepted, e.g. 0x01 or 0x04)
-    ...
+    setTriggerLayers(129)    -- 0x81 (any non-zero value = accepted, e.g. 0x01 or 0x04)
 }
 
 AcquisitionMode ::= ENUMERATED {
