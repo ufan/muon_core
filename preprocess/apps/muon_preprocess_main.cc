@@ -314,6 +314,8 @@ int main(int argc, char** argv) {
                           std::to_string(calibrator->frames_calibrated()) +
                           ",\n    \"raw_hits_seen\": " +
                           std::to_string(calibrator->raw_hits_seen()) +
+                          ",\n    \"frames_without_pedestal_iov\": " +
+                          std::to_string(calibrator->frames_without_pedestal_iov()) +
                           ",\n    \"calibrated_hits_selected\": " +
                           std::to_string(calibrator->calibrated_hits_selected()) +
                           ",\n    \"errors\": " +

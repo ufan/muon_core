@@ -138,6 +138,22 @@ class BaselineExtractor {
                                             std::string& blob_sha256_out,
                                             std::string& error_out);
 
+// IOV coordinates consumed by muon::preprocess::HitCalibrator (HitCalibratorOptions defaults).
+inline constexpr const char* kPedestalIovSubsystem = "pedestal";
+inline constexpr const char* kPedestalIovDefaultTag = "default";
+
+// Publishes an open-ended, append-only revision-1 `pedestal/<tag>` IOV pointing at an already
+// stored `pedestal_calibration` blob so downstream HitCalibrator resolves PedestalCalibration(t)
+// (ADR-018 D4). `valid_from_utc_ns <= 0` falls back to snapshot.meta.created_at.utc_ns.
+[[nodiscard]] bool PublishPedestalCalibrationIov(const PedestalCalibrationSnapshot& snapshot,
+                                                 muon::conditions::IConditionsStore& store,
+                                                 std::string_view blob_sha256,
+                                                 std::int64_t valid_from_utc_ns,
+                                                 std::string_view tag,
+                                                 std::int64_t& iov_id_out,
+                                                 std::int64_t& effective_valid_from_out,
+                                                 std::string& error_out);
+
 // Captures current UTC + CLOCK_MONOTONIC + /proc/sys/kernel/random/boot_id into HostTimestamp.
 [[nodiscard]] muon::daq::HostTimestamp CaptureHostTimestamp();
 

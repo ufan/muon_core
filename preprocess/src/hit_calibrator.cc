@@ -156,6 +156,7 @@ struct HitCalibrator::Impl {
   std::unordered_map<std::string, GasGainEnvSnapshot> gas_gain_cache;
 
   std::uint64_t frames_calibrated{0};
+  std::uint64_t frames_without_pedestal_iov{0};
   std::uint64_t raw_hits_seen{0};
   std::uint64_t calibrated_hits_selected{0};
 
@@ -321,6 +322,13 @@ bool HitCalibrator::CalibrateFrame(const DecodedBoardFrame& frame,
     }
   }
 
+  if (ped_before == nullptr && ped_after == nullptr) {
+    // No PedestalCalibration(t) resolved: hits fall back to static defaults. Count it so
+    // integrations can detect a disconnected conditions pipeline instead of passing silently.
+    out.pedestal_fallback = true;
+    ++impl_->frames_without_pedestal_iov;
+  }
+
   std::vector<CalibratedHit> candidates;
   std::unordered_set<std::uint32_t> seed_strip_keys;
   std::unordered_set<std::uint32_t> seed_chan_keys;
@@ -462,6 +470,10 @@ std::uint64_t HitCalibrator::frames_calibrated() const noexcept {
 }
 
 std::uint64_t HitCalibrator::raw_hits_seen() const noexcept { return impl_->raw_hits_seen; }
+
+std::uint64_t HitCalibrator::frames_without_pedestal_iov() const noexcept {
+  return impl_->frames_without_pedestal_iov;
+}
 
 std::uint64_t HitCalibrator::calibrated_hits_selected() const noexcept {
   return impl_->calibrated_hits_selected;

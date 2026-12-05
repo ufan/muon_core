@@ -756,4 +756,43 @@ bool StorePedestalCalibration(const PedestalCalibrationSnapshot& snapshot,
                        static_cast<std::int64_t>(snapshot.meta.created_at.utc_ns));
 }
 
+bool PublishPedestalCalibrationIov(const PedestalCalibrationSnapshot& snapshot,
+                                   muon::conditions::IConditionsStore& store,
+                                   std::string_view blob_sha256,
+                                   std::int64_t valid_from_utc_ns,
+                                   std::string_view tag,
+                                   std::int64_t& iov_id_out,
+                                   std::int64_t& effective_valid_from_out,
+                                   std::string& error_out) {
+  error_out.clear();
+  iov_id_out = 0;
+  effective_valid_from_out = 0;
+  if (blob_sha256.size() != 64U) {
+    error_out = "PublishPedestalCalibrationIov requires a 64-hex blob sha256";
+    return false;
+  }
+  const std::int64_t vfrom = (valid_from_utc_ns > 0)
+                                 ? valid_from_utc_ns
+                                 : static_cast<std::int64_t>(snapshot.meta.created_at.utc_ns);
+  if (vfrom <= 0) {
+    error_out = "PublishPedestalCalibrationIov: no valid_from timestamp available";
+    return false;
+  }
+  muon::conditions::IovRecord iov{};
+  iov.subsystem = kPedestalIovSubsystem;
+  iov.tag = tag.empty() ? std::string(kPedestalIovDefaultTag) : std::string(tag);
+  iov.valid_from_ns = vfrom;
+  iov.valid_to_ns = std::nullopt;  // append-only: superseded by the next IOV's valid_from
+  iov.blob_sha256 = std::string(blob_sha256);
+  iov.run_id = snapshot.meta.source_baseline_run_id;
+  iov.campaign_id = snapshot.meta.campaign_id;
+  iov.revision = 1;
+  iov.origin_tier = "online_causal";
+  if (!store.PublishIov(iov, iov_id_out, error_out)) {
+    return false;
+  }
+  effective_valid_from_out = vfrom;
+  return true;
+}
+
 }  // namespace muon::calibration

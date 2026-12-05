@@ -17,6 +17,8 @@
 #include "muon/calibration/baseline_extractor.hh"
 #include "muon/calibration/pedestal_fitter.hh"
 #include "muon/calibration/threshold_builder.hh"
+#include "muon/preprocess/decoded_board_frame.hh"
+#include "muon/preprocess/hit_calibrator.hh"
 #include "muon/conditions/campaign_config.hh"
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
@@ -478,6 +480,62 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
     EXPECT_MSG(store.GetBlob(th_sha, blob, err), err);
     EXPECT(blob.kind == "trigger_threshold_config");
     EXPECT(blob.payload_format == "csv.zst.v1");
+
+    // ADR-018 D4 regression: the stored pedestal MUST be published as a `pedestal/default` IOV
+    // and resolved by HitCalibrator (previously only the blob was stored, so HitCalibrator
+    // silently used static default pedestals).
+    const std::int64_t valid_from = 1781409600000000000LL;
+    std::int64_t iov_id = 0;
+    std::int64_t eff_from = 0;
+    EXPECT_MSG(PublishPedestalCalibrationIov(res1.snapshot, store, ped_sha, valid_from,
+                                             kPedestalIovDefaultTag, iov_id, eff_from, err),
+               err);
+    EXPECT(iov_id > 0);
+    EXPECT(eff_from == valid_from);
+
+    const ChannelPedestalResult* probe = nullptr;
+    for (const auto& c : res1.snapshot.channels) {
+      if (c.quality_flag == ChannelQualityFlag::kGood && c.fit_sigma > 1.0) {
+        probe = &c;
+        break;
+      }
+    }
+    EXPECT(probe != nullptr);
+    if (probe != nullptr) {
+      muon::preprocess::DecodedBoardFrame bf{};
+      bf.source_index = probe->adm;
+      bf.trigger_mode = 0x0BU;
+      bf.crc_ok = true;
+      muon::preprocess::DecodedChipFrame cf{};
+      cf.chip_id = probe->chip;
+      muon::preprocess::DecodedHit h{};
+      h.channel_id = static_cast<std::uint8_t>(probe->ch + 1U);
+      h.adc_signed = static_cast<std::int32_t>(std::lround(probe->fit_mean + 50.0 * probe->fit_sigma));
+      h.adc_raw = static_cast<std::uint32_t>(h.adc_signed);
+      cf.hits.push_back(h);
+      bf.chips.push_back(cf);
+
+      muon::preprocess::HitCalibratorOptions hc_opts{};
+      muon::preprocess::HitCalibrator hc(hc_opts, &store);
+      muon::preprocess::CalibratedBoardFrame out_before;
+      EXPECT_MSG(hc.CalibrateFrame(bf, valid_from - 1000000000LL, out_before, err), err);
+      EXPECT(out_before.pedestal_fallback);
+      EXPECT(hc.frames_without_pedestal_iov() == 1U);
+
+      muon::preprocess::CalibratedBoardFrame out_after;
+      EXPECT_MSG(hc.CalibrateFrame(bf, valid_from + 1000000000LL, out_after, err), err);
+      EXPECT(!out_after.pedestal_fallback);
+      EXPECT(out_after.pedestal_before_sha256 == ped_sha);
+      EXPECT(hc.frames_without_pedestal_iov() == 1U);
+      EXPECT(out_after.selected_hits.size() == 1U);
+      if (!out_after.selected_hits.empty()) {
+        const auto& sh = out_after.selected_hits.front();
+        EXPECT_MSG(std::abs(sh.pedestal_mean_adc - probe->fit_mean) < 1e-3,
+                   "resolved pedestal " + std::to_string(sh.pedestal_mean_adc) + " vs fitted " +
+                       std::to_string(probe->fit_mean));
+        EXPECT(std::abs(sh.pedestal_sigma_adc - std::max(1.0, probe->fit_sigma)) < 1e-3);
+      }
+    }
   }
 
   // Export 4-column wire threshold CSV and verify muon::daq::LoadFx3ThresholdsFromFile accepts it!

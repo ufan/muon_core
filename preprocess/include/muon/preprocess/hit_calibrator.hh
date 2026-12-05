@@ -85,6 +85,7 @@ struct CalibratedBoardFrame {
   std::string pedestal_after_sha256{};
   std::string gas_gain_sha256{};
   double gain_scale_factor{1.0};
+  bool pedestal_fallback{false};  // true = no pedestal IOV resolved; static defaults used
   std::uint32_t raw_hit_count{0};
   std::vector<CalibratedHit> selected_hits{};
 };
@@ -121,6 +122,8 @@ class HitCalibrator {
 
   [[nodiscard]] std::uint64_t frames_calibrated() const noexcept;
   [[nodiscard]] std::uint64_t raw_hits_seen() const noexcept;
+  // Cosmic frames calibrated with static default pedestals because no IOV resolved.
+  [[nodiscard]] std::uint64_t frames_without_pedestal_iov() const noexcept;
   [[nodiscard]] std::uint64_t calibrated_hits_selected() const noexcept;
 
  private:

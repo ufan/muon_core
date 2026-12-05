@@ -205,7 +205,7 @@ void PrintUsage() {
             << "                     [--regime QUIET|EXCAVATING]\n"
             << "                     [--hv on_nominal|on_reduced|off|unknown]\n"
             << "                     [--device-id <id>] [--campaign-id <id>] [--snapshot-id <id>]\n"
-            << "                     [--threads <N>]\n\n"
+            << "                     [--threads <N>] [--valid-from-utc-ns <ns>] [--iov-tag <tag>]\n\n"
             << "  muon_calib build-thresholds --pedestal-csv <path> --campaign-config <toml|json>\n"
             << "                              --out-csv <path> [--out-meta <path>]\n"
             << "                              [--daq-th-csv <path>] [--channel-map <legacy_dir|csv>]\n"
@@ -233,6 +233,8 @@ int RunExtract(int argc, char** argv) {
   std::string channel_map_path;
   std::string conditions_db_dir;
   std::string contracts_dir;
+  std::string iov_tag = muon::calibration::kPedestalIovDefaultTag;
+  std::int64_t valid_from_utc_ns = 0;
   muon::calibration::BaselineExtractorConfig cfg{};
 
   for (int i = 2; i < argc; ++i) {
@@ -287,6 +289,15 @@ int RunExtract(int argc, char** argv) {
         return kExitUsage;
       }
       cfg.num_threads = static_cast<std::size_t>(n);
+    } else if (arg == "--valid-from-utc-ns") {
+      std::string v;
+      if (!next_val(v)) return kExitUsage;
+      if (!muon::conditions::ParseInt64Classic(v, valid_from_utc_ns) || valid_from_utc_ns < 0) {
+        PrintErrorJson("extract", "invalid --valid-from-utc-ns value: " + v);
+        return kExitUsage;
+      }
+    } else if (arg == "--iov-tag") {
+      if (!next_val(iov_tag)) return kExitUsage;
     } else if (arg == "--help" || arg == "-h") {
       PrintUsage();
       return kExitOk;
@@ -360,6 +371,8 @@ int RunExtract(int argc, char** argv) {
   }
 
   std::string stored_blob_sha256;
+  std::int64_t pedestal_iov_id = 0;
+  std::int64_t pedestal_iov_valid_from = 0;
   if (!conditions_db_dir.empty()) {
     muon::conditions::SqliteConditionsStore store;
     if (!store.Open(conditions_db_dir, err)) {
@@ -370,6 +383,14 @@ int RunExtract(int argc, char** argv) {
             res.snapshot, store, validator.get(), /*compress_zstd=*/true, stored_blob_sha256,
             err)) {
       PrintErrorJson("extract", "failed to store pedestal snapshot: " + err);
+      return kExitFail;
+    }
+    // ADR-018 D4: publish PedestalCalibration(t) so HitCalibrator resolves it (was missing).
+    if (!muon::calibration::PublishPedestalCalibrationIov(res.snapshot, store, stored_blob_sha256,
+                                                          valid_from_utc_ns, iov_tag,
+                                                          pedestal_iov_id,
+                                                          pedestal_iov_valid_from, err)) {
+      PrintErrorJson("extract", "failed to publish pedestal IOV: " + err);
       return kExitFail;
     }
   }
@@ -399,6 +420,14 @@ int RunExtract(int argc, char** argv) {
   }
   if (!stored_blob_sha256.empty()) {
     summary["conditions_blob_sha256"] = stored_blob_sha256;
+  }
+  if (pedestal_iov_id > 0) {
+    summary["pedestal_iov"] = {
+        {"id", pedestal_iov_id},
+        {"subsystem", muon::calibration::kPedestalIovSubsystem},
+        {"tag", iov_tag},
+        {"valid_from_utc_ns", pedestal_iov_valid_from},
+    };
   }
   std::cout << summary.dump(2) << "\n";
   return kExitOk;
