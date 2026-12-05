@@ -29,10 +29,20 @@
       "type": "string",
       "enum": ["field_relative", "lab_absolute"]
     },
+    "hardware_threshold_policy": {
+      "type": "string",
+      "enum": ["frozen", "safety_guard_only", "drift_trend", "rate_stabilized"],
+      "default": "frozen"
+    },
     "rethreshold_policy": {
       "type": "string",
-      "enum": ["drift_deadband", "monitor_only"],
-      "default": "drift_deadband"
+      "enum": ["frozen", "drift_deadband", "monitor_only"],
+      "default": "frozen"
+    },
+    "motion_policy": {
+      "type": "string",
+      "enum": ["split_run_on_move", "track_continuous_iov"],
+      "default": "split_run_on_move"
     },
     "hot_strip_policy": {
       "type": "string",
@@ -142,6 +152,16 @@
         "manual_auto_revert_enabled": { "type": "boolean" },
         "manual_auto_revert_seconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
         "lease_ttl_seconds": { "type": "integer", "minimum": 5, "maximum": 3600 }
+      }
+    },
+    "feedback_control": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ewma_alpha": { "type": "number", "minimum": 0.001, "maximum": 1.0, "default": 0.05 },
+        "cusum_slack_sigma": { "type": "number", "minimum": 0.1, "maximum": 5.0, "default": 0.5 },
+        "cusum_threshold_sigma": { "type": "number", "minimum": 1.0, "maximum": 50.0, "default": 5.0 },
+        "settling_blank_seconds": { "type": "integer", "minimum": 0, "maximum": 3600, "default": 60 }
       }
     }
   }

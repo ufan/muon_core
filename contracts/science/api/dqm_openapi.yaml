@@ -1,17 +1,18 @@
 openapi: 3.1.0
 info:
   title: Muon Online DQM Service API
-  version: 0.1.0
-  summary: Read-only online Data Quality Monitoring service (ADR-017, core:ADR-003).
+  version: 0.2.0
+  summary: Pure muon-intrinsic online Data Quality Monitoring service (ADR-017, ADR-018, core:ADR-003).
   description: >
-    Exposes 4-scope muon::mon telemetry, QUIET/EXCAVATING microphonics regime state,
+    Exposes 4-scope muon::mon telemetry, muon-intrinsic coherent burst / noise observations,
     hot-strip candidates, per-plane/per-chip snapshots, CloudEvents 1.0 SSE alarms,
-    and OpenMetrics 1.0 metrics. Strictly read-only observer; never commands DAQ or other domains.
+    and OpenMetrics 1.0 metrics. Strictly read-only and 100% muon-intrinsic (external sensor
+    and TBM PLC signals are ingested by muon_regimed in instrument/, ADR-018).
 paths:
   /api/v1/dqm/status:
     get:
       operationId: getDqmStatus
-      summary: Current DQM summary, QUIET/EXCAVATING regime, rolling rates, and active alarms
+      summary: Current DQM summary, muon-intrinsic noise/burst indicators, rolling rates, and active alarms
       responses:
         '200':
           description: Current DQM status snapshot
@@ -41,27 +42,10 @@ paths:
             application/json:
               schema:
                 type: object
-  /api/v1/dqm/external-telemetry:
-    post:
-      operationId: postExternalTelemetry
-      summary: Ingest optional external IMU/vibration/TBM PLC hints for regime classification
-      responses:
-        '200':
-          description: Hint accepted
-          content:
-            application/json:
-              schema:
-                type: object
-        '400':
-          description: Invalid payload (RFC 9457 ProblemDetails)
-          content:
-            application/problem+json:
-              schema:
-                $ref: '../../system/domain_service/domain_service.schema.json#/$defs/ProblemDetails'
   /api/v1/dqm/events:
     get:
       operationId: streamDqmEvents
-      summary: Server-Sent Events stream of CNCF CloudEvents 1.0 DQM alarms and regime transitions
+      summary: Server-Sent Events stream of CNCF CloudEvents 1.0 DQM alarms and intrinsic noise transitions
       responses:
         '200':
           description: SSE stream of CloudEvents 1.0

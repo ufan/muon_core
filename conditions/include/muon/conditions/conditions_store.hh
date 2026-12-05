@@ -10,6 +10,11 @@
 
 namespace muon::conditions {
 
+enum class IovResolutionMode {
+  kReconciledHighestRevision = 0,
+  kOnlineCausal = 1,
+};
+
 struct BlobRecord {
   std::string sha256{};
   std::string kind{};
@@ -29,12 +34,14 @@ struct IovRecord {
   std::string blob_sha256{};
   std::string run_id{};
   std::string campaign_id{};
+  std::int32_t revision{1};
+  std::string origin_tier{"online_causal"};
 };
 
 struct RegimeIntervalRecord {
   std::int64_t id{0};
   std::string campaign_id{};
-  std::string regime{};  // "QUIET" | "EXCAVATING"
+  std::string regime{};
   std::int64_t start_utc_ns{0};
   std::optional<std::int64_t> end_utc_ns{};
   std::string source{};
@@ -59,19 +66,18 @@ struct DqmAlertRecord {
   std::string detail_json{};
 };
 
-// Abstract interface for immutable content-addressed conditions blobs, IOV resolution,
-// regime interval history, and 7x24 DQM telemetry persistence (ADR-017 Layer 2).
+// Pure, permanent, append-only scientific conditions store (`conditions.db` + content-addressed
+// `blobs/`, ADR-018). Never mixes prunable rolling DQM tables (`dqm.db`) or mutable backfill scratch.
 class IConditionsStore {
  public:
   virtual ~IConditionsStore() = default;
 
   [[nodiscard]] virtual bool Open(const std::string& store_dir, std::string& error_out) = 0;
+  [[nodiscard]] virtual bool OpenReadOnly(const std::string& store_dir,
+                                          std::string& error_out) = 0;
   virtual void Close() = 0;
   [[nodiscard]] virtual bool IsOpen() const noexcept = 0;
 
-  // Content-addressed blob-first atomic commit:
-  // writes blobs/<kind>/<sha256>.tmp.<pid>.<seq> -> fdatasync -> close -> rename -> dir fsync
-  // BEFORE inserting metadata into `conditions_blobs`.
   [[nodiscard]] virtual bool PutBlob(std::string_view kind,
                                      std::string_view bytes,
                                      std::string_view meta_json,
@@ -88,11 +94,37 @@ class IConditionsStore {
                                         std::int64_t& id_out,
                                         std::string& error_out) = 0;
 
-  [[nodiscard]] virtual bool ResolveIovAt(std::string_view subsystem,
-                                          std::string_view tag,
-                                          std::int64_t ts_utc_ns,
-                                          std::optional<IovRecord>& out,
-                                          std::string& error_out) const = 0;
+  [[nodiscard]] virtual bool ResolveIovAt(
+      std::string_view subsystem,
+      std::string_view tag,
+      std::int64_t ts_utc_ns,
+      std::optional<IovRecord>& out,
+      std::string& error_out,
+      IovResolutionMode mode = IovResolutionMode::kReconciledHighestRevision) const = 0;
+
+  // Resolves bracketing IOVs (`before.valid_from_ns <= ts_utc_ns` and `after.valid_from_ns > ts_utc_ns`)
+  // for `offline_bracketed` pedestal / slow-control interpolation (ADR-018).
+  [[nodiscard]] virtual bool ResolveBracketedIovsAt(
+      std::string_view subsystem,
+      std::string_view tag,
+      std::int64_t ts_utc_ns,
+      std::optional<IovRecord>& before_out,
+      std::optional<IovRecord>& after_out,
+      std::string& error_out,
+      IovResolutionMode mode = IovResolutionMode::kReconciledHighestRevision) const = 0;
+
+  [[nodiscard]] virtual bool VerifyIntegrity(std::string& detail_out) const = 0;
+};
+
+// Dedicated rolling 14-30 day operational monitoring store (`dqm.db`, ADR-018) owned solely by
+// `muon_dqm`, physically separated from permanent scientific `conditions.db`.
+class IDqmStore {
+ public:
+  virtual ~IDqmStore() = default;
+
+  [[nodiscard]] virtual bool Open(const std::string& store_dir, std::string& error_out) = 0;
+  virtual void Close() = 0;
+  [[nodiscard]] virtual bool IsOpen() const noexcept = 0;
 
   [[nodiscard]] virtual bool InsertDqmMetricsBatch(
       const std::vector<DqmMetric10sRecord>& records,
@@ -125,8 +157,6 @@ class IConditionsStore {
   [[nodiscard]] virtual bool VerifyIntegrity(std::string& detail_out) const = 0;
 };
 
-// SQLite 3 (WAL + synchronous=FULL + foreign_keys=ON) + content-addressed filesystem blob
-// implementation of IConditionsStore. All SQLiteCpp headers stay private inside the .cc TU.
 class SqliteConditionsStore final : public IConditionsStore {
  public:
   SqliteConditionsStore();
@@ -138,8 +168,10 @@ class SqliteConditionsStore final : public IConditionsStore {
   SqliteConditionsStore& operator=(SqliteConditionsStore&&) noexcept;
 
   [[nodiscard]] bool Open(const std::string& store_dir, std::string& error_out) override;
+  [[nodiscard]] bool OpenReadOnly(const std::string& store_dir, std::string& error_out) override;
   void Close() override;
   [[nodiscard]] bool IsOpen() const noexcept override;
+  [[nodiscard]] bool is_read_only() const noexcept;
 
   [[nodiscard]] std::size_t last_swept_orphan_count() const noexcept;
   [[nodiscard]] const std::string& store_dir() const noexcept;
@@ -160,11 +192,44 @@ class SqliteConditionsStore final : public IConditionsStore {
                                 std::int64_t& id_out,
                                 std::string& error_out) override;
 
-  [[nodiscard]] bool ResolveIovAt(std::string_view subsystem,
-                                  std::string_view tag,
-                                  std::int64_t ts_utc_ns,
-                                  std::optional<IovRecord>& out,
-                                  std::string& error_out) const override;
+  [[nodiscard]] bool ResolveIovAt(
+      std::string_view subsystem,
+      std::string_view tag,
+      std::int64_t ts_utc_ns,
+      std::optional<IovRecord>& out,
+      std::string& error_out,
+      IovResolutionMode mode = IovResolutionMode::kReconciledHighestRevision) const override;
+
+  [[nodiscard]] bool ResolveBracketedIovsAt(
+      std::string_view subsystem,
+      std::string_view tag,
+      std::int64_t ts_utc_ns,
+      std::optional<IovRecord>& before_out,
+      std::optional<IovRecord>& after_out,
+      std::string& error_out,
+      IovResolutionMode mode = IovResolutionMode::kReconciledHighestRevision) const override;
+
+  [[nodiscard]] bool VerifyIntegrity(std::string& detail_out) const override;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+class SqliteDqmStore final : public IDqmStore {
+ public:
+  SqliteDqmStore();
+  ~SqliteDqmStore() override;
+
+  SqliteDqmStore(const SqliteDqmStore&) = delete;
+  SqliteDqmStore& operator=(const SqliteDqmStore&) = delete;
+  SqliteDqmStore(SqliteDqmStore&&) noexcept;
+  SqliteDqmStore& operator=(SqliteDqmStore&&) noexcept;
+
+  [[nodiscard]] bool Open(const std::string& store_dir, std::string& error_out) override;
+  void Close() override;
+  [[nodiscard]] bool IsOpen() const noexcept override;
+  [[nodiscard]] const std::string& db_path() const noexcept;
 
   [[nodiscard]] bool InsertDqmMetricsBatch(const std::vector<DqmMetric10sRecord>& records,
                                            std::string& error_out) override;

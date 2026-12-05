@@ -48,13 +48,49 @@ bool ParseFirmwareConvention(const std::string& s, FirmwareConvention& out) {
   return false;
 }
 
+bool ParseHardwareThresholdPolicy(const std::string& s, HardwareThresholdPolicy& out) {
+  if (s == "frozen") {
+    out = HardwareThresholdPolicy::kFrozen;
+    return true;
+  }
+  if (s == "safety_guard_only") {
+    out = HardwareThresholdPolicy::kSafetyGuardOnly;
+    return true;
+  }
+  if (s == "drift_trend") {
+    out = HardwareThresholdPolicy::kDriftTrend;
+    return true;
+  }
+  if (s == "rate_stabilized") {
+    out = HardwareThresholdPolicy::kRateStabilized;
+    return true;
+  }
+  return false;
+}
+
 bool ParseRethresholdPolicy(const std::string& s, RethresholdPolicy& out) {
+  if (s == "frozen") {
+    out = RethresholdPolicy::kFrozen;
+    return true;
+  }
   if (s == "drift_deadband") {
     out = RethresholdPolicy::kDriftDeadband;
     return true;
   }
   if (s == "monitor_only") {
     out = RethresholdPolicy::kMonitorOnly;
+    return true;
+  }
+  return false;
+}
+
+bool ParseMotionPolicy(const std::string& s, MotionPolicy& out) {
+  if (s == "split_run_on_move") {
+    out = MotionPolicy::kSplitRunOnMove;
+    return true;
+  }
+  if (s == "track_continuous_iov") {
+    out = MotionPolicy::kTrackContinuousIov;
     return true;
   }
   return false;
@@ -154,7 +190,9 @@ nlohmann::json CampaignConfigToJsonObject(const CampaignConfig& cfg) {
       {"campaign_name", cfg.campaign_name},
       {"deployment_profile", ToString(cfg.deployment_profile)},
       {"firmware_convention", ToString(cfg.firmware_convention)},
+      {"hardware_threshold_policy", ToString(cfg.hardware_threshold_policy)},
       {"rethreshold_policy", ToString(cfg.rethreshold_policy)},
+      {"motion_policy", ToString(cfg.motion_policy)},
       {"hot_strip_policy", ToString(cfg.hot_strip_policy)},
       {"trigger",
        {
@@ -215,6 +253,13 @@ nlohmann::json CampaignConfigToJsonObject(const CampaignConfig& cfg) {
            {"manual_auto_revert_seconds", cfg.control_lease.manual_auto_revert_seconds},
            {"lease_ttl_seconds", cfg.control_lease.lease_ttl_seconds},
        }},
+      {"feedback_control",
+       {
+           {"ewma_alpha", cfg.feedback_control.ewma_alpha},
+           {"cusum_slack_sigma", cfg.feedback_control.cusum_slack_sigma},
+           {"cusum_threshold_sigma", cfg.feedback_control.cusum_threshold_sigma},
+           {"settling_blank_seconds", cfg.feedback_control.settling_blank_seconds},
+       }},
   };
 }
 
@@ -256,9 +301,33 @@ bool ParseValidatedJsonObject(const nlohmann::json& j,
       error_out = "invalid firmware_convention";
       return false;
     }
-    if (!ParseRethresholdPolicy(j.value("rethreshold_policy", std::string("drift_deadband")),
+    if (!ParseHardwareThresholdPolicy(
+            j.value("hardware_threshold_policy", std::string("frozen")),
+            cfg.hardware_threshold_policy)) {
+      error_out = "invalid hardware_threshold_policy";
+      return false;
+    }
+    if (!ParseRethresholdPolicy(j.value("rethreshold_policy", std::string("frozen")),
                                 cfg.rethreshold_policy)) {
       error_out = "invalid rethreshold_policy";
+      return false;
+    }
+    // Synchronize legacy rethreshold_policy <-> hardware_threshold_policy when only one is given.
+    if (j.contains("rethreshold_policy") && !j.contains("hardware_threshold_policy")) {
+      cfg.hardware_threshold_policy =
+          (cfg.rethreshold_policy == RethresholdPolicy::kDriftDeadband)
+              ? HardwareThresholdPolicy::kDriftTrend
+              : HardwareThresholdPolicy::kFrozen;
+    } else if (j.contains("hardware_threshold_policy") && !j.contains("rethreshold_policy")) {
+      cfg.rethreshold_policy =
+          (cfg.hardware_threshold_policy == HardwareThresholdPolicy::kDriftTrend ||
+           cfg.hardware_threshold_policy == HardwareThresholdPolicy::kRateStabilized)
+              ? RethresholdPolicy::kDriftDeadband
+              : RethresholdPolicy::kFrozen;
+    }
+    if (!ParseMotionPolicy(j.value("motion_policy", std::string("split_run_on_move")),
+                           cfg.motion_policy)) {
+      error_out = "invalid motion_policy";
       return false;
     }
     if (!ParseHotStripPolicy(j.value("hot_strip_policy", std::string("bounded_mask_overlay")),
@@ -340,6 +409,15 @@ bool ParseValidatedJsonObject(const nlohmann::json& j,
     cfg.control_lease.manual_auto_revert_seconds =
         cl.at("manual_auto_revert_seconds").get<std::uint32_t>();
     cfg.control_lease.lease_ttl_seconds = cl.at("lease_ttl_seconds").get<std::uint32_t>();
+
+    if (j.contains("feedback_control")) {
+      const auto& fc = j.at("feedback_control");
+      cfg.feedback_control.ewma_alpha = fc.value("ewma_alpha", 0.05);
+      cfg.feedback_control.cusum_slack_sigma = fc.value("cusum_slack_sigma", 0.5);
+      cfg.feedback_control.cusum_threshold_sigma = fc.value("cusum_threshold_sigma", 5.0);
+      cfg.feedback_control.settling_blank_seconds =
+          fc.value("settling_blank_seconds", static_cast<std::uint32_t>(60));
+    }
   } catch (const std::exception& ex) {
     error_out = std::string("failed decoding CampaignConfig fields: ") + ex.what();
     return false;
@@ -397,14 +475,40 @@ const char* ToString(FirmwareConvention v) noexcept {
   return "lab_absolute";
 }
 
+const char* ToString(HardwareThresholdPolicy v) noexcept {
+  switch (v) {
+    case HardwareThresholdPolicy::kFrozen:
+      return "frozen";
+    case HardwareThresholdPolicy::kSafetyGuardOnly:
+      return "safety_guard_only";
+    case HardwareThresholdPolicy::kDriftTrend:
+      return "drift_trend";
+    case HardwareThresholdPolicy::kRateStabilized:
+      return "rate_stabilized";
+  }
+  return "frozen";
+}
+
 const char* ToString(RethresholdPolicy v) noexcept {
   switch (v) {
+    case RethresholdPolicy::kFrozen:
+      return "frozen";
     case RethresholdPolicy::kDriftDeadband:
       return "drift_deadband";
     case RethresholdPolicy::kMonitorOnly:
       return "monitor_only";
   }
-  return "drift_deadband";
+  return "frozen";
+}
+
+const char* ToString(MotionPolicy v) noexcept {
+  switch (v) {
+    case MotionPolicy::kSplitRunOnMove:
+      return "split_run_on_move";
+    case MotionPolicy::kTrackContinuousIov:
+      return "track_continuous_iov";
+  }
+  return "split_run_on_move";
 }
 
 const char* ToString(HotStripPolicy v) noexcept {
@@ -451,7 +555,9 @@ CampaignConfig MakeDefaultLab3SigmaConfig() {
   cfg.campaign_name = "lab_3sigma_default";
   cfg.deployment_profile = DeploymentProfile::kLabBench;
   cfg.firmware_convention = FirmwareConvention::kLabAbsolute;
-  cfg.rethreshold_policy = RethresholdPolicy::kDriftDeadband;
+  cfg.hardware_threshold_policy = HardwareThresholdPolicy::kFrozen;
+  cfg.rethreshold_policy = RethresholdPolicy::kFrozen;
+  cfg.motion_policy = MotionPolicy::kSplitRunOnMove;
   cfg.hot_strip_policy = HotStripPolicy::kBoundedMaskOverlay;
 
   cfg.trigger.fired_strips = 2;
@@ -509,6 +615,7 @@ CampaignConfig MakeDefaultFieldTbm4SigmaConfig() {
   cfg.campaign_name = "field_tbm_4sigma_default";
   cfg.deployment_profile = DeploymentProfile::kFieldTbm;
   cfg.firmware_convention = FirmwareConvention::kFieldRelative;
+  cfg.motion_policy = MotionPolicy::kTrackContinuousIov;
 
   cfg.thresholds.preset = ThresholdPreset::kFieldTbm4Sigma;
   cfg.thresholds.k_sigma = 4.0;

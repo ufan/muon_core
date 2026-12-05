@@ -33,7 +33,6 @@ namespace {
 using Json = hv::Json;
 
 constexpr const char* kMediaJson = "application/json";
-constexpr const char* kMediaProblemJson = "application/problem+json";
 constexpr const char* kMediaOpenMetrics = muon::mon::MetricsRegistry::kOpenMetricsContentType;
 
 std::string CurrentUtcIso8601() {
@@ -46,12 +45,6 @@ std::string CurrentUtcIso8601() {
   return oss.str();
 }
 
-std::int64_t NowUtcNs() {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
-
 int SetJsonResponse(HttpResponse* resp,
                     int status_code,
                     const char* media_type,
@@ -61,24 +54,6 @@ int SetJsonResponse(HttpResponse* resp,
   resp->SetHeader("Content-Type", media_type);
   resp->SetBody(body.dump());
   return status_code;
-}
-
-int SetProblemResponse(HttpResponse* resp,
-                       int status_code,
-                       const std::string& type_uri,
-                       const std::string& title,
-                       const std::string& detail,
-                       const std::string& instance,
-                       const std::string& error_code) {
-  const Json problem = {
-      {"type", type_uri},
-      {"title", title},
-      {"status", status_code},
-      {"detail", detail},
-      {"instance", instance},
-      {"error_code", error_code},
-  };
-  return SetJsonResponse(resp, status_code, kMediaProblemJson, problem);
 }
 
 Json StatusToJson(const DqmServerConfig& cfg, const DqmStatusSnapshot& st) {
@@ -127,6 +102,7 @@ Json StatusToJson(const DqmServerConfig& cfg, const DqmStatusSnapshot& st) {
       {"observed_utc_ns", st.observed_utc_ns},
       {"observed_mono_ns", st.observed_mono_ns},
       {"regime", ToString(st.regime)},
+      {"muon_intrinsic_noise_level", st.muon_intrinsic_noise_level},
       {"regime_since_utc_ns", st.regime_since_utc_ns},
       {"regime_source", st.regime_source},
       {"daq",
@@ -153,14 +129,6 @@ Json StatusToJson(const DqmServerConfig& cfg, const DqmStatusSnapshot& st) {
            {"baseline_rate_excavating_hz", st.baseline_rate_excavating_hz},
            {"burst_count", st.burst_count},
            {"coherent_burst_count", st.coherent_burst_count},
-       }},
-      {"external_telemetry",
-       {
-           {"present", st.has_external_telemetry},
-           {"tbm_excavating", st.last_external_telemetry.tbm_excavating},
-           {"vibration_rms_g", st.last_external_telemetry.vibration_rms_g},
-           {"source", st.last_external_telemetry.source},
-           {"received_utc_ns", st.last_external_telemetry.received_utc_ns},
        }},
       {"hot_strips", std::move(hot_arr)},
       {"active_alerts", std::move(alert_arr)},
@@ -309,121 +277,6 @@ struct LibhvDqmServer::Impl {
       }
     }
   }
-
-  int HandlePostExternalTelemetry(HttpRequest* req, HttpResponse* resp) {
-    if (req == nullptr || req->body.empty()) {
-      return SetProblemResponse(resp,
-                                400,
-                                "https://muon.local/problems/bad-request",
-                                "Empty external telemetry payload",
-                                "Request body must be a non-empty JSON object.",
-                                "/api/v1/dqm/external-telemetry",
-                                "EMPTY_BODY");
-    }
-
-    Json body_json;
-    try {
-      body_json = Json::parse(req->body);
-    } catch (const std::exception& e) {
-      return SetProblemResponse(resp,
-                                400,
-                                "https://muon.local/problems/bad-request",
-                                "Malformed JSON",
-                                e.what(),
-                                "/api/v1/dqm/external-telemetry",
-                                "MALFORMED_JSON");
-    }
-
-    if (!body_json.is_object()) {
-      return SetProblemResponse(resp,
-                                400,
-                                "https://muon.local/problems/bad-request",
-                                "Invalid external telemetry payload",
-                                "Payload must be a JSON object.",
-                                "/api/v1/dqm/external-telemetry",
-                                "BAD_REQUEST");
-    }
-
-    if (!body_json.contains("tbm_excavating") && !body_json.contains("vibration_rms_g")) {
-      return SetProblemResponse(
-          resp,
-          400,
-          "https://muon.local/problems/bad-request",
-          "Missing telemetry fields",
-          "Payload must specify 'tbm_excavating' (boolean) and/or 'vibration_rms_g' (number).",
-          "/api/v1/dqm/external-telemetry",
-          "INVALID_PARAMETERS");
-    }
-
-    ExternalTelemetryHint hint{};
-    hint.received_utc_ns = NowUtcNs();
-
-    if (body_json.contains("tbm_excavating")) {
-      if (!body_json["tbm_excavating"].is_boolean()) {
-        return SetProblemResponse(resp,
-                                  400,
-                                  "https://muon.local/problems/bad-request",
-                                  "Invalid tbm_excavating",
-                                  "Field 'tbm_excavating' must be a boolean.",
-                                  "/api/v1/dqm/external-telemetry",
-                                  "INVALID_PARAMETERS");
-      }
-      hint.tbm_excavating = body_json["tbm_excavating"].get<bool>();
-    }
-
-    if (body_json.contains("vibration_rms_g")) {
-      if (!body_json["vibration_rms_g"].is_number()) {
-        return SetProblemResponse(resp,
-                                  400,
-                                  "https://muon.local/problems/bad-request",
-                                  "Invalid vibration_rms_g",
-                                  "Field 'vibration_rms_g' must be a non-negative finite number.",
-                                  "/api/v1/dqm/external-telemetry",
-                                  "INVALID_PARAMETERS");
-      }
-      hint.vibration_rms_g = body_json["vibration_rms_g"].get<double>();
-      if (!std::isfinite(hint.vibration_rms_g) || hint.vibration_rms_g < 0.0) {
-        return SetProblemResponse(resp,
-                                  400,
-                                  "https://muon.local/problems/bad-request",
-                                  "Invalid vibration_rms_g",
-                                  "Field 'vibration_rms_g' must be >= 0 and finite.",
-                                  "/api/v1/dqm/external-telemetry",
-                                  "INVALID_PARAMETERS");
-      }
-    }
-
-    if (body_json.contains("source")) {
-      if (!body_json["source"].is_string()) {
-        return SetProblemResponse(resp,
-                                  400,
-                                  "https://muon.local/problems/bad-request",
-                                  "Invalid source",
-                                  "Field 'source' must be a string.",
-                                  "/api/v1/dqm/external-telemetry",
-                                  "INVALID_PARAMETERS");
-      }
-      hint.source = body_json["source"].get<std::string>();
-    }
-
-    if (cbs.on_external_telemetry) {
-      cbs.on_external_telemetry(hint);
-    }
-
-    std::string current_regime = "QUIET";
-    if (cbs.get_status) {
-      current_regime = ToString(cbs.get_status().regime);
-    }
-
-    const Json reply = {
-        {"accepted", true},
-        {"tbm_excavating", hint.tbm_excavating},
-        {"vibration_rms_g", hint.vibration_rms_g},
-        {"source", hint.source},
-        {"regime", current_regime},
-    };
-    return SetJsonResponse(resp, 200, kMediaJson, reply);
-  }
 };
 
 LibhvDqmServer::LibhvDqmServer(DqmServerConfig config, DqmServerCallbacks callbacks)
@@ -431,7 +284,7 @@ LibhvDqmServer::LibhvDqmServer(DqmServerConfig config, DqmServerCallbacks callba
       impl_(std::make_unique<Impl>(std::move(config), std::move(callbacks))) {
   auto* self = impl_.get();
 
-  // Strictly read-only DQM endpoints matching core/contracts/science/api/dqm_openapi.yaml.
+  // Strictly read-only, 100% muon-intrinsic DQM endpoints (ADR-018, dqm_openapi.yaml).
   self->router.GET("/api/v1/dqm/status", [self](HttpRequest*, HttpResponse* resp) {
     const DqmStatusSnapshot st = self->cbs.get_status ? self->cbs.get_status() : DqmStatusSnapshot{};
     return SetJsonResponse(resp, 200, kMediaJson, StatusToJson(self->cfg, st));
@@ -448,11 +301,6 @@ LibhvDqmServer::LibhvDqmServer(DqmServerConfig config, DqmServerCallbacks callba
         self->cbs.get_chips ? self->cbs.get_chips() : std::vector<ChipMetricsSnapshot>{};
     return SetJsonResponse(resp, 200, kMediaJson, ChipsToJson(chips));
   });
-
-  self->router.POST("/api/v1/dqm/external-telemetry",
-                    [self](HttpRequest* req, HttpResponse* resp) {
-                      return self->HandlePostExternalTelemetry(req, resp);
-                    });
 
   self->router.GET("/metrics", [self](HttpRequest*, HttpResponse* resp) {
     resp->SetHeader("Content-Type", kMediaOpenMetrics);

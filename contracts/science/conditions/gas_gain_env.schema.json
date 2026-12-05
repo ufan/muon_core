@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/conditions/gas_gain_env.schema.json",
+  "title": "GasGainEnv",
+  "description": "Deadband-compressed slow-control gas/HV/box-temperature conditions payload driving Micromegas Townsend gain normalization (ADR-018).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "box_temperature_c",
+    "box_pressure_gauge_kpa",
+    "ambient_baro_kpa",
+    "mesh_voltages_v",
+    "gain_scale_factor"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "box_temperature_c": { "type": "number" },
+    "box_humidity_rh": { "type": "number", "minimum": 0, "maximum": 100 },
+    "box_pressure_gauge_kpa": { "type": "number" },
+    "ambient_baro_kpa": { "type": "number", "minimum": 50, "maximum": 150, "default": 101.325 },
+    "mesh_voltages_v": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "number", "minimum": 0 }
+    },
+    "drift_voltage_v": { "type": "number", "minimum": 0 },
+    "gain_scale_factor": { "type": "number", "exclusiveMinimum": 0 }
+  }
+}

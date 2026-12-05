@@ -151,6 +151,9 @@ nlohmann::json ThresholdMetaToJson(const TriggerThresholdConfigMeta& meta) {
   if (!meta.campaign_id.empty()) {
     j["campaign_id"] = meta.campaign_id;
   }
+  if (meta.threshold_epoch_id > 0U) {
+    j["threshold_epoch_id"] = meta.threshold_epoch_id;
+  }
   if (IsValidSha256Hex(meta.pedestal_calibration_sha256)) {
     j["pedestal_calibration_sha256"] = meta.pedestal_calibration_sha256;
   }
@@ -546,6 +549,7 @@ ThresholdBuildResult ThresholdBuilder::Build(
   meta.device_id = options.device_id.empty() ? std::string("muon-daq") : options.device_id;
   meta.campaign_id = options.campaign_id.empty() ? campaign_config.campaign_name
                                                  : options.campaign_id;
+  meta.threshold_epoch_id = (options.threshold_epoch_id > 0U) ? options.threshold_epoch_id : 1U;
   meta.pedestal_calibration_sha256 = options.pedestal_calibration_sha256;
   if (channel_map != nullptr) {
     meta.channel_map_sha256 = channel_map->meta().payload_sha256;
@@ -727,6 +731,7 @@ bool LoadTriggerThresholdConfigFromCanonicalPayload(
     meta.snapshot_id = j.at("snapshot_id").get<std::string>();
     meta.device_id = j.at("device_id").get<std::string>();
     meta.campaign_id = j.value("campaign_id", std::string{});
+    meta.threshold_epoch_id = j.value("threshold_epoch_id", static_cast<std::uint64_t>(1));
     meta.pedestal_calibration_sha256 = j.value("pedestal_calibration_sha256", std::string{});
     meta.channel_map_sha256 = j.value("channel_map_sha256", std::string{});
     if (!ParseHostTimestampJson(j.at("created_at"), meta.created_at, error_out)) {

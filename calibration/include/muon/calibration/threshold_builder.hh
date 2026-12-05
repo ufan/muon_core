@@ -98,6 +98,7 @@ struct TriggerThresholdConfigMeta {
   std::string snapshot_id{};
   std::string device_id{"muon-daq"};
   std::string campaign_id{};
+  std::uint64_t threshold_epoch_id{1};
   std::string pedestal_calibration_sha256{};
   std::string channel_map_sha256{};
   muon::daq::HostTimestamp created_at{};
@@ -130,6 +131,7 @@ struct ThresholdBuilderOptions {
   std::string snapshot_id{};
   std::string device_id{"muon-daq"};
   std::string campaign_id{};
+  std::uint64_t threshold_epoch_id{1};
   std::string pedestal_calibration_sha256{};
   FieldRelativeMode field_relative_mode{FieldRelativeMode::kLegacyTwoSided};
   std::vector<muon::conditions::ChannelAddress> hot_strip_mask_overlay{};

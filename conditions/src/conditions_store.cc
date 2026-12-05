@@ -128,20 +128,17 @@ bool ShouldSweepTempFile(const char* name) {
   if (marker == nullptr) {
     return false;
   }
-  // Format: <sha256>.tmp.<pid>.<seq>
   const char* pid_start = marker + 5;
   char* pid_end = nullptr;
   errno = 0;
   const long parsed_pid = std::strtol(pid_start, &pid_end, 10);
   if (errno != 0 || pid_end == pid_start || parsed_pid <= 0) {
-    // Malformed or unowned temp file: safe to sweep.
     return true;
   }
   const pid_t pid = static_cast<pid_t>(parsed_pid);
   if (pid == ::getpid()) {
     return g_inflight_blob_writes.load(std::memory_order_acquire) == 0U;
   }
-  // Sweep only if the owning process is no longer alive (ESRCH).
   if (::kill(pid, 0) == -1 && errno == ESRCH) {
     return true;
   }
@@ -280,6 +277,33 @@ bool ReadFileExact(const std::string& path, std::string& out, std::string& error
   return true;
 }
 
+bool TableHasColumn(SQLite::Database& db, const char* table, const char* column) {
+  SQLite::Statement stmt(db, std::string("PRAGMA table_info(") + table + ");");
+  while (stmt.executeStep()) {
+    if (stmt.getColumn(1).getString() == column) {
+      return true;
+    }
+  }
+  return false;
+}
+
+IovRecord ReadIovRow(SQLite::Statement& stmt) {
+  IovRecord rec{};
+  rec.id = static_cast<std::int64_t>(stmt.getColumn(0).getInt64());
+  rec.subsystem = stmt.getColumn(1).getString();
+  rec.tag = stmt.getColumn(2).getString();
+  rec.valid_from_ns = static_cast<std::int64_t>(stmt.getColumn(3).getInt64());
+  if (!stmt.getColumn(4).isNull()) {
+    rec.valid_to_ns = static_cast<std::int64_t>(stmt.getColumn(4).getInt64());
+  }
+  rec.blob_sha256 = stmt.getColumn(5).getString();
+  rec.run_id = stmt.getColumn(6).getString();
+  rec.campaign_id = stmt.getColumn(7).getString();
+  rec.revision = static_cast<std::int32_t>(stmt.getColumn(8).getInt());
+  rec.origin_tier = stmt.getColumn(9).getString();
+  return rec;
+}
+
 }  // namespace
 
 struct SqliteConditionsStore::Impl {
@@ -287,6 +311,7 @@ struct SqliteConditionsStore::Impl {
   std::string store_dir;
   std::string blobs_dir;
   std::unique_ptr<SQLite::Database> db;
+  bool read_only{false};
   std::size_t last_swept_orphans{0};
 };
 
@@ -319,7 +344,6 @@ bool SqliteConditionsStore::Open(const std::string& store_dir, std::string& erro
     auto database = std::make_unique<SQLite::Database>(
         db_path, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
 
-    // Set busy_timeout first so concurrent WAL startup does not spuriously fail with SQLITE_BUSY.
     database->exec("PRAGMA busy_timeout=5000;");
     {
       SQLite::Statement mode_stmt(*database, "PRAGMA journal_mode=WAL;");
@@ -356,55 +380,54 @@ bool SqliteConditionsStore::Open(const std::string& store_dir, std::string& erro
         valid_to_ns INTEGER,
         blob_sha256 TEXT NOT NULL REFERENCES conditions_blobs(sha256),
         run_id TEXT NOT NULL DEFAULT '',
-        campaign_id TEXT NOT NULL DEFAULT ''
+        campaign_id TEXT NOT NULL DEFAULT '',
+        revision INTEGER NOT NULL DEFAULT 1,
+        origin_tier TEXT NOT NULL DEFAULT 'online_causal'
       );
-
-      CREATE INDEX IF NOT EXISTS idx_conditions_iov_lookup
-        ON conditions_iov(subsystem, tag, valid_from_ns DESC, id DESC);
-
-      CREATE TABLE IF NOT EXISTS regime_intervals (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        campaign_id TEXT NOT NULL,
-        regime TEXT NOT NULL,
-        start_utc_ns INTEGER NOT NULL,
-        end_utc_ns INTEGER,
-        source TEXT NOT NULL DEFAULT ''
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_regime_intervals_lookup
-        ON regime_intervals(campaign_id, start_utc_ns DESC);
-
-      CREATE TABLE IF NOT EXISTS dqm_metrics_10s (
-        source_id TEXT NOT NULL,
-        ts_utc_ns INTEGER NOT NULL,
-        trigger_rate_hz REAL NOT NULL,
-        burst_count INTEGER NOT NULL,
-        temp_mean_max REAL NOT NULL,
-        vt_mean_min REAL NOT NULL,
-        regime TEXT NOT NULL,
-        summary_json TEXT NOT NULL,
-        PRIMARY KEY(source_id, ts_utc_ns)
-      ) WITHOUT ROWID;
-
-      CREATE TABLE IF NOT EXISTS dqm_alerts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts_utc_ns INTEGER NOT NULL,
-        severity TEXT NOT NULL,
-        alarm_type TEXT NOT NULL,
-        detail_json TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_dqm_alerts_ts
-        ON dqm_alerts(ts_utc_ns);
+    )sql");
+    if (!TableHasColumn(*database, "conditions_iov", "revision")) {
+      database->exec("ALTER TABLE conditions_iov ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;");
+    }
+    if (!TableHasColumn(*database, "conditions_iov", "origin_tier")) {
+      database->exec(
+          "ALTER TABLE conditions_iov ADD COLUMN origin_tier TEXT NOT NULL DEFAULT 'online_causal';");
+    }
+    database->exec(R"sql(
+      CREATE INDEX IF NOT EXISTS idx_conditions_iov_lookup_v2
+        ON conditions_iov(subsystem, tag, revision DESC, valid_from_ns DESC, id DESC);
     )sql");
     txn.commit();
 
     impl_->store_dir = store_dir;
     impl_->blobs_dir = blobs_dir;
+    impl_->read_only = false;
     impl_->db = std::move(database);
     return true;
   } catch (const std::exception& ex) {
     error_out = std::string("SqliteConditionsStore::Open failed: ") + ex.what();
+    return false;
+  }
+}
+
+bool SqliteConditionsStore::OpenReadOnly(const std::string& store_dir, std::string& error_out) {
+  error_out.clear();
+  std::lock_guard<std::mutex> lock(impl_->mu);
+
+  if (impl_->db) {
+    impl_->db.reset();
+  }
+
+  const std::string db_path = JoinPath(store_dir, "conditions.db");
+  try {
+    auto database = std::make_unique<SQLite::Database>(db_path, SQLite::OPEN_READONLY);
+    database->exec("PRAGMA busy_timeout=5000;");
+    impl_->store_dir = store_dir;
+    impl_->blobs_dir = JoinPath(store_dir, "blobs");
+    impl_->read_only = true;
+    impl_->db = std::move(database);
+    return true;
+  } catch (const std::exception& ex) {
+    error_out = std::string("SqliteConditionsStore::OpenReadOnly failed: ") + ex.what();
     return false;
   }
 }
@@ -423,6 +446,14 @@ bool SqliteConditionsStore::IsOpen() const noexcept {
   }
   std::lock_guard<std::mutex> lock(impl_->mu);
   return impl_->db != nullptr;
+}
+
+bool SqliteConditionsStore::is_read_only() const noexcept {
+  if (!impl_) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->read_only;
 }
 
 std::size_t SqliteConditionsStore::last_swept_orphan_count() const noexcept {
@@ -457,12 +488,15 @@ bool SqliteConditionsStore::PutBlob(std::string_view kind,
     error_out = "conditions store is not open";
     return false;
   }
+  if (impl_->read_only) {
+    error_out = "conditions store is opened read-only";
+    return false;
+  }
 
   const std::string sha256 = ComputeSha256Hex(bytes);
   const std::string kind_str(kind);
   const std::string kind_dir = JoinPath(impl_->blobs_dir, kind_str);
 
-  // Blob-first atomic commit: persist durable file BEFORE inserting SQLite row.
   if (!AtomicWriteBlobFile(kind_dir, sha256, bytes, error_out)) {
     return false;
   }
@@ -556,6 +590,10 @@ bool SqliteConditionsStore::PublishIov(const IovRecord& iov,
     error_out = "PublishIov requires non-empty subsystem, tag, and blob_sha256";
     return false;
   }
+  if (iov.revision < 1) {
+    error_out = "PublishIov requires revision >= 1";
+    return false;
+  }
   if (iov.valid_to_ns.has_value() && *iov.valid_to_ns <= iov.valid_from_ns) {
     error_out = "PublishIov requires valid_to_ns > valid_from_ns";
     return false;
@@ -566,14 +604,19 @@ bool SqliteConditionsStore::PublishIov(const IovRecord& iov,
     error_out = "conditions store is not open";
     return false;
   }
+  if (impl_->read_only) {
+    error_out = "conditions store is opened read-only";
+    return false;
+  }
 
   try {
     SQLite::Transaction txn(*impl_->db);
     SQLite::Statement stmt(
         *impl_->db,
         "INSERT INTO conditions_iov "
-        "(subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, run_id, campaign_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?);");
+        "(subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, run_id, campaign_id, "
+        " revision, origin_tier) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);");
     stmt.bind(1, iov.subsystem);
     stmt.bind(2, iov.tag);
     stmt.bind(3, static_cast<std::int64_t>(iov.valid_from_ns));
@@ -585,6 +628,8 @@ bool SqliteConditionsStore::PublishIov(const IovRecord& iov,
     stmt.bind(5, iov.blob_sha256);
     stmt.bind(6, iov.run_id);
     stmt.bind(7, iov.campaign_id);
+    stmt.bind(8, static_cast<int>(iov.revision));
+    stmt.bind(9, iov.origin_tier.empty() ? std::string("online_causal") : iov.origin_tier);
     stmt.exec();
     id_out = static_cast<std::int64_t>(impl_->db->getLastInsertRowid());
     txn.commit();
@@ -599,7 +644,8 @@ bool SqliteConditionsStore::ResolveIovAt(std::string_view subsystem,
                                          std::string_view tag,
                                          std::int64_t ts_utc_ns,
                                          std::optional<IovRecord>& out,
-                                         std::string& error_out) const {
+                                         std::string& error_out,
+                                         IovResolutionMode mode) const {
   error_out.clear();
   out.reset();
 
@@ -610,13 +656,21 @@ bool SqliteConditionsStore::ResolveIovAt(std::string_view subsystem,
   }
 
   try {
-    SQLite::Statement stmt(
-        *impl_->db,
-        "SELECT id, subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, run_id, campaign_id "
-        "FROM conditions_iov "
-        "WHERE subsystem = ? AND tag = ? AND valid_from_ns <= ? "
-        "  AND (valid_to_ns IS NULL OR valid_to_ns > ?) "
-        "ORDER BY valid_from_ns DESC, id DESC LIMIT 1;");
+    const char* sql =
+        (mode == IovResolutionMode::kOnlineCausal)
+            ? "SELECT id, subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, run_id, "
+              "       campaign_id, revision, origin_tier "
+              "FROM conditions_iov "
+              "WHERE subsystem = ? AND tag = ? AND revision = 1 AND valid_from_ns <= ? "
+              "  AND (valid_to_ns IS NULL OR valid_to_ns > ?) "
+              "ORDER BY valid_from_ns DESC, id DESC LIMIT 1;"
+            : "SELECT id, subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, run_id, "
+              "       campaign_id, revision, origin_tier "
+              "FROM conditions_iov "
+              "WHERE subsystem = ? AND tag = ? AND valid_from_ns <= ? "
+              "  AND (valid_to_ns IS NULL OR valid_to_ns > ?) "
+              "ORDER BY revision DESC, valid_from_ns DESC, id DESC LIMIT 1;";
+    SQLite::Statement stmt(*impl_->db, sql);
     stmt.bind(1, std::string(subsystem));
     stmt.bind(2, std::string(tag));
     stmt.bind(3, static_cast<std::int64_t>(ts_utc_ns));
@@ -625,19 +679,7 @@ bool SqliteConditionsStore::ResolveIovAt(std::string_view subsystem,
     if (!stmt.executeStep()) {
       return true;
     }
-
-    IovRecord rec{};
-    rec.id = static_cast<std::int64_t>(stmt.getColumn(0).getInt64());
-    rec.subsystem = stmt.getColumn(1).getString();
-    rec.tag = stmt.getColumn(2).getString();
-    rec.valid_from_ns = static_cast<std::int64_t>(stmt.getColumn(3).getInt64());
-    if (!stmt.getColumn(4).isNull()) {
-      rec.valid_to_ns = static_cast<std::int64_t>(stmt.getColumn(4).getInt64());
-    }
-    rec.blob_sha256 = stmt.getColumn(5).getString();
-    rec.run_id = stmt.getColumn(6).getString();
-    rec.campaign_id = stmt.getColumn(7).getString();
-    out = std::move(rec);
+    out = ReadIovRow(stmt);
     return true;
   } catch (const std::exception& ex) {
     error_out = std::string("ResolveIovAt failed: ") + ex.what();
@@ -645,89 +687,18 @@ bool SqliteConditionsStore::ResolveIovAt(std::string_view subsystem,
   }
 }
 
-bool SqliteConditionsStore::InsertDqmMetricsBatch(
-    const std::vector<DqmMetric10sRecord>& records,
-    std::string& error_out) {
+bool SqliteConditionsStore::ResolveBracketedIovsAt(std::string_view subsystem,
+                                                   std::string_view tag,
+                                                   std::int64_t ts_utc_ns,
+                                                   std::optional<IovRecord>& before_out,
+                                                   std::optional<IovRecord>& after_out,
+                                                   std::string& error_out,
+                                                   IovResolutionMode mode) const {
   error_out.clear();
-  if (records.empty()) {
-    return true;
-  }
+  before_out.reset();
+  after_out.reset();
 
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  if (!impl_->db) {
-    error_out = "conditions store is not open";
-    return false;
-  }
-
-  try {
-    SQLite::Transaction txn(*impl_->db);
-    SQLite::Statement stmt(
-        *impl_->db,
-        "INSERT OR REPLACE INTO dqm_metrics_10s "
-        "(source_id, ts_utc_ns, trigger_rate_hz, burst_count, temp_mean_max, "
-        " vt_mean_min, regime, summary_json) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?);");
-    for (const auto& r : records) {
-      stmt.bind(1, r.source_id);
-      stmt.bind(2, static_cast<std::int64_t>(r.ts_utc_ns));
-      stmt.bind(3, r.trigger_rate_hz);
-      stmt.bind(4, static_cast<std::int64_t>(r.burst_count));
-      stmt.bind(5, r.temp_mean_max);
-      stmt.bind(6, r.vt_mean_min);
-      stmt.bind(7, r.regime);
-      stmt.bind(8, r.summary_json);
-      stmt.exec();
-      stmt.reset();
-      stmt.clearBindings();
-    }
-    txn.commit();
-    return true;
-  } catch (const std::exception& ex) {
-    error_out = std::string("InsertDqmMetricsBatch failed: ") + ex.what();
-    return false;
-  }
-}
-
-bool SqliteConditionsStore::InsertDqmAlert(const DqmAlertRecord& alert,
-                                           std::int64_t& id_out,
-                                           std::string& error_out) {
-  error_out.clear();
-  id_out = 0;
-
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  if (!impl_->db) {
-    error_out = "conditions store is not open";
-    return false;
-  }
-
-  try {
-    SQLite::Transaction txn(*impl_->db);
-    SQLite::Statement stmt(
-        *impl_->db,
-        "INSERT INTO dqm_alerts (ts_utc_ns, severity, alarm_type, detail_json) "
-        "VALUES (?, ?, ?, ?);");
-    stmt.bind(1, static_cast<std::int64_t>(alert.ts_utc_ns));
-    stmt.bind(2, alert.severity);
-    stmt.bind(3, alert.alarm_type);
-    stmt.bind(4, alert.detail_json);
-    stmt.exec();
-    id_out = static_cast<std::int64_t>(impl_->db->getLastInsertRowid());
-    txn.commit();
-    return true;
-  } catch (const std::exception& ex) {
-    error_out = std::string("InsertDqmAlert failed: ") + ex.what();
-    return false;
-  }
-}
-
-bool SqliteConditionsStore::RecordRegimeInterval(const RegimeIntervalRecord& interval,
-                                                 std::int64_t& id_out,
-                                                 std::string& error_out) {
-  error_out.clear();
-  id_out = 0;
-
-  if (interval.end_utc_ns.has_value() && *interval.end_utc_ns < interval.start_utc_ns) {
-    error_out = "RecordRegimeInterval requires end_utc_ns >= start_utc_ns";
+  if (!ResolveIovAt(subsystem, tag, ts_utc_ns, before_out, error_out, mode)) {
     return false;
   }
 
@@ -738,149 +709,29 @@ bool SqliteConditionsStore::RecordRegimeInterval(const RegimeIntervalRecord& int
   }
 
   try {
-    SQLite::Transaction txn(*impl_->db);
-    SQLite::Statement stmt(
-        *impl_->db,
-        "INSERT INTO regime_intervals (campaign_id, regime, start_utc_ns, end_utc_ns, source) "
-        "VALUES (?, ?, ?, ?, ?);");
-    stmt.bind(1, interval.campaign_id);
-    stmt.bind(2, interval.regime);
-    stmt.bind(3, static_cast<std::int64_t>(interval.start_utc_ns));
-    if (interval.end_utc_ns.has_value()) {
-      stmt.bind(4, static_cast<std::int64_t>(*interval.end_utc_ns));
-    } else {
-      stmt.bind(4);
-    }
-    stmt.bind(5, interval.source);
-    stmt.exec();
-    id_out = static_cast<std::int64_t>(impl_->db->getLastInsertRowid());
-    txn.commit();
-    return true;
-  } catch (const std::exception& ex) {
-    error_out = std::string("RecordRegimeInterval failed: ") + ex.what();
-    return false;
-  }
-}
+    const char* after_sql =
+        (mode == IovResolutionMode::kOnlineCausal)
+            ? "SELECT id, subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, run_id, "
+              "       campaign_id, revision, origin_tier "
+              "FROM conditions_iov "
+              "WHERE subsystem = ? AND tag = ? AND revision = 1 AND valid_from_ns > ? "
+              "ORDER BY valid_from_ns ASC, id DESC LIMIT 1;"
+            : "SELECT id, subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, run_id, "
+              "       campaign_id, revision, origin_tier "
+              "FROM conditions_iov "
+              "WHERE subsystem = ? AND tag = ? AND valid_from_ns > ? "
+              "ORDER BY valid_from_ns ASC, revision DESC, id DESC LIMIT 1;";
+    SQLite::Statement stmt(*impl_->db, after_sql);
+    stmt.bind(1, std::string(subsystem));
+    stmt.bind(2, std::string(tag));
+    stmt.bind(3, static_cast<std::int64_t>(ts_utc_ns));
 
-bool SqliteConditionsStore::PruneDqmOlderThan(std::int64_t cutoff_utc_ns,
-                                              std::size_t& deleted_metrics_out,
-                                              std::size_t& deleted_alerts_out,
-                                              std::string& error_out) {
-  error_out.clear();
-  deleted_metrics_out = 0;
-  deleted_alerts_out = 0;
-
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  if (!impl_->db) {
-    error_out = "conditions store is not open";
-    return false;
-  }
-
-  try {
-    {
-      SQLite::Transaction txn(*impl_->db);
-      {
-        SQLite::Statement stmt(*impl_->db, "DELETE FROM dqm_metrics_10s WHERE ts_utc_ns < ?;");
-        stmt.bind(1, static_cast<std::int64_t>(cutoff_utc_ns));
-        deleted_metrics_out = static_cast<std::size_t>(stmt.exec());
-      }
-      {
-        SQLite::Statement stmt(*impl_->db, "DELETE FROM dqm_alerts WHERE ts_utc_ns < ?;");
-        stmt.bind(1, static_cast<std::int64_t>(cutoff_utc_ns));
-        deleted_alerts_out = static_cast<std::size_t>(stmt.exec());
-      }
-      txn.commit();
-    }
-
-    SQLite::Statement ckpt(*impl_->db, "PRAGMA wal_checkpoint(TRUNCATE);");
-    (void)ckpt.executeStep();
-    return true;
-  } catch (const std::exception& ex) {
-    error_out = std::string("PruneDqmOlderThan failed: ") + ex.what();
-    return false;
-  }
-}
-
-bool SqliteConditionsStore::QueryDqmMetrics(std::string_view source_id,
-                                            std::int64_t from_utc_ns,
-                                            std::int64_t to_utc_ns,
-                                            std::vector<DqmMetric10sRecord>& out,
-                                            std::string& error_out) const {
-  error_out.clear();
-  out.clear();
-
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  if (!impl_->db) {
-    error_out = "conditions store is not open";
-    return false;
-  }
-
-  try {
-    SQLite::Statement stmt(
-        *impl_->db,
-        "SELECT source_id, ts_utc_ns, trigger_rate_hz, burst_count, temp_mean_max, "
-        "       vt_mean_min, regime, summary_json "
-        "FROM dqm_metrics_10s "
-        "WHERE source_id = ? AND ts_utc_ns >= ? AND ts_utc_ns <= ? "
-        "ORDER BY ts_utc_ns ASC;");
-    stmt.bind(1, std::string(source_id));
-    stmt.bind(2, static_cast<std::int64_t>(from_utc_ns));
-    stmt.bind(3, static_cast<std::int64_t>(to_utc_ns));
-
-    while (stmt.executeStep()) {
-      DqmMetric10sRecord rec{};
-      rec.source_id = stmt.getColumn(0).getString();
-      rec.ts_utc_ns = static_cast<std::int64_t>(stmt.getColumn(1).getInt64());
-      rec.trigger_rate_hz = stmt.getColumn(2).getDouble();
-      rec.burst_count = static_cast<std::int64_t>(stmt.getColumn(3).getInt64());
-      rec.temp_mean_max = stmt.getColumn(4).getDouble();
-      rec.vt_mean_min = stmt.getColumn(5).getDouble();
-      rec.regime = stmt.getColumn(6).getString();
-      rec.summary_json = stmt.getColumn(7).getString();
-      out.push_back(std::move(rec));
+    if (stmt.executeStep()) {
+      after_out = ReadIovRow(stmt);
     }
     return true;
   } catch (const std::exception& ex) {
-    error_out = std::string("QueryDqmMetrics failed: ") + ex.what();
-    return false;
-  }
-}
-
-bool SqliteConditionsStore::QueryDqmAlerts(std::int64_t from_utc_ns,
-                                           std::int64_t to_utc_ns,
-                                           std::vector<DqmAlertRecord>& out,
-                                           std::string& error_out) const {
-  error_out.clear();
-  out.clear();
-
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  if (!impl_->db) {
-    error_out = "conditions store is not open";
-    return false;
-  }
-
-  try {
-    SQLite::Statement stmt(
-        *impl_->db,
-        "SELECT id, ts_utc_ns, severity, alarm_type, detail_json "
-        "FROM dqm_alerts "
-        "WHERE ts_utc_ns >= ? AND ts_utc_ns <= ? "
-        "ORDER BY ts_utc_ns ASC, id ASC;");
-    stmt.bind(1, static_cast<std::int64_t>(from_utc_ns));
-    stmt.bind(2, static_cast<std::int64_t>(to_utc_ns));
-
-    while (stmt.executeStep()) {
-      DqmAlertRecord rec{};
-      rec.id = static_cast<std::int64_t>(stmt.getColumn(0).getInt64());
-      rec.ts_utc_ns = static_cast<std::int64_t>(stmt.getColumn(1).getInt64());
-      rec.severity = stmt.getColumn(2).getString();
-      rec.alarm_type = stmt.getColumn(3).getString();
-      rec.detail_json = stmt.getColumn(4).getString();
-      out.push_back(std::move(rec));
-    }
-    return true;
-  } catch (const std::exception& ex) {
-    error_out = std::string("QueryDqmAlerts failed: ") + ex.what();
+    error_out = std::string("ResolveBracketedIovsAt failed: ") + ex.what();
     return false;
   }
 }
@@ -895,7 +746,6 @@ bool SqliteConditionsStore::VerifyIntegrity(std::string& detail_out) const {
   }
 
   try {
-    // 1. PRAGMA integrity_check must return a single row "ok".
     {
       SQLite::Statement stmt(*impl_->db, "PRAGMA integrity_check;");
       std::vector<std::string> rows;
@@ -913,7 +763,6 @@ bool SqliteConditionsStore::VerifyIntegrity(std::string& detail_out) const {
       }
     }
 
-    // 2. PRAGMA foreign_key_check must return zero rows.
     {
       SQLite::Statement stmt(*impl_->db, "PRAGMA foreign_key_check;");
       if (stmt.executeStep()) {
@@ -923,7 +772,6 @@ bool SqliteConditionsStore::VerifyIntegrity(std::string& detail_out) const {
       }
     }
 
-    // 3. Every committed row in conditions_blobs must exist on disk with intact SHA-256.
     std::size_t verified_blobs = 0;
     {
       SQLite::Statement stmt(
@@ -958,6 +806,389 @@ bool SqliteConditionsStore::VerifyIntegrity(std::string& detail_out) const {
     return true;
   } catch (const std::exception& ex) {
     detail_out = std::string("VerifyIntegrity exception: ") + ex.what();
+    return false;
+  }
+}
+
+// ============================================================================
+// SqliteDqmStore (`dqm.db` — separated 14-30 day rolling operational DQM DB)
+// ============================================================================
+
+struct SqliteDqmStore::Impl {
+  mutable std::mutex mu;
+  std::string store_dir;
+  std::string db_file_path;
+  std::unique_ptr<SQLite::Database> db;
+};
+
+SqliteDqmStore::SqliteDqmStore() : impl_(std::make_unique<Impl>()) {}
+SqliteDqmStore::~SqliteDqmStore() { Close(); }
+SqliteDqmStore::SqliteDqmStore(SqliteDqmStore&&) noexcept = default;
+SqliteDqmStore& SqliteDqmStore::operator=(SqliteDqmStore&&) noexcept = default;
+
+bool SqliteDqmStore::Open(const std::string& store_dir, std::string& error_out) {
+  error_out.clear();
+  std::lock_guard<std::mutex> lock(impl_->mu);
+
+  if (impl_->db) {
+    impl_->db.reset();
+  }
+  if (!EnsureDirectoryRecursive(store_dir, error_out)) {
+    return false;
+  }
+
+  const std::string db_path = JoinPath(store_dir, "dqm.db");
+  try {
+    auto database = std::make_unique<SQLite::Database>(
+        db_path, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+
+    database->exec("PRAGMA busy_timeout=5000;");
+    {
+      SQLite::Statement mode_stmt(*database, "PRAGMA journal_mode=WAL;");
+      if (!mode_stmt.executeStep()) {
+        error_out = "failed to set PRAGMA journal_mode=WAL on dqm.db";
+        return false;
+      }
+      const std::string mode = mode_stmt.getColumn(0).getString();
+      if (mode != "wal" && mode != "WAL") {
+        error_out = "expected WAL journal_mode on dqm.db, got: " + mode;
+        return false;
+      }
+    }
+    database->exec("PRAGMA synchronous=NORMAL;");
+    database->exec("PRAGMA wal_autocheckpoint=1000;");
+
+    SQLite::Transaction txn(*database);
+    database->exec(R"sql(
+      CREATE TABLE IF NOT EXISTS dqm_metrics_10s (
+        source_id TEXT NOT NULL,
+        ts_utc_ns INTEGER NOT NULL,
+        trigger_rate_hz REAL NOT NULL,
+        burst_count INTEGER NOT NULL,
+        temp_mean_max REAL NOT NULL,
+        vt_mean_min REAL NOT NULL,
+        regime TEXT NOT NULL,
+        summary_json TEXT NOT NULL,
+        PRIMARY KEY(source_id, ts_utc_ns)
+      ) WITHOUT ROWID;
+
+      CREATE TABLE IF NOT EXISTS dqm_alerts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts_utc_ns INTEGER NOT NULL,
+        severity TEXT NOT NULL,
+        alarm_type TEXT NOT NULL,
+        detail_json TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_dqm_alerts_ts
+        ON dqm_alerts(ts_utc_ns);
+
+      CREATE TABLE IF NOT EXISTS regime_intervals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campaign_id TEXT NOT NULL,
+        regime TEXT NOT NULL,
+        start_utc_ns INTEGER NOT NULL,
+        end_utc_ns INTEGER,
+        source TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_regime_intervals_lookup
+        ON regime_intervals(campaign_id, start_utc_ns DESC);
+    )sql");
+    txn.commit();
+
+    impl_->store_dir = store_dir;
+    impl_->db_file_path = db_path;
+    impl_->db = std::move(database);
+    return true;
+  } catch (const std::exception& ex) {
+    error_out = std::string("SqliteDqmStore::Open failed: ") + ex.what();
+    return false;
+  }
+}
+
+void SqliteDqmStore::Close() {
+  if (!impl_) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->db.reset();
+}
+
+bool SqliteDqmStore::IsOpen() const noexcept {
+  if (!impl_) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->db != nullptr;
+}
+
+const std::string& SqliteDqmStore::db_path() const noexcept {
+  return impl_->db_file_path;
+}
+
+bool SqliteDqmStore::InsertDqmMetricsBatch(const std::vector<DqmMetric10sRecord>& records,
+                                           std::string& error_out) {
+  error_out.clear();
+  if (records.empty()) {
+    return true;
+  }
+
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->db) {
+    error_out = "dqm store is not open";
+    return false;
+  }
+
+  try {
+    SQLite::Transaction txn(*impl_->db);
+    SQLite::Statement stmt(
+        *impl_->db,
+        "INSERT OR REPLACE INTO dqm_metrics_10s "
+        "(source_id, ts_utc_ns, trigger_rate_hz, burst_count, temp_mean_max, "
+        " vt_mean_min, regime, summary_json) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?);");
+    for (const auto& r : records) {
+      stmt.bind(1, r.source_id);
+      stmt.bind(2, static_cast<std::int64_t>(r.ts_utc_ns));
+      stmt.bind(3, r.trigger_rate_hz);
+      stmt.bind(4, static_cast<std::int64_t>(r.burst_count));
+      stmt.bind(5, r.temp_mean_max);
+      stmt.bind(6, r.vt_mean_min);
+      stmt.bind(7, r.regime);
+      stmt.bind(8, r.summary_json);
+      stmt.exec();
+      stmt.reset();
+      stmt.clearBindings();
+    }
+    txn.commit();
+    return true;
+  } catch (const std::exception& ex) {
+    error_out = std::string("InsertDqmMetricsBatch failed: ") + ex.what();
+    return false;
+  }
+}
+
+bool SqliteDqmStore::InsertDqmAlert(const DqmAlertRecord& alert,
+                                    std::int64_t& id_out,
+                                    std::string& error_out) {
+  error_out.clear();
+  id_out = 0;
+
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->db) {
+    error_out = "dqm store is not open";
+    return false;
+  }
+
+  try {
+    SQLite::Transaction txn(*impl_->db);
+    SQLite::Statement stmt(
+        *impl_->db,
+        "INSERT INTO dqm_alerts (ts_utc_ns, severity, alarm_type, detail_json) "
+        "VALUES (?, ?, ?, ?);");
+    stmt.bind(1, static_cast<std::int64_t>(alert.ts_utc_ns));
+    stmt.bind(2, alert.severity);
+    stmt.bind(3, alert.alarm_type);
+    stmt.bind(4, alert.detail_json);
+    stmt.exec();
+    id_out = static_cast<std::int64_t>(impl_->db->getLastInsertRowid());
+    txn.commit();
+    return true;
+  } catch (const std::exception& ex) {
+    error_out = std::string("InsertDqmAlert failed: ") + ex.what();
+    return false;
+  }
+}
+
+bool SqliteDqmStore::RecordRegimeInterval(const RegimeIntervalRecord& interval,
+                                          std::int64_t& id_out,
+                                          std::string& error_out) {
+  error_out.clear();
+  id_out = 0;
+
+  if (interval.end_utc_ns.has_value() && *interval.end_utc_ns < interval.start_utc_ns) {
+    error_out = "RecordRegimeInterval requires end_utc_ns >= start_utc_ns";
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->db) {
+    error_out = "dqm store is not open";
+    return false;
+  }
+
+  try {
+    SQLite::Transaction txn(*impl_->db);
+    SQLite::Statement stmt(
+        *impl_->db,
+        "INSERT INTO regime_intervals (campaign_id, regime, start_utc_ns, end_utc_ns, source) "
+        "VALUES (?, ?, ?, ?, ?);");
+    stmt.bind(1, interval.campaign_id);
+    stmt.bind(2, interval.regime);
+    stmt.bind(3, static_cast<std::int64_t>(interval.start_utc_ns));
+    if (interval.end_utc_ns.has_value()) {
+      stmt.bind(4, static_cast<std::int64_t>(*interval.end_utc_ns));
+    } else {
+      stmt.bind(4);
+    }
+    stmt.bind(5, interval.source);
+    stmt.exec();
+    id_out = static_cast<std::int64_t>(impl_->db->getLastInsertRowid());
+    txn.commit();
+    return true;
+  } catch (const std::exception& ex) {
+    error_out = std::string("RecordRegimeInterval failed: ") + ex.what();
+    return false;
+  }
+}
+
+bool SqliteDqmStore::PruneDqmOlderThan(std::int64_t cutoff_utc_ns,
+                                       std::size_t& deleted_metrics_out,
+                                       std::size_t& deleted_alerts_out,
+                                       std::string& error_out) {
+  error_out.clear();
+  deleted_metrics_out = 0;
+  deleted_alerts_out = 0;
+
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->db) {
+    error_out = "dqm store is not open";
+    return false;
+  }
+
+  try {
+    {
+      SQLite::Transaction txn(*impl_->db);
+      {
+        SQLite::Statement stmt(*impl_->db, "DELETE FROM dqm_metrics_10s WHERE ts_utc_ns < ?;");
+        stmt.bind(1, static_cast<std::int64_t>(cutoff_utc_ns));
+        deleted_metrics_out = static_cast<std::size_t>(stmt.exec());
+      }
+      {
+        SQLite::Statement stmt(*impl_->db, "DELETE FROM dqm_alerts WHERE ts_utc_ns < ?;");
+        stmt.bind(1, static_cast<std::int64_t>(cutoff_utc_ns));
+        deleted_alerts_out = static_cast<std::size_t>(stmt.exec());
+      }
+      txn.commit();
+    }
+
+    SQLite::Statement ckpt(*impl_->db, "PRAGMA wal_checkpoint(TRUNCATE);");
+    (void)ckpt.executeStep();
+    return true;
+  } catch (const std::exception& ex) {
+    error_out = std::string("PruneDqmOlderThan failed: ") + ex.what();
+    return false;
+  }
+}
+
+bool SqliteDqmStore::QueryDqmMetrics(std::string_view source_id,
+                                     std::int64_t from_utc_ns,
+                                     std::int64_t to_utc_ns,
+                                     std::vector<DqmMetric10sRecord>& out,
+                                     std::string& error_out) const {
+  error_out.clear();
+  out.clear();
+
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->db) {
+    error_out = "dqm store is not open";
+    return false;
+  }
+
+  try {
+    SQLite::Statement stmt(
+        *impl_->db,
+        "SELECT source_id, ts_utc_ns, trigger_rate_hz, burst_count, temp_mean_max, "
+        "       vt_mean_min, regime, summary_json "
+        "FROM dqm_metrics_10s "
+        "WHERE source_id = ? AND ts_utc_ns >= ? AND ts_utc_ns <= ? "
+        "ORDER BY ts_utc_ns ASC;");
+    stmt.bind(1, std::string(source_id));
+    stmt.bind(2, static_cast<std::int64_t>(from_utc_ns));
+    stmt.bind(3, static_cast<std::int64_t>(to_utc_ns));
+
+    while (stmt.executeStep()) {
+      DqmMetric10sRecord rec{};
+      rec.source_id = stmt.getColumn(0).getString();
+      rec.ts_utc_ns = static_cast<std::int64_t>(stmt.getColumn(1).getInt64());
+      rec.trigger_rate_hz = stmt.getColumn(2).getDouble();
+      rec.burst_count = static_cast<std::int64_t>(stmt.getColumn(3).getInt64());
+      rec.temp_mean_max = stmt.getColumn(4).getDouble();
+      rec.vt_mean_min = stmt.getColumn(5).getDouble();
+      rec.regime = stmt.getColumn(6).getString();
+      rec.summary_json = stmt.getColumn(7).getString();
+      out.push_back(std::move(rec));
+    }
+    return true;
+  } catch (const std::exception& ex) {
+    error_out = std::string("QueryDqmMetrics failed: ") + ex.what();
+    return false;
+  }
+}
+
+bool SqliteDqmStore::QueryDqmAlerts(std::int64_t from_utc_ns,
+                                    std::int64_t to_utc_ns,
+                                    std::vector<DqmAlertRecord>& out,
+                                    std::string& error_out) const {
+  error_out.clear();
+  out.clear();
+
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->db) {
+    error_out = "dqm store is not open";
+    return false;
+  }
+
+  try {
+    SQLite::Statement stmt(
+        *impl_->db,
+        "SELECT id, ts_utc_ns, severity, alarm_type, detail_json "
+        "FROM dqm_alerts "
+        "WHERE ts_utc_ns >= ? AND ts_utc_ns <= ? "
+        "ORDER BY ts_utc_ns ASC, id ASC;");
+    stmt.bind(1, static_cast<std::int64_t>(from_utc_ns));
+    stmt.bind(2, static_cast<std::int64_t>(to_utc_ns));
+
+    while (stmt.executeStep()) {
+      DqmAlertRecord rec{};
+      rec.id = static_cast<std::int64_t>(stmt.getColumn(0).getInt64());
+      rec.ts_utc_ns = static_cast<std::int64_t>(stmt.getColumn(1).getInt64());
+      rec.severity = stmt.getColumn(2).getString();
+      rec.alarm_type = stmt.getColumn(3).getString();
+      rec.detail_json = stmt.getColumn(4).getString();
+      out.push_back(std::move(rec));
+    }
+    return true;
+  } catch (const std::exception& ex) {
+    error_out = std::string("QueryDqmAlerts failed: ") + ex.what();
+    return false;
+  }
+}
+
+bool SqliteDqmStore::VerifyIntegrity(std::string& detail_out) const {
+  detail_out.clear();
+
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (!impl_->db) {
+    detail_out = "dqm store is not open";
+    return false;
+  }
+
+  try {
+    SQLite::Statement stmt(*impl_->db, "PRAGMA integrity_check;");
+    std::vector<std::string> rows;
+    while (stmt.executeStep()) {
+      rows.push_back(stmt.getColumn(0).getString());
+    }
+    if (rows.size() != 1U || rows[0] != "ok") {
+      detail_out = "dqm.db PRAGMA integrity_check failed";
+      return false;
+    }
+    detail_out = "ok";
+    return true;
+  } catch (const std::exception& ex) {
+    detail_out = std::string("SqliteDqmStore::VerifyIntegrity exception: ") + ex.what();
     return false;
   }
 }

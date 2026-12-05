@@ -175,11 +175,6 @@ struct DqmAnalyzer::Impl {
   std::uint32_t consecutive_excavating_secs{0};
   std::uint32_t consecutive_quiet_secs{0};
 
-  // External telemetry state
-  bool has_external_telemetry{false};
-  bool external_tbm_active{false};
-  ExternalTelemetryHint last_external_telemetry{};
-
   // Rate monitor state (separate baselines for QUIET vs EXCAVATING)
   double latest_rate_1s_hz{0.0};
   double latest_rate_10s_hz{0.0};
@@ -415,7 +410,6 @@ struct DqmAnalyzer::Impl {
         {"regime", ToString(regime)},
         {"source", reason_source},
         {"detector_sec", det_sec},
-        {"external_tbm_active", external_tbm_active},
     };
     const std::string msg = std::string("Microphonics regime changed: ") + ToString(prev) +
                             " -> " + ToString(regime) + " (source=" + reason_source + ")";
@@ -487,14 +481,7 @@ struct DqmAnalyzer::Impl {
         (static_cast<double>(bucket.coherent_burst_triggers) >= burst_rate_thresh);
 
     if (regime == MicrophonicsRegime::kQuiet) {
-      if (external_tbm_active) {
-        TransitionRegimeLocked(MicrophonicsRegime::kExcavating,
-                               last_external_telemetry.source.empty()
-                                   ? "external_tbm"
-                                   : last_external_telemetry.source,
-                               bucket.sec,
-                               should_wake);
-      } else if (sec_is_coherent_excavating) {
+      if (sec_is_coherent_excavating) {
         ++consecutive_excavating_secs;
         consecutive_quiet_secs = 0U;
         const std::uint32_t enter_req = std::max<std::uint32_t>(1U, mp.excavating_enter_seconds);
@@ -508,8 +495,8 @@ struct DqmAnalyzer::Impl {
         consecutive_excavating_secs = 0U;
       }
     } else {
-      // Currently EXCAVATING: require sustained quiet hysteresis AND no external TBM active.
-      if (!external_tbm_active && !sec_is_coherent_excavating &&
+      // Currently EXCAVATING: require sustained quiet hysteresis.
+      if (!sec_is_coherent_excavating &&
           bucket.coherent_burst_triggers == 0U) {
         ++consecutive_quiet_secs;
         const std::uint32_t exit_req = std::max<std::uint32_t>(1U, mp.quiet_exit_seconds);
@@ -1218,36 +1205,6 @@ void DqmAnalyzer::Flush() {
   }
 }
 
-void DqmAnalyzer::IngestExternalTelemetry(const ExternalTelemetryHint& hint) {
-  bool should_wake = false;
-  {
-    std::lock_guard<std::mutex> lock(impl_->state_mu);
-    ExternalTelemetryHint stored = hint;
-    if (stored.received_utc_ns <= 0) {
-      stored.received_utc_ns = NowUtcNs();
-    }
-    if (stored.source.empty()) {
-      stored.source = "external";
-    }
-    impl_->has_external_telemetry = true;
-    impl_->last_external_telemetry = stored;
-
-    const bool vib_active = (impl_->cfg.external_vibration_threshold_g > 0.0 &&
-                             stored.vibration_rms_g >= impl_->cfg.external_vibration_threshold_g);
-    impl_->external_tbm_active = stored.tbm_excavating || vib_active;
-
-    const std::uint64_t det_sec =
-        impl_->has_last_finalized_sec ? impl_->last_finalized_sec : 0U;
-    if (impl_->external_tbm_active && impl_->regime == MicrophonicsRegime::kQuiet) {
-      impl_->TransitionRegimeLocked(
-          MicrophonicsRegime::kExcavating, stored.source, det_sec, should_wake);
-    }
-  }
-  if (should_wake) {
-    impl_->NotifyWake();
-  }
-}
-
 DqmStatusSnapshot DqmAnalyzer::BuildStatusSnapshot() const {
   const auto& d = *impl_;
   DqmStatusSnapshot out{};
@@ -1276,6 +1233,14 @@ DqmStatusSnapshot DqmAnalyzer::BuildStatusSnapshot() const {
 
   std::lock_guard<std::mutex> lock(d.state_mu);
   out.regime = d.regime;
+  if (d.consecutive_runaway_secs > 0U ||
+      d.latest_rate_1s_hz >= d.cfg.campaign.rate_bands.runaway_hz) {
+    out.muon_intrinsic_noise_level = "extreme";
+  } else if (d.regime == MicrophonicsRegime::kExcavating) {
+    out.muon_intrinsic_noise_level = "elevated_coherent";
+  } else {
+    out.muon_intrinsic_noise_level = "quiet";
+  }
   out.regime_since_utc_ns = d.regime_since_utc_ns;
   out.regime_source = d.regime_source;
   out.health = d.ComputeHealthLocked();
@@ -1283,8 +1248,6 @@ DqmStatusSnapshot DqmAnalyzer::BuildStatusSnapshot() const {
   out.trigger_rate_10s_hz = d.latest_rate_10s_hz;
   out.baseline_rate_quiet_hz = d.baseline_rate_quiet_hz;
   out.baseline_rate_excavating_hz = d.baseline_rate_excavating_hz;
-  out.has_external_telemetry = d.has_external_telemetry;
-  out.last_external_telemetry = d.last_external_telemetry;
 
   out.hot_strips.reserve(d.hot_strips.size());
   for (const auto& kv : d.hot_strips) {
@@ -1402,9 +1365,6 @@ DqmServerCallbacks DqmAnalyzer::MakeServerCallbacks() {
   cbs.get_planes = [this]() { return BuildPlaneSnapshots(); };
   cbs.get_chips = [this]() { return BuildChipSnapshots(); };
   cbs.render_openmetrics = [this]() { return RenderOpenMetrics(); };
-  cbs.on_external_telemetry = [this](const ExternalTelemetryHint& hint) {
-    IngestExternalTelemetry(hint);
-  };
   return cbs;
 }
 

@@ -46,7 +46,8 @@ void PrintUsage(std::ostream& out, const char* prog) {
       << "  --scale <float>                   Time scale factor for --pacing scaled (default: 1.0)\n"
       << "  --channel-map <legacy_dir|csv>    Optional channel map (legacy site dir, canonical dir, or .csv)\n"
       << "  --campaign-config <toml|json>     Optional CampaignConfig file (.toml or .json)\n"
-      << "  --conditions-db <dir>             Optional SQLite conditions/DQM store directory\n"
+      << "  --dqm-db <dir>                    Optional SQLite DQM rolling store directory (dqm.db)\n"
+      << "  --conditions-db <dir>             Alias for --dqm-db\n"
       << "  --contracts-dir <dir>             Contracts directory for schema validation\n"
       << "  --report-out <json_path>          Write final JSON DQM report to file (optional)\n"
       << "  --instance-id <id>                Service instance ID (default: muon-dqm-0)\n"
@@ -299,6 +300,9 @@ int main(int argc, char** argv) {
     } else if (MatchesOption(arg, "--campaign-config")) {
       if (!ExtractOption(argc, argv, i, "--campaign-config", val)) return EXIT_FAILURE;
       campaign_config_path = val;
+    } else if (MatchesOption(arg, "--dqm-db")) {
+      if (!ExtractOption(argc, argv, i, "--dqm-db", val)) return EXIT_FAILURE;
+      conditions_db_dir = val;
     } else if (MatchesOption(arg, "--conditions-db")) {
       if (!ExtractOption(argc, argv, i, "--conditions-db", val)) return EXIT_FAILURE;
       conditions_db_dir = val;
@@ -392,20 +396,20 @@ int main(int argc, char** argv) {
 
   DqmAnalyzer analyzer(std::move(analyzer_cfg));
 
-  std::unique_ptr<SqliteConditionsStore> store;
+  std::unique_ptr<SqliteDqmStore> dqm_store;
   std::shared_ptr<SqliteDqmSink> sqlite_sink;
   if (!conditions_db_dir.empty()) {
-    store = std::make_unique<SqliteConditionsStore>();
+    dqm_store = std::make_unique<SqliteDqmStore>();
     std::string err;
-    if (!store->Open(conditions_db_dir, err)) {
-      std::cerr << "error: failed to open --conditions-db '" << conditions_db_dir << "': " << err
+    if (!dqm_store->Open(conditions_db_dir, err)) {
+      std::cerr << "error: failed to open DQM store '" << conditions_db_dir << "': " << err
                 << "\n";
       return EXIT_FAILURE;
     }
     SqliteDqmSinkConfig scfg{};
     scfg.source_id = server_cfg.instance_id;
     scfg.campaign_id = analyzer.BuildStatusSnapshot().instance_id;
-    sqlite_sink = std::make_shared<SqliteDqmSink>(store.get(), std::move(scfg));
+    sqlite_sink = std::make_shared<SqliteDqmSink>(dqm_store.get(), std::move(scfg));
   }
 
   std::unique_ptr<LibhvDqmServer> server;
@@ -445,8 +449,8 @@ int main(int argc, char** argv) {
   if (server) {
     server->Stop();
   }
-  if (store) {
-    store->Close();
+  if (dqm_store) {
+    dqm_store->Close();
   }
 
   const std::string report_json = BuildDqmReportJson(analyzer, /*pretty=*/true);

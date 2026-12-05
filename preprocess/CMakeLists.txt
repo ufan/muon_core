@@ -13,6 +13,7 @@ find_package(Threads REQUIRED)
 add_library(muon_preprocess_core
   src/fx3_board_frame_decoder.cc
   src/preprocess_runner.cc
+  src/hit_calibrator.cc
 )
 
 add_library(Muon::Preprocess ALIAS muon_preprocess_core)
@@ -28,6 +29,7 @@ target_include_directories(muon_preprocess_core
 target_link_libraries(muon_preprocess_core
   PUBLIC
     muon_daq_core
+    muon_conditions_core
   PRIVATE
     nlohmann_json::nlohmann_json
 )
@@ -79,6 +81,18 @@ if(BUILD_TESTING)
   set_tests_properties(preprocess.parity_test PROPERTIES
     LABELS "daq:FR-005;daq:FR-011;daq:FR-012"
   )
+  add_executable(muon_preprocess_hit_calibrator_test
+    tests/hit_calibrator_test.cc
+  )
+  target_link_libraries(muon_preprocess_hit_calibrator_test
+    PRIVATE
+      muon_preprocess_core
+  )
+
+  add_test(NAME preprocess.hit_calibrator_test COMMAND muon_preprocess_hit_calibrator_test)
+  set_tests_properties(preprocess.hit_calibrator_test PROPERTIES
+    LABELS "daq:FR-004;daq:FR-009;daq:FR-011"
+  )
 endif()
 
 install(TARGETS muon_preprocess_core EXPORT MuonCoreTargets
@@ -90,4 +104,5 @@ install(FILES
   include/muon/preprocess/decoded_board_frame.hh
   include/muon/preprocess/fx3_board_frame_decoder.hh
   include/muon/preprocess/preprocess_runner.hh
+  include/muon/preprocess/hit_calibrator.hh
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/muon/preprocess)

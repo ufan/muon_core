@@ -17,7 +17,7 @@ using json = nlohmann::json;
 
 }  // namespace
 
-SqliteDqmSink::SqliteDqmSink(muon::conditions::IConditionsStore* store,
+SqliteDqmSink::SqliteDqmSink(muon::conditions::IDqmStore* store,
                              SqliteDqmSinkConfig config)
     : store_(store), config_(std::move(config)) {
   if (config_.snapshot_interval_ticks == 0U) {

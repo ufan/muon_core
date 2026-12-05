@@ -42,9 +42,6 @@ struct DqmAnalyzerConfig {
   double vt_drift_threshold_raw{500.0};
   std::uint64_t chip_drift_min_samples{5};
 
-  // Optional external IMU vibration RMS threshold (g); <= 0 disables vibration-only transition
-  double external_vibration_threshold_g{0.0};
-
   // Optional expected CR0/CR1 register words (if unset, latched from first observed frame per chip)
   std::optional<std::uint32_t> expected_cr0{};
   std::optional<std::uint32_t> expected_cr1{};
@@ -71,9 +68,6 @@ class DqmAnalyzer final : public muon::preprocess::IDecodedFrameSink {
 
   // Flushes any open active triggers and open 1-second sliding buckets (call at end of replay/test).
   void Flush();
-
-  // Ingests optional external IMU/TBM PLC hint for regime classification.
-  void IngestExternalTelemetry(const ExternalTelemetryHint& hint);
 
   // Thread-safe cold snapshot getters (used by TelemetryHarvester and IDqmServer).
   [[nodiscard]] DqmStatusSnapshot BuildStatusSnapshot() const;

@@ -104,6 +104,8 @@ void TestCampaignConfigAndSchemaValidator(const muon::conditions::SchemaValidato
   EXPECT_MSG(validator.ValidateJsonString(
                  "science/conditions/campaign_config.schema.json", tbm_default.canonical_json, err),
              err);
+  EXPECT(lab_default.hardware_threshold_policy == HardwareThresholdPolicy::kFrozen);
+  EXPECT(tbm_default.hardware_threshold_policy == HardwareThresholdPolicy::kFrozen);
   EXPECT(lab_default.content_sha256.size() == 64U);
   EXPECT(tbm_default.content_sha256.size() == 64U);
   EXPECT(lab_default.content_sha256 != tbm_default.content_sha256);
@@ -449,6 +451,42 @@ void TestIovAndDqmLifecycle(const std::string& scratch_dir) {
   EXPECT_MSG(store.ResolveIovAt("pedestal", "prod", 2000, resolved, err), err);
   EXPECT(resolved.has_value() && resolved->blob_sha256 == sha_v2);
 
+  // Publish higher revision (rev=2 reconciled backfill) over [1000, 2000).
+  // kOnlineCausal must still return rev=1 (sha_v1), while kReconciledHighestRevision returns rev=2!
+  IovRecord iov1_rev2 = iov1;
+  iov1_rev2.blob_sha256 = sha_v2_override;
+  iov1_rev2.revision = 2;
+  iov1_rev2.origin_tier = "official_log";
+  std::int64_t id1_rev2 = 0;
+  EXPECT_MSG(store.PublishIov(iov1_rev2, id1_rev2, err), err);
+
+  std::optional<IovRecord> causal_res;
+  std::optional<IovRecord> recon_res;
+  EXPECT_MSG(store.ResolveIovAt(
+                 "pedestal", "prod", 1500, causal_res, err, IovResolutionMode::kOnlineCausal),
+             err);
+  EXPECT(causal_res.has_value() && causal_res->blob_sha256 == sha_v1 && causal_res->revision == 1);
+  EXPECT_MSG(store.ResolveIovAt("pedestal", "prod", 1500, recon_res, err,
+                                IovResolutionMode::kReconciledHighestRevision),
+             err);
+  EXPECT(recon_res.has_value() && recon_res->blob_sha256 == sha_v2_override &&
+         recon_res->revision == 2);
+
+  // Verify ResolveBracketedIovsAt & OpenReadOnly (ADR-018).
+  std::optional<IovRecord> br_before;
+  std::optional<IovRecord> br_after;
+  EXPECT_MSG(
+      store.ResolveBracketedIovsAt("pedestal", "prod", 1500, br_before, br_after, err), err);
+  EXPECT(br_before.has_value() && br_before->valid_from_ns == 1000);
+  EXPECT(br_after.has_value() && br_after->valid_from_ns == 2000);
+
+  SqliteConditionsStore ro_store;
+  EXPECT_MSG(ro_store.OpenReadOnly(store_dir, err), err);
+  EXPECT(ro_store.is_read_only());
+  std::string ro_sha;
+  EXPECT(!ro_store.PutBlob("pedestal", "denied", "{}", ro_sha, err));
+  ro_store.Close();
+
   // Publish newer revision starting at 2000; ResolveIovAt must prefer latest id.
   IovRecord iov2b = iov2;
   iov2b.blob_sha256 = sha_v2_override;
@@ -459,18 +497,21 @@ void TestIovAndDqmLifecycle(const std::string& scratch_dir) {
   EXPECT(resolved.has_value() && resolved->blob_sha256 == sha_v2_override &&
          resolved->id == id2b);
 
-  // Record regime intervals.
+  // ADR-018 3-DB split: rolling DQM tables live in dedicated SqliteDqmStore (`dqm.db`).
+  SqliteDqmStore dqm_store;
+  EXPECT_MSG(dqm_store.Open(store_dir, err), err);
+
   std::int64_t reg_id = 0;
-  EXPECT_MSG(store.RecordRegimeInterval(
+  EXPECT_MSG(dqm_store.RecordRegimeInterval(
                  RegimeIntervalRecord{0, "camp-1", "QUIET", 1000, 5000, "dqm"}, reg_id, err),
              err);
   EXPECT(reg_id > 0);
-  EXPECT_MSG(store.RecordRegimeInterval(
+  EXPECT_MSG(dqm_store.RecordRegimeInterval(
                  RegimeIntervalRecord{0, "camp-1", "EXCAVATING", 5000, std::nullopt, "dqm"}, reg_id,
                  err),
              err);
 
-  // Batch insert 100 DQM 10s metrics + 10 alerts, then prune older half.
+  // Batch insert 100 DQM 10s metrics + 10 alerts into dqm.db, then prune older half.
   std::vector<DqmMetric10sRecord> batch;
   batch.reserve(100U);
   for (int i = 0; i < 100; ++i) {
@@ -485,7 +526,7 @@ void TestIovAndDqmLifecycle(const std::string& scratch_dir) {
     m.summary_json = R"({"ok":true})";
     batch.push_back(std::move(m));
   }
-  EXPECT_MSG(store.InsertDqmMetricsBatch(batch, err), err);
+  EXPECT_MSG(dqm_store.InsertDqmMetricsBatch(batch, err), err);
 
   for (int i = 0; i < 10; ++i) {
     std::int64_t alert_id = 0;
@@ -494,26 +535,30 @@ void TestIovAndDqmLifecycle(const std::string& scratch_dir) {
     a.severity = (i % 2 == 0) ? "WARN" : "CRITICAL";
     a.alarm_type = "HOT_STRIP";
     a.detail_json = R"({"strip":42})";
-    EXPECT_MSG(store.InsertDqmAlert(a, alert_id, err), err);
+    EXPECT_MSG(dqm_store.InsertDqmAlert(a, alert_id, err), err);
     EXPECT(alert_id > 0);
   }
 
   std::vector<DqmMetric10sRecord> queried_metrics;
-  EXPECT_MSG(store.QueryDqmMetrics("shentie-dev-3", 0, 999999, queried_metrics, err), err);
+  EXPECT_MSG(dqm_store.QueryDqmMetrics("shentie-dev-3", 0, 999999, queried_metrics, err), err);
   EXPECT(queried_metrics.size() == 100U);
 
   std::size_t del_metrics = 0;
   std::size_t del_alerts = 0;
-  EXPECT_MSG(store.PruneDqmOlderThan(10500, del_metrics, del_alerts, err), err);
+  EXPECT_MSG(dqm_store.PruneDqmOlderThan(10500, del_metrics, del_alerts, err), err);
   EXPECT(del_metrics == 50U);
   EXPECT(del_alerts == 5U);
 
-  EXPECT_MSG(store.QueryDqmMetrics("shentie-dev-3", 0, 999999, queried_metrics, err), err);
+  EXPECT_MSG(dqm_store.QueryDqmMetrics("shentie-dev-3", 0, 999999, queried_metrics, err), err);
   EXPECT(queried_metrics.size() == 50U);
 
   std::vector<DqmAlertRecord> queried_alerts;
-  EXPECT_MSG(store.QueryDqmAlerts(0, 999999, queried_alerts, err), err);
+  EXPECT_MSG(dqm_store.QueryDqmAlerts(0, 999999, queried_alerts, err), err);
   EXPECT(queried_alerts.size() == 5U);
+
+  std::string dqm_integrity;
+  EXPECT_MSG(dqm_store.VerifyIntegrity(dqm_integrity), dqm_integrity);
+  dqm_store.Close();
 
   std::string integrity;
   EXPECT_MSG(store.VerifyIntegrity(integrity), integrity);
@@ -581,17 +626,6 @@ void TestForkSigkillCrashRecovery(const std::string& scratch_dir) {
           std::int64_t iov_id = 0;
           (void)writer_store.PublishIov(iov, iov_id, child_err);
 
-          DqmMetric10sRecord m{};
-          m.source_id = "crash-src";
-          m.ts_utc_ns = ts;
-          m.trigger_rate_hz = 25.0;
-          m.burst_count = iter;
-          m.temp_mean_max = 31.0;
-          m.vt_mean_min = 3.3;
-          m.regime = "QUIET";
-          m.summary_json = "{}";
-          (void)writer_store.InsertDqmMetricsBatch({m}, child_err);
-
           if (!signaled && iter >= 3) {
             const char byte = 1;
             const ssize_t ignored = ::write(ready_pipe[1], &byte, 1);
@@ -625,8 +659,6 @@ void TestForkSigkillCrashRecovery(const std::string& scratch_dir) {
             ::_exit(4);
           }
         }
-        std::vector<DqmMetric10sRecord> metrics;
-        (void)reader_store.QueryDqmMetrics("crash-src", 0, 999999999999LL, metrics, child_err);
       }
     }
 

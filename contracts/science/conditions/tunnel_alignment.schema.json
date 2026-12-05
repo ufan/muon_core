@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/conditions/tunnel_alignment.schema.json",
+  "title": "TunnelAlignment",
+  "description": "Versioned tunnel design alignment mapping ring_no / chainage_m to SiteFrame coordinates and tunnel azimuth/grade for ExtrinsicsSynthesizer (ADR-018).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "site_origin_id", "ring_width_m", "waypoints"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "site_origin_id": { "type": "string", "minLength": 1 },
+    "ring_width_m": { "type": "number", "exclusiveMinimum": 0, "default": 1.5 },
+    "waypoints": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ring_no", "chainage_m", "x_m", "y_m", "z_m", "azimuth_deg", "grade_deg"],
+        "properties": {
+          "ring_no": { "type": "integer" },
+          "chainage_m": { "type": "number" },
+          "x_m": { "type": "number" },
+          "y_m": { "type": "number" },
+          "z_m": { "type": "number" },
+          "azimuth_deg": { "type": "number" },
+          "grade_deg": { "type": "number" }
+        }
+      }
+    }
+  }
+}

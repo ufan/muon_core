@@ -8,7 +8,10 @@
 #include <string>
 #include <string_view>
 
+#include "muon/conditions/channel_map.hh"
+#include "muon/conditions/conditions_store.hh"
 #include "muon/daq/stream/raw_stream_source.hh"
+#include "muon/preprocess/hit_calibrator.hh"
 #include "muon/preprocess/preprocess_runner.hh"
 
 namespace {
@@ -37,6 +40,10 @@ void PrintUsage(std::ostream& out, const char* prog) {
       << "  --max-seconds <seconds>               Stop after S wall-clock seconds (0 = unlimited)\n"
       << "  --burst-threshold-hz <n>              1-second trigger burst threshold in Hz (default: 100)\n"
       << "  --read-timeout-ms <ms>                Source Read() poll timeout in ms (default: 250)\n"
+      << "  --conditions-db <dir>                 Read-only conditions.db dir for HitCalibrator (optional)\n"
+      << "  --channel-map <dir|csv>               ChannelMap path for strip neighbor seeding (optional)\n"
+      << "  --calib-mode <online|offline>         HitCalibrator IOV mode (default: online)\n"
+      << "  --run-start-utc-ns <ns>               UTC anchor (ns) for HitCalibrator frame time\n"
       << "  --help, -h                            Show this help message and exit\n";
 }
 
@@ -106,6 +113,10 @@ int main(int argc, char** argv) {
   McapReplaySourceConfig replay_cfg{};
   PreprocessRunnerConfig runner_cfg{};
   std::string summary_json_path;
+  std::string conditions_db_dir;
+  std::string channel_map_path;
+  ConditionsMode calib_mode = ConditionsMode::kOnlineCausal;
+  std::int64_t run_start_utc_ns = 0;
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -212,6 +223,28 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
       }
       runner_cfg.read_timeout_ms = static_cast<int>(ms);
+    } else if (MatchesOption(arg, "--conditions-db")) {
+      if (!ExtractOption(argc, argv, i, "--conditions-db", conditions_db_dir)) return EXIT_FAILURE;
+    } else if (MatchesOption(arg, "--channel-map")) {
+      if (!ExtractOption(argc, argv, i, "--channel-map", channel_map_path)) return EXIT_FAILURE;
+    } else if (MatchesOption(arg, "--calib-mode")) {
+      if (!ExtractOption(argc, argv, i, "--calib-mode", val)) return EXIT_FAILURE;
+      if (val == "online" || val == "online_causal") {
+        calib_mode = ConditionsMode::kOnlineCausal;
+      } else if (val == "offline" || val == "offline_bracketed") {
+        calib_mode = ConditionsMode::kOfflineBracketed;
+      } else {
+        std::cerr << "error: invalid --calib-mode '" << val << "'\n";
+        return EXIT_FAILURE;
+      }
+    } else if (MatchesOption(arg, "--run-start-utc-ns")) {
+      if (!ExtractOption(argc, argv, i, "--run-start-utc-ns", val)) return EXIT_FAILURE;
+      std::uint64_t ns = 0;
+      if (!ParseUnsigned64(val, ns)) {
+        std::cerr << "error: invalid --run-start-utc-ns '" << val << "'\n";
+        return EXIT_FAILURE;
+      }
+      run_start_utc_ns = static_cast<std::int64_t>(ns);
     } else {
       std::cerr << "error: unknown option '" << arg << "'\n";
       PrintUsage(std::cerr, argv[0]);
@@ -235,10 +268,59 @@ int main(int argc, char** argv) {
     source = std::make_unique<McapReplaySource>(replay_cfg);
   }
 
-  PreprocessRunner runner(runner_cfg);
-  const PreprocessSummary summary = runner.Run(*source);
+  std::unique_ptr<muon::conditions::SqliteConditionsStore> ro_store;
+  std::optional<muon::conditions::ChannelMap> cmap;
+  std::unique_ptr<HitCalibrator> calibrator;
+  std::unique_ptr<CalibratingFrameSink> calib_sink;
 
-  const std::string summary_json = PreprocessSummaryToJson(summary, /*pretty=*/true);
+  if (!channel_map_path.empty()) {
+    muon::conditions::ChannelMap loaded{};
+    std::string cmap_err;
+    if (muon::conditions::LoadChannelMapFromLegacySiteDir(channel_map_path, loaded, cmap_err) ||
+        muon::conditions::ChannelMap::LoadFromDirectory(channel_map_path, nullptr, loaded,
+                                                        cmap_err)) {
+      cmap = std::move(loaded);
+    } else {
+      std::cerr << "error: failed to load --channel-map '" << channel_map_path << "': " << cmap_err
+                << "\n";
+      return EXIT_FAILURE;
+    }
+  }
+
+  if (!conditions_db_dir.empty()) {
+    ro_store = std::make_unique<muon::conditions::SqliteConditionsStore>();
+    std::string db_err;
+    if (!ro_store->OpenReadOnly(conditions_db_dir, db_err)) {
+      std::cerr << "error: failed to open read-only --conditions-db '" << conditions_db_dir
+                << "': " << db_err << "\n";
+      return EXIT_FAILURE;
+    }
+    HitCalibratorOptions hc_opts{};
+    hc_opts.thresholds.conditions_mode = calib_mode;
+    hc_opts.run_start_utc_ns = run_start_utc_ns;
+    calibrator = std::make_unique<HitCalibrator>(hc_opts, ro_store.get(), std::move(cmap));
+    calib_sink = std::make_unique<CalibratingFrameSink>(*calibrator, run_start_utc_ns);
+  }
+
+  PreprocessRunner runner(runner_cfg);
+  const PreprocessSummary summary = runner.Run(*source, calib_sink.get());
+
+  std::string summary_json = PreprocessSummaryToJson(summary, /*pretty=*/true);
+  if (calibrator) {
+    const auto pos = summary_json.rfind('}');
+    if (pos != std::string::npos) {
+      std::string extra = ",\n  \"hit_calibrator\": {\n"
+                          "    \"frames_calibrated\": " +
+                          std::to_string(calibrator->frames_calibrated()) +
+                          ",\n    \"raw_hits_seen\": " +
+                          std::to_string(calibrator->raw_hits_seen()) +
+                          ",\n    \"calibrated_hits_selected\": " +
+                          std::to_string(calibrator->calibrated_hits_selected()) +
+                          ",\n    \"errors\": " +
+                          std::to_string(calib_sink ? calib_sink->error_count() : 0U) + "\n  }\n}";
+      summary_json.replace(pos, 1U, extra);
+    }
+  }
   if (!summary_json_path.empty()) {
     std::ofstream out(summary_json_path, std::ios::out | std::ios::trunc);
     if (!out.is_open()) {

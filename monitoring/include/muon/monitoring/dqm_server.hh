@@ -25,14 +25,6 @@ enum class MicrophonicsRegime : std::uint8_t {
   return "QUIET";
 }
 
-// Optional external IMU / vibration / TBM PLC telemetry hint (POST /api/v1/dqm/external-telemetry).
-struct ExternalTelemetryHint {
-  bool tbm_excavating{false};
-  double vibration_rms_g{0.0};
-  std::string source{"external"};
-  std::int64_t received_utc_ns{0};
-};
-
 // Candidate stuck/hot strip flagged during QUIET regime (never during EXCAVATING).
 struct HotStripCandidate {
   std::uint8_t adm{0};
@@ -86,6 +78,7 @@ struct DqmStatusSnapshot {
   std::uint64_t observed_mono_ns{0};
 
   MicrophonicsRegime regime{MicrophonicsRegime::kQuiet};
+  std::string muon_intrinsic_noise_level{"quiet"};  // "quiet" | "elevated_coherent" | "extreme"
   std::int64_t regime_since_utc_ns{0};
   std::string regime_source{"detector"};
 
@@ -111,10 +104,6 @@ struct DqmStatusSnapshot {
   double baseline_rate_excavating_hz{0.0};
   std::uint64_t burst_count{0};
   std::uint64_t coherent_burst_count{0};
-
-  // External telemetry state
-  bool has_external_telemetry{false};
-  ExternalTelemetryHint last_external_telemetry{};
 
   // Active findings
   std::vector<HotStripCandidate> hot_strips{};
@@ -174,7 +163,6 @@ struct DqmServerCallbacks {
   std::function<std::vector<PlaneMetricsSnapshot>()> get_planes;
   std::function<std::vector<ChipMetricsSnapshot>()> get_chips;
   std::function<std::string()> render_openmetrics;
-  std::function<void(const ExternalTelemetryHint&)> on_external_telemetry;
 };
 
 // Strictly read-only DQM server boundary (ADR-015, ADR-017). Never commands DAQ or other domains.

@@ -40,6 +40,47 @@
         "contract_version": {
           "type": "integer",
           "minimum": 1
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "SafetyPreemptionVerb": {
+      "description": "Lease-exempt downward safety commands accepted in all modes including ManualHold (ADR-018).",
+      "type": "string",
+      "enum": [
+        "safe_standby",
+        "abort"
+      ]
+    },
+    "MaintenanceBypass": {
+      "description": "Explicit time-bounded maintenance interlock bypass with audit provenance (ADR-018).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "active",
+        "reason",
+        "issued_by",
+        "remaining_seconds"
+      ],
+      "properties": {
+        "active": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "issued_by": {
+          "type": "string"
+        },
+        "remaining_seconds": {
+          "type": "number",
+          "minimum": 0
         }
       }
     },

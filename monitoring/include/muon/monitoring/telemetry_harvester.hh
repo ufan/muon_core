@@ -39,10 +39,10 @@ struct SqliteDqmSinkConfig {
   std::size_t metrics_batch_size{1};
 };
 
-// Persists batched 10 s DQM metrics, DQM alerts, and regime intervals into IConditionsStore.
+// Persists batched 10 s DQM metrics, DQM alerts, and intrinsic burst intervals into IDqmStore (`dqm.db`).
 class SqliteDqmSink final : public ITelemetrySink {
  public:
-  SqliteDqmSink(muon::conditions::IConditionsStore* store, SqliteDqmSinkConfig config = {});
+  SqliteDqmSink(muon::conditions::IDqmStore* store, SqliteDqmSinkConfig config = {});
   ~SqliteDqmSink() override;
 
   void OnDqmSnapshot(const DqmStatusSnapshot& status,
@@ -60,7 +60,7 @@ class SqliteDqmSink final : public ITelemetrySink {
  private:
   void FlushMetricsLocked();
 
-  muon::conditions::IConditionsStore* store_{nullptr};
+  muon::conditions::IDqmStore* store_{nullptr};
   SqliteDqmSinkConfig config_{};
   mutable std::mutex mu_;
   std::uint64_t snapshot_ticks_{0};

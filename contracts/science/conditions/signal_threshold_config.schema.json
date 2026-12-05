@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/conditions/signal_threshold_config.schema.json",
+  "title": "SignalThresholdConfig",
+  "description": "Software dual-threshold hit/cluster selection config applied in HitCalibrator after time-indexed pedestal subtraction and gas-gain normalization (ADR-018).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "seed_sn_sigma",
+    "neighbor_sn_sigma",
+    "min_seed_charge_adc",
+    "conditions_mode"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "seed_sn_sigma": { "type": "number", "minimum": 1.0, "maximum": 20.0, "default": 5.0 },
+    "neighbor_sn_sigma": { "type": "number", "minimum": 0.5, "maximum": 15.0, "default": 3.0 },
+    "min_seed_charge_adc": { "type": "number", "minimum": 0.0, "default": 64.0 },
+    "apply_gas_gain_correction": { "type": "boolean", "default": true },
+    "conditions_mode": {
+      "type": "string",
+      "enum": ["online_causal", "offline_bracketed"],
+      "default": "online_causal"
+    }
+  }
+}

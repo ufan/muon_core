@@ -344,8 +344,8 @@ int main() {
     }
   }
 
-  // Open SQLite conditions store for SqliteDqmSink persistence.
-  SqliteConditionsStore store;
+  // Open dedicated SQLite DQM store (`dqm.db`, ADR-018) for SqliteDqmSink persistence.
+  SqliteDqmStore store;
   std::string store_err;
   EXPECT_MSG(store.Open(db_dir, store_err), store_err);
 
@@ -354,6 +354,8 @@ int main() {
   live_analyzer_cfg.instance_id = "dqm-e2e-live";
   live_analyzer_cfg.mode = "live";
   live_analyzer_cfg.campaign_id = "e2e-campaign";
+  live_analyzer_cfg.campaign.microphonics.excavating_enter_seconds = 1;
+  live_analyzer_cfg.campaign.microphonics.excavating_burst_rate_hz = 10.0;
   live_analyzer_cfg.channel_map = channel_map;
   DqmAnalyzer live_analyzer(live_analyzer_cfg);
 
@@ -555,23 +557,19 @@ int main() {
     EXPECT(metrics_resp.find("# EOF\n") != std::string::npos);
   }
 
-  // 4. POST /api/v1/dqm/external-telemetry invalid JSON -> RFC 9457 400 application/problem+json!
+  // 4. ADR-018: POST /api/v1/dqm/external-telemetry is removed from pure muon_dqm -> 404!
   {
-    const std::string bad_body = "{not valid json";
-    const std::string bad_resp = HttpExchange(
+    const std::string removed_resp = HttpExchange(
         port,
         "POST /api/v1/dqm/external-telemetry HTTP/1.1\r\nHost: localhost\r\n"
-        "Content-Type: application/json\r\nContent-Length: " +
-            std::to_string(bad_body.size()) + "\r\nConnection: close\r\n\r\n" + bad_body);
-    EXPECT(bad_resp.find("400 Bad Request") != std::string::npos);
-    EXPECT(bad_resp.find("application/problem+json") != std::string::npos);
-    EXPECT(bad_resp.find("<unknown>") == std::string::npos);
-    const json prob = json::parse(HttpBody(bad_resp));
-    EXPECT(prob.at("status").get<int>() == 400);
-    EXPECT(prob.at("error_code") == "MALFORMED_JSON");
+        "Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    EXPECT(removed_resp.find("200") == std::string::npos);
+    EXPECT(removed_resp.find("404") != std::string::npos ||
+           removed_resp.find("405") != std::string::npos ||
+           removed_resp.find("501") != std::string::npos);
   }
 
-  // 5. Live SSE /api/v1/dqm/events + valid POST /api/v1/dqm/external-telemetry -> live CloudEvent!
+  // 5. Live SSE /api/v1/dqm/events + muon-intrinsic coherent burst -> live CloudEvent!
   {
     int sse_fd = ConnectLoopback(port);
     EXPECT(sse_fd >= 0);
@@ -593,18 +591,30 @@ int main() {
       EXPECT(sse_buf.find("text/event-stream") != std::string::npos);
       EXPECT(sse_buf.find("\"specversion\":\"1.0\"") != std::string::npos);
 
-      // POST external TBM excavating hint -> triggers QUIET -> EXCAVATING + live SSE CloudEvent!
-      const std::string ext_body =
-          R"({"tbm_excavating":true,"vibration_rms_g":0.42,"source":"tbm_plc"})";
-      const std::string ext_resp = HttpExchange(
-          port,
-          "POST /api/v1/dqm/external-telemetry HTTP/1.1\r\nHost: localhost\r\n"
-          "Content-Type: application/json\r\nContent-Length: " +
-              std::to_string(ext_body.size()) + "\r\nConnection: close\r\n\r\n" + ext_body);
-      EXPECT(ext_resp.find("200 OK") != std::string::npos);
-      const json ext_json = json::parse(HttpBody(ext_resp));
-      EXPECT(ext_json.at("accepted").get<bool>());
-      EXPECT(ext_json.at("regime") == "EXCAVATING");
+      // Feed 12 muon-intrinsic coherent whole-plane burst triggers at detector sec=500, then flush!
+      for (std::uint32_t trig = 10000U; trig < 10012U; ++trig) {
+        DecodedBoardFrame bf{};
+        bf.source_index = 0;
+        bf.trigger_mode = 0x0BU;
+        bf.trigger_id = trig;
+        bf.event_key = trig;
+        bf.unwrapped_device_ticks = 500ULL * 125000000ULL;
+        bf.crc_ok = true;
+        for (std::uint8_t chip = 0; chip < 6U; ++chip) {
+          DecodedChipFrame cf{};
+          cf.chip_id = chip;
+          for (std::uint8_t ch_id = 1U; ch_id <= 24U; ++ch_id) {
+            DecodedHit h{};
+            h.channel_id = ch_id;
+            h.adc_raw = 20000U;
+            h.adc_signed = 20000;
+            cf.hits.push_back(h);
+          }
+          bf.chips.push_back(std::move(cf));
+        }
+        live_analyzer.OnDecodedFrame(bf);
+      }
+      live_analyzer.Flush();
 
       for (int i = 0; i < 30 && sse_buf.find("muon.dqm.regime.changed") == std::string::npos; ++i) {
         const ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), 0);
