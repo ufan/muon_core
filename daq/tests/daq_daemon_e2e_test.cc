@@ -1066,6 +1066,7 @@ int main() {
              {"campaign_id", "camp-e2e-2026"},
              {"run_type", "cosmic"},
              {"trigger_threshold_config_sha256", kExplicitTrigSha},
+             {"threshold_epoch_id", 7},
          }},
     };
     const std::string cfg2_resp =
@@ -1131,6 +1132,8 @@ int main() {
         rm.at("provenance").at("campaign_id") != "camp-e2e-2026" ||
         rm.at("provenance").at("run_type") != "cosmic" ||
         rm.at("provenance").at("trigger_threshold_config_sha256") != kExplicitTrigSha ||
+        rm.at("provenance").at("threshold_epoch_id") != 7 ||
+        rc.at("threshold_epoch_id") != 7 ||
         rc.at("acquisition_mode") != "cosmic" || rc.at("fired_strips") != 7 ||
         rc.at("threshold_count") != 7 || rc.at("trigger_layers") != 3 ||
         rc.at("campaign_id") != "camp-e2e-2026" || rc.at("run_type") != "cosmic" ||
@@ -1159,6 +1162,7 @@ int main() {
         att_doc.at("firmware_convention") != "field_relative" ||
         att_doc.at("campaign_id") != "camp-e2e-2026" || att_doc.at("run_type") != "cosmic" ||
         att_doc.at("trigger_threshold_config_sha256") != kExplicitTrigSha ||
+        att_doc.at("threshold_epoch_id") != 7 ||
         !att_doc.at("th_data").is_array() || att_doc.at("th_data").size() != 18U) {
       std::cerr << "dyn MCAP trigger_threshold_config attachment invalid: "
                 << dyn_col.attachments[0].payload << "\n";

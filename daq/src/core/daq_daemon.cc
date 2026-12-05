@@ -369,6 +369,9 @@ struct DaqDaemon::Impl {
     if (!config.trigger_threshold_config_sha256.empty()) {
       cond["trigger_threshold_config_sha256"] = config.trigger_threshold_config_sha256;
     }
+    if (config.threshold_epoch_id > 0U) {
+      cond["threshold_epoch_id"] = config.threshold_epoch_id;
+    }
     return cond;
   }
 
@@ -421,6 +424,9 @@ struct DaqDaemon::Impl {
       }
     }
     doc["trigger_threshold_config_sha256"] = prov.trigger_threshold_config_sha256;
+    if (prov.threshold_epoch_id > 0U) {
+      doc["threshold_epoch_id"] = prov.threshold_epoch_id;
+    }
     return doc.dump();
   }
 
@@ -501,6 +507,9 @@ struct DaqDaemon::Impl {
     if (!active_provenance.trigger_threshold_config_sha256.empty()) {
       provenance_json["trigger_threshold_config_sha256"] =
           active_provenance.trigger_threshold_config_sha256;
+    }
+    if (active_provenance.threshold_epoch_id > 0U) {
+      provenance_json["threshold_epoch_id"] = active_provenance.threshold_epoch_id;
     }
 
     const std::string effective_profile =
@@ -738,12 +747,16 @@ struct DaqDaemon::Impl {
     active_provenance.campaign_id = config.campaign_id;
     active_provenance.run_type = config.run_type;
     active_provenance.trigger_threshold_config_sha256 = config.trigger_threshold_config_sha256;
+    active_provenance.threshold_epoch_id = config.threshold_epoch_id;
     active_provenance.started_at = MakeHostTimestamp(boot_id);
     active_trigger_config_attachment_json =
         BuildTriggerThresholdConfigAttachmentJson(active_provenance);
     if (!active_provenance.trigger_threshold_config_sha256.empty()) {
       resolved_conditions_json["trigger_threshold_config_sha256"] =
           active_provenance.trigger_threshold_config_sha256;
+    }
+    if (active_provenance.threshold_epoch_id > 0U) {
+      resolved_conditions_json["threshold_epoch_id"] = active_provenance.threshold_epoch_id;
     }
 
     if (!recording_enabled) {
@@ -1304,6 +1317,7 @@ struct DaqDaemon::Impl {
         "campaign_id",
         "run_type",
         "trigger_threshold_config_sha256",
+        "threshold_epoch_id",
     };
     for (auto it = params.begin(); it != params.end(); ++it) {
       if (kAllowedKeys.count(it.key()) == 0U) {
@@ -1320,6 +1334,7 @@ struct DaqDaemon::Impl {
     std::string next_campaign_id = config.campaign_id;
     std::string next_run_type = config.run_type;
     std::string next_trig_cfg_sha = config.trigger_threshold_config_sha256;
+    std::uint64_t next_threshold_epoch_id = config.threshold_epoch_id;
 
     if (params.contains("work_mode") && params.contains("acquisition_mode")) {
       out_error = "specify only one of 'work_mode' or 'acquisition_mode'";
@@ -1607,6 +1622,19 @@ struct DaqDaemon::Impl {
       next_trig_cfg_sha = std::move(sha);
     }
 
+    if (params.contains("threshold_epoch_id")) {
+      if (!params["threshold_epoch_id"].is_number_integer()) {
+        out_error = "threshold_epoch_id must be a non-negative integer";
+        return false;
+      }
+      const auto ep = params["threshold_epoch_id"].get<std::int64_t>();
+      if (ep < 0) {
+        out_error = "threshold_epoch_id must be >= 0";
+        return false;
+      }
+      next_threshold_epoch_id = static_cast<std::uint64_t>(ep);
+    }
+
     // Commit validated configuration atomically while preserving adapter callbacks.
     if (config.mode == DaqBoardMode::kMock) {
       config.mock.board = next_board;
@@ -1643,6 +1671,7 @@ struct DaqDaemon::Impl {
     config.campaign_id = std::move(next_campaign_id);
     config.run_type = std::move(next_run_type);
     config.trigger_threshold_config_sha256 = std::move(next_trig_cfg_sha);
+    config.threshold_epoch_id = next_threshold_epoch_id;
     fsm.SetStorageState(IsRecordingConfigured() ? StorageState::kReady : StorageState::kDisabled);
     return true;
   }

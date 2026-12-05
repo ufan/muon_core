@@ -76,6 +76,20 @@
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
         },
+        "campaign_id": {
+          "type": "string"
+        },
+        "run_type": {
+          "type": "string"
+        },
+        "trigger_threshold_config_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "threshold_epoch_id": {
+          "type": "integer",
+          "minimum": 0
+        },
         "resolved_conditions": {
           "type": "object",
           "description": "Embedded snapshot of resolved run/detector configuration."

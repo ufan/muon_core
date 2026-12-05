@@ -61,6 +61,7 @@ struct DaqDaemonConfig {
   std::string campaign_id{};
   std::string run_type{};
   std::string trigger_threshold_config_sha256{};
+  std::uint64_t threshold_epoch_id{0};
 };
 
 // End-to-end muon_daqd runtime coordinator (daq:ADR-008, daq:ADR-009, daq:ADR-010).

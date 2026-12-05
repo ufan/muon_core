@@ -242,7 +242,7 @@ struct LegacyDemuxAdapter final : IDemuxSink {
 
 std::string EncodeProvenanceSummary(const mcap::KeyValueMap& kv) {
   std::ostringstream oss;
-  const std::array<const char*, 14> ordered_keys = {
+  const std::array<const char*, 15> ordered_keys = {
       "format_id",
       "run_id",
       "target_id",
@@ -254,6 +254,7 @@ std::string EncodeProvenanceSummary(const mcap::KeyValueMap& kv) {
       "campaign_id",
       "run_type",
       "trigger_threshold_config_sha256",
+      "threshold_epoch_id",
       "started_utc_ns",
       "started_mono_ns",
       "started_sync_state",
@@ -655,6 +656,9 @@ bool McapRawSegmentWriter::BeginSegment(const RunProvenance& provenance,
   }
   if (!provenance.trigger_threshold_config_sha256.empty()) {
     meta.metadata["trigger_threshold_config_sha256"] = provenance.trigger_threshold_config_sha256;
+  }
+  if (provenance.threshold_epoch_id > 0U) {
+    meta.metadata["threshold_epoch_id"] = std::to_string(provenance.threshold_epoch_id);
   }
   if (!impl_->writer.write(meta).ok() || !impl_->SinkOk()) {
     return false;
