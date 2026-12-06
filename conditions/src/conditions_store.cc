@@ -400,6 +400,11 @@ bool SqliteConditionsStore::Open(const std::string& store_dir, std::string& erro
         BEGIN
           SELECT RAISE(ABORT, 'conditions_iov is append-only');
         END;
+      CREATE TRIGGER IF NOT EXISTS trg_conditions_iov_no_delete
+        BEFORE DELETE ON conditions_iov
+        BEGIN
+          SELECT RAISE(ABORT, 'conditions_iov is append-only');
+        END;
     )sql");
     txn.commit();
 
@@ -615,7 +620,23 @@ bool SqliteConditionsStore::PublishIov(const IovRecord& iov,
   }
 
   try {
-    SQLite::Transaction txn(*impl_->db);
+    SQLite::Transaction txn(*impl_->db, SQLite::TransactionBehavior::IMMEDIATE);
+    if (!iov.valid_to_ns.has_value() && iov.revision == 1) {
+      SQLite::Statement mono_stmt(
+          *impl_->db,
+          "SELECT MAX(valid_from_ns) FROM conditions_iov "
+          "WHERE subsystem = ? AND tag = ? AND revision = 1 AND valid_to_ns IS NULL;");
+      mono_stmt.bind(1, iov.subsystem);
+      mono_stmt.bind(2, iov.tag);
+      if (mono_stmt.executeStep() && !mono_stmt.getColumn(0).isNull()) {
+        const std::int64_t prev_max = mono_stmt.getColumn(0).getInt64();
+        if (iov.valid_from_ns < prev_max) {
+          error_out = "PublishIov rejected non-monotonic open-ended valid_from_ns (" +
+                      std::to_string(iov.valid_from_ns) + " < " + std::to_string(prev_max) + ")";
+          return false;
+        }
+      }
+    }
     SQLite::Statement stmt(
         *impl_->db,
         "INSERT INTO conditions_iov "

@@ -28,7 +28,7 @@ void PrintUsage(std::ostream& out, const char* prog) {
       << "  --endpoint <uri>                      ZeroMQ PUB endpoint for --mode live\n"
       << "                                        (default: ipc:///tmp/muon_daq_raw.ipc)\n"
       << "  --topic <topic>                       ZeroMQ topic prefix (default: muon.daq.raw)\n"
-      << "  --rcvhwm <n>                          ZeroMQ subscriber RCVHWM (default: 256)\n"
+      << "  --rcvhwm <n>                          ZeroMQ subscriber RCVHWM (default: 512)\n"
       << "  --input <path>                        Run dir, .mcap file, or legacy .dat for --mode replay\n"
       << "  --pacing <max|original|scaled>        Replay pacing policy (default: max)\n"
       << "  --scale <float>                       Time scale factor for --pacing scaled (default: 1.0)\n"

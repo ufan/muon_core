@@ -7,6 +7,10 @@
 
 #include "muon/daq/core/device_state_machine.hh"
 
+#ifndef MUON_CORE_GIT_SHA
+#define MUON_CORE_GIT_SHA "dev0000"
+#endif
+
 namespace muon::daq {
 
 struct ControlServerConfig {
@@ -15,7 +19,7 @@ struct ControlServerConfig {
   int worker_threads{2};
   std::string instance_id{"muon-daqd-0"};
   std::string target_id{"fx3/gen1"};
-  std::string core_git_sha{"dev0000"};
+  std::string core_git_sha{MUON_CORE_GIT_SHA};
   // Optional Bearer / X-Muon-Auth-Token required on mutating POST control routes (P1-8).
   // Mandatory when bind_host is non-loopback.
   std::string auth_token{};

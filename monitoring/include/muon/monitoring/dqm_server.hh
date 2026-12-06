@@ -148,12 +148,16 @@ struct ChipMetricsSnapshot {
   bool drift_flagged{false};
 };
 
+#ifndef MUON_CORE_GIT_SHA
+#define MUON_CORE_GIT_SHA "dev0000"
+#endif
+
 struct DqmServerConfig {
   std::string bind_host{"127.0.0.1"};
   int port{8081};
   int worker_threads{2};
   std::string instance_id{"muon-dqm-0"};
-  std::string core_git_sha{"dev0000"};
+  std::string core_git_sha{MUON_CORE_GIT_SHA};
 };
 
 // Pure C++17 callback table decoupling transport implementations (libhv HTTP/SSE today,

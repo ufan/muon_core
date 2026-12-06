@@ -510,22 +510,29 @@ bool RunBoundaryAndDropResetTest() {
   c1.flags = muon::daq::kRawTapFlagRunStart;
   c1.bytes.assign(f2.begin(), f2.begin() + 1500);  // also truncated mid-frame at tail
 
-  // Chunk 2: simulates a ZMQ drop (dropped_chunks_before jumps 0 -> 3) followed by clean F2 stream.
+  // Chunk 2: simulates a ZMQ drop (seq 2 -> 6, gap=3) followed by partial mid-frame F2 prefix.
   muon::daq::RawStreamChunk c2{};
   c2.sequence_no = 6;
   c2.dropped_chunks_before = 3;
-  c2.bytes = f2;
+  c2.bytes.assign(f2.begin(), f2.begin() + 1500);
+
+  // Chunk 3: consecutive smaller ZMQ drop (seq 6 -> 9, gap=2 < prev 3) followed by clean F2 stream.
+  muon::daq::RawStreamChunk c3{};
+  c3.sequence_no = 9;
+  c3.dropped_chunks_before = 2;
+  c3.bytes = f2;
 
   std::vector<muon::daq::RawStreamChunk> chunks;
   chunks.push_back(std::move(c0));
   chunks.push_back(std::move(c1));
   chunks.push_back(std::move(c2));
+  chunks.push_back(std::move(c3));
   ScriptedChunkSource src(std::move(chunks));
   PreprocessRunner runner;
   const PreprocessSummary sum = runner.Run(src);
 
   if (sum.crc_errors != 0U || sum.invalid_frames != 0U || sum.decoded_frames < 330U ||
-      sum.dropped_chunks_reported != 3U) {
+      sum.dropped_chunks_reported != 5U) {
     std::cerr << "P1-10 boundary/drop reset test failed: decoded=" << sum.decoded_frames
               << " crc_errors=" << sum.crc_errors << " invalid=" << sum.invalid_frames
               << " dropped=" << sum.dropped_chunks_reported << "\n";

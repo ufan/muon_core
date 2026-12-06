@@ -1,5 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
 project(MuonCore VERSION 0.1.0 LANGUAGES C CXX)
+find_package(Git QUIET)
+set(MUON_CORE_GIT_SHA "dev0000")
+if(Git_FOUND)
+  execute_process(
+    COMMAND ${GIT_EXECUTABLE} rev-parse --short=12 HEAD
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE _muon_core_git_sha
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+  if(_muon_core_git_sha)
+    set(MUON_CORE_GIT_SHA "${_muon_core_git_sha}")
+  endif()
+endif()
+add_compile_definitions(MUON_CORE_GIT_SHA="${MUON_CORE_GIT_SHA}")
 include(CTest)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)

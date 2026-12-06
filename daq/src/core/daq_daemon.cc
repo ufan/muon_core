@@ -735,6 +735,13 @@ struct DaqDaemon::Impl {
     const std::string run_id = FormatRunId(seq);
 
     resolved_conditions_json = BuildResolvedConditionsJson();
+    if (!config.trigger_threshold_config_sha256.empty()) {
+      resolved_conditions_json["trigger_threshold_config_sha256"] =
+          config.trigger_threshold_config_sha256;
+    }
+    if (config.threshold_epoch_id > 0U) {
+      resolved_conditions_json["threshold_epoch_id"] = config.threshold_epoch_id;
+    }
     const std::string cond_str = resolved_conditions_json.dump();
 
     active_provenance = RunProvenance{};
@@ -752,13 +759,6 @@ struct DaqDaemon::Impl {
     active_provenance.started_at = MakeHostTimestamp(boot_id);
     active_trigger_config_attachment_json =
         BuildTriggerThresholdConfigAttachmentJson(active_provenance);
-    if (!active_provenance.trigger_threshold_config_sha256.empty()) {
-      resolved_conditions_json["trigger_threshold_config_sha256"] =
-          active_provenance.trigger_threshold_config_sha256;
-    }
-    if (active_provenance.threshold_epoch_id > 0U) {
-      resolved_conditions_json["threshold_epoch_id"] = active_provenance.threshold_epoch_id;
-    }
 
     if (!recording_enabled) {
       (void)WriteManifestLocked(nullptr);
@@ -1484,6 +1484,12 @@ struct DaqDaemon::Impl {
       next_board.chip_thresholds.clear();
       next_th_file.clear();
       next_th_sha.clear();
+      if (!params.contains("trigger_threshold_config_sha256")) {
+        next_trig_cfg_sha.clear();
+      }
+      if (!params.contains("threshold_epoch_id")) {
+        next_threshold_epoch_id = 0U;
+      }
     }
 
     if (has_th_file) {
@@ -1604,6 +1610,15 @@ struct DaqDaemon::Impl {
         return false;
       }
       next_run_type = std::move(rt);
+      if (next_run_type == "baseline_calib") {
+        // Baseline calibration runs must not inherit stale physics threshold provenance.
+        if (!params.contains("trigger_threshold_config_sha256")) {
+          next_trig_cfg_sha.clear();
+        }
+        if (!params.contains("threshold_epoch_id")) {
+          next_threshold_epoch_id = 0U;
+        }
+      }
     }
 
     if (params.contains("trigger_threshold_config_sha256")) {

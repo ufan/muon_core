@@ -109,7 +109,8 @@ std::uint64_t NowMonoNs() {
 }
 
 bool IsLoopbackBindHost(std::string_view host) noexcept {
-  return host.empty() || host == "127.0.0.1" || host == "::1" || host == "localhost";
+  // Never treat empty string as loopback: libhv maps "" to INADDR_ANY (0.0.0.0).
+  return host == "127.0.0.1" || host == "::1" || host == "localhost";
 }
 
 bool ConstantTimeEquals(std::string_view a, std::string_view b) noexcept {
@@ -121,14 +122,25 @@ bool ConstantTimeEquals(std::string_view a, std::string_view b) noexcept {
   return diff == 0U;
 }
 
+bool HasBearerPrefixIgnoreCase(std::string_view hdr) noexcept {
+  constexpr std::string_view kBearer = "bearer ";
+  if (hdr.size() <= kBearer.size()) return false;
+  for (std::size_t i = 0; i < kBearer.size(); ++i) {
+    if (static_cast<char>(std::tolower(static_cast<unsigned char>(hdr[i]))) != kBearer[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool VerifyBearerToken(std::string_view auth_header,
                        std::string_view alt_header,
                        std::string_view expected) noexcept {
   if (expected.empty()) return true;
   if (!alt_header.empty() && ConstantTimeEquals(alt_header, expected)) return true;
-  constexpr std::string_view kBearer = "Bearer ";
-  if (auth_header.size() > kBearer.size() && auth_header.substr(0, kBearer.size()) == kBearer) {
-    return ConstantTimeEquals(auth_header.substr(kBearer.size()), expected);
+  constexpr std::size_t kBearerLen = 7U;
+  if (HasBearerPrefixIgnoreCase(auth_header)) {
+    return ConstantTimeEquals(auth_header.substr(kBearerLen), expected);
   }
   return false;
 }
@@ -147,7 +159,7 @@ void AuditDaqControlAction(std::string_view endpoint,
       {"request_id", std::string(request_id)},
       {"authorized", authorized},
   };
-  std::cerr << "[AUDIT] " << rec.dump() << "\n";
+  std::cerr << "[AUDIT] " << rec.dump(-1, ' ', false, Json::error_handler_t::replace) << "\n";
 }
 
 int SetJsonResponse(HttpResponse* resp,
@@ -157,7 +169,7 @@ int SetJsonResponse(HttpResponse* resp,
   // Mandatory Stage-2 libhv guardrail: ALWAYS use SetHeader("Content-Type", ...)
   // (never SetContentType(const char*), which outputs "<unknown>" for RFC 9457 & OpenMetrics).
   resp->SetHeader("Content-Type", media_type);
-  resp->SetBody(body.dump());
+  resp->SetBody(body.dump(-1, ' ', false, Json::error_handler_t::replace));
   return status_code;
 }
 

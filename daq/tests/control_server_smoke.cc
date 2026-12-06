@@ -315,6 +315,17 @@ int main() {
       return EXIT_FAILURE;
     }
 
+    // Empty bind_host maps to INADDR_ANY in libhv and must also be refused without auth_token.
+    ControlServerConfig empty_host_cfg{};
+    empty_host_cfg.bind_host = "";
+    empty_host_cfg.port = PickFreeTcpPort();
+    LibhvControlServer empty_host_srv(empty_host_cfg, auth_fsm);
+    if (empty_host_srv.Start()) {
+      std::cerr << "empty bind_host without auth_token should have failed\n";
+      empty_host_srv.Stop();
+      return EXIT_FAILURE;
+    }
+
     ControlServerConfig auth_cfg{};
     auth_cfg.bind_host = "127.0.0.1";
     auth_cfg.port = PickFreeTcpPort();
@@ -330,6 +341,18 @@ int main() {
         aport, "GET /api/v1/daq/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     if (st_r.find("200 OK") == std::string::npos) {
       std::cerr << "GET /status failed under auth_token:\n" << st_r << "\n";
+      auth_srv.Stop();
+      return EXIT_FAILURE;
+    }
+    // Non-UTF-8 bytes in X-Muon-Caller-Id must not crash the audit logger / event loop.
+    const std::string bad_utf8_r = HttpExchange(
+        aport,
+        std::string("POST /api/v1/daq/commands/connect HTTP/1.1\r\nHost: localhost\r\n"
+                    "X-Muon-Caller-Id: bad-\xFF\xFE-caller\r\nContent-Type: "
+                    "application/json\r\nContent-Length: ") +
+            std::to_string(conn_body.size()) + "\r\nConnection: close\r\n\r\n" + conn_body);
+    if (bad_utf8_r.find("401 Unauthorized") == std::string::npos) {
+      std::cerr << "expected 401 with invalid UTF-8 caller header:\n" << bad_utf8_r << "\n";
       auth_srv.Stop();
       return EXIT_FAILURE;
     }

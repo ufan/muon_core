@@ -437,6 +437,7 @@ PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
   const int timeout_ms = (config_.read_timeout_ms > 0) ? config_.read_timeout_ms : 100;
   bool first_chunk_seen = false;
   std::uint64_t prev_dropped_chunks = 0;
+  std::uint64_t prev_sequence_no = 0;
   muon::daq::RawStreamChunk chunk{};
 
   while (!stop_requested()) {
@@ -473,11 +474,17 @@ PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
     ++summary.chunks_read;
     summary.raw_bytes_read += chunk.bytes.size();
     const bool run_start_flag = (chunk.flags & muon::daq::kRawTapFlagRunStart) != 0U;
-    const bool drop_occurred = chunk.dropped_chunks_before > prev_dropped_chunks;
-    if (chunk.dropped_chunks_before > summary.dropped_chunks_reported) {
+    const bool seq_gap_occurred =
+        first_chunk_seen && (chunk.sequence_no > prev_sequence_no + 1U);
+    const bool drop_occurred =
+        seq_gap_occurred || (chunk.dropped_chunks_before > prev_dropped_chunks);
+    if (seq_gap_occurred) {
+      summary.dropped_chunks_reported += (chunk.sequence_no - prev_sequence_no - 1U);
+    } else if (chunk.dropped_chunks_before > summary.dropped_chunks_reported) {
       summary.dropped_chunks_reported = chunk.dropped_chunks_before;
     }
     prev_dropped_chunks = chunk.dropped_chunks_before;
+    prev_sequence_no = chunk.sequence_no;
 
     if (first_chunk_seen && (run_start_flag || drop_occurred)) {
       // Clear any partial FX3 frame bytes stashed across a run transition (e.g. 0x0F -> 0x0B)
