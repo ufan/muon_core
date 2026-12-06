@@ -1,0 +1,152 @@
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <vector>
+
+#include "muon/edm/batch_frame.hh"
+#include "muon/edm/canonical_tracks.hh"
+#include "muon/edm/column_schema.hh"
+#include "muon/edm/flat_table.hh"
+#include "muon/edm/ids.hh"
+#include "muon/edm/planar_edm.hh"
+#include "muon/edm/sha256.hh"
+#include "muon/edm/time.hh"
+
+namespace {
+
+using namespace muon::edm;
+
+TEST_CASE("EDM ID bitpacking matches ElecID32 and DetID32 layout", "[edm]") {
+  const auto eid = MakeElecId32(3U, 1U, 127U);
+  REQUIRE(ElecIdAdm(eid) == 3U);
+  REQUIRE(ElecIdChip(eid) == 1U);
+  REQUIRE(ElecIdChannel(eid) == 127U);
+
+  const auto did = MakeDetId32(2, 'Y', 255);
+  REQUIRE(DetIdLayer(did) == 2);
+  REQUIRE(DetIdAxis(did) == 'Y');
+  REQUIRE(DetIdStrip(did) == 255);
+}
+
+TEST_CASE("FlatTable CSR slicing, capacity retention, and binary roundtrip", "[edm]") {
+  FlatTable<SpacePoint> table;
+  table.reserve(8, 2);
+
+  table.begin_event();
+  SpacePoint sp0;
+  sp0.event_key = 100U;
+  sp0.layer = 0;
+  sp0.x_mm = -12.5;
+  sp0.y_mm = 42.0;
+  sp0.z_mm = 150.0;
+  sp0.x_cluster = OneToOne<Cluster1D>{0U};
+  sp0.y_cluster = OneToOne<Cluster1D>{1U};
+  table.push_back(sp0);
+  table.end_event();
+
+  table.begin_event();
+  SpacePoint sp1;
+  sp1.event_key = 200U;
+  sp1.layer = 1;
+  sp1.x_mm = 8.25;
+  sp1.y_mm = -5.5;
+  sp1.z_mm = 0.0;
+  sp1.x_cluster = OneToOne<Cluster1D>{2U};
+  sp1.y_cluster = OneToOne<Cluster1D>{3U};
+  table.push_back(sp1);
+  table.end_event();
+
+  REQUIRE(table.EventCount() == 2U);
+  REQUIRE(table.RowCount() == 2U);
+  REQUIRE(table.event_slice(0).size == 1U);
+  REQUIRE(table.event_slice(1)[0].x_mm == Catch::Approx(8.25));
+
+  std::vector<std::byte> encoded;
+  REQUIRE(table.SerializeBinary(encoded));
+
+  FlatTable<SpacePoint> decoded;
+  std::size_t consumed = 0U;
+  REQUIRE(decoded.DeserializeBinary(encoded.data(), encoded.size(), consumed));
+  REQUIRE(consumed == encoded.size());
+  REQUIRE(decoded.RowCount() == 2U);
+  REQUIRE(decoded.EventCount() == 2U);
+  REQUIRE(decoded[0].x_cluster.index == 0U);
+  REQUIRE(decoded[1].y_cluster.index == 3U);
+  REQUIRE(decoded[1].z_mm == Catch::Approx(0.0));
+
+  const std::size_t cap_before = table.rows().capacity();
+  table.clear_keep_capacity();
+  REQUIRE(table.RowCount() == 0U);
+  REQUIRE(table.EventCount() == 0U);
+  REQUIRE(table.rows().capacity() == cap_before);
+}
+
+TEST_CASE("FrameDepot recycles FrameLease without leaks and preserves column capacity", "[edm]") {
+  RegisterBuiltinEdmColumns();
+
+  BatchSchema schema;
+  std::string err;
+  const SlotId digi_slot =
+      schema.DeclareColumn("digis.raw", RawDigi::kTypeName, "decoder", &err);
+  REQUIRE(digi_slot != kInvalidSlotId);
+  REQUIRE(schema.DeclareColumn("digis.raw", CalibDigi::kTypeName, "other", &err) ==
+          kInvalidSlotId);
+  REQUIRE(!schema.ClaimWriter("digis.raw", "other_writer", &err));
+
+  std::atomic<int> recycle_pulses{0};
+  {
+    FrameDepot depot(2U, schema, DepotKind::kReadout);
+    depot.SetOnRecycle([&]() { recycle_pulses.fetch_add(1, std::memory_order_relaxed); });
+
+    REQUIRE(depot.capacity() == 2U);
+    REQUIRE(depot.available() == 2U);
+
+    FrameLease lease1 = depot.TryAcquire();
+    REQUIRE(lease1.valid());
+    REQUIRE(lease1.ref_count() == 1U);
+    lease1->set_batch_id(77U);
+
+    auto& col = lease1->MutableColumn<RawDigi>(digi_slot);
+    col.reserve(64U);
+    RawDigi d;
+    d.adc_raw = 16000U;
+    col.push_back(d);
+    REQUIRE(lease1->SlotWritten(digi_slot));
+
+    FrameLease copy = lease1;
+    REQUIRE(copy.ref_count() == 2U);
+
+    FrameLease lease2 = depot.TryAcquire();
+    REQUIRE(lease2.valid());
+    REQUIRE(!depot.TryAcquire().valid());
+
+    lease1.reset();
+    REQUIRE(copy.ref_count() == 1U);
+    REQUIRE(depot.available() == 0U);
+
+    copy.reset();
+    REQUIRE(depot.available() == 1U);
+    REQUIRE(recycle_pulses.load() == 1);
+
+    FrameLease recycled = depot.TryAcquire();
+    REQUIRE(recycled.valid());
+    REQUIRE(recycled->ConstColumn<RawDigi>(digi_slot).RowCount() == 0U);
+    REQUIRE(recycled->ConstColumn<RawDigi>(digi_slot).rows().capacity() >= 64U);
+  }
+  REQUIRE(recycle_pulses.load() >= 2);
+}
+
+TEST_CASE("Sha256 and HostTimestamp delegate cleanly without DAQ headers", "[edm]") {
+  const auto ts = CaptureHostTimestamp();
+  REQUIRE(ts.mono_ns > 0U);
+  REQUIRE(!ts.boot_id.empty());
+
+  const auto h = ComputeSha256Hex("muon-v3-edm");
+  REQUIRE(h.size() == 64U);
+
+  const std::byte msg[] = {std::byte{0xAA}, std::byte{0x55}};
+  REQUIRE(ComputeCrc32Mpeg2(msg, 2U) != 0U);
+}
+
+}  // namespace

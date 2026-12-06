@@ -17,10 +17,10 @@
 #include <utility>
 #include <vector>
 
+#include <muon/wire/fx3/protocol.hh>
 #include <nlohmann/json.hpp>
 
 #include "muon/conditions/tabular_csv.hh"
-#include "muon/daq/hardware/fx3_protocol.hh"
 
 namespace muon::calibration {
 namespace {
@@ -35,44 +35,12 @@ const std::vector<std::string>& CanonicalPedestalCsvHeaders() {
   return kHeaders;
 }
 
-const char* SyncStateToString(muon::daq::SyncState state) noexcept {
-  switch (state) {
-    case muon::daq::SyncState::kSyncedNtp:
-      return "synced_ntp";
-    case muon::daq::SyncState::kSyncedPtp:
-      return "synced_ptp";
-    case muon::daq::SyncState::kSyncedGnss:
-      return "synced_gnss";
-    case muon::daq::SyncState::kHoldover:
-      return "holdover";
-    case muon::daq::SyncState::kUnsynced:
-      return "unsynced";
-  }
-  return "unsynced";
+const char* SyncStateToString(muon::edm::SyncState state) noexcept {
+  return muon::edm::ToString(state);
 }
 
-bool ParseSyncState(std::string_view text, muon::daq::SyncState& out) noexcept {
-  if (text == "synced_ntp") {
-    out = muon::daq::SyncState::kSyncedNtp;
-    return true;
-  }
-  if (text == "synced_ptp") {
-    out = muon::daq::SyncState::kSyncedPtp;
-    return true;
-  }
-  if (text == "synced_gnss") {
-    out = muon::daq::SyncState::kSyncedGnss;
-    return true;
-  }
-  if (text == "holdover") {
-    out = muon::daq::SyncState::kHoldover;
-    return true;
-  }
-  if (text == "unsynced") {
-    out = muon::daq::SyncState::kUnsynced;
-    return true;
-  }
-  return false;
+[[maybe_unused]] bool ParseSyncState(std::string_view text, muon::edm::SyncState& out) noexcept {
+  return muon::edm::ParseSyncState(std::string(text), out);
 }
 
 std::string ReadBootId() {
@@ -111,7 +79,7 @@ bool IsValidSha256Hex(std::string_view s) noexcept {
   return true;
 }
 
-nlohmann::json HostTimestampToJson(const muon::daq::HostTimestamp& ts) {
+nlohmann::json HostTimestampToJson(const muon::edm::HostTimestamp& ts) {
   return nlohmann::json{
       {"utc_ns", ts.utc_ns},
       {"mono_ns", ts.mono_ns},
@@ -122,7 +90,7 @@ nlohmann::json HostTimestampToJson(const muon::daq::HostTimestamp& ts) {
 }
 
 bool ParseHostTimestampJson(const nlohmann::json& j,
-                            muon::daq::HostTimestamp& out,
+                            muon::edm::HostTimestamp& out,
                             std::string& error_out) {
   try {
     out.utc_ns = j.at("utc_ns").get<std::uint64_t>();
@@ -204,7 +172,7 @@ class BaselineSampleCollector final : public muon::preprocess::IDecodedFrameSink
     if (!frame.crc_ok) {
       return;
     }
-    if (require_baseline_mode_ && frame.trigger_mode != muon::daq::kFx3UsbModeBaseline) {
+    if (require_baseline_mode_ && frame.trigger_mode != muon::wire::fx3::kUsbModeBaseline) {
       return;
     }
     if (frame.source_index >= muon::preprocess::kMaxPreprocessAdms) {
@@ -302,8 +270,8 @@ bool ParseOperatingRegime(std::string_view text, OperatingRegime& out) noexcept 
   return false;
 }
 
-muon::daq::HostTimestamp CaptureHostTimestamp() {
-  muon::daq::HostTimestamp ts{};
+muon::edm::HostTimestamp CaptureHostTimestamp() {
+  muon::edm::HostTimestamp ts{};
   ts.utc_ns = static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::system_clock::now().time_since_epoch())
@@ -314,7 +282,7 @@ muon::daq::HostTimestamp CaptureHostTimestamp() {
           .count());
   ts.boot_id = ReadBootId();
   ts.uncertainty_ns = 5000000U;
-  ts.sync_state = muon::daq::SyncState::kUnsynced;
+  ts.sync_state = muon::edm::SyncState::kUnsynced;
   return ts;
 }
 
@@ -322,7 +290,7 @@ BaselineExtractor::BaselineExtractor(BaselineExtractorConfig config)
     : config_(std::move(config)) {}
 
 BaselineExtractionResult BaselineExtractor::Extract(
-    muon::daq::IRawStreamSource& source,
+    muon::preprocess::IRawChunkSource& source,
     const muon::conditions::ChannelMap* channel_map,
     bool manage_source_lifecycle) const {
   BaselineExtractionResult result{};
@@ -474,7 +442,7 @@ BaselineExtractionResult BaselineExtractor::Extract(
     min_frames_adm = 0U;
   }
 
-  const muon::daq::HostTimestamp now_ts = CaptureHostTimestamp();
+  const muon::edm::HostTimestamp now_ts = CaptureHostTimestamp();
   PedestalCalibrationMeta meta{};
   meta.schema_version = 1;
   meta.snapshot_id = config_.snapshot_id.empty()

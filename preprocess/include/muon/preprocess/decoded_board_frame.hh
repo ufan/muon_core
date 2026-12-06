@@ -4,8 +4,8 @@
 #include <string>
 #include <vector>
 
-#include "muon/daq/persistence/sha256.hh"
-#include "muon/daq/stream/raw_stream_source.hh"
+#include "muon/edm/sha256.hh"
+#include "muon/edm/time.hh"
 
 namespace muon::preprocess {
 
@@ -86,7 +86,7 @@ struct DecodedBoardFrame {
   std::uint64_t unwrapped_device_ticks{0};
   std::uint64_t host_receive_mono_ns{0};
   std::uint64_t recorded_mono_ns{0};
-  muon::daq::RawClockPolicy clock_policy{muon::daq::RawClockPolicy::kLiveEdge};
+  muon::edm::RawClockPolicy clock_policy{muon::edm::RawClockPolicy::kLiveEdge};
   std::uint64_t raw_stream_offset{0};
   std::uint32_t raw_byte_length{0};
   bool crc_ok{false};
@@ -101,6 +101,6 @@ struct DecodedBoardFrame {
 // (`run_id`, `stream_id`, `host_receive_mono_ns`, `recorded_mono_ns`, `clock_policy`,
 // `raw_stream_offset`) so live ZMQ capture and offline MCAP/.dat replay produce the
 // exact same 64-char SHA-256 parity digest.
-void HashDecodedFrame(muon::daq::Sha256Hasher& hasher, const DecodedBoardFrame& frame) noexcept;
+void HashDecodedFrame(muon::edm::Sha256Hasher& hasher, const DecodedBoardFrame& frame) noexcept;
 
 }  // namespace muon::preprocess

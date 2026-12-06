@@ -10,9 +10,9 @@
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
 #include "muon/conditions/schema_validator.hh"
-#include "muon/daq/stream/raw_stream_source.hh"
-#include "muon/daq/types/time.hh"
+#include "muon/edm/time.hh"
 #include "muon/preprocess/preprocess_runner.hh"
+#include "muon/preprocess/raw_chunk_source.hh"
 
 namespace muon::calibration {
 
@@ -45,7 +45,7 @@ struct PedestalCalibrationMeta {
   std::string campaign_id{};
   std::string source_baseline_run_id{};
   std::string channel_map_sha256{};
-  muon::daq::HostTimestamp created_at{};
+  muon::edm::HostTimestamp created_at{};
   HvState hv_state{HvState::kOnNominal};
   OperatingRegime regime{OperatingRegime::kQuiet};
   PedestalEstimator estimator{PedestalEstimator::kGuoLm3x3};
@@ -87,7 +87,7 @@ struct BaselineExtractionResult {
   muon::preprocess::PreprocessSummary preprocess_summary{};
 };
 
-// Consumes any muon::daq::IRawStreamSource (e.g. McapReplaySource on a 0x0F baseline run)
+// Consumes any muon::preprocess::IRawChunkSource (e.g. RawDatChunkSource on a 0x0F baseline run)
 // via PreprocessRunner + IDecodedFrameSink, fits pedestals across all populated channels,
 // cross-checks against an optional authoritative ChannelMap, and builds a canonical
 // PedestalCalibrationSnapshot.
@@ -98,7 +98,7 @@ class BaselineExtractor {
   [[nodiscard]] const BaselineExtractorConfig& config() const noexcept { return config_; }
 
   [[nodiscard]] BaselineExtractionResult Extract(
-      muon::daq::IRawStreamSource& source,
+      muon::preprocess::IRawChunkSource& source,
       const muon::conditions::ChannelMap* channel_map = nullptr,
       bool manage_source_lifecycle = true) const;
 
@@ -155,6 +155,6 @@ inline constexpr const char* kPedestalIovDefaultTag = "default";
                                                  std::string& error_out);
 
 // Captures current UTC + CLOCK_MONOTONIC + /proc/sys/kernel/random/boot_id into HostTimestamp.
-[[nodiscard]] muon::daq::HostTimestamp CaptureHostTimestamp();
+[[nodiscard]] muon::edm::HostTimestamp CaptureHostTimestamp();
 
 }  // namespace muon::calibration

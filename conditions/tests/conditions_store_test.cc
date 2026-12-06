@@ -21,6 +21,7 @@
 #include "muon/conditions/campaign_config.hh"
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
+#include "muon/conditions/detector_geometry.hh"
 #include "muon/conditions/schema_validator.hh"
 #include "muon/conditions/tabular_csv.hh"
 
@@ -373,6 +374,27 @@ void TestLegacyShentieChannelMap(const muon::conditions::SchemaValidator& valida
   EXPECT(reloaded.meta().payload_format == kPayloadFormatCsvZstV1);
   EXPECT(reloaded.Lookup(0, 0, 0)->strip == 231);
   EXPECT(reloaded.Lookup(2, 5, 127)->strip == 23);
+
+  // Verify DetectorGeometry loading for both shentie (3 layers) and nankeda (4 layers).
+  DetectorGeometry shentie_geom;
+  EXPECT_MSG(DetectorGeometry::LoadFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR, shentie_geom, err),
+             err);
+  EXPECT(shentie_geom.layer_count() == 3U);
+  EXPECT(std::abs(shentie_geom.Layer(2)->z_mm - (-147.0)) < 1e-6);
+  EXPECT(!shentie_geom.Plane(2, 'X')->is_pos);
+  EXPECT(std::abs(shentie_geom.StripToLocalMm(0, 'X', 0.0) - (-204.0)) < 1e-6);
+  EXPECT(std::abs(shentie_geom.StripToLocalMm(2, 'X', 0.0) - 204.0) < 1e-6);
+
+  DetectorGeometry nankeda_geom;
+  EXPECT_MSG(DetectorGeometry::LoadFromLegacySiteDir(MUON_LEGACY_NANKEDA_DIR, nankeda_geom, err),
+             err);
+  EXPECT(nankeda_geom.layer_count() == 4U);
+  EXPECT(std::abs(nankeda_geom.Layer(1)->z_mm - 89.0) < 1e-6);
+  ChannelMap nankeda_map;
+  EXPECT_MSG(nankeda_geom.LoadChannelMapFromLegacySiteDir(MUON_LEGACY_NANKEDA_DIR, nankeda_map, err),
+             err);
+  EXPECT(nankeda_map.adm_count() == 4U);
+  EXPECT(nankeda_map.mapped_count() == 3072U);
 }
 
 void TestIovAndDqmLifecycle(const std::string& scratch_dir) {

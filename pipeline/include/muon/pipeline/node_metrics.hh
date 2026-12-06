@@ -1,0 +1,120 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "muon/edm/batch_frame.hh"
+
+namespace muon::pipeline {
+
+enum class MetricsMode : std::uint8_t {
+  kOff = 0,
+  kBasic = 1,
+  kPhysicsHist = 2,
+};
+
+[[nodiscard]] inline bool ParseMetricsMode(std::string_view text, MetricsMode& out) noexcept {
+  if (text == "off") {
+    out = MetricsMode::kOff;
+    return true;
+  }
+  if (text == "basic") {
+    out = MetricsMode::kBasic;
+    return true;
+  }
+  if (text == "physics_hist") {
+    out = MetricsMode::kPhysicsHist;
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] inline const char* MetricsModeName(MetricsMode m) noexcept {
+  switch (m) {
+    case MetricsMode::kOff:
+      return "off";
+    case MetricsMode::kBasic:
+      return "basic";
+    case MetricsMode::kPhysicsHist:
+      return "physics_hist";
+  }
+  return "off";
+}
+
+struct Histogram1D {
+  std::string name{};
+  double min_val{0.0};
+  double max_val{1.0};
+  std::vector<std::uint64_t> bins{};
+  std::uint64_t underflow{0};
+  std::uint64_t overflow{0};
+  std::uint64_t entries{0};
+
+  void Fill(double val) noexcept;
+};
+
+struct StageMetricsSnapshot {
+  std::string stage_id{};
+  std::string stage_type{};
+  MetricsMode mode{MetricsMode::kOff};
+  std::uint64_t frames_in{0};
+  std::uint64_t frames_out{0};
+  std::uint64_t rows_in{0};
+  std::uint64_t rows_out{0};
+  std::uint64_t errors{0};
+  std::uint64_t tap_received{0};
+  std::uint64_t tap_delivered{0};
+  std::uint64_t tap_dropped{0};
+  std::uint64_t latency_ns_sum{0};
+  std::uint64_t latency_ns_max{0};
+  std::array<std::uint64_t, 16> latency_log2_ns_bins{};
+  std::vector<Histogram1D> physics_hists{};
+};
+
+// Lock-free per-worker telemetry accumulator (oneTBB enumerable_thread_specific behind pImpl).
+class NodeMetrics {
+ public:
+  NodeMetrics(std::string stage_id, std::string stage_type, MetricsMode mode);
+  ~NodeMetrics();
+
+  NodeMetrics(const NodeMetrics&) = delete;
+  NodeMetrics& operator=(const NodeMetrics&) = delete;
+
+  [[nodiscard]] MetricsMode mode() const noexcept;
+  void set_mode(MetricsMode mode) noexcept;
+
+  void RecordCall(std::uint64_t rows_in,
+                  std::uint64_t rows_out,
+                  std::uint64_t latency_ns,
+                  bool ok) noexcept;
+
+  void ObservePhysics(std::string_view hist_name,
+                      double value,
+                      double min_val,
+                      double max_val,
+                      std::size_t n_bins);
+
+  void UpdateTapCounters(std::uint64_t received,
+                         std::uint64_t delivered,
+                         std::uint64_t dropped) noexcept;
+
+  [[nodiscard]] StageMetricsSnapshot Snapshot() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+class ITelemetrySink {
+ public:
+  virtual ~ITelemetrySink() = default;
+  virtual void OnStageMetrics(const StageMetricsSnapshot& snap) = 0;
+  virtual void OnTapFrame(std::string_view stage_id, const muon::edm::FrameLease& lease) = 0;
+};
+
+}  // namespace muon::pipeline

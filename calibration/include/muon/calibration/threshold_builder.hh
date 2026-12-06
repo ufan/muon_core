@@ -11,7 +11,7 @@
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
 #include "muon/conditions/schema_validator.hh"
-#include "muon/daq/types/time.hh"
+#include "muon/edm/time.hh"
 
 namespace muon::calibration {
 
@@ -101,7 +101,7 @@ struct TriggerThresholdConfigMeta {
   std::uint64_t threshold_epoch_id{1};
   std::string pedestal_calibration_sha256{};
   std::string channel_map_sha256{};
-  muon::daq::HostTimestamp created_at{};
+  muon::edm::HostTimestamp created_at{};
   muon::conditions::FirmwareConvention firmware_convention{
       muon::conditions::FirmwareConvention::kLabAbsolute};
   std::string preset_origin{};

@@ -1,38 +1,30 @@
-# Muon core
+# MuonCore (`core/`)
 
-The scientific domain of the muon platform: one source tree for online acquisition and offline processing (platform ADR-015). It currently contains the DAQ prototype and the contract placeholders. Conditions loaders, preprocess, reconstruction and runners are planned, not implemented.
+Standalone, hardware-free scientific domain SDK and offline CLI (`muon-pipe`) for Muon Platform v3 (platform ADR-015, ADR-019).
 
-## Build
+## Build & Test
 
-Requires CMake >=3.20 and a C++17 compiler on Linux.
+Requires CMake >= 3.20, Ninja, C++17, `oneTBB`, `Zstd`, `SQLite3`, `Catch2 v3`, and staged `MuonContracts` (`WireFx3`).
 
 ```sh
 cmake --preset dev
-cmake --build --preset dev
-ctest --preset dev
+cmake --build --preset dev -j
+ctest --preset dev --output-on-failure
 ```
 
-DAQ also builds independently with `cmake -S daq -B build/daq`, followed by build and `ctest --test-dir build/daq --output-on-failure --no-tests=error`.
+## Components (`Muon::Core`)
 
-Install from a root build with `cmake --install build/dev --prefix <prefix>`. An external CMake consumer uses `find_package(MuonCore 0.1.0 EXACT REQUIRED COMPONENTS Daq)` and links `Muon::DaqCore`. This is an experimental source-level C++ interface, with no stable ABI promise. Unimplemented components fail discovery. 
-
-## Ownership
-
-| Path | Responsibility | Status |
+| Target | Path | Responsibility |
 |---|---|---|
-| `daq/` | Hardware-facing control, raw capture, persistence and fan-out | Existing prototype |
-| `contracts/science/` | Scientific contracts (raw capture, EDM, pipeline, DAQ API/FSM) | Placeholders |
-| `contracts/system/` | System contracts staged until a second domain needs them | Placeholders |
-| future `conditions/` | Payload schemas, validation, resolution and immutable snapshots | Planned |
-| future `preprocess/`, `recon/` | Reusable algorithms consuming EDM and conditions | Planned |
-| future runners | Online and offline composition | Planned |
+| `Muon::Edm` | `edm/` | `FlatTable<T>`, `BatchSchema`/`SlotId`, `FrameLease`, `ReadoutDepot`/`EventDepot` |
+| `Muon::Conditions` | `conditions/` | JSON Schema validator, `ChannelMap`, `DetectorGeometry`, `SqliteConditionsStore` |
+| `Muon::Pipeline` | `pipeline/` | `IStage`, `StageRegistry`, `oneTBB` `PipelineCompiler`, `NodeMetrics`, `NodeTap` |
+| `Muon::Preprocess` | `preprocess/` | `Fx3PacketFramer`, `Adas1128Decoder`, `PedestalSubtractor`, `CommonModeFilter`, `GasGainNormalizer`, `ZeroSuppressor`, channel mappers |
+| `Muon::Recon` | `recon/` | Clustering, centroids, `TriggerEventBuilder` (`M:1`), spacepoints, linear tracking, `SiteFrameTransformer`, `MultiSourceSynchronizer` |
+| `Muon::Calibration` | `calibration/` | Guo LM 3x3 pedestal fitting, thresholds, `PedestalCalibrator` |
+| `Muon::Monitoring` | `monitoring/` | 4-scope `MetricsRegistry`, `DqmAnalyzer`, `TelemetryHarvester`, `SqliteDqmSink` |
+| `Muon::Io` | `io/` | `.dat`, `.mcap` (Zstd), `.edm` (Zstd+CRC32), aux CSV, JSONL, metrics CSV |
+| `muon-pipe` | `cli/` | CLI: `run`, `calibrate`, `list-stages`, `inspect`, `convert` |
+| Plugin demo | `plugins/demo_voxel/` | External dynamic plugin `libmuon_demo_voxel_plugin.so` (`DemoVoxelFusionStage`) |
 
-Detector channel mapping, topology, geometry and alignment parameters live outside core: today in the read-only `legacy/config`, later in a conditions payload repository. It is not executable conditions logic. Test data and legacy references remain external. See [conditions design](docs/conditions.md) and [specification](SPEC.md).
-
-Online and offline consumers share library targets from this repository. They select the modules they need; neither may require a live DAQ device to process recorded data. Avoid copying shared code or creating duplicate offline algorithms. Package-level build switches will be added as each module is implemented.
-
-## Workspace
-
-Core builds and tests from a plain clone. In the platform workspace (`muon ws init`, see
-`platform/governance/developer_guide.md`), `muon verify core` runs the same checks, and
-legacy references and golden data appear as read-only siblings. Rules for agents: [AGENTS.md](AGENTS.md).
+Topology recipes live in `configs/topologies/T1..T5_*.toml`. External consumers import via `find_package(MuonCore REQUIRED)` and link `Muon::Core`.

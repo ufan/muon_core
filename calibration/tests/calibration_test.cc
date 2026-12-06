@@ -19,12 +19,14 @@
 #include "muon/calibration/threshold_builder.hh"
 #include "muon/preprocess/decoded_board_frame.hh"
 #include "muon/preprocess/hit_calibrator.hh"
+#include <muon/wire/fx3/codec.hh>
+
 #include "muon/conditions/campaign_config.hh"
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
 #include "muon/conditions/schema_validator.hh"
-#include "muon/daq/hardware/fx3_threshold_loader.hh"
-#include "muon/daq/stream/raw_stream_source.hh"
+#include "muon/conditions/tabular_csv.hh"
+#include "muon/preprocess/raw_chunk_source.hh"
 
 namespace {
 
@@ -329,7 +331,7 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
 
   const std::string contracts_dir = MUON_CONTRACTS_DIR;
   const std::string shentie_dir = MUON_LEGACY_SHENTIE_DIR;
-  const std::string baseline_dat = std::string(MUON_DAQ_FIXTURES_DIR) + "/f1_baseline_t0.dat";
+  const std::string baseline_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f1_baseline_t0.dat";
 
   SchemaValidator validator(contracts_dir);
 
@@ -349,12 +351,7 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
   ext_cfg.regime = OperatingRegime::kQuiet;
   ext_cfg.num_threads = 1;
 
-  muon::daq::McapReplaySourceConfig src_cfg{};
-  src_cfg.input_path = baseline_dat;
-  src_cfg.clock_policy = muon::daq::RawClockPolicy::kReplayRecordedTime;
-  src_cfg.pacing_mode = muon::daq::ReplayPacingMode::kMaxThroughput;
-
-  muon::daq::McapReplaySource src1(src_cfg);
+  muon::preprocess::RawDatChunkSource src1(baseline_dat);
   const BaselineExtractor extractor1(ext_cfg);
   const auto res1 = extractor1.Extract(src1, &cmap);
   EXPECT_MSG(res1.ok, res1.error);
@@ -365,7 +362,7 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
   EXPECT(res1.snapshot.meta.frames_per_adm_min > 0U);
 
   ext_cfg.num_threads = 4;
-  muon::daq::McapReplaySource src4(src_cfg);
+  muon::preprocess::RawDatChunkSource src4(baseline_dat);
   const BaselineExtractor extractor4(ext_cfg);
   const auto res4 = extractor4.Extract(src4, &cmap);
   EXPECT_MSG(res4.ok, res4.error);
@@ -538,24 +535,27 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
     }
   }
 
-  // Export 4-column wire threshold CSV and verify muon::daq::LoadFx3ThresholdsFromFile accepts it!
+  // Export 4-column wire threshold CSV and verify canonical parse + Muon::WireFx3 frame encode!
   {
     std::string daq_csv;
     EXPECT_MSG(ExportDaqWireThresholdCsv(th_res.snapshot, daq_csv, err), err);
-    const std::string daq_csv_path = tmp_dir + "/daq_field_relative.csv";
-    {
-      std::ofstream ofs(daq_csv_path, std::ios::binary | std::ios::trunc);
-      ofs << daq_csv;
+    muon::conditions::TabularCsvDocument csv_doc;
+    EXPECT_MSG(muon::conditions::ParseTabularCsv(
+                   daq_csv, {"adm", "chip", "ch", "wire_threshold"}, csv_doc, err),
+               err);
+    EXPECT(csv_doc.rows.size() == 2304U);
+    std::array<std::uint32_t, 128> ch_vals{};
+    for (std::size_t ch = 0; ch < 128U; ++ch) {
+      std::int64_t val = 0;
+      EXPECT(muon::conditions::ParseInt64Classic(csv_doc.rows[ch][3], val));
+      ch_vals[ch] = static_cast<std::uint32_t>(val);
     }
-    const auto load_res = muon::daq::LoadFx3ThresholdsFromFile(
-        daq_csv_path, cmap.chips_per_adm(), muon::daq::ThresholdConvention::kFieldRelative);
-    EXPECT_MSG(load_res.ok, load_res.error);
-    EXPECT(load_res.adm_count == 3U);
-    EXPECT(load_res.chip_count == 18U);
-    EXPECT(load_res.channel_count == 2304U);
+    std::vector<std::byte> wire_cmd;
+    EXPECT(muon::wire::fx3::EncodeThresholdDataRawCommand(0x01U, 0U, ch_vals, wire_cmd));
+    EXPECT(wire_cmd.size() == muon::wire::fx3::kThresholdDataFrameBytes);
   }
 
-  // Also test LabAbsolute convention round-trip into LoadFx3ThresholdsFromFile.
+  // Also test LabAbsolute convention round-trip into 4-col CSV + WireFx3 encoder.
   {
     const CampaignConfig lab_cfg = MakeDefaultLab3SigmaConfig();
     const auto lab_res = builder.Build(res1.snapshot, lab_cfg, &cmap, th_opts);
@@ -566,17 +566,11 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
 
     std::string daq_csv;
     EXPECT_MSG(ExportDaqWireThresholdCsv(lab_res.snapshot, daq_csv, err), err);
-    const std::string daq_csv_path = tmp_dir + "/daq_lab_absolute.csv";
-    {
-      std::ofstream ofs(daq_csv_path, std::ios::binary | std::ios::trunc);
-      ofs << daq_csv;
-    }
-    const auto load_res = muon::daq::LoadFx3ThresholdsFromFile(
-        daq_csv_path, cmap.chips_per_adm(), muon::daq::ThresholdConvention::kLabAbsolute);
-    EXPECT_MSG(load_res.ok, load_res.error);
-    EXPECT(load_res.adm_count == 3U);
-    EXPECT(load_res.chip_count == 18U);
-    EXPECT(load_res.channel_count == 2304U);
+    muon::conditions::TabularCsvDocument csv_doc;
+    EXPECT_MSG(muon::conditions::ParseTabularCsv(
+                   daq_csv, {"adm", "chip", "ch", "wire_threshold"}, csv_doc, err),
+               err);
+    EXPECT(csv_doc.rows.size() == 2304U);
   }
 
   RemoveRecursive(tmp_dir);

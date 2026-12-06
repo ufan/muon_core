@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
-project(MuonCore VERSION 0.1.0 LANGUAGES C CXX)
+project(MuonCore VERSION 0.3.0 LANGUAGES CXX)
+
+include(CTest)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
 find_package(Git QUIET)
 set(MUON_CORE_GIT_SHA "dev0000")
 if(Git_FOUND)
@@ -15,41 +20,105 @@ if(Git_FOUND)
   endif()
 endif()
 add_compile_definitions(MUON_CORE_GIT_SHA="${MUON_CORE_GIT_SHA}")
-include(CTest)
-include(GNUInstallDirs)
-include(CMakePackageConfigHelpers)
-option(MUON_BUILD_DAQ "Build the implemented DAQ prototype" ON)
-option(MUON_BUILD_PREPROCESS "Build the implemented preprocess pipeline consumer" ON)
-option(MUON_BUILD_CONDITIONS "Build the conditions store and schema validator" ON)
-option(MUON_BUILD_CALIBRATION "Build the pedestal calibration and threshold builder" ON)
-option(MUON_BUILD_MONITORING "Build the muon::mon telemetry and muon_dqm service" ON)
-if(MUON_BUILD_DAQ)
-  add_subdirectory(daq)
-  if(MUON_BUILD_CONDITIONS)
-    add_subdirectory(conditions)
+
+# Locate MuonCMake in superbuild, sibling platform/, or CMAKE_PREFIX_PATH.
+if(NOT DEFINED MUON_CMAKE_DIR)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../platform/cmake/MuonCMake.cmake")
+    get_filename_component(MUON_CMAKE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../platform/cmake" REALPATH)
   endif()
-  if(MUON_BUILD_PREPROCESS)
-    add_subdirectory(preprocess)
-  endif()
-  if(MUON_BUILD_CALIBRATION AND MUON_BUILD_CONDITIONS AND MUON_BUILD_PREPROCESS)
-    add_subdirectory(calibration)
-  endif()
-  if(MUON_BUILD_MONITORING AND MUON_BUILD_CONDITIONS AND MUON_BUILD_PREPROCESS)
-    add_subdirectory(monitoring)
-  endif()
-  install(EXPORT MuonCoreTargets NAMESPACE Muon:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/MuonCore)
-  configure_package_config_file(cmake/MuonCoreConfig.cmake.in
-    ${CMAKE_CURRENT_BINARY_DIR}/MuonCoreConfig.cmake
-    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/MuonCore)
-  write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/MuonCoreConfigVersion.cmake
-    VERSION ${PROJECT_VERSION} COMPATIBILITY ExactVersion)
-  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/MuonCoreConfig.cmake
-    ${CMAKE_CURRENT_BINARY_DIR}/MuonCoreConfigVersion.cmake
-    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/MuonCore)
-  if(BUILD_TESTING)
-    add_test(NAME core.package_consumer COMMAND ${CMAKE_COMMAND}
-      -DCORE_BINARY_DIR=${CMAKE_BINARY_DIR} -DTEST_CONFIG=$<CONFIG>
-      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_consumer.cmake)
-    set_tests_properties(core.package_consumer PROPERTIES LABELS "WS-004")
-  endif()
+endif()
+if(DEFINED MUON_CMAKE_DIR)
+  include("${MUON_CMAKE_DIR}/MuonCMake.cmake")
+else()
+  find_package(MuonCMake REQUIRED)
+endif()
+
+if(NOT TARGET Muon::WireFx3)
+  find_package(MuonContracts COMPONENTS WireFx3 REQUIRED)
+endif()
+
+muon_provide_catch2()
+
+add_subdirectory(edm)
+add_subdirectory(conditions)
+add_subdirectory(pipeline)
+add_subdirectory(preprocess)
+add_subdirectory(recon)
+add_subdirectory(calibration)
+add_subdirectory(monitoring)
+add_subdirectory(io)
+add_subdirectory(plugins/demo_voxel)
+add_subdirectory(cli)
+
+add_library(muon_core_umbrella INTERFACE)
+add_library(Muon::Core ALIAS muon_core_umbrella)
+set_target_properties(muon_core_umbrella PROPERTIES EXPORT_NAME Core)
+target_link_libraries(muon_core_umbrella
+  INTERFACE
+    Muon::Edm
+    Muon::Conditions
+    Muon::Pipeline
+    Muon::Preprocess
+    Muon::Recon
+    Muon::Calibration
+    Muon::Monitoring
+    Muon::Io
+)
+
+install(TARGETS muon_core_umbrella
+  EXPORT MuonCoreTargets
+)
+
+install(EXPORT MuonCoreTargets
+  FILE MuonCoreTargets.cmake
+  NAMESPACE Muon::
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/MuonCore
+)
+
+configure_package_config_file(cmake/MuonCoreConfig.cmake.in
+  ${CMAKE_CURRENT_BINARY_DIR}/MuonCoreConfig.cmake
+  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/MuonCore
+)
+write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/MuonCoreConfigVersion.cmake
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY SameMajorVersion
+)
+install(FILES
+  ${CMAKE_CURRENT_BINARY_DIR}/MuonCoreConfig.cmake
+  ${CMAKE_CURRENT_BINARY_DIR}/MuonCoreConfigVersion.cmake
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/MuonCore
+)
+install(DIRECTORY configs/topologies/ DESTINATION ${CMAKE_INSTALL_DATADIR}/muon_core/topologies)
+
+if(BUILD_TESTING)
+  add_executable(muon_core_pipeline_integration_test
+    tests/pipeline_integration_test.cc
+  )
+  muon_apply_compile_options(muon_core_pipeline_integration_test)
+  target_compile_definitions(muon_core_pipeline_integration_test
+    PRIVATE
+      MUON_CORE_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+      MUON_CORE_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/topologies"
+      MUON_LEGACY_SHENTIE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../legacy/config/shentie"
+      MUON_DEMO_VOXEL_PLUGIN_PATH="$<TARGET_FILE:muon_demo_voxel_plugin>"
+  )
+  target_link_libraries(muon_core_pipeline_integration_test
+    PRIVATE
+      Muon::Core
+      Catch2::Catch2WithMain
+  )
+  foreach(_pid PIPE-001 PIPE-002 PIPE-003 PIPE-004 PIPE-005)
+    add_test(NAME "core.${_pid}"
+      COMMAND muon_core_pipeline_integration_test "[${_pid}]"
+    )
+    set_tests_properties("core.${_pid}" PROPERTIES LABELS "${_pid}")
+  endforeach()
+
+  add_test(NAME core.package_consumer
+    COMMAND ${CMAKE_COMMAND}
+      -DCORE_BINARY_DIR=${CMAKE_BINARY_DIR}
+      -DMUON_CONTRACTS_DIR_HINT=${MuonContracts_DIR}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_consumer.cmake
+  )
+  set_tests_properties(core.package_consumer PROPERTIES LABELS "WS-004")
 endif()

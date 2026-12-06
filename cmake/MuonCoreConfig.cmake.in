@@ -1,23 +1,40 @@
 @PACKAGE_INIT@
+
 include(CMakeFindDependencyMacro)
-find_dependency(zstd)
-find_dependency(nlohmann_json)
-find_dependency(SQLite3)
 find_dependency(Threads)
+if(NOT TARGET Muon::WireFx3)
+  find_dependency(MuonContracts COMPONENTS WireFx3 REQUIRED)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/MuonCoreTargets.cmake")
-set(MuonCore_Daq_FOUND TRUE)
-set(MuonCore_Preprocess_FOUND TRUE)
-set(MuonCore_Conditions_FOUND TRUE)
-set(MuonCore_Calibration_FOUND TRUE)
-set(MuonCore_Monitoring_FOUND TRUE)
-foreach(component IN LISTS MuonCore_FIND_COMPONENTS)
-  if(NOT component STREQUAL "Daq"
-     AND NOT component STREQUAL "Preprocess"
-     AND NOT component STREQUAL "Conditions"
-     AND NOT component STREQUAL "Calibration"
-     AND NOT component STREQUAL "Monitoring")
-    set(MuonCore_${component}_FOUND FALSE)
-    set(MuonCore_NOT_FOUND_MESSAGE "Unavailable MuonCore component: ${component}. Only Daq, Preprocess, Conditions, Calibration, and Monitoring are implemented.")
+
+set(_muon_core_supported
+  Edm
+  Conditions
+  Pipeline
+  Preprocess
+  Recon
+  Calibration
+  Monitoring
+  Io
+  Core
+)
+
+foreach(_comp IN LISTS _muon_core_supported)
+  if(TARGET Muon::${_comp})
+    set(MuonCore_${_comp}_FOUND TRUE)
+  else()
+    set(MuonCore_${_comp}_FOUND FALSE)
   endif()
 endforeach()
+
+foreach(_req IN LISTS MuonCore_FIND_COMPONENTS)
+  list(FIND _muon_core_supported "${_req}" _idx)
+  if(_idx EQUAL -1)
+    set(MuonCore_${_req}_FOUND FALSE)
+    set(MuonCore_NOT_FOUND_MESSAGE
+      "Unavailable MuonCore component: ${_req}. Supported: ${_muon_core_supported}")
+  endif()
+endforeach()
+
 check_required_components(MuonCore)

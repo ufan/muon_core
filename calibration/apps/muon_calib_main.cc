@@ -19,7 +19,7 @@
 #include "muon/conditions/conditions_store.hh"
 #include "muon/conditions/schema_validator.hh"
 #include "muon/conditions/tabular_csv.hh"
-#include "muon/daq/stream/raw_stream_source.hh"
+#include "muon/preprocess/raw_chunk_source.hh"
 
 namespace {
 
@@ -329,11 +329,7 @@ int RunExtract(int argc, char** argv) {
     cmap_ptr = &cmap;
   }
 
-  muon::daq::McapReplaySourceConfig src_cfg{};
-  src_cfg.input_path = input_path;
-  src_cfg.clock_policy = muon::daq::RawClockPolicy::kReplayRecordedTime;
-  src_cfg.pacing_mode = muon::daq::ReplayPacingMode::kMaxThroughput;
-  muon::daq::McapReplaySource source(std::move(src_cfg));
+  muon::preprocess::RawDatChunkSource source(input_path);
 
   const muon::calibration::BaselineExtractor extractor(cfg);
   const auto res = extractor.Extract(source, cmap_ptr);

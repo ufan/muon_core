@@ -1,39 +1,24 @@
 # core: agent rules
 
-`muon_core` is the scientific domain of the platform: DAQ, scientific contracts, conditions
-interpretation, preprocess, reconstruction and the online/offline runners. Platform rules:
-`../platform/AGENTS.md` (or the generated workspace-root `AGENTS.md`). Module rules are in
-`daq/AGENTS.md` and `contracts/AGENTS.md`.
+`MuonCore` (`core/`) is the standalone hardware-free scientific domain SDK and offline `muon-pipe` runner (ADR-019). Platform rules: `../platform/AGENTS.md`.
 
-## Read first (every AI tool)
+## Map
 
-In a muon workspace, start by reading `../platform/AGENTS.md`. It holds the workspace rules, which some
-tools do not load automatically from outside this repository. Then follow the session protocol:
-- follow the `muon-session` skill and `../platform/work/README.md`: explicit assignments first;
-  otherwise use `../platform/work/index.yml` for orientation, without automatically taking work;
-- verify and commit scoped changes; update only the relevant assigned handoff. Discussion alone
-  requires no repository edits. Parallel workers report results to their integrator.
-
-## Layout
-
-| Path | What | Status |
-|---|---|---|
-| `daq/` | device control, raw capture, persistence, fan-out | prototype |
-| `contracts/science/` | raw capture, EDM, pipeline records, DAQ service API, DAQ device state machine | placeholders |
-| `contracts/system/` | domain-service pattern, telemetry catalog, time base (moves to `muon_contracts` when a second domain needs it) | placeholders |
-| `openspec/` | behaviour specs and changes (engineering process §4); config in `openspec/config.yaml` | set up, no specs yet |
-| `docs/conditions.md` | conditions boundary: payloads outside core (legacy `legacy/config` today), interpretation here | direction |
-| future `conditions/`, `preprocess/`, `recon/`, runners | shared by online and offline | planned |
+| Path | Role |
+|---|---|
+| `edm/` | SoA `FlatTable<T>`, `BatchSchema`/`SlotId`, `FrameLease`, `FrameDepot` |
+| `conditions/` | Schema validator, `ChannelMap`, `DetectorGeometry`, `SqliteConditionsStore` |
+| `pipeline/` | `oneTBB` `PipelineCompiler` (`T1..T5` TOML), `IStage`/`StageRegistry`, `NodeMetrics`, `NodeTap` |
+| `preprocess/`, `recon/` | Modular decoding, calibration-prep, clustering, event builder, tracking, fusion stages |
+| `calibration/`, `monitoring/` | Pedestal/threshold tools, DQM metrics/SQLite telemetry (no HTTP server) |
+| `io/`, `cli/`, `plugins/demo_voxel/` | `.dat`/`.mcap`/`.edm`/CSV/JSONL I/O, `muon-pipe`, external plugin demo |
+| `configs/topologies/` | Declarative TOML DAGs `T1..T5` |
 
 ## Rules
 
-- Online and offline use the **same** library targets. Never duplicate an algorithm for offline use.
-- Algorithms consume EDM objects and immutable conditions snapshots. They never read files, config
-  branches or live telemetry directly.
-- Nothing in core depends on other domain repositories. Data from sensor domains arrives only
-  through `contracts/system` (telemetry, time, conditions).
-- Keep Linux ARM64 compatible. Keep heavy dependencies (ROOT, Qt, VTK) out of core libraries.
-- Raw data is immutable. Every scientific product records the core SHA and the conditions snapshot identity.
+- Keep `core/` strictly hardware- and network-free (`ADR-019`): zero `daq/`, `Backbone`, `Protobuf`, `ZeroMQ`, `libusb`, or `libhv` deps. Link only `Muon::WireFx3` from `contracts/`.
+- Third-party deps stay behind pImpl / `PRIVATE` CMake links so `WS-004` exports stay clean.
+- Algorithms consume immutable `BatchFrame` inputs and write only their declared `SlotId`.
+- Raw captures and golden data are immutable. Keep Linux ARM64 (`OK3568-C`) supported.
 
-Verify: `muon verify core`. Without the tool:
-`cmake --preset dev && cmake --build --preset dev && ctest --preset dev`.
+Verify: `muon verify core` (or `cmake --preset dev && cmake --build --preset dev && ctest --preset dev`).

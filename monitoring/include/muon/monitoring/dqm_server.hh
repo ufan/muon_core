@@ -160,8 +160,8 @@ struct DqmServerConfig {
   std::string core_git_sha{MUON_CORE_GIT_SHA};
 };
 
-// Pure C++17 callback table decoupling transport implementations (libhv HTTP/SSE today,
-// future gRPC server tomorrow) from DqmAnalyzer and TelemetryHarvester (ADR-016, ADR-017).
+// Pure C++17 callback table decoupling transport implementations from DqmAnalyzer and
+// TelemetryHarvester (ADR-016, ADR-017, ADR-019). HTTP/SSE servers live outside core/.
 struct DqmServerCallbacks {
   std::function<DqmStatusSnapshot()> get_status;
   std::function<std::vector<PlaneMetricsSnapshot>()> get_planes;
@@ -169,7 +169,7 @@ struct DqmServerCallbacks {
   std::function<std::string()> render_openmetrics;
 };
 
-// Strictly read-only DQM server boundary (ADR-015, ADR-017). Never commands DAQ or other domains.
+// Strictly read-only DQM server boundary (ADR-015, ADR-017, ADR-019).
 class IDqmServer {
  public:
   virtual ~IDqmServer() = default;
@@ -177,26 +177,6 @@ class IDqmServer {
   virtual void Stop() noexcept = 0;
   virtual void PublishEvent(const DqmCloudEvent& event) = 0;
   [[nodiscard]] virtual int bound_port() const noexcept = 0;
-};
-
-// Embedded HTTP/SSE/OpenMetrics implementation backed by libhv (all <hv/...> strictly private).
-class LibhvDqmServer final : public IDqmServer {
- public:
-  LibhvDqmServer(DqmServerConfig config, DqmServerCallbacks callbacks);
-  ~LibhvDqmServer() override;
-
-  LibhvDqmServer(const LibhvDqmServer&) = delete;
-  LibhvDqmServer& operator=(const LibhvDqmServer&) = delete;
-
-  [[nodiscard]] bool Start() override;
-  void Stop() noexcept override;
-  void PublishEvent(const DqmCloudEvent& event) override;
-  [[nodiscard]] int bound_port() const noexcept override;
-
- private:
-  struct Impl;
-  DqmServerConfig config_;
-  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace muon::monitoring

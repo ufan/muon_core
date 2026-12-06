@@ -1,0 +1,112 @@
+# T5: Multi-Source Key-Matching Fusion + Dynamic Voxel Plugin Stage
+
+[pipeline]
+name = "T5_multi_source_fusion"
+workers = 0
+readout_depot_capacity = 16
+event_depot_capacity = 16
+max_inflight = 8
+metrics = "basic"
+plugins = ["libmuon_demo_voxel_plugin.so"]
+
+[conditions]
+detector_model = "shentie"
+site_config_dir = "legacy/config/shentie"
+signal_polarity = "negative"
+seed_sn = 3.0
+neighbor_sn = 2.0
+min_signal_adc = 20.0
+max_track_rmse_mm = 15.0
+
+[[sources]]
+id = "primary"
+kind = "raw_dat"
+batch_frames = 64
+
+[[sources]]
+id = "aux"
+kind = "aux_csv"
+loop = true
+
+[[stages]]
+id = "fx3_framer"
+type = "Fx3PacketFramer"
+from = ["primary"]
+
+[[stages]]
+id = "decoder"
+type = "Adas1128Decoder"
+from = ["fx3_framer"]
+
+[[stages]]
+id = "ped_sub"
+type = "PedestalSubtractor"
+from = ["decoder"]
+
+[[stages]]
+id = "cm_filter"
+type = "CommonModeFilter"
+from = ["ped_sub"]
+
+[[stages]]
+id = "gain_norm"
+type = "GasGainNormalizer"
+from = ["cm_filter"]
+
+[[stages]]
+id = "zero_suppress"
+type = "ZeroSuppressor"
+from = ["gain_norm"]
+
+[[stages]]
+id = "direct_mapper"
+type = "DirectChannelMapper"
+from = ["zero_suppress"]
+
+[[stages]]
+id = "strip_cluster"
+type = "StripClusterFinder"
+from = ["direct_mapper"]
+
+[[stages]]
+id = "centroid_fitter"
+type = "ClusterCentroidFitter"
+from = ["strip_cluster"]
+
+[[stages]]
+id = "event_builder"
+type = "TriggerEventBuilder"
+from = ["centroid_fitter"]
+params = { window_triggers = 32, events_per_frame = 8 }
+
+[[stages]]
+id = "spacepoint_builder"
+type = "LayerSpacePointBuilder"
+from = ["event_builder"]
+
+[[stages]]
+id = "track_fitter"
+type = "LinearTrackFitter"
+from = ["spacepoint_builder"]
+
+[[stages]]
+id = "site_transform"
+type = "SiteFrameTransformer"
+from = ["track_fitter"]
+
+[[stages]]
+id = "multi_sync"
+type = "MultiSourceSynchronizer"
+from = ["site_transform", "aux"]
+params = { join_on = "batch_id" }
+
+[[stages]]
+id = "voxel_fusion"
+type = "DemoVoxelFusionStage"
+from = ["multi_sync"]
+params = { voxel_size_mm = 50.0, z_min_mm = -300.0, z_max_mm = 300.0, step_mm = 25.0 }
+
+[[outputs]]
+id = "default"
+kind = "jsonl"
+from = "voxel_fusion"

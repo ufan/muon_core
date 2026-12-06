@@ -9,34 +9,28 @@
 #include <string>
 #include <vector>
 
-#include "muon/daq/hardware/fx3_protocol.hh"
-#include "muon/daq/hardware/fx3_stream_demuxer.hh"
-#include "muon/daq/persistence/sha256.hh"
-#include "muon/daq/stream/raw_stream_source.hh"
+#include <muon/wire/fx3/common.hh>
+#include <muon/wire/fx3/protocol.hh>
+#include <muon/wire/fx3/stream_demuxer.hh>
+
+#include "muon/edm/sha256.hh"
+#include "muon/edm/time.hh"
 #include "muon/preprocess/decoded_board_frame.hh"
 #include "muon/preprocess/fx3_board_frame_decoder.hh"
 #include "muon/preprocess/preprocess_runner.hh"
+#include "muon/preprocess/raw_chunk_source.hh"
 
 namespace {
 
-using muon::daq::ByteSpan;
-using muon::daq::Clock;
-using muon::daq::ComputeCrc32Mpeg2;
-using muon::daq::DemuxFrameMeta;
-using muon::daq::Fx3StreamDemuxer;
-using muon::daq::IDemuxSink;
-using muon::daq::IRawStreamSource;
-using muon::daq::RawClockPolicy;
-using muon::daq::RawReadStatus;
-using muon::daq::RawSourceMetadata;
-using muon::daq::RawStreamChunk;
-using muon::daq::Sha256Hasher;
-using muon::daq::TimePoint;
+using muon::edm::ByteSpan;
+using muon::edm::RawClockPolicy;
+using muon::edm::Sha256Hasher;
 using muon::preprocess::DecodedBoardFrame;
 using muon::preprocess::Fx3BoardFrameDecoder;
 using muon::preprocess::Fx3DecodeContext;
 using muon::preprocess::HashDecodedFrame;
 using muon::preprocess::IDecodedFrameSink;
+using muon::preprocess::IRawChunkSource;
 using muon::preprocess::kErrBadAdmTrailer;
 using muon::preprocess::kErrBadChipHeader;
 using muon::preprocess::kErrBadChipTrailer;
@@ -51,7 +45,14 @@ using muon::preprocess::kValidOk;
 using muon::preprocess::PreprocessRunner;
 using muon::preprocess::PreprocessRunnerConfig;
 using muon::preprocess::PreprocessSummary;
+using muon::preprocess::RawReadStatus;
+using muon::preprocess::RawSourceMetadata;
+using muon::preprocess::RawStreamChunk;
 using muon::preprocess::SignExtendAdc24;
+using muon::wire::fx3::ComputeCrc32Mpeg2;
+using muon::wire::fx3::DemuxFrameMeta;
+using muon::wire::fx3::Fx3StreamDemuxer;
+using muon::wire::fx3::IDemuxSink;
 
 std::vector<std::byte> ReadFileBytes(const std::string& path) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -69,11 +70,11 @@ std::vector<std::byte> ReadFileBytes(const std::string& path) {
 
 std::string ResolveFixturePath(const char* filename) {
   std::vector<std::string> candidates;
-#ifdef MUON_DAQ_TESTS_SOURCE_DIR
-  candidates.push_back(std::string(MUON_DAQ_TESTS_SOURCE_DIR) + "/fixtures/" + filename);
+#ifdef MUON_CORE_FIXTURES_DIR
+  candidates.push_back(std::string(MUON_CORE_FIXTURES_DIR) + "/" + filename);
 #endif
-  candidates.push_back(std::string("core/daq/tests/fixtures/") + filename);
-  candidates.push_back(std::string("../daq/tests/fixtures/") + filename);
+  candidates.push_back(std::string("core/tests/fixtures/") + filename);
+  candidates.push_back(std::string("../tests/fixtures/") + filename);
   for (const auto& p : candidates) {
     std::ifstream probe(p, std::ios::binary);
     if (probe.good()) {
@@ -103,7 +104,8 @@ void WriteBe32(std::byte* dst, std::uint32_t v) noexcept {
 }
 
 void UpdateFrameCrc(std::vector<std::byte>& frame) {
-  const std::uint32_t crc = ComputeCrc32Mpeg2(ByteSpan{frame.data(), frame.size() - 4U});
+  const std::uint32_t crc = ComputeCrc32Mpeg2(
+      muon::wire::fx3::ByteSpan{frame.data(), frame.size() - 4U});
   WriteBe32(frame.data() + frame.size() - 4U, crc);
 }
 
@@ -167,15 +169,15 @@ std::vector<std::byte> BuildSyntheticUsbFrame(
   return frame;
 }
 
-class MemoryChunkSource final : public IRawStreamSource {
+class TestMemoryChunkSource final : public IRawChunkSource {
  public:
-  MemoryChunkSource(std::vector<std::byte> bytes,
-                    std::size_t chunk_size,
-                    std::string mode,
-                    std::string run_id,
-                    std::string source_id,
-                    RawClockPolicy policy,
-                    std::uint64_t mono_start_ns)
+  TestMemoryChunkSource(std::vector<std::byte> bytes,
+                        std::size_t chunk_size,
+                        std::string mode,
+                        std::string run_id,
+                        std::string source_id,
+                        RawClockPolicy policy,
+                        std::uint64_t mono_start_ns)
       : bytes_(std::move(bytes)),
         chunk_size_(chunk_size > 0U ? chunk_size : bytes_.size()),
         mode_(std::move(mode)),
@@ -207,7 +209,7 @@ class MemoryChunkSource final : public IRawStreamSource {
     out.bytes.assign(bytes_.begin() + static_cast<std::ptrdiff_t>(offset_),
                      bytes_.begin() + static_cast<std::ptrdiff_t>(offset_ + take));
     offset_ += take;
-    return RawReadStatus::kChunk;
+    return RawReadStatus::kOk;
   }
 
   void Close() noexcept override {}
@@ -304,8 +306,8 @@ bool TestSigned24BitAndSyntheticFrames() {
   }
 
   // Verify PreprocessRunner counts underflow_hits accurately.
-  MemoryChunkSource src(frame_bytes, frame_bytes.size(), "replay", "synth-underflow", "mem",
-                        RawClockPolicy::kReplayRecordedTime, 1000ULL);
+  TestMemoryChunkSource src(frame_bytes, frame_bytes.size(), "replay", "synth-underflow", "mem",
+                            RawClockPolicy::kReplayRecordedTime, 1000ULL);
   PreprocessRunner runner;
   const PreprocessSummary sum = runner.Run(src);
   if (sum.decoded_frames != 1U || sum.total_hits != 4U || sum.underflow_hits != 3U ||
@@ -370,8 +372,8 @@ bool TestRealFixturesAndParityInvariance() {
       }
     };
 
-    MemoryChunkSource src(raw, 4096U, "replay", "f1-baseline", "mem",
-                          RawClockPolicy::kReplayRecordedTime, 1000000ULL);
+    TestMemoryChunkSource src(raw, 4096U, "replay", "f1-baseline", "mem",
+                              RawClockPolicy::kReplayRecordedTime, 1000000ULL);
     BaselineSink sink;
     PreprocessRunner runner;
     const PreprocessSummary sum = runner.Run(src, &sink);
@@ -410,10 +412,10 @@ bool TestRealFixturesAndParityInvariance() {
     for (const std::size_t chunk_sz :
          {std::size_t{13}, std::size_t{512}, std::size_t{4096}, raw.size()}) {
       const bool as_live = (chunk_sz == 13U || chunk_sz == 4096U);
-      MemoryChunkSource src(
+      TestMemoryChunkSource src(
           raw, chunk_sz, as_live ? "live" : "replay",
           as_live ? "live-run-A" : "replay-run-B",
-          as_live ? "zmq-live" : "mcap-replay",
+          as_live ? "stream-a" : "stream-b",
           as_live ? RawClockPolicy::kLiveEdge : RawClockPolicy::kReplayHostNow,
           as_live ? 999999999ULL : 123456ULL);
       PreprocessRunner runner;
@@ -458,8 +460,10 @@ bool TestFaultInjections() {
   struct FirstFrameSink final : IDemuxSink {
     std::vector<std::byte>& out;
     explicit FirstFrameSink(std::vector<std::byte>& o) : out(o) {}
-    void OnControlStatusBytes(ByteSpan, TimePoint) override {}
-    void OnAcquisitionFrame(ByteSpan frame, const DemuxFrameMeta&, TimePoint) override {
+    void OnControlStatusBytes(muon::wire::fx3::ByteSpan, std::uint64_t) override {}
+    void OnAcquisitionFrame(muon::wire::fx3::ByteSpan frame,
+                            const DemuxFrameMeta&,
+                            std::uint64_t) override {
       if (out.empty()) {
         out.assign(frame.data, frame.data + frame.size);
       }
@@ -468,7 +472,7 @@ bool TestFaultInjections() {
   {
     FirstFrameSink sink(sample_frame);
     Fx3StreamDemuxer demuxer;
-    demuxer.IngestChunk(ByteSpan{raw.data(), raw.size()}, Clock::now(), sink);
+    demuxer.IngestChunk(muon::wire::fx3::ByteSpan{raw.data(), raw.size()}, 0ULL, sink);
   }
   if (sample_frame.empty()) {
     std::cerr << "failed to extract sample frame from f2_cosmic_t0.dat\n";

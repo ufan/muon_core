@@ -1,0 +1,204 @@
+#include "muon/pipeline/node_metrics.hh"
+
+#include <tbb/enumerable_thread_specific.h>
+
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
+
+namespace muon::pipeline {
+
+namespace {
+
+std::size_t Log2Bin(std::uint64_t val) noexcept {
+  if (val == 0U) {
+    return 0U;
+  }
+  std::size_t b = 0U;
+  while (val > 1U && b < 15U) {
+    val >>= 1U;
+    ++b;
+  }
+  return b;
+}
+
+}  // namespace
+
+void Histogram1D::Fill(double val) noexcept {
+  if (bins.empty()) {
+    return;
+  }
+  ++entries;
+  if (val < min_val) {
+    ++underflow;
+    return;
+  }
+  if (val >= max_val) {
+    ++overflow;
+    return;
+  }
+  const double span = max_val - min_val;
+  if (span <= 0.0) {
+    ++bins[0];
+    return;
+  }
+  const double frac = (val - min_val) / span;
+  std::size_t idx = static_cast<std::size_t>(frac * static_cast<double>(bins.size()));
+  if (idx >= bins.size()) {
+    idx = bins.size() - 1U;
+  }
+  ++bins[idx];
+}
+
+struct WorkerStats {
+  std::atomic<std::uint64_t> frames_in{0};
+  std::atomic<std::uint64_t> frames_out{0};
+  std::atomic<std::uint64_t> rows_in{0};
+  std::atomic<std::uint64_t> rows_out{0};
+  std::atomic<std::uint64_t> errors{0};
+  std::atomic<std::uint64_t> latency_ns_sum{0};
+  std::atomic<std::uint64_t> latency_ns_max{0};
+  std::array<std::atomic<std::uint64_t>, 16> latency_bins{};
+  std::mutex hist_mu;
+  std::unordered_map<std::string, Histogram1D> hists;
+
+  WorkerStats() {
+    for (auto& b : latency_bins) {
+      b.store(0U, std::memory_order_relaxed);
+    }
+  }
+};
+
+struct NodeMetrics::Impl {
+  std::string stage_id;
+  std::string stage_type;
+  std::atomic<MetricsMode> mode{MetricsMode::kBasic};
+  mutable tbb::enumerable_thread_specific<WorkerStats> workers;
+  std::atomic<std::uint64_t> tap_received{0};
+  std::atomic<std::uint64_t> tap_delivered{0};
+  std::atomic<std::uint64_t> tap_dropped{0};
+
+  Impl(std::string id, std::string type, MetricsMode m)
+      : stage_id(std::move(id)), stage_type(std::move(type)), mode(m) {}
+};
+
+NodeMetrics::NodeMetrics(std::string stage_id, std::string stage_type, MetricsMode mode)
+    : impl_(std::make_unique<Impl>(std::move(stage_id), std::move(stage_type), mode)) {}
+
+NodeMetrics::~NodeMetrics() = default;
+
+MetricsMode NodeMetrics::mode() const noexcept {
+  return impl_->mode.load(std::memory_order_relaxed);
+}
+
+void NodeMetrics::set_mode(MetricsMode mode) noexcept {
+  impl_->mode.store(mode, std::memory_order_relaxed);
+}
+
+void NodeMetrics::RecordCall(std::uint64_t rows_in,
+                             std::uint64_t rows_out,
+                             std::uint64_t latency_ns,
+                             bool ok) noexcept {
+  if (impl_->mode.load(std::memory_order_relaxed) == MetricsMode::kOff) {
+    return;
+  }
+  auto& ws = impl_->workers.local();
+  ws.frames_in.fetch_add(1U, std::memory_order_relaxed);
+  if (ok) {
+    ws.frames_out.fetch_add(1U, std::memory_order_relaxed);
+  } else {
+    ws.errors.fetch_add(1U, std::memory_order_relaxed);
+  }
+  ws.rows_in.fetch_add(rows_in, std::memory_order_relaxed);
+  ws.rows_out.fetch_add(rows_out, std::memory_order_relaxed);
+  ws.latency_ns_sum.fetch_add(latency_ns, std::memory_order_relaxed);
+
+  std::uint64_t prev_max = ws.latency_ns_max.load(std::memory_order_relaxed);
+  while (latency_ns > prev_max &&
+         !ws.latency_ns_max.compare_exchange_weak(prev_max, latency_ns,
+                                                  std::memory_order_relaxed)) {
+  }
+  ws.latency_bins[Log2Bin(latency_ns)].fetch_add(1U, std::memory_order_relaxed);
+}
+
+void NodeMetrics::ObservePhysics(std::string_view hist_name,
+                                 double value,
+                                 double min_val,
+                                 double max_val,
+                                 std::size_t n_bins) {
+  if (impl_->mode.load(std::memory_order_relaxed) != MetricsMode::kPhysicsHist) {
+    return;
+  }
+  auto& ws = impl_->workers.local();
+  std::lock_guard<std::mutex> lock(ws.hist_mu);
+  const std::string key(hist_name);
+  auto it = ws.hists.find(key);
+  if (it == ws.hists.end()) {
+    Histogram1D h;
+    h.name = key;
+    h.min_val = min_val;
+    h.max_val = max_val;
+    h.bins.assign((n_bins == 0U) ? 1U : n_bins, 0U);
+    it = ws.hists.emplace(key, std::move(h)).first;
+  }
+  it->second.Fill(value);
+}
+
+void NodeMetrics::UpdateTapCounters(std::uint64_t received,
+                                    std::uint64_t delivered,
+                                    std::uint64_t dropped) noexcept {
+  impl_->tap_received.store(received, std::memory_order_relaxed);
+  impl_->tap_delivered.store(delivered, std::memory_order_relaxed);
+  impl_->tap_dropped.store(dropped, std::memory_order_relaxed);
+}
+
+StageMetricsSnapshot NodeMetrics::Snapshot() const {
+  StageMetricsSnapshot snap;
+  snap.stage_id = impl_->stage_id;
+  snap.stage_type = impl_->stage_type;
+  snap.mode = impl_->mode.load(std::memory_order_relaxed);
+  snap.tap_received = impl_->tap_received.load(std::memory_order_relaxed);
+  snap.tap_delivered = impl_->tap_delivered.load(std::memory_order_relaxed);
+  snap.tap_dropped = impl_->tap_dropped.load(std::memory_order_relaxed);
+
+  std::unordered_map<std::string, Histogram1D> merged_hists;
+  for (auto& ws : impl_->workers) {
+    snap.frames_in += ws.frames_in.load(std::memory_order_relaxed);
+    snap.frames_out += ws.frames_out.load(std::memory_order_relaxed);
+    snap.rows_in += ws.rows_in.load(std::memory_order_relaxed);
+    snap.rows_out += ws.rows_out.load(std::memory_order_relaxed);
+    snap.errors += ws.errors.load(std::memory_order_relaxed);
+    snap.latency_ns_sum += ws.latency_ns_sum.load(std::memory_order_relaxed);
+    snap.latency_ns_max =
+        std::max(snap.latency_ns_max, ws.latency_ns_max.load(std::memory_order_relaxed));
+    for (std::size_t i = 0; i < 16U; ++i) {
+      snap.latency_log2_ns_bins[i] += ws.latency_bins[i].load(std::memory_order_relaxed);
+    }
+
+    std::lock_guard<std::mutex> lock(ws.hist_mu);
+    for (const auto& kv : ws.hists) {
+      auto& dst = merged_hists[kv.first];
+      if (dst.bins.empty()) {
+        dst = kv.second;
+      } else if (dst.bins.size() == kv.second.bins.size()) {
+        dst.underflow += kv.second.underflow;
+        dst.overflow += kv.second.overflow;
+        dst.entries += kv.second.entries;
+        for (std::size_t i = 0; i < dst.bins.size(); ++i) {
+          dst.bins[i] += kv.second.bins[i];
+        }
+      }
+    }
+  }
+
+  snap.physics_hists.reserve(merged_hists.size());
+  for (auto& kv : merged_hists) {
+    snap.physics_hists.push_back(std::move(kv.second));
+  }
+  std::sort(snap.physics_hists.begin(), snap.physics_hists.end(),
+            [](const Histogram1D& a, const Histogram1D& b) { return a.name < b.name; });
+  return snap;
+}
+
+}  // namespace muon::pipeline

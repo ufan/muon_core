@@ -10,9 +10,9 @@
 
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
-#include "muon/daq/stream/raw_stream_source.hh"
 #include "muon/preprocess/hit_calibrator.hh"
 #include "muon/preprocess/preprocess_runner.hh"
+#include "muon/preprocess/raw_chunk_source.hh"
 
 namespace {
 
@@ -22,24 +22,15 @@ void HandleShutdownSignal(int) noexcept { g_stop_requested = 1; }
 
 void PrintUsage(std::ostream& out, const char* prog) {
   out << "Usage: " << prog << " [options]\n\n"
-      << "Unified live/replay Level-2 FX3 preprocess consumer & DQM analyzer.\n\n"
+      << "Hardware-free Level-2 FX3 preprocess consumer & DQM analyzer.\n\n"
       << "Options:\n"
-      << "  --mode <live|replay>                  Source mode (default: replay)\n"
-      << "  --endpoint <uri>                      ZeroMQ PUB endpoint for --mode live\n"
-      << "                                        (default: ipc:///tmp/muon_daq_raw.ipc)\n"
-      << "  --topic <topic>                       ZeroMQ topic prefix (default: muon.daq.raw)\n"
-      << "  --rcvhwm <n>                          ZeroMQ subscriber RCVHWM (default: 512)\n"
-      << "  --input <path>                        Run dir, .mcap file, or legacy .dat for --mode replay\n"
-      << "  --pacing <max|original|scaled>        Replay pacing policy (default: max)\n"
-      << "  --scale <float>                       Time scale factor for --pacing scaled (default: 1.0)\n"
-      << "  --clock <recorded|host>               Replay clock policy (default: recorded)\n"
+      << "  --input <path>                        Raw FX3 .dat capture path\n"
       << "  --telemetry-jsonl <path>              Periodic JSONL telemetry output path (optional)\n"
       << "  --telemetry-interval-s <seconds>      Telemetry interval in seconds (default: 10)\n"
       << "  --summary-json <path>                 Write final JSON summary to file (optional)\n"
       << "  --max-frames <n>                      Stop after N decoded USB frames (0 = unlimited)\n"
       << "  --max-seconds <seconds>               Stop after S wall-clock seconds (0 = unlimited)\n"
       << "  --burst-threshold-hz <n>              1-second trigger burst threshold in Hz (default: 100)\n"
-      << "  --read-timeout-ms <ms>                Source Read() poll timeout in ms (default: 250)\n"
       << "  --conditions-db <dir>                 Read-only conditions.db dir for HitCalibrator (optional)\n"
       << "  --channel-map <dir|csv>               ChannelMap path for strip neighbor seeding (optional)\n"
       << "  --calib-mode <online|offline>         HitCalibrator IOV mode (default: online)\n"
@@ -105,12 +96,9 @@ bool ParseDouble(const std::string& value, double& out) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  using namespace muon::daq;
   using namespace muon::preprocess;
 
-  std::string mode = "replay";
-  LiveZmqSourceConfig live_cfg{};
-  McapReplaySourceConfig replay_cfg{};
+  std::string input_path;
   PreprocessRunnerConfig runner_cfg{};
   std::string summary_json_path;
   std::string conditions_db_dir;
@@ -126,61 +114,9 @@ int main(int argc, char** argv) {
     }
 
     std::string val;
-    if (MatchesOption(arg, "--mode")) {
-      if (!ExtractOption(argc, argv, i, "--mode", val)) return EXIT_FAILURE;
-      if (val != "live" && val != "replay") {
-        std::cerr << "error: invalid --mode '" << val << "' (expected live or replay)\n";
-        return EXIT_FAILURE;
-      }
-      mode = val;
-    } else if (MatchesOption(arg, "--endpoint")) {
-      if (!ExtractOption(argc, argv, i, "--endpoint", val)) return EXIT_FAILURE;
-      live_cfg.endpoint = val;
-    } else if (MatchesOption(arg, "--topic")) {
-      if (!ExtractOption(argc, argv, i, "--topic", val)) return EXIT_FAILURE;
-      live_cfg.topic = val;
-    } else if (MatchesOption(arg, "--rcvhwm")) {
-      if (!ExtractOption(argc, argv, i, "--rcvhwm", val)) return EXIT_FAILURE;
-      std::uint64_t hwm = 0;
-      if (!ParseUnsigned64(val, hwm) || hwm == 0 || hwm > 1000000ULL) {
-        std::cerr << "error: invalid --rcvhwm '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-      live_cfg.rcvhwm = static_cast<int>(hwm);
-    } else if (MatchesOption(arg, "--input")) {
+    if (MatchesOption(arg, "--input")) {
       if (!ExtractOption(argc, argv, i, "--input", val)) return EXIT_FAILURE;
-      replay_cfg.input_path = val;
-    } else if (MatchesOption(arg, "--pacing")) {
-      if (!ExtractOption(argc, argv, i, "--pacing", val)) return EXIT_FAILURE;
-      if (val == "max" || val == "max_throughput") {
-        replay_cfg.pacing_mode = ReplayPacingMode::kMaxThroughput;
-      } else if (val == "original" || val == "original_time") {
-        replay_cfg.pacing_mode = ReplayPacingMode::kOriginalTime;
-      } else if (val == "scaled" || val == "scaled_time") {
-        replay_cfg.pacing_mode = ReplayPacingMode::kScaledTime;
-      } else {
-        std::cerr << "error: invalid --pacing '" << val
-                  << "' (expected max, original, or scaled)\n";
-        return EXIT_FAILURE;
-      }
-    } else if (MatchesOption(arg, "--scale")) {
-      if (!ExtractOption(argc, argv, i, "--scale", val)) return EXIT_FAILURE;
-      double sc = 0.0;
-      if (!ParseDouble(val, sc) || sc <= 0.0) {
-        std::cerr << "error: invalid --scale '" << val << "' (must be > 0)\n";
-        return EXIT_FAILURE;
-      }
-      replay_cfg.pacing_scale = sc;
-    } else if (MatchesOption(arg, "--clock")) {
-      if (!ExtractOption(argc, argv, i, "--clock", val)) return EXIT_FAILURE;
-      if (val == "recorded" || val == "replay_recorded_time") {
-        replay_cfg.clock_policy = RawClockPolicy::kReplayRecordedTime;
-      } else if (val == "host" || val == "replay_host_now") {
-        replay_cfg.clock_policy = RawClockPolicy::kReplayHostNow;
-      } else {
-        std::cerr << "error: invalid --clock '" << val << "' (expected recorded or host)\n";
-        return EXIT_FAILURE;
-      }
+      input_path = val;
     } else if (MatchesOption(arg, "--telemetry-jsonl")) {
       if (!ExtractOption(argc, argv, i, "--telemetry-jsonl", val)) return EXIT_FAILURE;
       runner_cfg.telemetry_jsonl_path = val;
@@ -252,8 +188,8 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (mode == "replay" && replay_cfg.input_path.empty()) {
-    std::cerr << "error: --input <run_dir|file.mcap|file.dat> is required when --mode replay\n";
+  if (input_path.empty()) {
+    std::cerr << "error: --input <file.dat> is required\n";
     return EXIT_FAILURE;
   }
 
@@ -261,12 +197,7 @@ int main(int argc, char** argv) {
   std::signal(SIGTERM, HandleShutdownSignal);
   runner_cfg.external_stop_flag = &g_stop_requested;
 
-  std::unique_ptr<IRawStreamSource> source;
-  if (mode == "live") {
-    source = std::make_unique<LiveZmqRawSource>(live_cfg);
-  } else {
-    source = std::make_unique<McapReplaySource>(replay_cfg);
-  }
+  RawDatChunkSource source(input_path);
 
   std::unique_ptr<muon::conditions::SqliteConditionsStore> ro_store;
   std::optional<muon::conditions::ChannelMap> cmap;
@@ -303,7 +234,7 @@ int main(int argc, char** argv) {
   }
 
   PreprocessRunner runner(runner_cfg);
-  const PreprocessSummary summary = runner.Run(*source, calib_sink.get());
+  const PreprocessSummary summary = runner.Run(source, calib_sink.get());
 
   std::string summary_json = PreprocessSummaryToJson(summary, /*pretty=*/true);
   if (calibrator) {

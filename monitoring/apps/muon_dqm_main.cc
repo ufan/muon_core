@@ -18,11 +18,11 @@
 #include "muon/conditions/conditions_store.hh"
 #include "muon/conditions/schema_validator.hh"
 #include "muon/conditions/tabular_csv.hh"
-#include "muon/daq/stream/raw_stream_source.hh"
 #include "muon/monitoring/dqm_analyzer.hh"
 #include "muon/monitoring/dqm_server.hh"
 #include "muon/monitoring/telemetry_harvester.hh"
 #include "muon/preprocess/preprocess_runner.hh"
+#include "muon/preprocess/raw_chunk_source.hh"
 
 namespace {
 
@@ -32,29 +32,18 @@ void HandleShutdownSignal(int) noexcept { g_stop_requested = 1; }
 
 void PrintUsage(std::ostream& out, const char* prog) {
   out << "Usage: " << prog << " [options]\n\n"
-      << "Read-only online/offline Muon DQM service (ADR-017, core:ADR-003).\n\n"
+      << "Hardware-free offline Muon DQM analyzer (ADR-017, core:ADR-003).\n\n"
       << "Options:\n"
-      << "  --mode <live|replay>              Operating mode (default: live)\n"
-      << "  --endpoint <uri>                  ZeroMQ PUB endpoint for --mode live\n"
-      << "                                    (default: ipc:///tmp/muon_daq_raw.ipc)\n"
-      << "  --topic <topic>                   ZeroMQ topic prefix (default: muon.daq.raw)\n"
-      << "  --rcvhwm <n>                      ZeroMQ subscriber RCVHWM (default: 512)\n"
-      << "  --http-host <host>                HTTP bind host in live mode (default: 127.0.0.1)\n"
-      << "  --http-port <port>                HTTP bind port in live mode (default: 8081; 0 disables)\n"
-      << "  --input <path>                    Run dir, .mcap, or legacy .dat for --mode replay\n"
-      << "  --pacing <max|original|scaled>    Replay pacing policy (default: max)\n"
-      << "  --scale <float>                   Time scale factor for --pacing scaled (default: 1.0)\n"
-      << "  --channel-map <legacy_dir|csv>    Optional channel map (legacy site dir, canonical dir, or .csv)\n"
-      << "  --campaign-config <toml|json>     Optional CampaignConfig file (.toml or .json)\n"
-      << "  --dqm-db <dir>                    Optional SQLite DQM rolling store directory (dqm.db)\n"
-      << "  --conditions-db <dir>             Alias for --dqm-db\n"
-      << "  --contracts-dir <dir>             Contracts directory for schema validation\n"
-      << "  --report-out <json_path>          Write final JSON DQM report to file (optional)\n"
-      << "  --instance-id <id>                Service instance ID (default: muon-dqm-0)\n"
-      << "  --max-frames <n>                  Stop after N decoded frames (0 = unlimited)\n"
-      << "  --max-seconds <seconds>           Stop after S wall-clock seconds (0 = unlimited)\n"
-      << "  --read-timeout-ms <ms>            Source Read() poll timeout in ms (default: 250)\n"
-      << "  --help, -h                        Show this help message and exit\n";
+      << "  --input <path>                    Raw FX3 .dat file\n"
+      << "  --channel-map <path>              Channel map dir or file\n"
+      << "  --campaign-config <path>          Campaign JSON/TOML path\n"
+      << "  --dqm-db <dir>                    SQLite DQM DB dir\n"
+      << "  --contracts-dir <dir>             Contracts directory\n"
+      << "  --report-out <path>               JSON DQM report output path\n"
+      << "  --instance-id <id>                Instance identifier\n"
+      << "  --max-frames <n>                  Stop after N frames\n"
+      << "  --max-seconds <s>                 Stop after S seconds\n"
+      << "  --help, -h                        Show this help\n";
 }
 
 bool MatchesOption(std::string_view arg, std::string_view flag) {
@@ -216,13 +205,10 @@ std::string DefaultContractsDir() {
 
 int main(int argc, char** argv) {
   using namespace muon::conditions;
-  using namespace muon::daq;
   using namespace muon::monitoring;
   using namespace muon::preprocess;
 
-  std::string mode = "live";
-  LiveZmqSourceConfig live_cfg{};
-  McapReplaySourceConfig replay_cfg{};
+  std::string input_path;
   PreprocessRunnerConfig runner_cfg{};
   DqmServerConfig server_cfg{};
   std::string channel_map_path;
@@ -239,61 +225,9 @@ int main(int argc, char** argv) {
     }
 
     std::string val;
-    if (MatchesOption(arg, "--mode")) {
-      if (!ExtractOption(argc, argv, i, "--mode", val)) return EXIT_FAILURE;
-      if (val != "live" && val != "replay") {
-        std::cerr << "error: invalid --mode '" << val << "' (expected live or replay)\n";
-        return EXIT_FAILURE;
-      }
-      mode = val;
-    } else if (MatchesOption(arg, "--endpoint")) {
-      if (!ExtractOption(argc, argv, i, "--endpoint", val)) return EXIT_FAILURE;
-      live_cfg.endpoint = val;
-    } else if (MatchesOption(arg, "--topic")) {
-      if (!ExtractOption(argc, argv, i, "--topic", val)) return EXIT_FAILURE;
-      live_cfg.topic = val;
-    } else if (MatchesOption(arg, "--rcvhwm")) {
-      if (!ExtractOption(argc, argv, i, "--rcvhwm", val)) return EXIT_FAILURE;
-      std::uint64_t hwm = 0;
-      if (!ParseUnsigned64(val, hwm) || hwm == 0U || hwm > 1000000ULL) {
-        std::cerr << "error: invalid --rcvhwm '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-      live_cfg.rcvhwm = static_cast<int>(hwm);
-    } else if (MatchesOption(arg, "--http-host")) {
-      if (!ExtractOption(argc, argv, i, "--http-host", val)) return EXIT_FAILURE;
-      server_cfg.bind_host = val;
-    } else if (MatchesOption(arg, "--http-port")) {
-      if (!ExtractOption(argc, argv, i, "--http-port", val)) return EXIT_FAILURE;
-      std::uint64_t port = 0;
-      if (!ParseUnsigned64(val, port) || port > 65535ULL) {
-        std::cerr << "error: invalid --http-port '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-      server_cfg.port = static_cast<int>(port);
-    } else if (MatchesOption(arg, "--input")) {
+    if (MatchesOption(arg, "--input")) {
       if (!ExtractOption(argc, argv, i, "--input", val)) return EXIT_FAILURE;
-      replay_cfg.input_path = val;
-    } else if (MatchesOption(arg, "--pacing")) {
-      if (!ExtractOption(argc, argv, i, "--pacing", val)) return EXIT_FAILURE;
-      if (val == "max" || val == "max_throughput") {
-        replay_cfg.pacing_mode = ReplayPacingMode::kMaxThroughput;
-      } else if (val == "original" || val == "original_time") {
-        replay_cfg.pacing_mode = ReplayPacingMode::kOriginalTime;
-      } else if (val == "scaled" || val == "scaled_time") {
-        replay_cfg.pacing_mode = ReplayPacingMode::kScaledTime;
-      } else {
-        std::cerr << "error: invalid --pacing '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-    } else if (MatchesOption(arg, "--scale")) {
-      if (!ExtractOption(argc, argv, i, "--scale", val)) return EXIT_FAILURE;
-      double sc = 0.0;
-      if (!ParseDouble(val, sc) || sc <= 0.0) {
-        std::cerr << "error: invalid --scale '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-      replay_cfg.pacing_scale = sc;
+      input_path = val;
     } else if (MatchesOption(arg, "--channel-map")) {
       if (!ExtractOption(argc, argv, i, "--channel-map", val)) return EXIT_FAILURE;
       channel_map_path = val;
@@ -344,14 +278,14 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (mode == "replay" && replay_cfg.input_path.empty()) {
-    std::cerr << "error: --input <run_dir|mcap|dat> is required when --mode replay\n";
+  if (input_path.empty()) {
+    std::cerr << "error: --input <file.dat> is required\n";
     return EXIT_FAILURE;
   }
 
   DqmAnalyzerConfig analyzer_cfg{};
   analyzer_cfg.instance_id = server_cfg.instance_id;
-  analyzer_cfg.mode = mode;
+  analyzer_cfg.mode = "offline";
 
   std::unique_ptr<SchemaValidator> validator;
   if (IsDirectory(contracts_dir)) {
@@ -412,42 +346,20 @@ int main(int argc, char** argv) {
     sqlite_sink = std::make_shared<SqliteDqmSink>(dqm_store.get(), std::move(scfg));
   }
 
-  std::unique_ptr<LibhvDqmServer> server;
   TelemetryHarvester harvester(analyzer);
   if (sqlite_sink) {
     harvester.AddSink(sqlite_sink);
   }
 
-  if (mode == "live" && server_cfg.port > 0) {
-    server = std::make_unique<LibhvDqmServer>(server_cfg, analyzer.MakeServerCallbacks());
-    if (!server->Start()) {
-      std::cerr << "error: failed to start DQM HTTP server on " << server_cfg.bind_host << ":"
-                << server_cfg.port << "\n";
-      return EXIT_FAILURE;
-    }
-    harvester.AddSink(std::make_shared<ServerEventSink>(server.get()));
-    (void)harvester.Start();
-  }
-
-  std::unique_ptr<IRawStreamSource> source;
-  if (mode == "live") {
-    source = std::make_unique<LiveZmqRawSource>(live_cfg);
-  } else {
-    source = std::make_unique<McapReplaySource>(replay_cfg);
-  }
+  RawDatChunkSource source(input_path);
 
   PreprocessRunner runner(runner_cfg);
-  const PreprocessSummary summary = runner.Run(*source, &analyzer);
+  const PreprocessSummary summary = runner.Run(source, &analyzer);
   analyzer.RecordDroppedChunks(summary.dropped_chunks_reported);
   analyzer.Flush();
 
-  if (harvester.running()) {
-    harvester.Stop();
-  } else if (sqlite_sink) {
+  if (sqlite_sink) {
     harvester.PollOnce(/*emit_snapshot=*/true);
-  }
-  if (server) {
-    server->Stop();
   }
   if (dqm_store) {
     dqm_store->Close();
@@ -464,9 +376,7 @@ int main(int argc, char** argv) {
     ofs.flush();
   }
 
-  if (mode == "replay") {
-    std::cout << report_json << std::endl;
-  }
+  std::cout << report_json << std::endl;
 
   if (summary.had_source_error) {
     std::cerr << "error: muon_dqm source error: " << summary.last_error << "\n";

@@ -9,13 +9,12 @@
 #include <string>
 #include <vector>
 
-#include "muon/daq/hardware/fx3_stream_demuxer.hh"
-#include "muon/daq/stream/raw_stream_source.hh"
 #include "muon/preprocess/decoded_board_frame.hh"
+#include "muon/preprocess/raw_chunk_source.hh"
 
 namespace muon::preprocess {
 
-inline constexpr std::size_t kMaxPreprocessAdms = muon::daq::kFx3MaxAdms;
+inline constexpr std::size_t kMaxPreprocessAdms = 8;
 inline constexpr std::size_t kMaxPreprocessChipsPerAdm = 8;
 inline constexpr std::size_t kChannelsPerChip = 128;
 
@@ -145,8 +144,8 @@ class IDecodedFrameSink {
   virtual void OnDecodedFrame(const DecodedBoardFrame& frame) = 0;
 };
 
-// Unified live/replay Level-2 preprocess pipeline runner (daq:FR-005, daq:FR-011, daq:FR-012).
-// Consumes any muon::daq::IRawStreamSource without branching on live vs replay inside decode.
+// Unified offline/replay Level-2 preprocess pipeline runner.
+// Consumes any muon::preprocess::IRawChunkSource without hardware or network dependencies.
 class PreprocessRunner {
  public:
   explicit PreprocessRunner(PreprocessRunnerConfig config = {});
@@ -159,10 +158,7 @@ class PreprocessRunner {
     return config_.external_stop_flag != nullptr && (*config_.external_stop_flag != 0);
   }
 
-  // Runs the streaming demux + Level-2 decode + DQM telemetry + canonical parity digest loop.
-  // If `manage_source_lifecycle` is true (default), calls `source.Open()` at start and
-  // `source.Close()` before returning; pass false if the caller already opened `source`.
-  [[nodiscard]] PreprocessSummary Run(muon::daq::IRawStreamSource& source,
+  [[nodiscard]] PreprocessSummary Run(IRawChunkSource& source,
                                       IDecodedFrameSink* sink = nullptr,
                                       bool manage_source_lifecycle = true);
 

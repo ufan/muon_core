@@ -1,0 +1,50 @@
+# T2: Partial Pedestal Calibration & Baseline QA Topology
+
+[pipeline]
+name = "T2_calib_partial"
+workers = 0
+readout_depot_capacity = 16
+event_depot_capacity = 4
+max_inflight = 8
+metrics = "physics_hist"
+
+[conditions]
+detector_model = "shentie"
+site_config_dir = "legacy/config/shentie"
+signal_polarity = "negative"
+
+[[sources]]
+id = "primary"
+kind = "raw_dat"
+batch_frames = 32
+
+[[stages]]
+id = "fx3_framer"
+type = "Fx3PacketFramer"
+from = ["primary"]
+
+[[stages]]
+id = "decoder"
+type = "Adas1128Decoder"
+from = ["fx3_framer"]
+
+[[stages]]
+id = "ped_sub"
+type = "PedestalSubtractor"
+from = ["decoder"]
+
+[[stages]]
+id = "cm_filter"
+type = "CommonModeFilter"
+from = ["ped_sub"]
+
+[[stages]]
+id = "pedestal_calibrator"
+type = "PedestalCalibrator"
+from = ["cm_filter"]
+params = { snapshot_id = "t2-calib" }
+
+[[outputs]]
+id = "default"
+kind = "jsonl"
+from = "pedestal_calibrator"

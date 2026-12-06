@@ -3,45 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "muon/daq/hardware/fx3_protocol.hh"
-#include "muon/daq/hardware/fx3_stream_demuxer.hh"
+#include <muon/wire/fx3/codec.hh>
+#include <muon/wire/fx3/common.hh>
 
 namespace muon::preprocess {
-
 namespace {
-
-constexpr std::size_t kUsbHeaderBytes = 12U;
-constexpr std::size_t kAdmHeaderBytes = 16U;
-constexpr std::size_t kUsbFooterBytes = 16U;
-constexpr std::size_t kMinUsbFrameBytes = kUsbHeaderBytes + kAdmHeaderBytes + kUsbFooterBytes;
-constexpr std::uint8_t kMaxAcquisitionRamId = 3U;
-constexpr std::uint8_t kMinChipWordCount = 4U;
-constexpr std::uint8_t kMaxChipWordCount = 132U;
-constexpr std::uint8_t kChipTagSrVt = 0x81U;
-constexpr std::uint8_t kChipTagCr0 = 0x82U;
-constexpr std::uint8_t kChipTagCr1 = 0x83U;
-
-[[nodiscard]] inline std::uint8_t ByteAt(const std::byte* p, std::size_t idx) noexcept {
-  return static_cast<std::uint8_t>(p[idx]);
-}
-
-[[nodiscard]] inline std::uint16_t ReadBe16(const std::byte* p) noexcept {
-  return static_cast<std::uint16_t>((static_cast<std::uint16_t>(ByteAt(p, 0)) << 8U) |
-                                    static_cast<std::uint16_t>(ByteAt(p, 1)));
-}
-
-[[nodiscard]] inline std::uint32_t ReadBe24(const std::byte* p) noexcept {
-  return (static_cast<std::uint32_t>(ByteAt(p, 0)) << 16U) |
-         (static_cast<std::uint32_t>(ByteAt(p, 1)) << 8U) |
-         static_cast<std::uint32_t>(ByteAt(p, 2));
-}
-
-[[nodiscard]] inline std::uint32_t ReadBe32(const std::byte* p) noexcept {
-  return (static_cast<std::uint32_t>(ByteAt(p, 0)) << 24U) |
-         (static_cast<std::uint32_t>(ByteAt(p, 1)) << 16U) |
-         (static_cast<std::uint32_t>(ByteAt(p, 2)) << 8U) |
-         static_cast<std::uint32_t>(ByteAt(p, 3));
-}
 
 inline void PutBe16(std::uint8_t* dst, std::uint16_t v) noexcept {
   dst[0] = static_cast<std::uint8_t>((v >> 8U) & 0xFFU);
@@ -63,10 +29,16 @@ inline void PutBe64(std::uint8_t* dst, std::uint64_t v) noexcept {
 
 }  // namespace
 
-void HashDecodedFrame(muon::daq::Sha256Hasher& hasher, const DecodedBoardFrame& frame) noexcept {
-  // Fixed big-endian encoding of all mode-invariant scientific fields.
-  // Intentionally excludes run_id, stream_id, host_receive_mono_ns, recorded_mono_ns,
-  // clock_policy, and raw_stream_offset so live ZMQ and offline MCAP/.dat replay match.
+struct Fx3BoardFrameDecoder::Impl {
+  muon::wire::fx3::WrappingTickUnwrapper32 tick_unwrapper{};
+  muon::wire::fx3::DecodedUsbFrame wire_decoded{};
+};
+
+Fx3BoardFrameDecoder::Fx3BoardFrameDecoder() : impl_(std::make_unique<Impl>()) {}
+Fx3BoardFrameDecoder::~Fx3BoardFrameDecoder() = default;
+
+void HashDecodedFrame(muon::edm::Sha256Hasher& hasher,
+                      const DecodedBoardFrame& frame) noexcept {
   std::uint8_t hdr[54];
   std::size_t off = 0;
   hdr[off++] = frame.source_index;
@@ -132,255 +104,78 @@ void HashDecodedFrame(muon::daq::Sha256Hasher& hasher, const DecodedBoardFrame& 
   }
 }
 
-void Fx3BoardFrameDecoder::Reset() noexcept { tick_unwrapper_.Reset(); }
+void Fx3BoardFrameDecoder::Reset() noexcept {
+  if (impl_) {
+    impl_->tick_unwrapper.Reset();
+  }
+}
 
-bool Fx3BoardFrameDecoder::DecodeFrame(muon::daq::ByteSpan usb_frame,
+std::uint64_t Fx3BoardFrameDecoder::timestamp_wraps() const noexcept {
+  return impl_ ? impl_->tick_unwrapper.wrap_count() : 0U;
+}
+
+bool Fx3BoardFrameDecoder::DecodeFrame(muon::edm::ByteSpan usb_frame,
                                        const Fx3DecodeContext& ctx,
                                        DecodedBoardFrame& out) {
+  auto& wd = impl_->wire_decoded;
+  (void)muon::wire::fx3::DecodeUsbFrame(
+      muon::wire::fx3::ByteSpan{usb_frame.data, usb_frame.size}, wd);
+
   out.schema_version = kDecodedBoardFrameSchemaVersion;
   out.run_id.assign(ctx.run_id.data(), ctx.run_id.size());
   out.stream_id.assign(ctx.stream_id.data(), ctx.stream_id.size());
-  out.source_index = 0;
-  out.trigger_mode = 0;
-  out.frame_index = 0;
-  out.trigger_id = 0;
-  out.dcm_sync_id = 0;
-  out.adm_sync_id = 0;
-  out.event_key = 0;
-  out.device_timestamp_ticks = 0;
-  out.unwrapped_device_ticks = 0;
+  out.source_index = wd.source_index;
+  out.trigger_mode = wd.trigger_mode;
+  out.frame_index = wd.frame_index;
+  out.trigger_id = wd.trigger_id;
+  out.dcm_sync_id = wd.dcm_sync_id;
+  out.adm_sync_id = wd.adm_sync_id;
+  out.event_key = wd.event_key;
+  out.device_timestamp_ticks = wd.device_timestamp_ticks;
+  out.unwrapped_device_ticks =
+      (usb_frame.size >= muon::wire::fx3::kMinUsbFrameBytes && (usb_frame.size % 4U) == 0U)
+          ? impl_->tick_unwrapper.Unwrap(wd.device_timestamp_ticks)
+          : 0U;
   out.host_receive_mono_ns = ctx.host_receive_mono_ns;
   out.recorded_mono_ns = ctx.recorded_mono_ns;
   out.clock_policy = ctx.clock_policy;
   out.raw_stream_offset = ctx.raw_stream_offset;
-  out.raw_byte_length = static_cast<std::uint32_t>(usb_frame.size);
-  out.crc_ok = false;
+  out.raw_byte_length = wd.raw_byte_length;
+  out.crc_ok = wd.crc_ok;
   out.index_gap = ctx.index_gap;
-  out.validation_flags = kValidOk;
-  out.decode_warnings = 0;
-  out.chips.clear();
-
+  out.validation_flags = wd.validation_flags;
+  out.decode_warnings = wd.decode_warnings;
   if (ctx.index_gap) {
     out.validation_flags |= kErrIndexGap;
     ++out.decode_warnings;
   }
 
-  if (usb_frame.data == nullptr || usb_frame.size < kMinUsbFrameBytes ||
-      (usb_frame.size % 4U) != 0U) {
-    out.validation_flags |= kErrInvalidSize;
-    ++out.decode_warnings;
-    return false;
-  }
-
-  const std::byte* const base = usb_frame.data;
-
-  // 1. USB Frame header (DW 0..2, bytes 0..11).
-  const std::uint8_t b0 = ByteAt(base, 0);
-  const std::uint8_t b1 = ByteAt(base, 1);
-  const std::uint8_t b2 = ByteAt(base, 2);
-  const std::uint8_t trigger_mode = ByteAt(base, 3);
-  const std::uint16_t frame_index = ReadBe16(base + 4);
-  const std::uint8_t dw1_marker = ByteAt(base, 6);
-  const std::uint8_t adm_index = ByteAt(base, 7);
-  const std::uint32_t dcm_sync_id = ReadBe32(base + 8);
-
-  out.trigger_mode = trigger_mode;
-  out.frame_index = frame_index;
-  out.source_index = adm_index;
-  out.dcm_sync_id = dcm_sync_id;
-
-  if (b0 != muon::daq::kFx3UsbHeaderByte0 || b1 != muon::daq::kFx3UsbHeaderByte1 ||
-      b2 != muon::daq::kFx3UsbHeaderByte2 ||
-      (trigger_mode != muon::daq::kFx3UsbModeCosmic &&
-       trigger_mode != muon::daq::kFx3UsbModeBaseline) ||
-      dw1_marker != muon::daq::kFx3UsbDw1Marker || adm_index >= muon::daq::kFx3MaxAdms) {
-    out.validation_flags |= kErrBadUsbHeader;
-    ++out.decode_warnings;
-  }
-
-  // 2. ADM Frame header (DW 3..6, bytes 12..27).
-  const std::uint16_t adm_prefix = ReadBe16(base + 12);
-  const std::uint16_t frame_length_words = ReadBe16(base + 14);
-  const std::uint32_t trigger_id = ReadBe32(base + 16);
-  const std::uint32_t adm_sync_id = ReadBe32(base + 20);
-  const std::uint32_t adm_byte_length = ReadBe32(base + 24);
-
-  out.trigger_id = trigger_id;
-  out.event_key = static_cast<std::uint64_t>(trigger_id);
-  out.adm_sync_id = adm_sync_id;
-
-  if (dcm_sync_id != adm_sync_id) {
-    out.validation_flags |= kErrSyncMismatch;
-    ++out.decode_warnings;
-  }
-
-  const bool adm_header_ok =
-      (adm_prefix == muon::daq::kFx3AdmHeaderPrefixBe) && ((adm_byte_length % 4U) == 0U) &&
-      (frame_length_words >= 5U) &&
-      (static_cast<std::uint32_t>(frame_length_words) == (adm_byte_length / 4U) + 5U);
-  if (!adm_header_ok) {
-    out.validation_flags |= kErrBadAdmHeader;
-    ++out.decode_warnings;
-  }
-
-  const std::size_t expected_total_bytes =
-      kUsbHeaderBytes + kAdmHeaderBytes + static_cast<std::size_t>(adm_byte_length) +
-      kUsbFooterBytes;
-  if (expected_total_bytes != usb_frame.size) {
-    out.validation_flags |= kErrInvalidSize;
-    ++out.decode_warnings;
-  }
-
-  // 3. Footer (last 16 bytes): ADM trailer, device_timestamp, USB trailer, CRC-32/MPEG-2.
-  const std::byte* const footer = base + (usb_frame.size - kUsbFooterBytes);
-  const std::uint32_t adm_trailer = ReadBe32(footer + 0);
-  const std::uint32_t dev_timestamp = ReadBe32(footer + 4);
-  const std::uint32_t usb_trailer = ReadBe32(footer + 8);
-  const std::uint32_t wire_crc = ReadBe32(footer + 12);
-
-  out.device_timestamp_ticks = dev_timestamp;
-  out.unwrapped_device_ticks = tick_unwrapper_.Unwrap(dev_timestamp);
-
-  if (adm_trailer != muon::daq::kFx3AdmTrailerBe) {
-    out.validation_flags |= kErrBadAdmTrailer;
-    ++out.decode_warnings;
-  }
-  if (usb_trailer != muon::daq::kFx3UsbTrailerBe) {
-    out.validation_flags |= kErrBadUsbTrailer;
-    ++out.decode_warnings;
-  }
-
-  const std::uint32_t calc_crc =
-      muon::daq::ComputeCrc32Mpeg2(muon::daq::ByteSpan{base, usb_frame.size - 4U});
-  out.crc_ok = (calc_crc == wire_crc);
-  if (!out.crc_ok) {
-    out.validation_flags |= kErrCrcMismatch;
-    ++out.decode_warnings;
-  }
-
-  // 4. Inner ChipFrame[] decoding (only if ADM payload bounds are structurally valid).
-  if (!adm_header_ok || expected_total_bytes != usb_frame.size) {
-    return false;
-  }
-  if (adm_byte_length == 0U) {
-    out.validation_flags |= kErrEmptyAdmChips;
-    ++out.decode_warnings;
-    return false;
-  }
-
-  const std::size_t payload_begin = kUsbHeaderBytes + kAdmHeaderBytes;
-  const std::size_t payload_end = payload_begin + static_cast<std::size_t>(adm_byte_length);
-  std::size_t cpos = payload_begin;
-
-  while (cpos < payload_end) {
-    const std::size_t rem = payload_end - cpos;
-    if (rem < 8U) {
-      out.validation_flags |= kErrBadChipHeader;
-      ++out.decode_warnings;
-      break;
+  out.chips.clear();
+  out.chips.reserve(wd.chips.size());
+  for (const auto& wc : wd.chips) {
+    DecodedChipFrame dc{};
+    dc.chip_id = wc.chip_id;
+    dc.acquisition_ram_id = wc.acquisition_ram_id;
+    dc.temp_raw = wc.temp_raw;
+    dc.vt_raw = wc.vt_raw;
+    dc.sr_raw = wc.sr_raw;
+    dc.cr0_raw = wc.cr0_raw;
+    dc.cr1_raw = wc.cr1_raw;
+    dc.has_temp = wc.has_temp;
+    dc.has_vt = wc.has_vt;
+    dc.has_cr0 = wc.has_cr0;
+    dc.has_cr1 = wc.has_cr1;
+    dc.chip_error_flags = wc.chip_error_flags;
+    dc.hits.reserve(wc.hits.size());
+    for (const auto& wh : wc.hits) {
+      DecodedHit dh{};
+      dh.channel_id = wh.channel_id;
+      dh.adc_raw = wh.adc_raw;
+      dh.adc_signed = wh.adc_signed;
+      dh.underflow_wrapped = wh.underflow_wrapped;
+      dc.hits.push_back(dh);
     }
-
-    const std::uint8_t hdr_fa = ByteAt(base, cpos + 0);
-    const std::uint8_t chip_id = ByteAt(base, cpos + 1);
-    const std::uint8_t ram_id = ByteAt(base, cpos + 2);
-    const std::uint8_t word_count = ByteAt(base, cpos + 3);
-    const std::uint16_t temp_prefix = ReadBe16(base + cpos + 4);
-    const std::uint16_t temp_raw = ReadBe16(base + cpos + 6);
-
-    if (hdr_fa != muon::daq::kFx3ChipHeaderByte || word_count < kMinChipWordCount ||
-        word_count > kMaxChipWordCount) {
-      out.validation_flags |= kErrBadChipHeader;
-      ++out.decode_warnings;
-      break;
-    }
-
-    const std::size_t chip_bytes = (static_cast<std::size_t>(word_count) + 1U) * 4U;
-    if (chip_bytes > rem) {
-      out.validation_flags |= kErrBadChipHeader;
-      ++out.decode_warnings;
-      break;
-    }
-
-    DecodedChipFrame chip{};
-    chip.chip_id = chip_id;
-    chip.acquisition_ram_id = ram_id;
-
-    if (ram_id > kMaxAcquisitionRamId) {
-      chip.chip_error_flags |= kErrBadChipHeader;
-      out.validation_flags |= kErrBadChipHeader;
-      ++out.decode_warnings;
-    }
-
-    if (temp_prefix == muon::daq::kFx3ChipTempPrefixBe) {
-      chip.temp_raw = temp_raw;
-      chip.has_temp = true;
-    } else {
-      chip.chip_error_flags |= kErrBadChipHeader;
-      out.validation_flags |= kErrBadChipHeader;
-      ++out.decode_warnings;
-    }
-
-    const std::size_t num_hits = static_cast<std::size_t>(word_count - kMinChipWordCount);
-    chip.hits.reserve(num_hits);
-    std::size_t cur = cpos + 8U;
-    for (std::size_t i = 0; i < num_hits; ++i) {
-      const std::uint8_t chn_id = ByteAt(base, cur);
-      const std::uint32_t adc_raw = ReadBe24(base + cur + 1U);
-      const std::int32_t adc_signed = SignExtendAdc24(adc_raw);
-
-      if (chn_id < kFx3MinChannelId || chn_id > kFx3MaxChannelId) {
-        chip.chip_error_flags |= kErrBadHitChannel;
-        out.validation_flags |= kErrBadHitChannel;
-        ++out.decode_warnings;
-      }
-
-      DecodedHit hit{};
-      hit.channel_id = chn_id;
-      hit.adc_raw = adc_raw;
-      hit.adc_signed = adc_signed;
-      hit.underflow_wrapped = (adc_signed < 0);
-      chip.hits.push_back(hit);
-      cur += 4U;
-    }
-
-    // 3 trailer telemetry words (12 bytes): 0x81 (SR+VT), 0x82 (CR0), 0x83 (CR1).
-    const std::uint8_t tag81 = ByteAt(base, cur + 0);
-    const std::uint8_t sr = ByteAt(base, cur + 1);
-    const std::uint16_t vt = ReadBe16(base + cur + 2);
-    if (tag81 == kChipTagSrVt) {
-      chip.sr_raw = sr;
-      chip.vt_raw = vt;
-      chip.has_vt = true;
-    } else {
-      chip.chip_error_flags |= kErrBadChipTrailer;
-      out.validation_flags |= kErrBadChipTrailer;
-      ++out.decode_warnings;
-    }
-
-    const std::uint8_t tag82 = ByteAt(base, cur + 4);
-    const std::uint32_t cr0 = ReadBe24(base + cur + 5);
-    if (tag82 == kChipTagCr0) {
-      chip.cr0_raw = cr0;
-      chip.has_cr0 = true;
-    } else {
-      chip.chip_error_flags |= kErrBadChipTrailer;
-      out.validation_flags |= kErrBadChipTrailer;
-      ++out.decode_warnings;
-    }
-
-    const std::uint8_t tag83 = ByteAt(base, cur + 8);
-    const std::uint32_t cr1 = ReadBe24(base + cur + 9);
-    if (tag83 == kChipTagCr1) {
-      chip.cr1_raw = cr1;
-      chip.has_cr1 = true;
-    } else {
-      chip.chip_error_flags |= kErrBadChipTrailer;
-      out.validation_flags |= kErrBadChipTrailer;
-      ++out.decode_warnings;
-    }
-
-    out.chips.push_back(std::move(chip));
-    cpos += chip_bytes;
+    out.chips.push_back(std::move(dc));
   }
 
   return out.validation_flags == kValidOk;

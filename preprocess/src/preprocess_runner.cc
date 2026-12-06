@@ -10,12 +10,11 @@
 #include <unordered_map>
 #include <utility>
 
+#include <muon/wire/fx3/common.hh>
+#include <muon/wire/fx3/stream_demuxer.hh>
 #include <nlohmann/json.hpp>
 
-#include "muon/daq/hardware/board_adapter.hh"
-#include "muon/daq/hardware/fx3_stream_demuxer.hh"
-#include "muon/daq/persistence/sha256.hh"
-#include "muon/daq/stream/raw_stream_tap.hh"
+#include "muon/edm/sha256.hh"
 #include "muon/preprocess/fx3_board_frame_decoder.hh"
 
 namespace muon::preprocess {
@@ -253,7 +252,7 @@ class TriggerTracker {
 
 PreprocessRunner::PreprocessRunner(PreprocessRunnerConfig config) : config_(std::move(config)) {}
 
-PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
+PreprocessSummary PreprocessRunner::Run(IRawChunkSource& source,
                                         IDecodedFrameSink* sink,
                                         bool manage_source_lifecycle) {
   PreprocessSummary summary{};
@@ -272,45 +271,44 @@ PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
   if (manage_source_lifecycle) {
     if (!source.Open()) {
       summary.had_source_error = true;
-      summary.last_error = source.last_error().empty() ? "failed to open IRawStreamSource"
+      summary.last_error = source.last_error().empty() ? "failed to open IRawChunkSource"
                                                        : source.last_error();
       return summary;
     }
   }
 
-  const muon::daq::RawSourceMetadata meta = source.metadata();
+  const RawSourceMetadata meta = source.metadata();
   summary.mode = meta.mode;
   summary.run_id = meta.run_id;
   summary.source_id = meta.source_id;
-  summary.clock_policy = muon::daq::RawClockPolicyName(meta.clock_policy);
+  summary.clock_policy = muon::edm::RawClockPolicyName(meta.clock_policy);
 
-  muon::daq::Fx3StreamDemuxer demuxer;
+  muon::wire::fx3::Fx3StreamDemuxer demuxer;
   Fx3BoardFrameDecoder decoder;
-  muon::daq::Sha256Hasher parity_hasher;
+  muon::edm::Sha256Hasher parity_hasher;
   TriggerTracker trigger_tracker(config_.max_active_triggers, config_.max_rate_history_bins,
                                  config_.burst_rate_threshold_hz,
                                  config_.expected_adms_for_complete);
 
-  struct PipelineDemuxSink final : muon::daq::IDemuxSink {
+  struct PipelineDemuxSink final : muon::wire::fx3::IDemuxSink {
     Fx3BoardFrameDecoder& decoder;
-    muon::daq::Sha256Hasher& hasher;
+    muon::edm::Sha256Hasher& hasher;
     TriggerTracker& triggers;
     PreprocessSummary& summary;
     IDecodedFrameSink* user_sink{nullptr};
     std::uint64_t max_frames{0};
     bool limit_reached{false};
 
-    // Per-chunk context updated before each IngestChunk call.
     std::string run_id;
     std::string stream_id;
     std::uint64_t chunk_observed_mono_ns{0};
     std::uint64_t chunk_recorded_mono_ns{0};
-    muon::daq::RawClockPolicy chunk_clock_policy{muon::daq::RawClockPolicy::kLiveEdge};
+    muon::edm::RawClockPolicy chunk_clock_policy{muon::edm::RawClockPolicy::kLiveEdge};
     std::uint64_t stream_byte_cursor{0};
     DecodedBoardFrame reusable_frame{};
 
     PipelineDemuxSink(Fx3BoardFrameDecoder& dec,
-                      muon::daq::Sha256Hasher& h,
+                      muon::edm::Sha256Hasher& h,
                       TriggerTracker& tr,
                       PreprocessSummary& sum,
                       IDecodedFrameSink* usink,
@@ -322,14 +320,14 @@ PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
           user_sink(usink),
           max_frames(max_f) {}
 
-    void OnControlStatusBytes(muon::daq::ByteSpan frame, muon::daq::TimePoint) override {
+    void OnControlStatusBytes(muon::wire::fx3::ByteSpan frame, std::uint64_t) override {
       ++summary.status_frames_skipped;
       stream_byte_cursor += frame.size;
     }
 
-    void OnAcquisitionFrame(muon::daq::ByteSpan frame,
-                            const muon::daq::DemuxFrameMeta& demux_meta,
-                            muon::daq::TimePoint) override {
+    void OnAcquisitionFrame(muon::wire::fx3::ByteSpan frame,
+                            const muon::wire::fx3::DemuxFrameMeta& demux_meta,
+                            std::uint64_t) override {
       if (max_frames > 0U && summary.decoded_frames >= max_frames) {
         limit_reached = true;
         return;
@@ -345,7 +343,8 @@ PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
       ctx.index_gap = demux_meta.index_gap;
       stream_byte_cursor += frame.size;
 
-      const bool ok = decoder.DecodeFrame(frame, ctx, reusable_frame);
+      const bool ok = decoder.DecodeFrame(
+          muon::edm::ByteSpan{frame.data, frame.size}, ctx, reusable_frame);
       HashDecodedFrame(hasher, reusable_frame);
 
       ++summary.decoded_frames;
@@ -438,7 +437,7 @@ PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
   bool first_chunk_seen = false;
   std::uint64_t prev_dropped_chunks = 0;
   std::uint64_t prev_sequence_no = 0;
-  muon::daq::RawStreamChunk chunk{};
+  RawStreamChunk chunk{};
 
   while (!stop_requested()) {
     const auto now_tp = std::chrono::steady_clock::now();
@@ -458,14 +457,14 @@ PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
       }
     }
 
-    const muon::daq::RawReadStatus status = source.Read(chunk, timeout_ms);
-    if (status == muon::daq::RawReadStatus::kTimeout) {
+    const RawReadStatus status = source.Read(chunk, timeout_ms);
+    if (status == RawReadStatus::kTimeout) {
       continue;
     }
-    if (status == muon::daq::RawReadStatus::kEndOfStream) {
+    if (status == RawReadStatus::kEndOfStream) {
       break;
     }
-    if (status == muon::daq::RawReadStatus::kError) {
+    if (status == RawReadStatus::kError) {
       summary.had_source_error = true;
       summary.last_error = source.last_error().empty() ? "source read error" : source.last_error();
       break;
@@ -473,7 +472,7 @@ PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
 
     ++summary.chunks_read;
     summary.raw_bytes_read += chunk.bytes.size();
-    const bool run_start_flag = (chunk.flags & muon::daq::kRawTapFlagRunStart) != 0U;
+    const bool run_start_flag = (chunk.flags & kRawChunkFlagRunStart) != 0U;
     const bool seq_gap_occurred =
         first_chunk_seen && (chunk.sequence_no > prev_sequence_no + 1U);
     const bool drop_occurred =
@@ -487,8 +486,6 @@ PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
     prev_sequence_no = chunk.sequence_no;
 
     if (first_chunk_seen && (run_start_flag || drop_occurred)) {
-      // Clear any partial FX3 frame bytes stashed across a run transition (e.g. 0x0F -> 0x0B)
-      // or ZMQ HWM drop so downstream decoders never emit false CRC errors (P1-10).
       demuxer.ResetStreamBoundary();
     }
 
@@ -501,7 +498,7 @@ PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
       if (summary.source_id.empty() && !chunk.source_id.empty()) {
         summary.source_id = chunk.source_id;
       }
-      summary.clock_policy = muon::daq::RawClockPolicyName(chunk.clock_policy);
+      summary.clock_policy = muon::edm::RawClockPolicyName(chunk.clock_policy);
     }
 
     demux_sink.run_id = !chunk.run_id.empty() ? chunk.run_id : summary.run_id;
@@ -510,10 +507,10 @@ PreprocessSummary PreprocessRunner::Run(muon::daq::IRawStreamSource& source,
     demux_sink.chunk_recorded_mono_ns = chunk.recorded_mono_ns;
     demux_sink.chunk_clock_policy = chunk.clock_policy;
 
-    const auto observed_tp =
-        muon::daq::TimePoint{std::chrono::nanoseconds(chunk.observed_mono_ns)};
-    demuxer.IngestChunk(muon::daq::ByteSpan{chunk.bytes.data(), chunk.bytes.size()}, observed_tp,
-                        demux_sink);
+    demuxer.IngestChunk(
+        muon::wire::fx3::ByteSpan{chunk.bytes.data(), chunk.bytes.size()},
+        chunk.observed_mono_ns,
+        demux_sink);
 
     if (demux_sink.limit_reached) {
       summary.stopped_by_limit = true;

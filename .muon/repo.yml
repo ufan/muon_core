@@ -1,5 +1,5 @@
 # muon metadata for this repository (platform governance/engineering_process.md §6).
 maturity: active
-role: "scientific domain: DAQ, scientific contracts, conditions interpretation, preprocess, recon, runners"
+role: "standalone hardware-free scientific domain SDK (MuonCore) & muon-pipe CLI: EDM, conditions, oneTBB pipeline, preprocess, recon, calibration, monitoring, I/O"
 spec: core/SPEC.md
 verify: cmake --preset dev && cmake --build --preset dev -j && ctest --preset dev

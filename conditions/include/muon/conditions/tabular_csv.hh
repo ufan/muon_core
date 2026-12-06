@@ -16,7 +16,7 @@ struct TabularCsvDocument {
   std::vector<std::vector<std::string>> rows{};
 };
 
-// Computes lowercase 64-char SHA-256 hex digest using muon::daq::Sha256Hasher.
+// Computes lowercase 64-char SHA-256 hex digest using muon::edm::Sha256Hasher.
 [[nodiscard]] std::string ComputeSha256Hex(std::string_view data);
 
 // Classic ("C") locale numeric formatting/parsing helpers for deterministic CSV I/O.

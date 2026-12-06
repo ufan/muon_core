@@ -11,7 +11,7 @@
 #include <rapidcsv.h>
 #include <zstd.h>
 
-#include "muon/daq/persistence/sha256.hh"
+#include "muon/edm/sha256.hh"
 
 namespace muon::conditions {
 namespace {
@@ -36,7 +36,7 @@ std::string_view TrimAsciiWhitespace(std::string_view s) {
 }  // namespace
 
 std::string ComputeSha256Hex(std::string_view data) {
-  return muon::daq::ComputeSha256Hex(data);
+  return muon::edm::ComputeSha256Hex(data);
 }
 
 std::string FormatDoubleClassic(double value, int precision) {

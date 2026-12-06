@@ -1,0 +1,149 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "muon/edm/batch_frame.hh"
+#include "muon/edm/column_schema.hh"
+#include "muon/pipeline/data_endpoint.hh"
+#include "muon/pipeline/node_metrics.hh"
+#include "muon/pipeline/node_tap.hh"
+#include "muon/pipeline/stage.hh"
+
+namespace muon::pipeline {
+
+struct SourceSpec {
+  std::string id{"primary"};
+  std::string kind{"raw_dat"};  // raw_dat, mcap, edm, aux_csv
+  std::string path{};
+  std::size_t batch_frames{64};
+  bool loop{false};
+  std::string column_tag{};   // Optional override (default depends on kind)
+  std::string column_type{};  // Optional EDM type name for custom/memory sources
+};
+
+struct TapSpec {
+  std::string stage_id{};
+  double max_hz{30.0};
+  std::string output{};  // Optional output path or sink label
+};
+
+struct OutputSpec {
+  std::string id{"default"};
+  std::string kind{"jsonl"};  // jsonl, mcap, edm, csv_metrics
+  std::string from{};         // Upstream stage id
+  std::string path{};
+  std::vector<std::string> columns{};
+};
+
+struct PipelineConfig {
+  std::string name{"muon-pipeline"};
+  std::string base_dir{};  // Directory containing source pipeline.toml (for relative path help)
+  std::uint32_t workers{0};  // 0 = TBB hardware default
+  std::size_t readout_depot_capacity{16};
+  std::size_t event_depot_capacity{16};
+  std::size_t max_inflight{8};
+  MetricsMode metrics{MetricsMode::kBasic};
+  std::vector<std::string> plugins{};
+
+  ConditionsBundle conditions{};
+  std::vector<SourceSpec> sources{};
+  std::vector<StageConfig> stages{};
+  std::vector<TapSpec> taps{};
+  std::vector<OutputSpec> outputs{};
+};
+
+struct CompileOptions {
+  std::string until_stage{};
+  std::string from_stage{};
+  std::vector<std::string> keep_stages{};
+  std::vector<std::string> extra_plugins{};
+  std::optional<std::uint32_t> override_workers{};
+  std::optional<MetricsMode> override_metrics{};
+  std::optional<ConditionsBundle> override_conditions{};
+  std::shared_ptr<IDataSource> resume_source{};  // Explicit source used when `from_stage` is set
+};
+
+struct DepotStatsSnapshot {
+  std::size_t readout_capacity{0};
+  std::size_t readout_available{0};
+  std::size_t readout_active{0};
+  std::uint64_t readout_acquired{0};
+  std::uint64_t readout_recycled{0};
+  std::size_t event_capacity{0};
+  std::size_t event_available{0};
+  std::size_t event_active{0};
+  std::uint64_t event_acquired{0};
+  std::uint64_t event_recycled{0};
+};
+
+// Loads a pipeline configuration from a TOML recipe (e.g. configs/topologies/T1_standard_muon.toml).
+[[nodiscard]] bool LoadPipelineConfigFromToml(const std::string& toml_path,
+                                              PipelineConfig& out,
+                                              std::string& error_out);
+
+[[nodiscard]] bool LoadPipelineConfigFromTomlString(std::string_view toml_text,
+                                                    const std::string& base_dir,
+                                                    PipelineConfig& out,
+                                                    std::string& error_out);
+
+class CompiledPipeline {
+ public:
+  CompiledPipeline();
+  ~CompiledPipeline();
+
+  CompiledPipeline(const CompiledPipeline&) = delete;
+  CompiledPipeline& operator=(const CompiledPipeline&) = delete;
+
+  [[nodiscard]] const PipelineConfig& config() const noexcept;
+  [[nodiscard]] const muon::edm::BatchSchema& schema() const noexcept;
+  [[nodiscard]] const std::vector<std::string>& execution_order() const noexcept;
+  [[nodiscard]] const std::vector<std::string>& active_output_stages() const noexcept;
+  [[nodiscard]] const ConditionsBundle& resolved_conditions() const noexcept;
+
+  [[nodiscard]] bool AttachSource(std::string_view source_id,
+                                  std::shared_ptr<IDataSource> source,
+                                  std::string& error_out);
+
+  [[nodiscard]] bool AttachSink(std::string_view output_id,
+                                std::shared_ptr<IDataSink> sink,
+                                std::string& error_out);
+
+  // Enables/disables arbitrary intermediate node taps cleanly without stalling upstream.
+  [[nodiscard]] bool EnableTap(std::string_view stage_id,
+                               double max_hz,
+                               TapCallback cb,
+                               std::string& error_out);
+  [[nodiscard]] bool DisableTap(std::string_view stage_id);
+
+  void SetTelemetrySink(ITelemetrySink* sink);
+
+  // Executes the oneTBB flow::graph inside configured task_arena with deterministic EOF flush.
+  [[nodiscard]] bool Run(std::string& error_out);
+
+  [[nodiscard]] std::vector<StageMetricsSnapshot> MetricsSnapshots() const;
+  [[nodiscard]] TapStatsSnapshot TapStats(std::string_view stage_id) const;
+  [[nodiscard]] DepotStatsSnapshot DepotStats() const;
+
+ private:
+  friend class PipelineCompiler;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+class PipelineCompiler {
+ public:
+  // Validates DAG acyclicity, port types, single-writer slot immutability, --until/--from/--keep
+  // slicing, loads plugins & conditions, resolves all SlotIds, and allocates depots.
+  [[nodiscard]] static bool Compile(const PipelineConfig& cfg,
+                                    const CompileOptions& opts,
+                                    std::unique_ptr<CompiledPipeline>& out,
+                                    std::string& error_out);
+};
+
+}  // namespace muon::pipeline

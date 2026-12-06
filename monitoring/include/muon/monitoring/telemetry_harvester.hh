@@ -11,9 +11,9 @@
 #include <vector>
 
 #include "muon/conditions/conditions_store.hh"
-#include "muon/daq/buffer/monotonic_event_signal.hh"
 #include "muon/monitoring/dqm_analyzer.hh"
 #include "muon/monitoring/dqm_server.hh"
+#include "muon/monitoring/monotonic_event_signal.hh"
 
 namespace muon::monitoring {
 
@@ -118,7 +118,7 @@ class TelemetryHarvester {
   TelemetryHarvesterConfig config_{};
   mutable std::mutex sinks_mu_;
   std::vector<std::shared_ptr<ITelemetrySink>> sinks_{};
-  muon::daq::MonotonicEventSignal wake_signal_{};
+  MonotonicEventSignal wake_signal_{};
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
   std::thread worker_{};

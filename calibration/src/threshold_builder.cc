@@ -34,44 +34,12 @@ const std::vector<std::string>& DaqWireThresholdCsvHeaders() {
   return kHeaders;
 }
 
-const char* SyncStateToString(muon::daq::SyncState state) noexcept {
-  switch (state) {
-    case muon::daq::SyncState::kSyncedNtp:
-      return "synced_ntp";
-    case muon::daq::SyncState::kSyncedPtp:
-      return "synced_ptp";
-    case muon::daq::SyncState::kSyncedGnss:
-      return "synced_gnss";
-    case muon::daq::SyncState::kHoldover:
-      return "holdover";
-    case muon::daq::SyncState::kUnsynced:
-      return "unsynced";
-  }
-  return "unsynced";
+const char* SyncStateToString(muon::edm::SyncState state) noexcept {
+  return muon::edm::ToString(state);
 }
 
-bool ParseSyncState(std::string_view text, muon::daq::SyncState& out) noexcept {
-  if (text == "synced_ntp") {
-    out = muon::daq::SyncState::kSyncedNtp;
-    return true;
-  }
-  if (text == "synced_ptp") {
-    out = muon::daq::SyncState::kSyncedPtp;
-    return true;
-  }
-  if (text == "synced_gnss") {
-    out = muon::daq::SyncState::kSyncedGnss;
-    return true;
-  }
-  if (text == "holdover") {
-    out = muon::daq::SyncState::kHoldover;
-    return true;
-  }
-  if (text == "unsynced") {
-    out = muon::daq::SyncState::kUnsynced;
-    return true;
-  }
-  return false;
+[[maybe_unused]] bool ParseSyncState(std::string_view text, muon::edm::SyncState& out) noexcept {
+  return muon::edm::ParseSyncState(std::string(text), out);
 }
 
 bool IsValidSha256Hex(std::string_view s) noexcept {
@@ -95,7 +63,7 @@ std::string MakeDefaultSnapshotId(std::string_view prefix, std::uint64_t utc_ns)
   return oss.str();
 }
 
-nlohmann::json HostTimestampToJson(const muon::daq::HostTimestamp& ts) {
+nlohmann::json HostTimestampToJson(const muon::edm::HostTimestamp& ts) {
   return nlohmann::json{
       {"utc_ns", ts.utc_ns},
       {"mono_ns", ts.mono_ns},
@@ -106,7 +74,7 @@ nlohmann::json HostTimestampToJson(const muon::daq::HostTimestamp& ts) {
 }
 
 bool ParseHostTimestampJson(const nlohmann::json& j,
-                            muon::daq::HostTimestamp& out,
+                            muon::edm::HostTimestamp& out,
                             std::string& error_out) {
   try {
     out.utc_ns = j.at("utc_ns").get<std::uint64_t>();
@@ -540,7 +508,7 @@ ThresholdBuildResult ThresholdBuilder::Build(
     }
   }
 
-  const muon::daq::HostTimestamp now_ts = CaptureHostTimestamp();
+  const muon::edm::HostTimestamp now_ts = CaptureHostTimestamp();
   TriggerThresholdConfigMeta meta{};
   meta.schema_version = 1;
   meta.snapshot_id = options.snapshot_id.empty()

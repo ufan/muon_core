@@ -1,0 +1,520 @@
+#include "muon/conditions/detector_geometry.hh"
+
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "muon/conditions/tabular_csv.hh"
+
+namespace muon::conditions {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+bool FileExists(const std::string& path) {
+  struct stat st {};
+  return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+std::string Trim(std::string s) {
+  auto is_ws = [](unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+  };
+  while (!s.empty() && is_ws(static_cast<unsigned char>(s.front()))) {
+    s.erase(s.begin());
+  }
+  while (!s.empty() && is_ws(static_cast<unsigned char>(s.back()))) {
+    s.pop_back();
+  }
+  return s;
+}
+
+std::vector<std::string> SplitCsvLine(const std::string& line) {
+  std::vector<std::string> out;
+  std::stringstream ss(line);
+  std::string cell;
+  while (std::getline(ss, cell, ',')) {
+    out.push_back(Trim(cell));
+  }
+  return out;
+}
+
+bool ParseInt(const std::string& s, std::int32_t& out) {
+  try {
+    std::size_t idx = 0;
+    const std::string t = Trim(s);
+    if (t.empty()) {
+      return false;
+    }
+    const long v = std::stol(t, &idx, 10);
+    if (idx != t.size()) {
+      return false;
+    }
+    out = static_cast<std::int32_t>(v);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool LoadTextMatrixDoubles(const std::string& path, std::vector<double>& values) {
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) {
+    return false;
+  }
+  values.clear();
+  std::string token;
+  while (ifs >> token) {
+    double v = 0.0;
+    if (ParseDoubleClassic(token, v)) {
+      values.push_back(v);
+    }
+  }
+  return true;
+}
+
+void ApplyEulerDeg(double rx_deg,
+                   double ry_deg,
+                   double rz_deg,
+                   double& x,
+                   double& y,
+                   double& z) noexcept {
+  const double to_rad = kPi / 180.0;
+  if (rx_deg != 0.0) {
+    const double a = rx_deg * to_rad;
+    const double c = std::cos(a);
+    const double s = std::sin(a);
+    const double ny = c * y - s * z;
+    const double nz = s * y + c * z;
+    y = ny;
+    z = nz;
+  }
+  if (ry_deg != 0.0) {
+    const double a = ry_deg * to_rad;
+    const double c = std::cos(a);
+    const double s = std::sin(a);
+    const double nx = c * x + s * z;
+    const double nz = -s * x + c * z;
+    x = nx;
+    z = nz;
+  }
+  if (rz_deg != 0.0) {
+    const double a = rz_deg * to_rad;
+    const double c = std::cos(a);
+    const double s = std::sin(a);
+    const double nx = c * x - s * y;
+    const double ny = s * x + c * y;
+    x = nx;
+    y = ny;
+  }
+}
+
+}  // namespace
+
+DetectorGeometry DetectorGeometry::MakeDefaultShentie() {
+  DetectorGeometry geom;
+  geom.detector_model_ = "shentie";
+  const std::array<double, 3> zs = {150.0, 0.0, -147.0};
+  geom.layers_.resize(3U);
+  for (std::size_t i = 0; i < 3U; ++i) {
+    auto& l = geom.layers_[i];
+    l.layer = static_cast<std::int8_t>(i);
+    l.z_mm = zs[i];
+    l.n_strips_x = 256U;
+    l.n_strips_y = 256U;
+    l.size_x_mm = 409.6;
+    l.size_y_mm = 409.6;
+    l.x_plane = PlaneGeom{l.layer, 'X', static_cast<std::int16_t>(i), 1, i != 2U, 15, 1.6,
+                          -204.0, zs[i], 256U};
+    l.y_plane = PlaneGeom{l.layer, 'Y', static_cast<std::int16_t>(i), 0, true, 15, 1.6, -204.0,
+                          zs[i], 256U};
+  }
+  return geom;
+}
+
+DetectorGeometry DetectorGeometry::MakeDefaultNankeda() {
+  DetectorGeometry geom;
+  geom.detector_model_ = "nankeda";
+  const std::array<double, 4> zs = {154.0, 89.0, -89.0, -154.0};
+  geom.layers_.resize(4U);
+  for (std::size_t i = 0; i < 4U; ++i) {
+    auto& l = geom.layers_[i];
+    l.layer = static_cast<std::int8_t>(i);
+    l.z_mm = zs[i];
+    l.n_strips_x = 384U;
+    l.n_strips_y = 384U;
+    l.size_x_mm = 153.6;
+    l.size_y_mm = 153.6;
+    l.x_plane = PlaneGeom{l.layer, 'X', static_cast<std::int16_t>(i), 0, true, 15, 0.4, -76.6,
+                          zs[i], 384U};
+    l.y_plane = PlaneGeom{l.layer, 'Y', static_cast<std::int16_t>(i), 1, true, 15, 0.4, -76.6,
+                          zs[i], 384U};
+  }
+  return geom;
+}
+
+bool DetectorGeometry::LoadFromLegacySiteDir(const std::string& site_dir,
+                                             DetectorGeometry& out,
+                                             std::string& error_out) {
+  DetectorGeometry geom;
+  const std::string sys_path = site_dir + "/system.json";
+  std::uint32_t layer_nr = 0U;
+  if (FileExists(sys_path)) {
+    std::ifstream ifs(sys_path);
+    if (!ifs.is_open()) {
+      error_out = "failed to open " + sys_path;
+      return false;
+    }
+    try {
+      const auto j = nlohmann::json::parse(ifs);
+      if (j.contains("geometry") && j["geometry"].is_object()) {
+        const auto& g = j["geometry"];
+        if (g.contains("layer_nr") && g["layer_nr"].is_number_unsigned()) {
+          layer_nr = g["layer_nr"].get<std::uint32_t>();
+        }
+        if (g.contains("origin") && g["origin"].is_array() && g["origin"].size() == 3U) {
+          for (std::size_t k = 0; k < 3U; ++k) {
+            geom.site_origin_mm_[k] = g["origin"][k].get<double>();
+          }
+        }
+        if (g.contains("rotation") && g["rotation"].is_array() && g["rotation"].size() == 3U) {
+          for (std::size_t k = 0; k < 3U; ++k) {
+            geom.site_rotation_deg_[k] = g["rotation"][k].get<double>();
+          }
+        }
+        if (layer_nr > 0U) {
+          geom.layers_.resize(layer_nr);
+          for (std::uint32_t l = 0; l < layer_nr; ++l) {
+            geom.layers_[l].layer = static_cast<std::int8_t>(l);
+          }
+        }
+        if (g.contains("layer_position") && g["layer_position"].is_array()) {
+          for (std::size_t l = 0; l < g["layer_position"].size() && l < geom.layers_.size(); ++l) {
+            if (g["layer_position"][l].is_array() && g["layer_position"][l].size() >= 3U) {
+              geom.layers_[l].z_mm = g["layer_position"][l][2].get<double>();
+            }
+          }
+        }
+        if (g.contains("layer_size") && g["layer_size"].is_array()) {
+          for (std::size_t l = 0; l < g["layer_size"].size() && l < geom.layers_.size(); ++l) {
+            if (g["layer_size"][l].is_array() && g["layer_size"][l].size() >= 2U) {
+              geom.layers_[l].size_x_mm = g["layer_size"][l][0].get<double>();
+              geom.layers_[l].size_y_mm = g["layer_size"][l][1].get<double>();
+            }
+          }
+        }
+        if (g.contains("layer_cells") && g["layer_cells"].is_array()) {
+          for (std::size_t l = 0; l < geom.layers_.size(); ++l) {
+            const std::size_t src =
+                (l < g["layer_cells"].size()) ? l : (g["layer_cells"].size() - 1U);
+            if (!g["layer_cells"].empty() && g["layer_cells"][src].is_array() &&
+                g["layer_cells"][src].size() >= 2U) {
+              geom.layers_[l].n_strips_x = g["layer_cells"][src][0].get<std::uint32_t>();
+              geom.layers_[l].n_strips_y = g["layer_cells"][src][1].get<std::uint32_t>();
+            }
+          }
+        }
+      }
+    } catch (const std::exception& ex) {
+      error_out = std::string("system.json parse error: ") + ex.what();
+      return false;
+    }
+  }
+
+  // Fallback / override z_position.csv if present.
+  const std::string z_path = site_dir + "/z_position.csv";
+  if (FileExists(z_path)) {
+    std::ifstream zfs(z_path);
+    std::string line;
+    if (std::getline(zfs, line)) {
+      const auto cells = SplitCsvLine(line);
+      if (geom.layers_.size() < cells.size()) {
+        const std::size_t old_n = geom.layers_.size();
+        geom.layers_.resize(cells.size());
+        for (std::size_t l = old_n; l < cells.size(); ++l) {
+          geom.layers_[l].layer = static_cast<std::int8_t>(l);
+        }
+      }
+      for (std::size_t l = 0; l < cells.size(); ++l) {
+        double zv = 0.0;
+        if (ParseDoubleClassic(cells[l], zv)) {
+          geom.layers_[l].z_mm = zv;
+        }
+      }
+    }
+  }
+
+  if (geom.layers_.empty()) {
+    error_out = "no detector layers configured in " + site_dir;
+    return false;
+  }
+
+  // Parse link_mapping.csv.
+  const std::string link_path = site_dir + "/link_mapping.csv";
+  if (!FileExists(link_path)) {
+    error_out = "missing link_mapping.csv in " + site_dir;
+    return false;
+  }
+  {
+    std::ifstream lfs(link_path);
+    std::string header_line;
+    if (!std::getline(lfs, header_line)) {
+      error_out = "empty link_mapping.csv";
+      return false;
+    }
+    const auto headers = SplitCsvLine(header_line);
+    bool has_is_pos = false;
+    for (const auto& h : headers) {
+      if (h == "is_pos") {
+        has_is_pos = true;
+      }
+    }
+    std::string line;
+    while (std::getline(lfs, line)) {
+      line = Trim(line);
+      if (line.empty()) {
+        continue;
+      }
+      const auto cols = SplitCsvLine(line);
+      if (cols.size() < (has_is_pos ? 8U : 7U)) {
+        continue;
+      }
+      std::int32_t link = -1;
+      std::int32_t idx = -1;
+      std::int32_t layer = -1;
+      std::int32_t is_x = -1;
+      std::int32_t is_pos = 1;
+      std::int32_t lsb = 15;
+      double width = 1.6;
+      double offset = 0.0;
+      if (!ParseInt(cols[0], link) || !ParseInt(cols[1], idx) || !ParseInt(cols[2], layer) ||
+          !ParseInt(cols[3], is_x)) {
+        continue;
+      }
+      if (layer < 0 || static_cast<std::size_t>(layer) >= geom.layers_.size()) {
+        continue;
+      }
+      std::size_t next_col = 4U;
+      if (has_is_pos) {
+        if (!ParseInt(cols[next_col++], is_pos)) {
+          is_pos = 1;
+        }
+      }
+      if (!ParseInt(cols[next_col++], lsb)) {
+        lsb = 15;
+      }
+      if (!ParseDoubleClassic(cols[next_col++], width)) {
+        width = 1.6;
+      }
+      if (!ParseDoubleClassic(cols[next_col++], offset)) {
+        offset = 0.0;
+      }
+      auto& lg = geom.layers_[static_cast<std::size_t>(layer)];
+      PlaneGeom pg;
+      pg.layer = static_cast<std::int8_t>(layer);
+      pg.axis = (is_x == 1) ? 'X' : 'Y';
+      pg.link = static_cast<std::int16_t>(link);
+      pg.idx = static_cast<std::int16_t>(idx);
+      pg.is_pos = (is_pos != 0);
+      pg.lsb = lsb;
+      pg.width_mm = width;
+      pg.offset_mm = offset;
+      pg.z_mm = lg.z_mm;
+      pg.n_strips = (pg.axis == 'X') ? lg.n_strips_x : lg.n_strips_y;
+      if (pg.axis == 'X') {
+        lg.x_plane = pg;
+      } else {
+        lg.y_plane = pg;
+      }
+    }
+  }
+
+  // Optional alignmentbase.{csv,txt} and rotatebase.{csv,txt}.
+  std::vector<double> align_vals;
+  if (FileExists(site_dir + "/alignmentbase.csv")) {
+    LoadTextMatrixDoubles(site_dir + "/alignmentbase.csv", align_vals);
+  } else if (FileExists(site_dir + "/alignmentbase.txt")) {
+    LoadTextMatrixDoubles(site_dir + "/alignmentbase.txt", align_vals);
+  }
+  if (align_vals.size() >= geom.layers_.size() * 8U) {
+    for (std::size_t l = 0; l < geom.layers_.size(); ++l) {
+      for (std::size_t k = 0; k < 8U; ++k) {
+        geom.layers_[l].alignment_params[k] = align_vals[l * 8U + k];
+      }
+    }
+  }
+
+  std::vector<double> rot_vals;
+  if (FileExists(site_dir + "/rotatebase.csv")) {
+    LoadTextMatrixDoubles(site_dir + "/rotatebase.csv", rot_vals);
+  } else if (FileExists(site_dir + "/rotatebase.txt")) {
+    LoadTextMatrixDoubles(site_dir + "/rotatebase.txt", rot_vals);
+  }
+  if (rot_vals.size() >= geom.layers_.size() * 9U) {
+    for (std::size_t l = 0; l < geom.layers_.size(); ++l) {
+      for (std::size_t k = 0; k < 9U; ++k) {
+        geom.layers_[l].rotation_3x3[k] = rot_vals[l * 9U + k];
+      }
+    }
+  }
+
+  geom.detector_model_ = (geom.layers_.size() == 4U && geom.layers_[0].n_strips_x == 384U)
+                             ? "nankeda"
+                             : "shentie";
+  out = std::move(geom);
+  return true;
+}
+
+bool DetectorGeometry::LoadChannelMapFromLegacySiteDir(const std::string& site_dir,
+                                                       ChannelMap& out,
+                                                       std::string& error_out) const {
+  if (FileExists(site_dir + "/channel_mapping/0.csv")) {
+    return muon::conditions::LoadChannelMapFromLegacySiteDir(site_dir, out, error_out);
+  }
+  const std::string single_map = site_dir + "/channel_mapping.csv";
+  if (!FileExists(single_map)) {
+    error_out = "neither channel_mapping/0.csv nor channel_mapping.csv exists in " + site_dir;
+    return false;
+  }
+  // Nankeda format: single channel_mapping.csv (0..383 -> strip), 6 chips per ADM
+  // (chips 0..2 -> idx 0, chips 3..5 -> idx 1).
+  std::ifstream ifs(single_map);
+  if (!ifs.is_open()) {
+    error_out = "failed to open " + single_map;
+    return false;
+  }
+  std::vector<std::int16_t> idx_to_strip(384U, -1);
+  std::string line;
+  while (std::getline(ifs, line)) {
+    line = Trim(line);
+    if (line.empty()) {
+      continue;
+    }
+    const auto cols = SplitCsvLine(line);
+    if (cols.size() < 2U) {
+      continue;
+    }
+    std::int32_t raw_idx = -1;
+    std::int32_t strip = -1;
+    if (ParseInt(cols[0], raw_idx) && ParseInt(cols[1], strip) && raw_idx >= 0 &&
+        raw_idx < 384) {
+      idx_to_strip[static_cast<std::size_t>(raw_idx)] = static_cast<std::int16_t>(strip);
+    }
+  }
+
+  const std::uint32_t adm_count = static_cast<std::uint32_t>(layers_.size());
+  const std::uint32_t chips_per_adm = 6U;
+  std::vector<ChannelMappingEntry> entries;
+  entries.reserve(adm_count * chips_per_adm * kDefaultChannelsPerChip);
+  for (std::uint32_t adm = 0U; adm < adm_count; ++adm) {
+    const auto& lg = layers_[adm];
+    for (std::uint32_t chip = 0U; chip < chips_per_adm; ++chip) {
+      const bool is_idx0 = (chip < 3U);
+      const char axis = is_idx0 ? lg.x_plane.axis : lg.y_plane.axis;
+      for (std::uint32_t ch = 0U; ch < kDefaultChannelsPerChip; ++ch) {
+        const std::uint32_t local_idx = (chip % 3U) * 128U + ch;
+        const std::int16_t strip =
+            (local_idx < idx_to_strip.size()) ? idx_to_strip[local_idx] : -1;
+        ChannelMappingEntry e;
+        e.adm = static_cast<std::uint8_t>(adm);
+        e.chip = static_cast<std::uint8_t>(chip);
+        e.ch = static_cast<std::uint8_t>(ch);
+        if (strip >= 0 && (axis == 'X' || axis == 'Y')) {
+          e.connected = true;
+          e.layer = lg.layer;
+          e.axis = axis;
+          e.strip = strip;
+        }
+        entries.push_back(e);
+      }
+    }
+  }
+
+  ChannelMapMeta meta;
+  meta.map_id = detector_model_ + "-default";
+  meta.detector_model = detector_model_;
+  meta.site_id = detector_model_;
+  meta.layer_count = adm_count;
+  meta.adm_count = adm_count;
+  meta.chips_per_adm = chips_per_adm;
+  meta.channels_per_chip = kDefaultChannelsPerChip;
+  return ChannelMap::Build(std::move(meta), std::move(entries), out, error_out);
+}
+
+const LayerGeom* DetectorGeometry::Layer(std::int8_t layer) const noexcept {
+  if (layer < 0 || static_cast<std::size_t>(layer) >= layers_.size()) {
+    return nullptr;
+  }
+  return &layers_[static_cast<std::size_t>(layer)];
+}
+
+const PlaneGeom* DetectorGeometry::Plane(std::int8_t layer, char axis) const noexcept {
+  const auto* lg = Layer(layer);
+  if (lg == nullptr) {
+    return nullptr;
+  }
+  if (axis == 'X' || axis == 'x') {
+    return &lg->x_plane;
+  }
+  if (axis == 'Y' || axis == 'y') {
+    return &lg->y_plane;
+  }
+  return nullptr;
+}
+
+double DetectorGeometry::StripToLocalMm(std::int8_t layer,
+                                        char axis,
+                                        double strip_coord) const noexcept {
+  const auto* pg = Plane(layer, axis);
+  if (pg == nullptr) {
+    return 0.0;
+  }
+  const double mag = strip_coord * pg->width_mm + pg->offset_mm;
+  return pg->is_pos ? mag : -mag;
+}
+
+double DetectorGeometry::AdcToChargeFc(std::int8_t layer,
+                                       char axis,
+                                       double signal_adc) const noexcept {
+  const auto* pg = Plane(layer, axis);
+  if (pg == nullptr) {
+    return signal_adc * 15.0 * kAdas2048FcCoeff;
+  }
+  return signal_adc * pg->fc_per_adc();
+}
+
+void DetectorGeometry::LocalToWorld(std::int8_t layer,
+                                    double local_x_mm,
+                                    double local_y_mm,
+                                    double& world_x_mm,
+                                    double& world_y_mm,
+                                    double& world_z_mm) const noexcept {
+  const auto* lg = Layer(layer);
+  if (lg == nullptr) {
+    world_x_mm = local_x_mm;
+    world_y_mm = local_y_mm;
+    world_z_mm = 0.0;
+    return;
+  }
+  const auto& r = lg->rotation_3x3;
+  const double lx = local_x_mm;
+  const double ly = local_y_mm;
+  const double lz = lg->z_mm;
+  double rx = r[0] * lx + r[1] * ly + r[2] * lz + lg->alignment_params[0];
+  double ry = r[3] * lx + r[4] * ly + r[5] * lz + lg->alignment_params[1];
+  double rz = r[6] * lx + r[7] * ly + r[8] * lz + lg->alignment_params[2];
+  ApplyEulerDeg(site_rotation_deg_[0], site_rotation_deg_[1], site_rotation_deg_[2], rx, ry, rz);
+  world_x_mm = rx + site_origin_mm_[0];
+  world_y_mm = ry + site_origin_mm_[1];
+  world_z_mm = rz + site_origin_mm_[2];
+}
+
+}  // namespace muon::conditions

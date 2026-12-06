@@ -1,15 +1,18 @@
-# Core specification index
+# MuonCore Specification Index (`core/`)
 
-- DAQ: [daq/SPEC.md](daq/SPEC.md); requirement IDs `daq:FR-*` remain valid.
-- Behaviour specs: [openspec/specs/](openspec/specs/), changes in `openspec/changes/` (platform engineering
-  process §4). None yet: the first baseline changes come at DAQ iteration 1 step 3.
-- Contracts: [contracts/README.md](contracts/README.md) (`science/`, `system/`).
-- Core scientific architecture & ADRs (`core:ADR-001..003` — `MuonEDM`, `Taskflow` algorithms, `muon::mon` telemetry): [docs/architecture.md](docs/architecture.md).
-- Conditions direction: [docs/conditions.md](docs/conditions.md). This is not implemented behaviour.
-- Repository structure requirements: platform `iterations/archive/2026-10-workspace-reorg/specs.md` (`WS-*`).
+`MuonCore` is the standalone, hardware-free scientific processing domain of Muon Platform v3 (`platform/docs/adr/ADR-019_unified_v3_backbone_gateway_core_and_ok3568_bsp.md`).
 
-CTest labels link tests to requirement IDs:
-- `WS-003` covers the root and standalone DAQ builds with a non-empty test set.
-- `WS-004` covers an installed, relocated `MuonCore` package that is consumable and that rejects unimplemented components.
-
-The state-machine smoke test covers only part of `daq:FR-001`. It is not hardware acceptance.
+- **Boundary invariant (`ADR-019`)**: Zero dependencies on `daq/`, `backbone/`, `Protobuf`, `ZeroMQ`, `libusb`, or `libhv`. Links only `Muon::WireFx3` from `contracts/`.
+- **Modular CMake targets**:
+  - `Muon::Edm` (`edm/`): SoA `FlatTable<T>`, startup-resolved `BatchSchema` (`SlotId`), bounded `ReadoutDepot`/`EventDepot` vending 8-byte atomic intrusive `FrameLease`.
+  - `Muon::Conditions` (`conditions/`): Draft 2020-12 validator, `ChannelMap`, `DetectorGeometry` (`shentie` & `nankeda`), `CampaignConfig`, SQLite `SqliteConditionsStore`.
+  - `Muon::Pipeline` (`pipeline/`): `IStage`/`StageRegistry` (+ dynamic `.so` plugins via `--plugin`), `oneTBB` `flow::graph` compiler (`T1..T5` TOML), `--until`/`--from`/`--keep`, lock-free `NodeMetrics`, zero-cost-when-dormant `NodeTap` (`broadcast_node -> lightweight -> LatestSlotMailbox`).
+  - `Muon::Preprocess` (`preprocess/`): `Fx3PacketFramer`, `Adas1128Decoder` (delegating to `Muon::WireFx3`), `PedestalSubtractor`, `CommonModeFilter`, `GasGainNormalizer`, `ZeroSuppressor`, `DirectChannelMapper`, `MuxStripResolver`, `HitCombiner`, `HitCalibrator`, `PreprocessRunner`.
+  - `Muon::Recon` (`recon/`): `StripClusterFinder`, `ClusterCentroidFitter`, `TriggerEventBuilder` (`kOrderedWindow` M:1), `LayerSpacePointBuilder`, `LinearTrackFitter`, `SiteFrameTransformer`, `MultiSourceSynchronizer` (`kStreamJoin` `key_matching`).
+  - `Muon::Calibration` (`calibration/`): Guo LM 3x3 `PedestalFitter`, `BaselineExtractor`, `ThresholdBuilder`, `PedestalCalibrator`.
+  - `Muon::Monitoring` (`monitoring/`): 4-scope `MetricsRegistry`, `DqmAnalyzer`, `TelemetryHarvester`, `SqliteDqmSink`, `DqmMonitorStage` (`libhv` purged).
+  - `Muon::Io` (`io/`): `RawDatFileSource`, `McapChunkSource`/`McapFileSource`/`McapFileSink`, `EdmFileSource`/`EdmBinarySink` (Zstd + CRC32), `AuxCsvSource`, `JsonlSummarySink`, `CsvMetricsSink`.
+  - `muon-pipe` (`cli/`): unified CLI (`run`, `calibrate`, `list-stages`, `inspect`, `convert`).
+- **Verification**:
+  - `PIPE-001..PIPE-005` (`tests/pipeline_integration_test.cc`): `T1`/`T2`/`M:1` EOF flush & `--until/--keep/--from`, `T3`/`T5` parallel branches & out-of-order `key_matching`, multi-worker deterministic parity, 30 Hz slow tap 0-leak stress, dynamic `libmuon_demo_voxel_plugin.so`.
+  - `WS-004` (`tests/package_consumer.cmake`): relocated install consumer verification.
