@@ -645,7 +645,7 @@ CampaignConfig MakeDefaultFieldTbm4SigmaConfig() {
 }
 
 bool LoadCampaignConfigFromJsonString(std::string_view json_text,
-                                      const SchemaValidator& validator,
+                                      const SchemaValidator* validator,
                                       CampaignConfig& out,
                                       std::string& error_out) {
   error_out.clear();
@@ -658,12 +658,21 @@ bool LoadCampaignConfigFromJsonString(std::string_view json_text,
   }
 
   ExpandNamedThresholdPreset(parsed);
-  const std::string expanded_json = parsed.dump();
-  if (!validator.ValidateJsonString(kCampaignConfigSchemaRelPath, expanded_json, error_out)) {
-    return false;
+  if (validator != nullptr) {
+    const std::string expanded_json = parsed.dump();
+    if (!validator->ValidateJsonString(kCampaignConfigSchemaRelPath, expanded_json, error_out)) {
+      return false;
+    }
   }
 
   return ParseValidatedJsonObject(parsed, out, error_out);
+}
+
+bool LoadCampaignConfigFromJsonString(std::string_view json_text,
+                                      const SchemaValidator& validator,
+                                      CampaignConfig& out,
+                                      std::string& error_out) {
+  return LoadCampaignConfigFromJsonString(json_text, &validator, out, error_out);
 }
 
 bool LoadCampaignConfigFromTomlString(std::string_view toml_text,

@@ -90,11 +90,14 @@ class TapDispatcher {
   [[nodiscard]] TapStatsSnapshot Stats() const noexcept;
 
  private:
+  void DisableLocked();
   void ConsumerLoop();
 
   std::string stage_id_;
   LatestSlotMailbox mailbox_;
 
+  // Lock ordering: always acquire lifecycle_mu_ before cfg_mu_. ConsumerLoop only touches cfg_mu_.
+  std::mutex lifecycle_mu_;
   mutable std::mutex cfg_mu_;
   TapCallback callback_{};
   double max_hz_{30.0};

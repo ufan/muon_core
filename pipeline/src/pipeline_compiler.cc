@@ -175,16 +175,43 @@ bool ResolveConditions(const PipelineConfig& cfg,
   }
 
   if (!out.campaign) {
-    if (!out.campaign_json_path.empty() && fs::exists(out.campaign_json_path)) {
-      std::ifstream ifs(out.campaign_json_path);
+    if (!out.campaign_json_path.empty()) {
+      if (!fs::exists(out.campaign_json_path)) {
+        error_out = "campaign_json file not found: " + out.campaign_json_path;
+        return false;
+      }
+      std::ifstream ifs(out.campaign_json_path, std::ios::binary);
+      if (!ifs.is_open()) {
+        error_out = "Failed to open campaign_json: " + out.campaign_json_path;
+        return false;
+      }
       std::ostringstream oss;
       oss << ifs.rdbuf();
+      if (!ifs.good() && !ifs.eof()) {
+        error_out = "Failed reading campaign_json: " + out.campaign_json_path;
+        return false;
+      }
+
+      std::unique_ptr<muon::conditions::SchemaValidator> validator;
+      for (const std::string& cand : {
+               ResolveConfigPath(cfg.base_dir, "contracts"),
+               ResolveConfigPath(cfg.base_dir, "core/contracts"),
+               ResolveConfigPath(cfg.base_dir, "../contracts"),
+           }) {
+        if (!cand.empty() &&
+            fs::exists(fs::path(cand) / "science/conditions/campaign_config.schema.json")) {
+          validator = std::make_unique<muon::conditions::SchemaValidator>(cand);
+          break;
+        }
+      }
+
       auto camp = std::make_shared<muon::conditions::CampaignConfig>();
-      muon::conditions::SchemaValidator no_net_val("");
-      (void)no_net_val;
-      // Load default lab config if no schema validator path needed, otherwise basic preset.
-      *camp = muon::conditions::MakeDefaultLab3SigmaConfig();
-      out.campaign = camp;
+      if (!muon::conditions::LoadCampaignConfigFromJsonString(
+              oss.str(), validator.get(), *camp, error_out)) {
+        error_out = "Failed parsing campaign_json '" + out.campaign_json_path + "': " + error_out;
+        return false;
+      }
+      out.campaign = std::move(camp);
     } else {
       out.campaign = std::make_shared<muon::conditions::CampaignConfig>(
           muon::conditions::MakeDefaultLab3SigmaConfig());
@@ -203,6 +230,31 @@ bool ResolveConditions(const PipelineConfig& cfg,
   return true;
 }
 
+DepotStatsSnapshot CollectDepotStats(
+    const std::vector<const muon::edm::FrameDepot*>& readout_depots,
+    const std::vector<const muon::edm::FrameDepot*>& event_depots) noexcept {
+  DepotStatsSnapshot dstats;
+  for (const auto* d : readout_depots) {
+    if (d != nullptr) {
+      dstats.readout_capacity += d->capacity();
+      dstats.readout_available += d->available();
+      dstats.readout_active += d->active_leases();
+      dstats.readout_acquired += d->total_acquired();
+      dstats.readout_recycled += d->total_recycled();
+    }
+  }
+  for (const auto* d : event_depots) {
+    if (d != nullptr) {
+      dstats.event_capacity += d->capacity();
+      dstats.event_available += d->available();
+      dstats.event_active += d->active_leases();
+      dstats.event_acquired += d->total_acquired();
+      dstats.event_recycled += d->total_recycled();
+    }
+  }
+  return dstats;
+}
+
 }  // namespace
 
 struct CompiledStage {
@@ -213,6 +265,8 @@ struct CompiledStage {
   std::unique_ptr<TapDispatcher> tap_dispatcher{};
   std::atomic<TapDispatcher*> tap_hook{nullptr};
   std::vector<std::string> resolved_from{};
+  std::vector<muon::edm::SlotId> input_slots{};
+  std::vector<muon::edm::SlotId> output_slots{};
 };
 
 struct CompiledPipeline::Impl {
@@ -227,6 +281,9 @@ struct CompiledPipeline::Impl {
   std::unordered_map<std::string, std::shared_ptr<IDataSource>> sources{};
   std::unordered_map<std::string, std::shared_ptr<IDataSink>> sinks{};
   ITelemetrySink* telemetry_sink{nullptr};
+  mutable std::mutex depot_mu{};
+  std::vector<const muon::edm::FrameDepot*> active_readout_depots{};
+  std::vector<const muon::edm::FrameDepot*> active_event_depots{};
   DepotStatsSnapshot last_depot_stats{};
 };
 
@@ -330,14 +387,19 @@ TapStatsSnapshot CompiledPipeline::TapStats(std::string_view stage_id) const {
 }
 
 DepotStatsSnapshot CompiledPipeline::DepotStats() const {
+  std::lock_guard<std::mutex> lock(impl_->depot_mu);
+  if (!impl_->active_readout_depots.empty() || !impl_->active_event_depots.empty()) {
+    return CollectDepotStats(impl_->active_readout_depots, impl_->active_event_depots);
+  }
   return impl_->last_depot_stats;
 }
 
 namespace {
 
-std::uint64_t CountTotalWrittenRows(const muon::edm::BatchFrame& frame) noexcept {
+std::uint64_t CountSlotsRows(const muon::edm::BatchFrame& frame,
+                             const std::vector<muon::edm::SlotId>& slots) noexcept {
   std::uint64_t total = 0U;
-  for (muon::edm::SlotId s = 0U; s < frame.slot_count(); ++s) {
+  for (const muon::edm::SlotId s : slots) {
     if (frame.SlotWritten(s)) {
       const auto* col = frame.RawConstSlot(s);
       if (col != nullptr) {
@@ -555,6 +617,51 @@ bool CompiledPipeline::Run(std::string& error_out) {
   // Scope ensures TBB graph and all node buffers destruct cleanly before DepotStats / closing.
   std::vector<std::unique_ptr<SourceRuntime>> src_runtimes;
   std::unordered_map<std::string, SourceRuntime*> src_by_id;
+
+  struct ActiveDepotsGuard {
+    CompiledPipeline::Impl* impl{nullptr};
+    bool attached{false};
+
+    explicit ActiveDepotsGuard(CompiledPipeline::Impl* p) : impl(p) {}
+    ~ActiveDepotsGuard() { FinalizeAndDetach(); }
+
+    void Attach(const std::vector<std::unique_ptr<SourceRuntime>>& srcs,
+                const muon::edm::FrameDepot* ev_depot,
+                const muon::edm::FrameDepot* j_depot) {
+      if (impl == nullptr) {
+        return;
+      }
+      std::lock_guard<std::mutex> lock(impl->depot_mu);
+      impl->active_readout_depots.clear();
+      impl->active_readout_depots.reserve(srcs.size());
+      for (const auto& sr : srcs) {
+        if (sr && sr->depot) {
+          impl->active_readout_depots.push_back(sr->depot.get());
+        }
+      }
+      impl->active_event_depots.clear();
+      if (ev_depot != nullptr) {
+        impl->active_event_depots.push_back(ev_depot);
+      }
+      if (j_depot != nullptr) {
+        impl->active_event_depots.push_back(j_depot);
+      }
+      attached = true;
+    }
+
+    void FinalizeAndDetach() {
+      if (impl == nullptr || !attached) {
+        return;
+      }
+      std::lock_guard<std::mutex> lock(impl->depot_mu);
+      impl->last_depot_stats =
+          CollectDepotStats(impl->active_readout_depots, impl->active_event_depots);
+      impl->active_readout_depots.clear();
+      impl->active_event_depots.clear();
+      attached = false;
+    }
+  } depots_guard(impl_.get());
+
   {
     tbb::flow::graph graph;
     std::unordered_map<std::string, tbb::flow::broadcast_node<muon::edm::FrameLease>*> producers;
@@ -636,6 +743,8 @@ bool CompiledPipeline::Run(std::string& error_out) {
       src_runtimes.push_back(std::move(sr));
     }
 
+    depots_guard.Attach(src_runtimes, event_depot.get(), join_depot.get());
+
     // 2. Build compiled stage nodes + lightweight tap branches.
     std::vector<StageRuntime> stage_runtimes(impl_->stages.size());
     for (std::size_t idx = 0; idx < impl_->stages.size(); ++idx) {
@@ -708,13 +817,14 @@ bool CompiledPipeline::Run(std::string& error_out) {
               std::uint64_t r_out = 0U;
               for (auto& out_l : produced) {
                 if (out_l.valid()) {
-                  r_out += CountTotalWrittenRows(*out_l);
+                  r_out += CountSlotsRows(*out_l, stage_obj.output_slots);
                   emit_tap(out_l);
                   std::get<0>(out_ports).try_put(std::move(out_l));
                 }
               }
               if (stage_obj.metrics) {
-                stage_obj.metrics->RecordCall(CountTotalWrittenRows(*in_lease), r_out, dt, ok);
+                stage_obj.metrics->RecordCall(
+                    CountSlotsRows(*in_lease, stage_obj.input_slots), r_out, dt, ok);
               }
               if (!ok) {
                 record_error("Stage '" + stage_obj.cfg.id + "' failed: " + err);
@@ -757,7 +867,8 @@ bool CompiledPipeline::Run(std::string& error_out) {
                       std::chrono::steady_clock::now() - t0)
                       .count());
               if (stage_obj.metrics) {
-                stage_obj.metrics->RecordCall(CountTotalWrittenRows(*in_lease), 0U, dt, ok);
+                stage_obj.metrics->RecordCall(
+                    CountSlotsRows(*in_lease, stage_obj.input_slots), 0U, dt, ok);
               }
               emit_tap(in_lease);
               if (!ok) {
@@ -801,7 +912,7 @@ bool CompiledPipeline::Run(std::string& error_out) {
           std::uint64_t r_in = 0U;
           for (const auto& il : inputs) {
             if (il.valid()) {
-              r_in += CountTotalWrittenRows(*il);
+              r_in += CountSlotsRows(*il, stage_obj.input_slots);
             }
           }
 
@@ -821,7 +932,8 @@ bool CompiledPipeline::Run(std::string& error_out) {
               std::chrono::duration_cast<std::chrono::nanoseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count());
-          const std::uint64_t r_out = out_lease.valid() ? CountTotalWrittenRows(*out_lease) : 0U;
+          const std::uint64_t r_out =
+              (ok && out_lease.valid()) ? CountSlotsRows(*out_lease, stage_obj.output_slots) : 0U;
           if (stage_obj.metrics) {
             stage_obj.metrics->RecordCall(r_in, r_out, dt, ok);
           }
@@ -923,14 +1035,15 @@ bool CompiledPipeline::Run(std::string& error_out) {
                   ctx.telemetry = impl_->telemetry_sink;
                   ctx.run_id = impl_->conditions.run_id;
 
-                  const std::uint64_t r_in = CountTotalWrittenRows(*lease);
+                  const std::uint64_t r_in = CountSlotsRows(*lease, stage_obj.input_slots);
                   std::string err;
                   const bool ok = stage_obj.stage->Process(*lease, ctx, err);
                   const auto dt = static_cast<std::uint64_t>(
                       std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - t0)
                           .count());
-                  const std::uint64_t r_out = CountTotalWrittenRows(*lease);
+                  const std::uint64_t r_out =
+                      ok ? CountSlotsRows(*lease, stage_obj.output_slots) : 0U;
                   if (stage_obj.metrics) {
                     stage_obj.metrics->RecordCall(r_in, r_out, dt, ok);
                   }
@@ -1022,37 +1135,62 @@ bool CompiledPipeline::Run(std::string& error_out) {
         if (cs.desc.kind == NodeKind::kOrderedWindow) {
           std::vector<muon::edm::FrameLease> flushed;
           std::string err;
-          if (!cs.stage->FlushWindowed(flushed, ctx, err)) {
+          const auto t0 = std::chrono::steady_clock::now();
+          const bool ok = cs.stage->FlushWindowed(flushed, ctx, err);
+          const auto dt = static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count());
+          if (!ok) {
+            if (cs.metrics) {
+              cs.metrics->RecordFlush(0U, 0U, dt, false);
+            }
             record_error("FlushWindowed failed on '" + cs.cfg.id + "': " + err);
             break;
           }
+          std::uint64_t flushed_frames = 0U;
+          std::uint64_t flushed_rows = 0U;
           for (auto& fl : flushed) {
             if (fl.valid()) {
-              if (cs.metrics) {
-                cs.metrics->RecordCall(0U, CountTotalWrittenRows(*fl), 0U, true);
-              }
+              ++flushed_frames;
+              flushed_rows += CountSlotsRows(*fl, cs.output_slots);
               if (cs.tap_hook.load(std::memory_order_acquire) != nullptr) {
                 rt.tap_bcast->try_put(fl);
               }
               rt.out_bcast->try_put(std::move(fl));
             }
           }
+          if (cs.metrics) {
+            cs.metrics->RecordFlush(flushed_frames, flushed_rows, dt, true);
+          }
           graph.wait_for_all();
         } else if (cs.desc.kind == NodeKind::kRunReducer) {
           muon::edm::FrameLease final_lease;
           std::string err;
-          if (!cs.stage->FinalizeRun(final_lease, ctx, err)) {
+          const auto t0 = std::chrono::steady_clock::now();
+          const bool ok = cs.stage->FinalizeRun(final_lease, ctx, err);
+          const auto dt = static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count());
+          if (!ok) {
+            if (cs.metrics) {
+              cs.metrics->RecordFlush(0U, 0U, dt, false);
+            }
             record_error("FinalizeRun failed on '" + cs.cfg.id + "': " + err);
             break;
           }
           if (final_lease.valid()) {
+            const std::uint64_t final_rows = CountSlotsRows(*final_lease, cs.output_slots);
             if (cs.metrics) {
-              cs.metrics->RecordCall(0U, CountTotalWrittenRows(*final_lease), 0U, true);
+              cs.metrics->RecordFlush(1U, final_rows, dt, true);
             }
             if (cs.tap_hook.load(std::memory_order_acquire) != nullptr) {
               rt.tap_bcast->try_put(final_lease);
             }
             rt.out_bcast->try_put(std::move(final_lease));
+          } else if (cs.metrics) {
+            cs.metrics->RecordFlush(0U, 0U, dt, true);
           }
           graph.wait_for_all();
         }
@@ -1073,21 +1211,9 @@ bool CompiledPipeline::Run(std::string& error_out) {
     }
   }  // flow::graph destroyed here -> every buffered FrameLease returned cleanly.
 
-  // Record final depot statistics (readout depots + event depot) & emit telemetry snapshots.
-  DepotStatsSnapshot dstats;
-  for (const auto& sr : src_runtimes) {
-    dstats.readout_capacity += sr->depot->capacity();
-    dstats.readout_available += sr->depot->available();
-    dstats.readout_active += sr->depot->active_leases();
-    dstats.readout_acquired += sr->depot->total_acquired();
-    dstats.readout_recycled += sr->depot->total_recycled();
-  }
-  dstats.event_capacity = event_depot->capacity() + (join_depot ? join_depot->capacity() : 0U);
-  dstats.event_available = event_depot->available() + (join_depot ? join_depot->available() : 0U);
-  dstats.event_active = event_depot->active_leases() + (join_depot ? join_depot->active_leases() : 0U);
-  dstats.event_acquired = event_depot->total_acquired() + (join_depot ? join_depot->total_acquired() : 0U);
-  dstats.event_recycled = event_depot->total_recycled() + (join_depot ? join_depot->total_recycled() : 0U);
-  impl_->last_depot_stats = dstats;
+  // Synchronize final depot statistics (readout depots + event depot) & detach active pointers
+  // before local runtime depots destruct, then emit telemetry snapshots.
+  depots_guard.FinalizeAndDetach();
 
   if (impl_->telemetry_sink != nullptr) {
     for (const auto& snap : MetricsSnapshots()) {
@@ -1564,7 +1690,7 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
     }
     cs.resolved_from = std::move(eff_from);
 
-    // Validate inputs & declare outputs BEFORE Configure.
+    // Validate inputs & declare outputs BEFORE Configure, and resolve per-stage SlotIds.
     for (const auto& p : cs.desc.ports) {
       const std::string tag = ResolveEffectivePortTag(cs.cfg, cs.desc, p.port);
       if (!p.is_output) {
@@ -1575,21 +1701,31 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
                         tag + "' (port '" + p.port + "') is missing from upstream schema";
             return false;
           }
-        } else if (!p.type_name.empty()) {
-          const auto* spec = schema.Spec(slot);
-          if (spec != nullptr && spec->type_name != p.type_name) {
-            error_out = "Type mismatch on stage '" + cs.cfg.id + "' port '" + p.port + "': expects '" +
-                        p.type_name + "', upstream provides '" + spec->type_name + "'";
-            return false;
+        } else {
+          if (!p.type_name.empty()) {
+            const auto* spec = schema.Spec(slot);
+            if (spec != nullptr && spec->type_name != p.type_name) {
+              error_out = "Type mismatch on stage '" + cs.cfg.id + "' port '" + p.port + "': expects '" +
+                          p.type_name + "', upstream provides '" + spec->type_name + "'";
+              return false;
+            }
+          }
+          if (std::find(cs.input_slots.begin(), cs.input_slots.end(), slot) ==
+              cs.input_slots.end()) {
+            cs.input_slots.push_back(slot);
           }
         }
       } else {
-        if (schema.DeclareColumn(tag, p.type_name, cs.cfg.id, &error_out) ==
-            muon::edm::kInvalidSlotId) {
+        const auto out_slot = schema.DeclareColumn(tag, p.type_name, cs.cfg.id, &error_out);
+        if (out_slot == muon::edm::kInvalidSlotId) {
           return false;
         }
         if (!schema.ClaimWriter(tag, cs.cfg.id, &error_out)) {
           return false;
+        }
+        if (std::find(cs.output_slots.begin(), cs.output_slots.end(), out_slot) ==
+            cs.output_slots.end()) {
+          cs.output_slots.push_back(out_slot);
         }
       }
     }
@@ -1629,6 +1765,31 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
 
   out = std::move(compiled);
   return true;
+}
+
+DepotStatsSnapshot CollectDepotStats(
+    const std::vector<const muon::edm::FrameDepot*>& readout_depots,
+    const std::vector<const muon::edm::FrameDepot*>& event_depots) noexcept {
+  DepotStatsSnapshot dstats;
+  for (const auto* d : readout_depots) {
+    if (d != nullptr) {
+      dstats.readout_capacity += d->capacity();
+      dstats.readout_available += d->available();
+      dstats.readout_active += d->active_leases();
+      dstats.readout_acquired += d->total_acquired();
+      dstats.readout_recycled += d->total_recycled();
+    }
+  }
+  for (const auto* d : event_depots) {
+    if (d != nullptr) {
+      dstats.event_capacity += d->capacity();
+      dstats.event_available += d->available();
+      dstats.event_active += d->active_leases();
+      dstats.event_acquired += d->total_acquired();
+      dstats.event_recycled += d->total_recycled();
+    }
+  }
+  return dstats;
 }
 
 }  // namespace muon::pipeline

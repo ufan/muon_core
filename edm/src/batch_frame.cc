@@ -54,7 +54,9 @@ void BatchFrame::ResetForReuse() noexcept {
   }
 }
 
-FrameLease::FrameLease(BatchFrame* ptr) noexcept : ptr_(ptr) {
+FrameLease::FrameLease(BatchFrame* ptr,
+                       std::shared_ptr<BatchFrame::DepotControl> ctrl) noexcept
+    : ptr_(ptr), ctrl_(std::move(ctrl)) {
   if (ptr_ != nullptr) {
     ptr_->refcount_.fetch_add(1U, std::memory_order_relaxed);
   }
@@ -64,7 +66,8 @@ FrameLease::~FrameLease() {
   reset();
 }
 
-FrameLease::FrameLease(const FrameLease& other) noexcept : ptr_(other.ptr_) {
+FrameLease::FrameLease(const FrameLease& other) noexcept
+    : ptr_(other.ptr_), ctrl_(other.ctrl_) {
   if (ptr_ != nullptr) {
     ptr_->refcount_.fetch_add(1U, std::memory_order_relaxed);
   }
@@ -74,15 +77,19 @@ FrameLease& FrameLease::operator=(const FrameLease& other) noexcept {
   if (this == &other || ptr_ == other.ptr_) {
     return *this;
   }
-  reset();
-  ptr_ = other.ptr_;
-  if (ptr_ != nullptr) {
-    ptr_->refcount_.fetch_add(1U, std::memory_order_relaxed);
+  BatchFrame* next_ptr = other.ptr_;
+  std::shared_ptr<BatchFrame::DepotControl> next_ctrl = other.ctrl_;
+  if (next_ptr != nullptr) {
+    next_ptr->refcount_.fetch_add(1U, std::memory_order_relaxed);
   }
+  reset();
+  ptr_ = next_ptr;
+  ctrl_ = std::move(next_ctrl);
   return *this;
 }
 
-FrameLease::FrameLease(FrameLease&& other) noexcept : ptr_(other.ptr_) {
+FrameLease::FrameLease(FrameLease&& other) noexcept
+    : ptr_(other.ptr_), ctrl_(std::move(other.ctrl_)) {
   other.ptr_ = nullptr;
 }
 
@@ -90,20 +97,26 @@ FrameLease& FrameLease::operator=(FrameLease&& other) noexcept {
   if (this == &other) {
     return *this;
   }
-  reset();
-  ptr_ = other.ptr_;
+  BatchFrame* next_ptr = other.ptr_;
+  std::shared_ptr<BatchFrame::DepotControl> next_ctrl = std::move(other.ctrl_);
   other.ptr_ = nullptr;
+  reset();
+  ptr_ = next_ptr;
+  ctrl_ = std::move(next_ctrl);
   return *this;
 }
 
 void FrameLease::reset() noexcept {
   BatchFrame* frame = ptr_;
+  std::shared_ptr<BatchFrame::DepotControl> ctrl = std::move(ctrl_);
   ptr_ = nullptr;
   if (frame == nullptr) {
     return;
   }
   if (frame->refcount_.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
-    auto ctrl = frame->depot_ctrl_.lock();
+    if (!ctrl) {
+      ctrl = frame->depot_ctrl_.lock();
+    }
     if (!ctrl) {
       return;
     }
@@ -163,7 +176,7 @@ FrameLease FrameDepot::TryAcquire() noexcept {
   BatchFrame* frame = ctrl_->free_list.front();
   ctrl_->free_list.pop_front();
   ctrl_->acquired.fetch_add(1U, std::memory_order_relaxed);
-  return FrameLease(frame);
+  return FrameLease(frame, ctrl_);
 }
 
 FrameLease FrameDepot::AcquireBlocking(const std::atomic<bool>* stop_flag) noexcept {
@@ -181,7 +194,7 @@ FrameLease FrameDepot::AcquireBlocking(const std::atomic<bool>* stop_flag) noexc
   BatchFrame* frame = ctrl_->free_list.front();
   ctrl_->free_list.pop_front();
   ctrl_->acquired.fetch_add(1U, std::memory_order_relaxed);
-  return FrameLease(frame);
+  return FrameLease(frame, ctrl_);
 }
 
 void FrameDepot::SetOnRecycle(RecycleCallback cb) {

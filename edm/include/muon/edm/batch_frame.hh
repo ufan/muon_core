@@ -116,9 +116,10 @@ class BatchFrame {
   std::weak_ptr<DepotControl> depot_ctrl_{};
 };
 
-// Strictly 8-byte atomic intrusive refcounted handle to a BatchFrame.
+// Atomic intrusive refcounted handle keeping both BatchFrame* and its owning DepotControl alive.
 // Copying increments the atomic refcount; last drop recycles back into its FrameDepot
 // with zero heap free and optionally pulses tbb::flow::limiter_node::decrementer().
+// Holding shared_ptr<DepotControl> guarantees FrameLease safely outlives FrameDepot destruction.
 class FrameLease {
  public:
   FrameLease() noexcept = default;
@@ -155,20 +156,18 @@ class FrameLease {
 
  private:
   friend class FrameDepot;
-  explicit FrameLease(BatchFrame* ptr) noexcept;
+  FrameLease(BatchFrame* ptr, std::shared_ptr<BatchFrame::DepotControl> ctrl) noexcept;
 
   BatchFrame* ptr_{nullptr};
+  std::shared_ptr<BatchFrame::DepotControl> ctrl_{};
 };
-
-static_assert(sizeof(FrameLease) == sizeof(void*),
-              "FrameLease must remain a single-pointer 8-byte intrusive handle");
 
 enum class DepotKind : std::uint8_t {
   kReadout = 0,
   kEvent = 1,
 };
 
-// Bounded recycling pool vending atomic intrusive 8-byte FrameLeases.
+// Bounded recycling pool vending atomic intrusive FrameLeases.
 class FrameDepot {
  public:
   using RecycleCallback = std::function<void()>;

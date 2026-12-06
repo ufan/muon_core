@@ -84,9 +84,10 @@ TapDispatcher::~TapDispatcher() {
 }
 
 void TapDispatcher::Enable(double max_hz, TapCallback cb) {
-  Disable();
+  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mu_);
+  DisableLocked();
   {
-    std::lock_guard<std::mutex> lock(cfg_mu_);
+    std::lock_guard<std::mutex> cfg_lock(cfg_mu_);
     max_hz_ = (max_hz > 0.0) ? max_hz : 30.0;
     callback_ = std::move(cb);
     stop_requested_.store(false, std::memory_order_relaxed);
@@ -97,12 +98,19 @@ void TapDispatcher::Enable(double max_hz, TapCallback cb) {
 }
 
 void TapDispatcher::Disable() {
+  std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mu_);
+  DisableLocked();
+}
+
+void TapDispatcher::DisableLocked() {
   enabled_.store(false, std::memory_order_release);
   stop_requested_.store(true, std::memory_order_release);
   mailbox_.Close();
   if (consumer_thread_.joinable()) {
     consumer_thread_.join();
   }
+  std::lock_guard<std::mutex> cfg_lock(cfg_mu_);
+  callback_ = {};
 }
 
 void TapDispatcher::EnqueueLightweight(muon::edm::FrameLease lease) noexcept {

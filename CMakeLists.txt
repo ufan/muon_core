@@ -107,7 +107,7 @@ if(BUILD_TESTING)
       Muon::Core
       Catch2::Catch2WithMain
   )
-  foreach(_pid PIPE-001 PIPE-002 PIPE-003 PIPE-004 PIPE-005)
+  foreach(_pid PIPE-001 PIPE-002 PIPE-003 PIPE-004 PIPE-005 PIPE-006)
     add_test(NAME "core.${_pid}"
       COMMAND muon_core_pipeline_integration_test "[${_pid}]"
     )

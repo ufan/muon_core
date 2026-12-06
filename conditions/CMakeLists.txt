@@ -27,12 +27,17 @@ target_include_directories(muon_core_conditions
 )
 
 # SQLiteCpp, jsoncons, rapidcsv remain strictly PRIVATE so MuonCoreTargets export stays clean.
+if(TARGET SQLite3::SQLite3)
+  set(_muon_sqlite3_target SQLite3::SQLite3)
+else()
+  set(_muon_sqlite3_target SQLite::SQLite3)
+endif()
 target_link_libraries(muon_core_conditions
   PUBLIC
     Muon::Edm
   PRIVATE
     SQLiteCpp
-    SQLite3::SQLite3
+    ${_muon_sqlite3_target}
     Muon::Zstd
     nlohmann_json::nlohmann_json
     Muon::Jsoncons

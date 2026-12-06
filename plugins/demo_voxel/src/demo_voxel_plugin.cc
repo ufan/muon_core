@@ -31,7 +31,7 @@ class DemoVoxelFusionStage final : public IStage {
         StageConcurrency::kSerial,
         "Dynamic-plugin 3D voxel path-length & track density accumulator over FusedEvent or Track",
         {
-            {"events_fused", "events.fused", FusedEvent::kTypeName, true, false},
+            {"events_fused", "events.fused", "", true, false},
             {"voxels", "voxels.grid", VoxelCell::kTypeName, true, true},
         },
     };
@@ -43,13 +43,21 @@ class DemoVoxelFusionStage final : public IStage {
                  std::string& error_out) override {
     const auto desc = Describe();
     const std::string tag = ResolveEffectivePortTag(cfg, desc, "events_fused");
-    in_slot_ = schema.FindSlot(tag);
+    in_slot_ = ResolveConfiguredSlot(cfg, desc, "events_fused", schema, true, error_out);
     if (in_slot_ == kInvalidSlotId) {
-      error_out = "DemoVoxelFusionStage missing input column '" + tag + "'";
       return false;
     }
     const auto* spec = schema.Spec(in_slot_);
-    input_is_fused_ = (spec != nullptr && spec->type_name == FusedEvent::kTypeName);
+    if (spec != nullptr && spec->type_name == FusedEvent::kTypeName) {
+      input_is_fused_ = true;
+    } else if (spec != nullptr && spec->type_name == Track::kTypeName) {
+      input_is_fused_ = false;
+    } else {
+      error_out = "DemoVoxelFusionStage unsupported input type '" +
+                  (spec != nullptr ? spec->type_name : std::string("unknown")) +
+                  "' on '" + tag + "' (expected FusedEvent or Track)";
+      return false;
+    }
     out_slot_ = ResolveConfiguredSlot(cfg, desc, "voxels", schema, true, error_out);
     voxel_size_mm_ = cfg.params.GetDouble("voxel_size_mm", 50.0);
     if (voxel_size_mm_ <= 0.0) {

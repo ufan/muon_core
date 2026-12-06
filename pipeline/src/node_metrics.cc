@@ -4,11 +4,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <unordered_map>
 
 namespace muon::pipeline {
-
 namespace {
 
 std::size_t Log2Bin(std::uint64_t val) noexcept {
@@ -16,7 +16,7 @@ std::size_t Log2Bin(std::uint64_t val) noexcept {
     return 0U;
   }
   std::size_t b = 0U;
-  while (val > 1U && b < 15U) {
+  while (val > 1U && b + 1U < kLatencyLog2Bins) {
     val >>= 1U;
     ++b;
   }
@@ -24,6 +24,39 @@ std::size_t Log2Bin(std::uint64_t val) noexcept {
 }
 
 }  // namespace
+
+double StageMetricsSnapshot::PercentileExecUs(double quantile) const noexcept {
+  std::uint64_t total = 0U;
+  for (std::uint64_t c : latency_log2_ns_bins) {
+    total += c;
+  }
+  if (total == 0U) {
+    return static_cast<double>(latency_ns_max) / 1000.0;
+  }
+  const double clamped_q = std::clamp(quantile, 0.0, 1.0);
+  std::uint64_t target = 1U;
+  if (clamped_q > 0.0) {
+    const double raw = std::ceil(clamped_q * static_cast<double>(total) - 1e-12);
+    target = static_cast<std::uint64_t>(std::max(1.0, raw));
+    if (target > total) {
+      target = total;
+    }
+  }
+  std::uint64_t accum = 0U;
+  for (std::size_t b = 0U; b < latency_log2_ns_bins.size(); ++b) {
+    accum += latency_log2_ns_bins[b];
+    if (accum >= target) {
+      if (b + 1U >= latency_log2_ns_bins.size()) {
+        return static_cast<double>(latency_ns_max) / 1000.0;
+      }
+      const std::uint64_t upper_ns = 1ULL << (b + 1U);
+      const std::uint64_t capped_ns =
+          (latency_ns_max > 0U) ? std::min(upper_ns, latency_ns_max) : upper_ns;
+      return static_cast<double>(capped_ns) / 1000.0;
+    }
+  }
+  return static_cast<double>(latency_ns_max) / 1000.0;
+}
 
 void Histogram1D::Fill(double val) noexcept {
   if (bins.empty()) {
@@ -59,7 +92,10 @@ struct WorkerStats {
   std::atomic<std::uint64_t> errors{0};
   std::atomic<std::uint64_t> latency_ns_sum{0};
   std::atomic<std::uint64_t> latency_ns_max{0};
-  std::array<std::atomic<std::uint64_t>, 16> latency_bins{};
+  std::atomic<std::uint64_t> flush_calls{0};
+  std::atomic<std::uint64_t> flush_latency_ns_sum{0};
+  std::atomic<std::uint64_t> flush_latency_ns_max{0};
+  std::array<std::atomic<std::uint64_t>, kLatencyLog2Bins> latency_bins{};
   std::mutex hist_mu;
   std::unordered_map<std::string, Histogram1D> hists;
 
@@ -122,6 +158,30 @@ void NodeMetrics::RecordCall(std::uint64_t rows_in,
   ws.latency_bins[Log2Bin(latency_ns)].fetch_add(1U, std::memory_order_relaxed);
 }
 
+void NodeMetrics::RecordFlush(std::uint64_t frames_out,
+                              std::uint64_t rows_out,
+                              std::uint64_t latency_ns,
+                              bool ok) noexcept {
+  if (impl_->mode.load(std::memory_order_relaxed) == MetricsMode::kOff) {
+    return;
+  }
+  auto& ws = impl_->workers.local();
+  if (ok) {
+    ws.frames_out.fetch_add(frames_out, std::memory_order_relaxed);
+  } else {
+    ws.errors.fetch_add(1U, std::memory_order_relaxed);
+  }
+  ws.rows_out.fetch_add(rows_out, std::memory_order_relaxed);
+  ws.flush_calls.fetch_add(1U, std::memory_order_relaxed);
+  ws.flush_latency_ns_sum.fetch_add(latency_ns, std::memory_order_relaxed);
+
+  std::uint64_t prev_max = ws.flush_latency_ns_max.load(std::memory_order_relaxed);
+  while (latency_ns > prev_max &&
+         !ws.flush_latency_ns_max.compare_exchange_weak(prev_max, latency_ns,
+                                                        std::memory_order_relaxed)) {
+  }
+}
+
 void NodeMetrics::ObservePhysics(std::string_view hist_name,
                                  double value,
                                  double min_val,
@@ -172,7 +232,11 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
     snap.latency_ns_sum += ws.latency_ns_sum.load(std::memory_order_relaxed);
     snap.latency_ns_max =
         std::max(snap.latency_ns_max, ws.latency_ns_max.load(std::memory_order_relaxed));
-    for (std::size_t i = 0; i < 16U; ++i) {
+    snap.flush_calls += ws.flush_calls.load(std::memory_order_relaxed);
+    snap.flush_latency_ns_sum += ws.flush_latency_ns_sum.load(std::memory_order_relaxed);
+    snap.flush_latency_ns_max = std::max(
+        snap.flush_latency_ns_max, ws.flush_latency_ns_max.load(std::memory_order_relaxed));
+    for (std::size_t i = 0U; i < kLatencyLog2Bins; ++i) {
       snap.latency_log2_ns_bins[i] += ws.latency_bins[i].load(std::memory_order_relaxed);
     }
 
@@ -199,6 +263,10 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
   std::sort(snap.physics_hists.begin(), snap.physics_hists.end(),
             [](const Histogram1D& a, const Histogram1D& b) { return a.name < b.name; });
   return snap;
+}
+
+double NodeMetrics::PercentileExecUs(double quantile) const {
+  return Snapshot().PercentileExecUs(quantile);
 }
 
 }  // namespace muon::pipeline

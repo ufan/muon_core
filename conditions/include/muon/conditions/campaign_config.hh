@@ -176,6 +176,13 @@ struct CampaignConfig {
                                                     CampaignConfig& out,
                                                     std::string& error_out);
 
+// Overload accepting an optional validator (`nullptr` skips external schema file lookup
+// while still expanding presets, decoding all JSON fields, and checking invariants).
+[[nodiscard]] bool LoadCampaignConfigFromJsonString(std::string_view json_text,
+                                                    const SchemaValidator* validator,
+                                                    CampaignConfig& out,
+                                                    std::string& error_out);
+
 [[nodiscard]] bool LoadCampaignConfigFromTomlString(std::string_view toml_text,
                                                     const SchemaValidator& validator,
                                                     CampaignConfig& out,

@@ -58,6 +58,8 @@ struct Histogram1D {
   void Fill(double val) noexcept;
 };
 
+inline constexpr std::size_t kLatencyLog2Bins = 40U;
+
 struct StageMetricsSnapshot {
   std::string stage_id{};
   std::string stage_type{};
@@ -72,8 +74,13 @@ struct StageMetricsSnapshot {
   std::uint64_t tap_dropped{0};
   std::uint64_t latency_ns_sum{0};
   std::uint64_t latency_ns_max{0};
-  std::array<std::uint64_t, 16> latency_log2_ns_bins{};
+  std::uint64_t flush_calls{0};
+  std::uint64_t flush_latency_ns_sum{0};
+  std::uint64_t flush_latency_ns_max{0};
+  std::array<std::uint64_t, kLatencyLog2Bins> latency_log2_ns_bins{};
   std::vector<Histogram1D> physics_hists{};
+
+  [[nodiscard]] double PercentileExecUs(double quantile = 0.99) const noexcept;
 };
 
 // Lock-free per-worker telemetry accumulator (oneTBB enumerable_thread_specific behind pImpl).
@@ -93,6 +100,14 @@ class NodeMetrics {
                   std::uint64_t latency_ns,
                   bool ok) noexcept;
 
+  // Records Phase 2 EOF flush (FlushWindowed / FinalizeRun) separately from per-batch
+  // frames_in / latency_ns_sum so EOF flushes update output rows/frames and flush duration
+  // without distorting per-batch avg_exec_us or latency histograms.
+  void RecordFlush(std::uint64_t frames_out,
+                   std::uint64_t rows_out,
+                   std::uint64_t latency_ns,
+                   bool ok) noexcept;
+
   void ObservePhysics(std::string_view hist_name,
                       double value,
                       double min_val,
@@ -104,6 +119,7 @@ class NodeMetrics {
                          std::uint64_t dropped) noexcept;
 
   [[nodiscard]] StageMetricsSnapshot Snapshot() const;
+  [[nodiscard]] double PercentileExecUs(double quantile = 0.99) const;
 
  private:
   struct Impl;

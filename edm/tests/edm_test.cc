@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <atomic>
+#include <thread>
 #include <vector>
 
 #include "muon/edm/batch_frame.hh"
@@ -147,6 +148,73 @@ TEST_CASE("Sha256 and HostTimestamp delegate cleanly without DAQ headers", "[edm
 
   const std::byte msg[] = {std::byte{0xAA}, std::byte{0x55}};
   REQUIRE(ComputeCrc32Mpeg2(msg, 2U) != 0U);
+}
+
+TEST_CASE("FrameLease safely outlives FrameDepot destruction without UAF or UB", "[edm]") {
+  RegisterBuiltinEdmColumns();
+
+  BatchSchema schema;
+  std::string err;
+  const SlotId digi_slot =
+      schema.DeclareColumn("digis.raw", RawDigi::kTypeName, "decoder", &err);
+  REQUIRE(digi_slot != kInvalidSlotId);
+
+  FrameLease ext_a;
+  FrameLease ext_b;
+  {
+    FrameDepot depot(2U, schema, DepotKind::kReadout);
+    ext_a = depot.TryAcquire();
+    REQUIRE(ext_a.valid());
+    ext_a->set_batch_id(42U);
+    ext_a->set_seq_no(7U);
+    ext_a->set_event_key(99U);
+
+    auto& col = ext_a->MutableColumn<RawDigi>(digi_slot);
+    RawDigi d;
+    d.adc_raw = 12345U;
+    d.adm = 2U;
+    d.chip = 4U;
+    d.ch = 11U;
+    col.push_back(d);
+
+    ext_b = ext_a;
+    REQUIRE(ext_a.ref_count() == 2U);
+    REQUIRE(depot.active_leases() == 1U);
+  }  // FrameDepot destroyed here while ext_a and ext_b remain live!
+
+  REQUIRE(ext_a.valid());
+  REQUIRE(ext_b.valid());
+  REQUIRE(ext_a.ref_count() == 2U);
+  REQUIRE(ext_a.batch_id() == 42U);
+  REQUIRE(ext_b.seq_no() == 7U);
+  REQUIRE(ext_b.event_key() == 99U);
+  REQUIRE(ext_b->SlotWritten(digi_slot));
+  REQUIRE(ext_b->ConstColumn<RawDigi>(digi_slot).RowCount() == 1U);
+  REQUIRE(ext_b->ConstColumn<RawDigi>(digi_slot)[0].adc_raw == 12345U);
+
+  // Concurrent copies and drops after FrameDepot destruction.
+  std::vector<std::thread> readers;
+  for (int i = 0; i < 4; ++i) {
+    readers.emplace_back([ext_a, digi_slot]() {
+      for (int iter = 0; iter < 50; ++iter) {
+        FrameLease local_copy = ext_a;
+        REQUIRE(local_copy.valid());
+        REQUIRE(local_copy->ConstColumn<RawDigi>(digi_slot)[0].adc_raw == 12345U);
+      }
+    });
+  }
+  for (auto& t : readers) {
+    t.join();
+  }
+
+  ext_a.reset();
+  REQUIRE(!ext_a.valid());
+  REQUIRE(ext_b.valid());
+  REQUIRE(ext_b.ref_count() == 1U);
+  REQUIRE(ext_b->ConstColumn<RawDigi>(digi_slot)[0].ch == 11U);
+
+  ext_b.reset();
+  REQUIRE(!ext_b.valid());
 }
 
 }  // namespace
