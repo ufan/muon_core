@@ -395,6 +395,11 @@ bool SqliteConditionsStore::Open(const std::string& store_dir, std::string& erro
     database->exec(R"sql(
       CREATE INDEX IF NOT EXISTS idx_conditions_iov_lookup_v2
         ON conditions_iov(subsystem, tag, revision DESC, valid_from_ns DESC, id DESC);
+      CREATE TRIGGER IF NOT EXISTS trg_conditions_iov_no_update
+        BEFORE UPDATE ON conditions_iov
+        BEGIN
+          SELECT RAISE(ABORT, 'conditions_iov is append-only');
+        END;
     )sql");
     txn.commit();
 

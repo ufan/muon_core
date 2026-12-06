@@ -141,6 +141,7 @@ RawReadStatus LiveZmqRawSource::Read(RawStreamChunk& out, int timeout_ms) {
   out.recorded_mono_ns = 0;
   out.first_frame_index = hdr.first_frame_index;
   out.frame_count = hdr.frame_count;
+  out.flags = hdr.flags;
   out.dropped_chunks_before = std::max(hdr.dropped_before, seq_gap);
   out.segment_index = 0;
   out.bytes = std::move(payload);
@@ -242,7 +243,7 @@ void McapReplaySource::Impl::RunReaderLoop() {
                         std::uint64_t host_mono_ns,
                         std::uint16_t first_frame_index,
                         std::uint16_t frame_count,
-                        std::uint16_t /*flags*/) override {
+                        std::uint16_t flags) override {
       if (ShouldStop()) {
         return;
       }
@@ -256,6 +257,7 @@ void McapReplaySource::Impl::RunReaderLoop() {
       chunk.observed_mono_ns = host_mono_ns;
       chunk.first_frame_index = first_frame_index;
       chunk.frame_count = frame_count;
+      chunk.flags = flags;
       chunk.dropped_chunks_before = 0;
       chunk.segment_index = current_segment_index;
       if (bytes.data != nullptr && bytes.size > 0) {

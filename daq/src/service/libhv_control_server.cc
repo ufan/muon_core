@@ -5,9 +5,11 @@
 #include <cmath>
 #include <ctime>
 #include <iomanip>
+#include <iostream>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -104,6 +106,48 @@ std::uint64_t NowMonoNs() {
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now().time_since_epoch())
           .count());
+}
+
+bool IsLoopbackBindHost(std::string_view host) noexcept {
+  return host.empty() || host == "127.0.0.1" || host == "::1" || host == "localhost";
+}
+
+bool ConstantTimeEquals(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  unsigned char diff = 0U;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+  }
+  return diff == 0U;
+}
+
+bool VerifyBearerToken(std::string_view auth_header,
+                       std::string_view alt_header,
+                       std::string_view expected) noexcept {
+  if (expected.empty()) return true;
+  if (!alt_header.empty() && ConstantTimeEquals(alt_header, expected)) return true;
+  constexpr std::string_view kBearer = "Bearer ";
+  if (auth_header.size() > kBearer.size() && auth_header.substr(0, kBearer.size()) == kBearer) {
+    return ConstantTimeEquals(auth_header.substr(kBearer.size()), expected);
+  }
+  return false;
+}
+
+void AuditDaqControlAction(std::string_view endpoint,
+                           std::string_view caller_id,
+                           std::string_view client_ip,
+                           std::string_view request_id,
+                           bool authorized) {
+  const Json rec = {
+      {"time", CurrentUtcIso8601()},
+      {"service", "muon_daqd"},
+      {"endpoint", std::string(endpoint)},
+      {"caller_id", caller_id.empty() ? std::string("anonymous") : std::string(caller_id)},
+      {"client_ip", client_ip.empty() ? std::string("unknown") : std::string(client_ip)},
+      {"request_id", std::string(request_id)},
+      {"authorized", authorized},
+  };
+  std::cerr << "[AUDIT] " << rec.dump() << "\n";
 }
 
 int SetJsonResponse(HttpResponse* resp,
@@ -387,6 +431,9 @@ struct LibhvControlServer::Impl {
   }
 
   int HandlePostLease(HttpRequest* req, HttpResponse* resp) {
+    if (!CheckMutatingAuth(req, resp, "/api/v1/daq/lease")) {
+      return 401;
+    }
     Json body_json;
     try {
       body_json = req->body.empty() ? Json::object() : Json::parse(req->body);
@@ -563,10 +610,39 @@ struct LibhvControlServer::Impl {
     return SetJsonResponse(resp, 200, kMediaJson, LeaseStatusToJson(ControlLeaseStatus{}));
   }
 
+  static std::string ExtractCallerId(HttpRequest* req) {
+    if (req == nullptr) return "";
+    const std::string cid = req->GetHeader("X-Muon-Caller-Id");
+    return !cid.empty() ? cid : req->client_addr.ip;
+  }
+
+  bool CheckMutatingAuth(HttpRequest* req, HttpResponse* resp, const char* endpoint_path) {
+    if (cfg.auth_token.empty()) return true;
+    const std::string auth_hdr = req ? req->GetHeader("Authorization") : "";
+    const std::string alt_hdr = req ? req->GetHeader("X-Muon-Auth-Token") : "";
+    if (VerifyBearerToken(auth_hdr, alt_hdr, cfg.auth_token)) {
+      return true;
+    }
+    AuditDaqControlAction(endpoint_path, ExtractCallerId(req), req ? req->client_addr.ip : "",
+                          "unauthorized", false);
+    resp->SetHeader("WWW-Authenticate", "Bearer realm=\"muon-daq\"");
+    (void)SetProblemResponse(resp,
+                             401,
+                             "https://muon.local/problems/unauthorized",
+                             "Unauthorized",
+                             "Valid Bearer token required for DAQ control surface.",
+                             endpoint_path,
+                             "UNAUTHORIZED");
+    return false;
+  }
+
   int HandleCommandEndpoint(HttpRequest* req,
                             HttpResponse* resp,
                             Event cmd_event,
                             const char* endpoint_path) {
+    if (!CheckMutatingAuth(req, resp, endpoint_path)) {
+      return 401;
+    }
     std::string request_id = "req-auto";
     std::string parameters_json;
     std::string body_lease_id;
@@ -638,6 +714,9 @@ struct LibhvControlServer::Impl {
             request_id);
       }
     }
+
+    AuditDaqControlAction(endpoint_path, ExtractCallerId(req), req ? req->client_addr.ip : "",
+                          request_id, true);
 
     CommandHookResult hook_res{};
     Health health_after{Health::kOk};
@@ -862,6 +941,12 @@ LibhvControlServer::~LibhvControlServer() { Stop(); }
 bool LibhvControlServer::Start() {
   if (impl_->running) {
     return true;
+  }
+  if (!IsLoopbackBindHost(config_.bind_host) && config_.auth_token.empty()) {
+    std::cerr << "error: refusing to bind muon_daqd control server to non-loopback host '"
+              << config_.bind_host
+              << "' without --auth-token or MUON_AUTH_TOKEN (P1-8)\n";
+    return false;
   }
   impl_->server.setHost(config_.bind_host.c_str());
   impl_->server.setPort(config_.port);

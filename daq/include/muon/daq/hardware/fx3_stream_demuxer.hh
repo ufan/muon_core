@@ -41,6 +41,9 @@ class Fx3StreamDemuxer final : public IStreamDemuxer {
   explicit Fx3StreamDemuxer(std::size_t reserve_bytes = 16384);
 
   void Reset() noexcept override;
+  // Discards any partial frame bytes and continuity anchor across a run transition or ZMQ drop
+  // without erasing cumulative session counters (P1-10).
+  void ResetStreamBoundary() noexcept;
   void IngestChunk(ByteSpan chunk, TimePoint observed_at, IDemuxSink& sink) override;
   void FinishStream() noexcept;
 

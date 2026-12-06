@@ -69,6 +69,7 @@ struct RawStreamChunk {
   std::uint64_t recorded_mono_ns{0};  // Non-zero when replaying recorded host timestamps.
   std::uint16_t first_frame_index{0};
   std::uint16_t frame_count{0};
+  std::uint16_t flags{0};
   std::uint64_t dropped_chunks_before{0};
   std::uint32_t segment_index{0};
   std::vector<std::byte> bytes;
@@ -100,7 +101,7 @@ class IRawStreamSource {
 struct LiveZmqSourceConfig {
   std::string endpoint{"ipc:///tmp/muon_daq_raw.ipc"};
   std::string topic{"muon.daq.raw"};
-  int rcvhwm{256};
+  int rcvhwm{512};
   std::string run_id{"live"};
   std::string source_id{"zmq-live"};
 };

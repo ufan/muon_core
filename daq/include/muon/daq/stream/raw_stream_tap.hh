@@ -10,6 +10,10 @@
 
 namespace muon::daq {
 
+// Bit flags carried in RawTapFrameHeader::flags / RawStreamChunk::flags.
+// Uses upper byte so flags never collide with RawSegFlags (bits 0..1).
+inline constexpr std::uint16_t kRawTapFlagRunStart = 1U << 8U;
+
 // Compact fixed-size binary metadata frame sent ahead of the zero-copy payload frame
 // on the ZeroMQ raw stream tap (daq:ADR-009, daq:ADR-010, daq:FR-011).
 struct RawTapFrameHeader {

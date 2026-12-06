@@ -16,6 +16,9 @@ struct ControlServerConfig {
   std::string instance_id{"muon-daqd-0"};
   std::string target_id{"fx3/gen1"};
   std::string core_git_sha{"dev0000"};
+  // Optional Bearer / X-Muon-Auth-Token required on mutating POST control routes (P1-8).
+  // Mandatory when bind_host is non-loopback.
+  std::string auth_token{};
 };
 
 struct ControlMetricsSnapshot {

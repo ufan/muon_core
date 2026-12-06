@@ -38,7 +38,7 @@ void PrintUsage(std::ostream& out, const char* prog) {
       << "  --endpoint <uri>                  ZeroMQ PUB endpoint for --mode live\n"
       << "                                    (default: ipc:///tmp/muon_daq_raw.ipc)\n"
       << "  --topic <topic>                   ZeroMQ topic prefix (default: muon.daq.raw)\n"
-      << "  --rcvhwm <n>                      ZeroMQ subscriber RCVHWM (default: 256)\n"
+      << "  --rcvhwm <n>                      ZeroMQ subscriber RCVHWM (default: 512)\n"
       << "  --http-host <host>                HTTP bind host in live mode (default: 127.0.0.1)\n"
       << "  --http-port <port>                HTTP bind port in live mode (default: 8081; 0 disables)\n"
       << "  --input <path>                    Run dir, .mcap, or legacy .dat for --mode replay\n"

@@ -22,6 +22,7 @@ void PrintUsage(std::ostream& out, const char* prog) {
       << "  --mock-file=<path>                    Fixture .dat file for --mode=mock\n"
       << "  --http-host=<addr>                    HTTP/WS/SSE bind host (default: 127.0.0.1)\n"
       << "  --http-port=<port>                    HTTP/WS/SSE bind port (default: 8080)\n"
+      << "  --auth-token=<token>                  Bearer token for mutating POSTs (or MUON_AUTH_TOKEN)\n"
       << "  --zmq-endpoint=<uri>                  ZeroMQ raw tap endpoint (default: ipc:///tmp/muon_daq_raw.ipc)\n"
       << "  --output-dir=<dir>                    Output directory for MCAP segments + run_manifest.json (empty = disabled)\n"
       << "  --storage-profile=<profile>           disabled|emmc_only|external_ssd (default: emmc_only when --output-dir set)\n"
@@ -92,6 +93,9 @@ int main(int argc, char** argv) {
   cfg.mode = DaqBoardMode::kFx3;
   cfg.http.bind_host = "127.0.0.1";
   cfg.http.port = 8080;
+  if (const char* env_tok = std::getenv("MUON_AUTH_TOKEN"); env_tok != nullptr) {
+    cfg.http.auth_token = env_tok;
+  }
   cfg.tap.endpoint = "ipc:///tmp/muon_daq_raw.ipc";
   cfg.fx3.threshold_convention = ThresholdConvention::kFieldRelative;
   cfg.fx3.acquisition_mode = Fx3AcquisitionMode::kCosmic;
@@ -136,6 +140,9 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
       }
       cfg.http.port = static_cast<int>(port);
+    } else if (MatchesOption(arg, "--auth-token")) {
+      if (!ExtractOption(argc, argv, i, "--auth-token", val)) return EXIT_FAILURE;
+      cfg.http.auth_token = val;
     } else if (MatchesOption(arg, "--zmq-endpoint")) {
       if (!ExtractOption(argc, argv, i, "--zmq-endpoint", val)) return EXIT_FAILURE;
       cfg.tap.endpoint = val;

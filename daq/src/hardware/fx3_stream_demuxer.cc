@@ -154,6 +154,13 @@ void Fx3StreamDemuxer::Reset() noexcept {
   has_prev_timestamp_ = false;
 }
 
+void Fx3StreamDemuxer::ResetStreamBoundary() noexcept {
+  stash_.clear();
+  stats_.has_usb_frame = false;
+  prev_device_timestamp_ = 0;
+  has_prev_timestamp_ = false;
+}
+
 void Fx3StreamDemuxer::FinishStream() noexcept {
   if (!stash_.empty()) {
     ++stats_.truncated_tail_errors;

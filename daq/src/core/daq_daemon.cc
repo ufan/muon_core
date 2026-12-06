@@ -251,6 +251,7 @@ struct DaqDaemon::Impl {
   std::atomic<std::uint64_t> tap_seq{0};
   std::atomic<std::uint64_t> tap_shed_chunks{0};
   std::atomic<std::uint64_t> ring_drop_chunks{0};
+  std::atomic<bool> next_tap_slab_is_run_start{true};
 
   // Pipeline per-run counters (touched only on pipeline_thread or while drained).
   std::uint64_t run_frames{0};
@@ -761,6 +762,7 @@ struct DaqDaemon::Impl {
 
     if (!recording_enabled) {
       (void)WriteManifestLocked(nullptr);
+      next_tap_slab_is_run_start.store(true, std::memory_order_release);
       run_active = true;
       return true;
     }
@@ -785,6 +787,7 @@ struct DaqDaemon::Impl {
       return false;
     }
 
+    next_tap_slab_is_run_start.store(true, std::memory_order_release);
     run_active = true;
     return true;
   }
@@ -861,6 +864,9 @@ struct DaqDaemon::Impl {
         pending_consumer_restored.store(true, std::memory_order_release);
         status_dirty.store(true, std::memory_order_release);
         telemetry_cv.notify_one();
+      }
+      if (next_tap_slab_is_run_start.exchange(false, std::memory_order_acq_rel)) {
+        lease.meta().flags |= kRawTapFlagRunStart;
       }
       (void)tap.TryPublish(lease.Share());
     }

@@ -300,6 +300,62 @@ int main() {
   }
 
   server.Stop();
+
+  // 7. P1-8 auth guard: non-loopback bind without auth_token is rejected; mutating POSTs require
+  //    Bearer token when auth_token is configured.
+  {
+    DeviceStateMachine auth_fsm;
+    ControlServerConfig bad_cfg{};
+    bad_cfg.bind_host = "0.0.0.0";
+    bad_cfg.port = PickFreeTcpPort();
+    LibhvControlServer bad_srv(bad_cfg, auth_fsm);
+    if (bad_srv.Start()) {
+      std::cerr << "non-loopback bind without auth_token should have failed\n";
+      bad_srv.Stop();
+      return EXIT_FAILURE;
+    }
+
+    ControlServerConfig auth_cfg{};
+    auth_cfg.bind_host = "127.0.0.1";
+    auth_cfg.port = PickFreeTcpPort();
+    auth_cfg.worker_threads = 1;
+    auth_cfg.auth_token = "daq-secret-token";
+    LibhvControlServer auth_srv(auth_cfg, auth_fsm);
+    if (!auth_srv.Start()) {
+      std::cerr << "auth LibhvControlServer failed to start\n";
+      return EXIT_FAILURE;
+    }
+    const int aport = auth_cfg.port;
+    const std::string st_r = HttpExchange(
+        aport, "GET /api/v1/daq/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    if (st_r.find("200 OK") == std::string::npos) {
+      std::cerr << "GET /status failed under auth_token:\n" << st_r << "\n";
+      auth_srv.Stop();
+      return EXIT_FAILURE;
+    }
+    const std::string unauth_r = HttpExchange(
+        aport,
+        "POST /api/v1/daq/commands/connect HTTP/1.1\r\nHost: localhost\r\nContent-Type: "
+        "application/json\r\nContent-Length: " +
+            std::to_string(conn_body.size()) + "\r\nConnection: close\r\n\r\n" + conn_body);
+    if (unauth_r.find("401 Unauthorized") == std::string::npos) {
+      std::cerr << "expected 401 without Bearer token:\n" << unauth_r << "\n";
+      auth_srv.Stop();
+      return EXIT_FAILURE;
+    }
+    const std::string ok_r = HttpExchange(
+        aport,
+        "POST /api/v1/daq/commands/connect HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "
+        "daq-secret-token\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(conn_body.size()) + "\r\nConnection: close\r\n\r\n" + conn_body);
+    if (ok_r.find("200 OK") == std::string::npos) {
+      std::cerr << "expected 200 with valid Bearer token:\n" << ok_r << "\n";
+      auth_srv.Stop();
+      return EXIT_FAILURE;
+    }
+    auth_srv.Stop();
+  }
+
   std::cout << "control_server_smoke ok (port=" << port << ")\n";
   return EXIT_SUCCESS;
 }

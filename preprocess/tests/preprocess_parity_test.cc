@@ -460,6 +460,80 @@ bool RunParityCase(const char* fixture_name,
   return true;
 }
 
+// Covers P1-10: verify zero false CRC errors when a run stops mid-frame (leaving partial FX3 bytes
+// in stash_) and a new run starts with kRawTapFlagRunStart, OR when ZMQ drops chunks mid-frame.
+bool RunBoundaryAndDropResetTest() {
+  const auto f1 = ReadFileBytes(ResolveFixturePath("f1_baseline_t0.dat"));
+  const auto f2 = ReadFileBytes(ResolveFixturePath("f2_cosmic_t0.dat"));
+  if (f1.size() < 4096U || f2.size() < 4096U) {
+    std::cerr << "boundary test: failed to load fixtures\n";
+    return false;
+  }
+
+  class ScriptedChunkSource final : public muon::daq::IRawStreamSource {
+   public:
+    explicit ScriptedChunkSource(std::vector<muon::daq::RawStreamChunk> chunks)
+        : chunks_(std::move(chunks)) {}
+    bool Open() override {
+      idx_ = 0;
+      return true;
+    }
+    muon::daq::RawReadStatus Read(muon::daq::RawStreamChunk& out, int) override {
+      if (idx_ >= chunks_.size()) return muon::daq::RawReadStatus::kEndOfStream;
+      out = chunks_[idx_++];
+      return muon::daq::RawReadStatus::kChunk;
+    }
+    void Close() noexcept override {}
+    muon::daq::RawSourceMetadata metadata() const override {
+      muon::daq::RawSourceMetadata m{};
+      m.mode = "live";
+      m.run_id = "run-boundary-test";
+      m.source_id = "scripted";
+      return m;
+    }
+    std::string last_error() const override { return {}; }
+
+   private:
+    std::vector<muon::daq::RawStreamChunk> chunks_;
+    std::size_t idx_{0};
+  };
+
+  // Chunk 0: valid F1 baseline prefix truncated intentionally mid-frame (1500 bytes).
+  muon::daq::RawStreamChunk c0{};
+  c0.sequence_no = 1;
+  c0.flags = muon::daq::kRawTapFlagRunStart;
+  c0.bytes.assign(f1.begin(), f1.begin() + 1500);
+
+  // Chunk 1: new run starts with F2 cosmic carrying kRawTapFlagRunStart -> must reset stash!
+  muon::daq::RawStreamChunk c1{};
+  c1.sequence_no = 2;
+  c1.flags = muon::daq::kRawTapFlagRunStart;
+  c1.bytes.assign(f2.begin(), f2.begin() + 1500);  // also truncated mid-frame at tail
+
+  // Chunk 2: simulates a ZMQ drop (dropped_chunks_before jumps 0 -> 3) followed by clean F2 stream.
+  muon::daq::RawStreamChunk c2{};
+  c2.sequence_no = 6;
+  c2.dropped_chunks_before = 3;
+  c2.bytes = f2;
+
+  std::vector<muon::daq::RawStreamChunk> chunks;
+  chunks.push_back(std::move(c0));
+  chunks.push_back(std::move(c1));
+  chunks.push_back(std::move(c2));
+  ScriptedChunkSource src(std::move(chunks));
+  PreprocessRunner runner;
+  const PreprocessSummary sum = runner.Run(src);
+
+  if (sum.crc_errors != 0U || sum.invalid_frames != 0U || sum.decoded_frames < 330U ||
+      sum.dropped_chunks_reported != 3U) {
+    std::cerr << "P1-10 boundary/drop reset test failed: decoded=" << sum.decoded_frames
+              << " crc_errors=" << sum.crc_errors << " invalid=" << sum.invalid_frames
+              << " dropped=" << sum.dropped_chunks_reported << "\n";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -469,6 +543,9 @@ int main() {
   if (!RunParityCase("f1_baseline_t0.dat", "baseline", 198U, 198U * 6U * 128U, 66U, 0U, 66U)) {
     return EXIT_FAILURE;
   }
-  std::cout << "preprocess_parity_test ok (100% live ZMQ == MCAP recorded == MCAP host == legacy .dat parity on F1 & F2)\n";
+  if (!RunBoundaryAndDropResetTest()) {
+    return EXIT_FAILURE;
+  }
+  std::cout << "preprocess_parity_test ok (100% live ZMQ == MCAP recorded == MCAP host == legacy .dat parity on F1 & F2 + P1-10 run-boundary/drop reset)\n";
   return EXIT_SUCCESS;
 }
