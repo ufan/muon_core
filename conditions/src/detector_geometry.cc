@@ -136,6 +136,11 @@ DetectorGeometry DetectorGeometry::MakeDefaultShentie() {
                           -204.0, zs[i], 256U};
     l.y_plane = PlaneGeom{l.layer, 'Y', static_cast<std::int16_t>(i), 0, true, 15, 1.6, -204.0,
                           zs[i], 256U};
+    l.has_hitrange = true;
+    l.hit_min_x_mm = -200.0;
+    l.hit_max_x_mm = 200.0;
+    l.hit_min_y_mm = -200.0;
+    l.hit_max_y_mm = 200.0;
   }
   return geom;
 }
@@ -157,6 +162,11 @@ DetectorGeometry DetectorGeometry::MakeDefaultNankeda() {
                           zs[i], 384U};
     l.y_plane = PlaneGeom{l.layer, 'Y', static_cast<std::int16_t>(i), 1, true, 15, 0.4, -76.6,
                           zs[i], 384U};
+    l.has_hitrange = true;
+    l.hit_min_x_mm = -73.0;
+    l.hit_max_x_mm = 73.0;
+    l.hit_min_y_mm = -73.0;
+    l.hit_max_y_mm = 73.0;
   }
   return geom;
 }
@@ -366,6 +376,39 @@ bool DetectorGeometry::LoadFromLegacySiteDir(const std::string& site_dir,
     }
   }
 
+  // Optional fiducial detector_hitrange/{0..N}.{csv,txt} or detector_hitrange.{csv,txt}.
+  std::vector<double> global_hr;
+  if (FileExists(site_dir + "/detector_hitrange.csv")) {
+    LoadTextMatrixDoubles(site_dir + "/detector_hitrange.csv", global_hr);
+  } else if (FileExists(site_dir + "/detector_hitrange.txt")) {
+    LoadTextMatrixDoubles(site_dir + "/detector_hitrange.txt", global_hr);
+  }
+  for (std::size_t l = 0; l < geom.layers_.size(); ++l) {
+    std::vector<double> hr_vals;
+    const std::string layer_csv = site_dir + "/detector_hitrange/" + std::to_string(l) + ".csv";
+    const std::string layer_txt = site_dir + "/detector_hitrange/" + std::to_string(l) + ".txt";
+    if (FileExists(layer_csv)) {
+      LoadTextMatrixDoubles(layer_csv, hr_vals);
+    } else if (FileExists(layer_txt)) {
+      LoadTextMatrixDoubles(layer_txt, hr_vals);
+    } else {
+      hr_vals = global_hr;
+    }
+    if (hr_vals.size() >= 4U) {
+      geom.layers_[l].has_hitrange = true;
+      geom.layers_[l].hit_min_x_mm = hr_vals[0];
+      geom.layers_[l].hit_max_x_mm = hr_vals[1];
+      geom.layers_[l].hit_min_y_mm = hr_vals[2];
+      geom.layers_[l].hit_max_y_mm = hr_vals[3];
+    } else if (hr_vals.size() >= 2U) {
+      geom.layers_[l].has_hitrange = true;
+      geom.layers_[l].hit_min_x_mm = hr_vals[0];
+      geom.layers_[l].hit_max_x_mm = hr_vals[1];
+      geom.layers_[l].hit_min_y_mm = hr_vals[0];
+      geom.layers_[l].hit_max_y_mm = hr_vals[1];
+    }
+  }
+
   geom.detector_model_ = (geom.layers_.size() == 4U && geom.layers_[0].n_strips_x == 384U)
                              ? "nankeda"
                              : "shentie";
@@ -415,10 +458,29 @@ bool DetectorGeometry::LoadChannelMapFromLegacySiteDir(const std::string& site_d
   std::vector<ChannelMappingEntry> entries;
   entries.reserve(adm_count * chips_per_adm * kDefaultChannelsPerChip);
   for (std::uint32_t adm = 0U; adm < adm_count; ++adm) {
-    const auto& lg = layers_[adm];
+    const auto& fallback_lg = layers_[adm];
     for (std::uint32_t chip = 0U; chip < chips_per_adm; ++chip) {
-      const bool is_idx0 = (chip < 3U);
-      const char axis = is_idx0 ? lg.x_plane.axis : lg.y_plane.axis;
+      const std::int16_t target_idx = static_cast<std::int16_t>(chip / 3U);
+      const PlaneGeom* target_pg = nullptr;
+      for (const auto& candidate_lg : layers_) {
+        if (candidate_lg.x_plane.link == static_cast<std::int16_t>(adm) &&
+            candidate_lg.x_plane.idx == target_idx) {
+          target_pg = &candidate_lg.x_plane;
+          break;
+        }
+        if (candidate_lg.y_plane.link == static_cast<std::int16_t>(adm) &&
+            candidate_lg.y_plane.idx == target_idx) {
+          target_pg = &candidate_lg.y_plane;
+          break;
+        }
+      }
+      const char axis =
+          (target_pg != nullptr)
+              ? target_pg->axis
+              : ((target_idx == fallback_lg.x_plane.idx) ? fallback_lg.x_plane.axis
+                                                         : fallback_lg.y_plane.axis);
+      const std::int8_t layer_id =
+          (target_pg != nullptr) ? target_pg->layer : fallback_lg.layer;
       for (std::uint32_t ch = 0U; ch < kDefaultChannelsPerChip; ++ch) {
         const std::uint32_t local_idx = (chip % 3U) * 128U + ch;
         const std::int16_t strip =
@@ -429,7 +491,7 @@ bool DetectorGeometry::LoadChannelMapFromLegacySiteDir(const std::string& site_d
         e.ch = static_cast<std::uint8_t>(ch);
         if (strip >= 0 && (axis == 'X' || axis == 'Y')) {
           e.connected = true;
-          e.layer = lg.layer;
+          e.layer = layer_id;
           e.axis = axis;
           e.strip = strip;
         }
@@ -515,6 +577,17 @@ void DetectorGeometry::LocalToWorld(std::int8_t layer,
   world_x_mm = rx + site_origin_mm_[0];
   world_y_mm = ry + site_origin_mm_[1];
   world_z_mm = rz + site_origin_mm_[2];
+}
+
+bool DetectorGeometry::WithinFiducialHitRange(std::int8_t layer,
+                                              double local_x_mm,
+                                              double local_y_mm) const noexcept {
+  const auto* lg = Layer(layer);
+  if (lg == nullptr || !lg->has_hitrange) {
+    return true;
+  }
+  return local_x_mm >= lg->hit_min_x_mm && local_x_mm <= lg->hit_max_x_mm &&
+         local_y_mm >= lg->hit_min_y_mm && local_y_mm <= lg->hit_max_y_mm;
 }
 
 }  // namespace muon::conditions

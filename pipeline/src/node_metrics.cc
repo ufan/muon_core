@@ -96,12 +96,16 @@ struct WorkerStats {
   std::atomic<std::uint64_t> flush_latency_ns_sum{0};
   std::atomic<std::uint64_t> flush_latency_ns_max{0};
   std::array<std::atomic<std::uint64_t>, kLatencyLog2Bins> latency_bins{};
+  std::array<std::atomic<std::uint64_t>, kMaxTrackedOutputCols> output_col_rows{};
   std::mutex hist_mu;
   std::unordered_map<std::string, Histogram1D> hists;
 
   WorkerStats() {
     for (auto& b : latency_bins) {
       b.store(0U, std::memory_order_relaxed);
+    }
+    for (auto& c : output_col_rows) {
+      c.store(0U, std::memory_order_relaxed);
     }
   }
 };
@@ -111,6 +115,7 @@ struct NodeMetrics::Impl {
   std::string stage_type;
   std::atomic<MetricsMode> mode{MetricsMode::kBasic};
   mutable tbb::enumerable_thread_specific<WorkerStats> workers;
+  std::vector<std::pair<std::string, std::string>> output_col_defs{};
   std::atomic<std::uint64_t> tap_received{0};
   std::atomic<std::uint64_t> tap_delivered{0};
   std::atomic<std::uint64_t> tap_dropped{0};
@@ -205,6 +210,19 @@ void NodeMetrics::ObservePhysics(std::string_view hist_name,
   it->second.Fill(value);
 }
 
+void NodeMetrics::SetOutputColumns(std::vector<std::pair<std::string, std::string>> cols) {
+  impl_->output_col_defs = std::move(cols);
+}
+
+void NodeMetrics::RecordOutputColumnRows(std::size_t col_idx, std::uint64_t rows) noexcept {
+  if (impl_->mode.load(std::memory_order_relaxed) == MetricsMode::kOff ||
+      col_idx >= kMaxTrackedOutputCols) {
+    return;
+  }
+  auto& ws = impl_->workers.local();
+  ws.output_col_rows[col_idx].fetch_add(rows, std::memory_order_relaxed);
+}
+
 void NodeMetrics::UpdateTapCounters(std::uint64_t received,
                                     std::uint64_t delivered,
                                     std::uint64_t dropped) noexcept {
@@ -222,6 +240,16 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
   snap.tap_delivered = impl_->tap_delivered.load(std::memory_order_relaxed);
   snap.tap_dropped = impl_->tap_dropped.load(std::memory_order_relaxed);
 
+  const std::size_t tracked_cols =
+      std::min(impl_->output_col_defs.size(), kMaxTrackedOutputCols);
+  snap.output_columns.reserve(tracked_cols);
+  for (std::size_t c = 0; c < tracked_cols; ++c) {
+    ColumnRowMetric cm;
+    cm.tag = impl_->output_col_defs[c].first;
+    cm.type_name = impl_->output_col_defs[c].second;
+    snap.output_columns.push_back(std::move(cm));
+  }
+
   std::unordered_map<std::string, Histogram1D> merged_hists;
   for (auto& ws : impl_->workers) {
     snap.frames_in += ws.frames_in.load(std::memory_order_relaxed);
@@ -238,6 +266,9 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
         snap.flush_latency_ns_max, ws.flush_latency_ns_max.load(std::memory_order_relaxed));
     for (std::size_t i = 0U; i < kLatencyLog2Bins; ++i) {
       snap.latency_log2_ns_bins[i] += ws.latency_bins[i].load(std::memory_order_relaxed);
+    }
+    for (std::size_t c = 0U; c < tracked_cols; ++c) {
+      snap.output_columns[c].rows += ws.output_col_rows[c].load(std::memory_order_relaxed);
     }
 
     std::lock_guard<std::mutex> lock(ws.hist_mu);

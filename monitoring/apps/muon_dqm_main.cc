@@ -13,6 +13,8 @@
 #include <string_view>
 #include <vector>
 
+#include <CLI/CLI.hpp>
+
 #include "muon/conditions/campaign_config.hh"
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
@@ -29,77 +31,6 @@ namespace {
 volatile std::sig_atomic_t g_stop_requested = 0;
 
 void HandleShutdownSignal(int) noexcept { g_stop_requested = 1; }
-
-void PrintUsage(std::ostream& out, const char* prog) {
-  out << "Usage: " << prog << " [options]\n\n"
-      << "Hardware-free offline Muon DQM analyzer (ADR-017, core:ADR-003).\n\n"
-      << "Options:\n"
-      << "  --input <path>                    Raw FX3 .dat file\n"
-      << "  --channel-map <path>              Channel map dir or file\n"
-      << "  --campaign-config <path>          Campaign JSON/TOML path\n"
-      << "  --dqm-db <dir>                    SQLite DQM DB dir\n"
-      << "  --contracts-dir <dir>             Contracts directory\n"
-      << "  --report-out <path>               JSON DQM report output path\n"
-      << "  --instance-id <id>                Instance identifier\n"
-      << "  --max-frames <n>                  Stop after N frames\n"
-      << "  --max-seconds <s>                 Stop after S seconds\n"
-      << "  --help, -h                        Show this help\n";
-}
-
-bool MatchesOption(std::string_view arg, std::string_view flag) {
-  if (arg == flag) {
-    return true;
-  }
-  return arg.size() > flag.size() && arg.substr(0, flag.size()) == flag && arg[flag.size()] == '=';
-}
-
-bool ExtractOption(int argc,
-                   char** argv,
-                   int& index,
-                   std::string_view flag,
-                   std::string& value_out) {
-  const std::string_view arg(argv[index]);
-  if (arg == flag) {
-    if (index + 1 >= argc) {
-      std::cerr << "error: missing value for " << flag << "\n";
-      return false;
-    }
-    value_out = argv[++index];
-    return true;
-  }
-  const std::string prefix = std::string(flag) + "=";
-  if (arg.size() >= prefix.size() && arg.substr(0, prefix.size()) == prefix) {
-    value_out = std::string(arg.substr(prefix.size()));
-    return true;
-  }
-  return false;
-}
-
-bool ParseUnsigned64(const std::string& value, std::uint64_t& out) {
-  if (value.empty() || value[0] == '-') {
-    return false;
-  }
-  char* end = nullptr;
-  const unsigned long long parsed = std::strtoull(value.c_str(), &end, 0);
-  if (end == nullptr || *end != '\0') {
-    return false;
-  }
-  out = static_cast<std::uint64_t>(parsed);
-  return true;
-}
-
-bool ParseDouble(const std::string& value, double& out) {
-  if (value.empty()) {
-    return false;
-  }
-  char* end = nullptr;
-  const double parsed = std::strtod(value.c_str(), &end);
-  if (end == nullptr || *end != '\0' || !std::isfinite(parsed)) {
-    return false;
-  }
-  out = parsed;
-  return true;
-}
 
 bool EndsWith(std::string_view str, std::string_view suffix) {
   return str.size() >= suffix.size() &&
@@ -217,71 +148,32 @@ int main(int argc, char** argv) {
   std::string contracts_dir = DefaultContractsDir();
   std::string report_out_path;
 
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg(argv[i]);
-    if (arg == "--help" || arg == "-h") {
-      PrintUsage(std::cout, argv[0]);
-      return EXIT_SUCCESS;
-    }
+  CLI::App app{"muon_dqm — Hardware-free offline Muon DQM analyzer"};
+  app.set_config("--cli-config", "", "Read CLI11 options from TOML/INI file", false);
+  app.add_option("--input", input_path, "Raw FX3 .dat capture path")
+      ->required()
+      ->envname("MUON_DQM_INPUT");
+  app.add_option("--channel-map", channel_map_path, "Channel map directory or CSV file")
+      ->envname("MUON_DQM_CHANNEL_MAP");
+  app.add_option("--campaign-config", campaign_config_path, "Campaign JSON/TOML path")
+      ->envname("MUON_DQM_CAMPAIGN_CONFIG");
+  app.add_option("--dqm-db", conditions_db_dir, "SQLite DQM DB directory")
+      ->envname("MUON_DQM_DB");
+  app.add_option("--conditions-db", conditions_db_dir, "Alias for --dqm-db")->group("");
+  app.add_option("--contracts-dir", contracts_dir, "Contracts JSON schema directory")
+      ->envname("MUON_CONTRACTS_DIR");
+  app.add_option("--report-out", report_out_path, "JSON DQM report output path")
+      ->envname("MUON_DQM_REPORT_OUT");
+  app.add_option("--instance-id", server_cfg.instance_id, "Instance identifier")
+      ->envname("MUON_DQM_INSTANCE_ID");
+  app.add_option("--max-frames", runner_cfg.max_frames, "Stop after N frames (0 = unlimited)");
+  app.add_option("--max-seconds", runner_cfg.max_seconds, "Stop after S seconds (0 = unlimited)")
+      ->check(CLI::NonNegativeNumber);
+  app.add_option("--read-timeout-ms", runner_cfg.read_timeout_ms,
+                 "Read chunk timeout in ms [1..60000]")
+      ->check(CLI::Range(1, 60000));
 
-    std::string val;
-    if (MatchesOption(arg, "--input")) {
-      if (!ExtractOption(argc, argv, i, "--input", val)) return EXIT_FAILURE;
-      input_path = val;
-    } else if (MatchesOption(arg, "--channel-map")) {
-      if (!ExtractOption(argc, argv, i, "--channel-map", val)) return EXIT_FAILURE;
-      channel_map_path = val;
-    } else if (MatchesOption(arg, "--campaign-config")) {
-      if (!ExtractOption(argc, argv, i, "--campaign-config", val)) return EXIT_FAILURE;
-      campaign_config_path = val;
-    } else if (MatchesOption(arg, "--dqm-db")) {
-      if (!ExtractOption(argc, argv, i, "--dqm-db", val)) return EXIT_FAILURE;
-      conditions_db_dir = val;
-    } else if (MatchesOption(arg, "--conditions-db")) {
-      if (!ExtractOption(argc, argv, i, "--conditions-db", val)) return EXIT_FAILURE;
-      conditions_db_dir = val;
-    } else if (MatchesOption(arg, "--contracts-dir")) {
-      if (!ExtractOption(argc, argv, i, "--contracts-dir", val)) return EXIT_FAILURE;
-      contracts_dir = val;
-    } else if (MatchesOption(arg, "--report-out")) {
-      if (!ExtractOption(argc, argv, i, "--report-out", val)) return EXIT_FAILURE;
-      report_out_path = val;
-    } else if (MatchesOption(arg, "--instance-id")) {
-      if (!ExtractOption(argc, argv, i, "--instance-id", val)) return EXIT_FAILURE;
-      server_cfg.instance_id = val;
-    } else if (MatchesOption(arg, "--max-frames")) {
-      if (!ExtractOption(argc, argv, i, "--max-frames", val)) return EXIT_FAILURE;
-      if (!ParseUnsigned64(val, runner_cfg.max_frames)) {
-        std::cerr << "error: invalid --max-frames '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-    } else if (MatchesOption(arg, "--max-seconds")) {
-      if (!ExtractOption(argc, argv, i, "--max-seconds", val)) return EXIT_FAILURE;
-      double secs = 0.0;
-      if (!ParseDouble(val, secs) || secs < 0.0) {
-        std::cerr << "error: invalid --max-seconds '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-      runner_cfg.max_seconds = secs;
-    } else if (MatchesOption(arg, "--read-timeout-ms")) {
-      if (!ExtractOption(argc, argv, i, "--read-timeout-ms", val)) return EXIT_FAILURE;
-      std::uint64_t ms = 0;
-      if (!ParseUnsigned64(val, ms) || ms == 0U || ms > 60000ULL) {
-        std::cerr << "error: invalid --read-timeout-ms '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-      runner_cfg.read_timeout_ms = static_cast<int>(ms);
-    } else {
-      std::cerr << "error: unknown option '" << arg << "'\n";
-      PrintUsage(std::cerr, argv[0]);
-      return EXIT_FAILURE;
-    }
-  }
-
-  if (input_path.empty()) {
-    std::cerr << "error: --input <file.dat> is required\n";
-    return EXIT_FAILURE;
-  }
+  CLI11_PARSE(app, argc, argv);
 
   DqmAnalyzerConfig analyzer_cfg{};
   analyzer_cfg.instance_id = server_cfg.instance_id;

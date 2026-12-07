@@ -7,6 +7,22 @@
 
 namespace muon::edm {
 
+struct Cluster1D;
+
+enum TrackFrameId : std::uint8_t {
+  kTrackFrameDetector = 0,
+  kTrackFrameStation = 1,
+  kTrackFrameWorld = 2,
+};
+
+enum SpacePointQualityFlags : std::uint16_t {
+  kSpacePointNone = 0U,
+  kSpacePointSingleAxisX = 1U << 0U,
+  kSpacePointSingleAxisY = 1U << 1U,
+  kSpacePointMuxResolved = 1U << 2U,
+  kSpacePointTpcDrift = 1U << 3U,
+};
+
 // Canonical built event header (core:ADR-001).
 struct EventHeader {
   static constexpr const char* kTypeName = "muon.edm.EventHeader";
@@ -35,6 +51,64 @@ struct EventHeader {
   }
 };
 
+// Universal canonical 3D SpacePoint with 3x3 covariance & timing (Planar / TPC / Pixel).
+struct SpacePoint {
+  static constexpr const char* kTypeName = "muon.edm.SpacePoint";
+
+  std::uint64_t event_key{0};
+  std::uint32_t trigger_id{0};
+  OneToOne<Cluster1D> x_cluster{};
+  OneToOne<Cluster1D> y_cluster{};
+  double x_mm{0.0};
+  double y_mm{0.0};
+  double z_mm{0.0};
+  float cov_xx{0.0f};
+  float cov_xy{0.0f};
+  float cov_xz{0.0f};
+  float cov_yy{0.0f};
+  float cov_yz{0.0f};
+  float cov_zz{0.0f};
+  std::uint64_t time_ns{0};
+  float sigma_t_ns{0.0f};
+  float charge_fc{0.0f};
+  float x_charge_fc{0.0f};
+  float y_charge_fc{0.0f};
+  std::uint16_t x_cluster_size{0};
+  std::uint16_t y_cluster_size{0};
+  std::int8_t layer{-1};
+  std::uint8_t subdet_kind{0};  // SubdetKind: 0=kPlanarStrip, 1=kTpcPad, 2=kPixel
+  std::uint16_t quality_flags{kSpacePointNone};
+
+  static constexpr auto reflect() {
+    return std::make_tuple(
+        MakeField("event_key", &SpacePoint::event_key),
+        MakeField("trigger_id", &SpacePoint::trigger_id),
+        MakeRelField("x_cluster", &SpacePoint::x_cluster),
+        MakeRelField("y_cluster", &SpacePoint::y_cluster),
+        MakeField("x_mm", &SpacePoint::x_mm),
+        MakeField("y_mm", &SpacePoint::y_mm),
+        MakeField("z_mm", &SpacePoint::z_mm),
+        MakeField("cov_xx", &SpacePoint::cov_xx),
+        MakeField("cov_xy", &SpacePoint::cov_xy),
+        MakeField("cov_xz", &SpacePoint::cov_xz),
+        MakeField("cov_yy", &SpacePoint::cov_yy),
+        MakeField("cov_yz", &SpacePoint::cov_yz),
+        MakeField("cov_zz", &SpacePoint::cov_zz),
+        MakeField("time_ns", &SpacePoint::time_ns),
+        MakeField("sigma_t_ns", &SpacePoint::sigma_t_ns),
+        MakeField("charge_fc", &SpacePoint::charge_fc),
+        MakeField("x_charge_fc", &SpacePoint::x_charge_fc),
+        MakeField("y_charge_fc", &SpacePoint::y_charge_fc),
+        MakeField("x_cluster_size", &SpacePoint::x_cluster_size),
+        MakeField("y_cluster_size", &SpacePoint::y_cluster_size),
+        MakeField("layer", &SpacePoint::layer),
+        MakeField("subdet_kind", &SpacePoint::subdet_kind),
+        MakeField("quality_flags", &SpacePoint::quality_flags));
+  }
+};
+
+using SpacePoint3D = SpacePoint;
+
 // Canonical scientific track output (core:ADR-001) — unified handoff to imaging & analysis.
 struct Track {
   static constexpr const char* kTypeName = "muon.edm.Track";
@@ -47,8 +121,16 @@ struct Track {
   double y0_mm{0.0};
   double kx{0.0};
   double ky{0.0};
+  float dir_x{0.0f};
+  float dir_y{0.0f};
+  float dir_z{1.0f};
   double cov_x0_kx{0.0};
   double cov_y0_ky{0.0};
+  float cov_x0_y0{0.0f};
+  float cov_kx_ky{0.0f};
+  float cov_x0_ky{0.0f};
+  float cov_y0_kx{0.0f};
+  float t0_offset_ns{0.0f};
   double rmse_x_mm{0.0};
   double rmse_y_mm{0.0};
   double r2_x{0.0};
@@ -61,6 +143,7 @@ struct Track {
   std::uint16_t n_layers_y{0};
   std::uint16_t n_spacepoints{0};
   std::uint8_t quality_flags{0};
+  std::uint8_t frame_id{kTrackFrameDetector};
 
   static constexpr auto reflect() {
     return std::make_tuple(
@@ -72,8 +155,16 @@ struct Track {
         MakeField("y0_mm", &Track::y0_mm),
         MakeField("kx", &Track::kx),
         MakeField("ky", &Track::ky),
+        MakeField("dir_x", &Track::dir_x),
+        MakeField("dir_y", &Track::dir_y),
+        MakeField("dir_z", &Track::dir_z),
         MakeField("cov_x0_kx", &Track::cov_x0_kx),
         MakeField("cov_y0_ky", &Track::cov_y0_ky),
+        MakeField("cov_x0_y0", &Track::cov_x0_y0),
+        MakeField("cov_kx_ky", &Track::cov_kx_ky),
+        MakeField("cov_x0_ky", &Track::cov_x0_ky),
+        MakeField("cov_y0_kx", &Track::cov_y0_kx),
+        MakeField("t0_offset_ns", &Track::t0_offset_ns),
         MakeField("rmse_x_mm", &Track::rmse_x_mm),
         MakeField("rmse_y_mm", &Track::rmse_y_mm),
         MakeField("r2_x", &Track::r2_x),
@@ -85,9 +176,12 @@ struct Track {
         MakeField("n_layers_x", &Track::n_layers_x),
         MakeField("n_layers_y", &Track::n_layers_y),
         MakeField("n_spacepoints", &Track::n_spacepoints),
-        MakeField("quality_flags", &Track::quality_flags));
+        MakeField("quality_flags", &Track::quality_flags),
+        MakeField("frame_id", &Track::frame_id));
   }
 };
+
+using Track3D = Track;
 
 // Canonical run-level live exposure & provenance summary (core:ADR-001).
 struct RunExposure {

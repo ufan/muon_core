@@ -10,6 +10,7 @@
 
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/sha256.hh"
+#include "muon/pipeline/pipeline_compiler.hh"
 
 namespace muon::io {
 
@@ -270,7 +271,7 @@ bool EdmFileSource::NextBatch(BatchFrame& frame_out,
           error_out = "EdmFileSource failed DeserializeBinary on '" + tag + "'";
           return false;
         }
-        frame_out.MarkSlotWritten(target_slot);
+        frame_out.CommitSlotWritten(target_slot);
       }
     }
     pos += col_bytes;
@@ -414,20 +415,39 @@ bool EdmBinarySink::Consume(const BatchFrame& frame, std::string& error_out) {
   record.insert(record.end(), comp_buf.begin(), comp_buf.end());
 
   impl_->pending_encoded[frame.seq_no()] = std::move(record);
-  while (true) {
-    auto it = impl_->pending_encoded.find(impl_->next_expected_seq);
-    if (it == impl_->pending_encoded.end()) {
-      break;
+  auto drain_contiguous = [&]() -> bool {
+    while (true) {
+      auto it = impl_->pending_encoded.find(impl_->next_expected_seq);
+      if (it == impl_->pending_encoded.end()) {
+        break;
+      }
+      impl_->ofs.write(reinterpret_cast<const char*>(it->second.data()),
+                       static_cast<std::streamsize>(it->second.size()));
+      if (!impl_->ofs.good()) {
+        error_out = "EdmBinarySink write failure on '" + edm_path_ + "'";
+        return false;
+      }
+      impl_->pending_encoded.erase(it);
+      ++impl_->next_expected_seq;
+      ++impl_->frames_written;
     }
-    impl_->ofs.write(reinterpret_cast<const char*>(it->second.data()),
-                     static_cast<std::streamsize>(it->second.size()));
-    if (!impl_->ofs.good()) {
-      error_out = "EdmBinarySink write failure on '" + edm_path_ + "'";
+    return true;
+  };
+
+  if (!drain_contiguous()) {
+    return false;
+  }
+
+  // Bounded reorder window: if an upstream branch/filter drops seq_nos cleanly,
+  // flush forward instead of stalling indefinitely in RAM.
+  constexpr std::size_t kMaxReorderWindow = 64U;
+  while (!impl_->pending_encoded.empty() &&
+         (impl_->pending_encoded.size() > kMaxReorderWindow ||
+          impl_->pending_encoded.rbegin()->first >= impl_->next_expected_seq + kMaxReorderWindow)) {
+    impl_->next_expected_seq = impl_->pending_encoded.begin()->first;
+    if (!drain_contiguous()) {
       return false;
     }
-    impl_->pending_encoded.erase(it);
-    ++impl_->next_expected_seq;
-    ++impl_->frames_written;
   }
   return true;
 }
@@ -514,5 +534,19 @@ bool InspectEdmFile(const std::string& edm_path,
   }
   return true;
 }
+
+struct EdmSchemaReaderAutoReg {
+  EdmSchemaReaderAutoReg() {
+    muon::pipeline::PipelineCompiler::RegisterSourceSchemaReader(
+        "edm", [](const muon::pipeline::SourceSpec& s, muon::edm::BatchSchema& schema,
+                  std::string& error_out) {
+          if (s.path.empty()) {
+            return true;
+          }
+          EdmFileSource src(s.path);
+          return src.DeclareOutputColumns(schema, s.id, error_out);
+        });
+  }
+} g_edm_schema_reader_auto_reg;
 
 }  // namespace muon::io

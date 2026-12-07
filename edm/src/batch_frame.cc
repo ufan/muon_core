@@ -23,9 +23,11 @@ struct BatchFrame::DepotControl {
 BatchFrame::BatchFrame(const BatchSchema& schema, const ColumnSchemaRegistry& registry)
     : slots_(schema.size()),
       written_(std::make_unique<std::atomic<std::uint8_t>[]>(schema.size())),
+      staged_(std::make_unique<std::atomic<std::uint8_t>[]>(schema.size())),
       written_size_(schema.size()) {
   for (std::size_t i = 0; i < written_size_; ++i) {
     written_[i].store(0U, std::memory_order_relaxed);
+    staged_[i].store(0U, std::memory_order_relaxed);
   }
   for (const auto& spec : schema.specs()) {
     auto col = registry.CreateColumn(spec.type_name);
@@ -38,6 +40,7 @@ BatchFrame::BatchFrame(const BatchSchema& schema, const ColumnSchemaRegistry& re
 }
 
 void BatchFrame::ResetForReuse() noexcept {
+  header_frozen_.store(false, std::memory_order_relaxed);
   batch_id_ = 0U;
   seq_no_ = 0U;
   event_key_ = 0U;
@@ -46,6 +49,7 @@ void BatchFrame::ResetForReuse() noexcept {
   run_id_.clear();
   for (std::size_t i = 0; i < written_size_; ++i) {
     written_[i].store(0U, std::memory_order_relaxed);
+    staged_[i].store(0U, std::memory_order_relaxed);
   }
   for (auto& col : slots_) {
     if (col) {

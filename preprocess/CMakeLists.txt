@@ -1,3 +1,4 @@
+muon_provide_cli11()
 muon_provide_tbb()
 muon_provide_nlohmann_json()
 muon_provide_threads()
@@ -7,6 +8,16 @@ add_library(muon_core_preprocess SHARED
   src/fx3_board_frame_decoder.cc
   src/preprocess_runner.cc
   src/hit_calibrator.cc
+  src/readout/fx3/fx3_packet_framer.cc
+  src/readout/fx3/adas1128_decoder.cc
+  src/stages/pedestal_calib_store.cc
+  src/stages/pedestal_subtractor.cc
+  src/stages/common_mode_filter.cc
+  src/stages/gas_gain_normalizer.cc
+  src/stages/zero_suppressor.cc
+  src/planar/direct_channel_mapper.cc
+  src/planar/mux_strip_resolver.cc
+  src/planar/hit_combiner.cc
   src/preprocess_stages.cc
 )
 add_library(Muon::Preprocess ALIAS muon_core_preprocess)
@@ -18,6 +29,8 @@ target_include_directories(muon_core_preprocess
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
 target_link_libraries(muon_core_preprocess
@@ -39,6 +52,7 @@ muon_apply_compile_options(muon_preprocess)
 target_link_libraries(muon_preprocess
   PRIVATE
     Muon::Preprocess
+    CLI11::CLI11
     Threads::Threads
 )
 

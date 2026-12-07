@@ -5,6 +5,8 @@
 
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/planar_edm.hh"
+#include "muon/edm/readout_edm.hh"
+#include "muon/edm/tpc_edm.hh"
 
 namespace muon::edm {
 
@@ -130,9 +132,11 @@ void RegisterBuiltinEdmColumns() {
     reg.Register<Fx3FrameRef>();
     reg.Register<RawDigi>();
     reg.Register<ChipDiag>();
+    reg.Register<WaveformDigi>();
     reg.Register<CalibDigi>();
     reg.Register<StripHit>();
     reg.Register<Cluster1D>();
+    reg.Register<TpcHit3D>();
     reg.Register<SpacePoint>();
     reg.Register<AuxSensorSample>();
     reg.Register<FusedEvent>();

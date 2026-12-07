@@ -129,6 +129,10 @@ struct StageExecContext {
   ITelemetrySink* telemetry{nullptr};
   std::string run_id{};
   std::function<void(const std::string&)> log_fn{};
+  // Optional streaming emitter for kOrderedWindow stages so each assembled
+  // EventDepot batch is released downstream immediately instead of exhausting
+  // bounded event_depot_capacity during bursts or EOF FlushWindowed().
+  std::function<void(muon::edm::FrameLease)> window_emit{};
 };
 
 // Base interface for every built-in and plugin pipeline stage.
@@ -158,7 +162,15 @@ class IStage {
                                            StageExecContext& ctx,
                                            std::string& error_out);
 
-  // Executed for kStreamJoin stages (`key_matching` join across N upstream ports).
+  // Executed for kStreamJoin stages (`key_matching` or `timestamp_ns` window join across N upstream ports).
+  [[nodiscard]] virtual bool SupportsMultiFrameJoin() const noexcept { return false; }
+  [[nodiscard]] virtual std::int64_t JoinTimestampWindowNs() const noexcept { return 0; }
+  [[nodiscard]] virtual std::uint64_t ExtractJoinTimestampNs(
+      const muon::edm::FrameLease& lease,
+      std::size_t input_idx) const {
+    (void)input_idx;
+    return lease.valid() ? lease->timestamp_ns() : 0U;
+  }
   [[nodiscard]] virtual std::uint64_t ExtractJoinKey(const muon::edm::FrameLease& lease,
                                                      std::size_t input_idx) const;
   [[nodiscard]] virtual bool ProcessJoin(const std::vector<muon::edm::FrameLease>& inputs,

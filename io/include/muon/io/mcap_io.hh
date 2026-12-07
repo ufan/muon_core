@@ -67,11 +67,13 @@ class McapFileSource final : public muon::pipeline::IDataSource {
 };
 
 // Pipeline IDataSink writing BatchFrames into Foxglove MCAP (Zstd compressed):
-// emits raw frames (/daq/raw_frames, muon.daq.raw_bytes.v1) when raw slices exist
-// and reconstructed summaries (/core/summary, json) when event/track/voxel columns exist.
+// emits /daq/raw_frames when raw.bytes is present/selected, /edm/<tag> JSON topics
+// for selected reflected EDM columns, and /core/summary.
 class McapFileSink final : public muon::pipeline::IDataSink {
  public:
-  McapFileSink(std::string mcap_path, std::string run_id = "offline-run");
+  McapFileSink(std::string mcap_path,
+               std::string run_id = "offline-run",
+               std::vector<std::string> columns_filter = {});
   ~McapFileSink() override;
 
   [[nodiscard]] std::string_view Name() const noexcept override { return "McapFileSink"; }
@@ -85,6 +87,7 @@ class McapFileSink final : public muon::pipeline::IDataSink {
   struct Impl;
   std::string mcap_path_;
   std::string run_id_;
+  std::vector<std::string> columns_filter_;
   std::unique_ptr<Impl> impl_;
 };
 
@@ -100,12 +103,14 @@ struct McapInspectSummary {
   std::vector<std::string> topics{};
 };
 
-// Converts a raw FX3 `.dat` file into a spec-compliant Zstd `.mcap` segment (`mcap.v1`).
+// Converts a raw FX3 `.dat` file into a spec-compliant Zstd `.mcap` segment (`mcap.v1`)
+// using IRawStreamFramer ("fx3_raw") and real per-ADM unwrapped timestamps (+ optional start_utc_ns).
 [[nodiscard]] bool ConvertDatToMcap(const std::string& dat_path,
                                     const std::string& mcap_path,
                                     const std::string& run_id,
                                     std::size_t frames_per_message,
-                                    std::string& error_out);
+                                    std::string& error_out,
+                                    std::uint64_t start_utc_ns = 0U);
 
 [[nodiscard]] bool InspectMcapFile(const std::string& mcap_path,
                                    McapInspectSummary& out,

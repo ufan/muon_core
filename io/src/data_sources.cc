@@ -16,6 +16,7 @@
 #include "muon/edm/planar_edm.hh"
 #include "muon/io/edm_io.hh"
 #include "muon/io/mcap_io.hh"
+#include "muon/io/raw_stream_framer.hh"
 
 namespace muon::io {
 
@@ -23,23 +24,13 @@ namespace {
 
 using namespace muon::edm;
 
-struct FramedBatch {
-  std::vector<std::byte> bytes{};
-  std::uint32_t frame_count{0};
-  std::uint16_t first_frame_index{0};
-  std::uint64_t stream_offset_bytes{0};
-  std::uint64_t host_mono_ns{0};
-};
-
 }  // namespace
 
 struct RawDatFileSource::Impl {
   std::ifstream ifs{};
   SlotId slot{kInvalidSlotId};
-  muon::wire::fx3::Fx3StreamDemuxer demuxer{};
-  std::deque<FramedBatch> queue{};
-  FramedBatch current{};
-  std::uint64_t byte_cursor{0};
+  std::unique_ptr<IRawStreamFramer> framer{};
+  std::deque<FramedRawChunk> queue{};
   std::uint64_t batches_emitted{0};
   std::uint64_t fx3_frames_read{0};
   std::uint64_t status_skipped{0};
@@ -78,10 +69,15 @@ bool RawDatFileSource::Open(const BatchSchema& schema, std::string& error_out) {
     error_out = "RawDatFileSource: failed to open '" + file_path_ + "'";
     return false;
   }
-  impl_->demuxer.Reset();
+  impl_->framer = RawStreamFramerRegistry::Instance().Create("fx3_raw");
+  if (!impl_->framer) {
+    error_out = "RawDatFileSource: missing 'fx3_raw' stream framer";
+    return false;
+  }
+  impl_->framer->Reset();
+  impl_->framer->SetMaxFramesPerBatch(frames_per_batch_);
+  impl_->framer->SetBaseTimestampUtcNs(ParseRunStartUtcNsFromPath(file_path_));
   impl_->queue.clear();
-  impl_->current = FramedBatch{};
-  impl_->byte_cursor = 0U;
   impl_->batches_emitted = 0U;
   impl_->fx3_frames_read = 0U;
   impl_->status_skipped = 0U;
@@ -96,45 +92,10 @@ bool RawDatFileSource::NextBatch(BatchFrame& frame_out,
                                  std::uint64_t& event_key_out,
                                  bool& eof_out,
                                  std::string& error_out) {
-  if (!impl_->open) {
+  if (!impl_->open || !impl_->framer) {
     error_out = "RawDatFileSource::NextBatch called while closed";
     return false;
   }
-
-  struct Sink final : muon::wire::fx3::IDemuxSink {
-    Impl& im;
-    std::size_t target_frames;
-    Sink(Impl& i, std::size_t tf) : im(i), target_frames(tf) {}
-
-    void FlushCurrent() {
-      if (im.current.frame_count > 0U && !im.current.bytes.empty()) {
-        im.queue.push_back(std::move(im.current));
-        im.current = FramedBatch{};
-      }
-    }
-
-    void OnControlStatusBytes(muon::wire::fx3::ByteSpan bytes, std::uint64_t) override {
-      ++im.status_skipped;
-      im.byte_cursor += bytes.size;
-    }
-
-    void OnAcquisitionFrame(muon::wire::fx3::ByteSpan bytes,
-                            const muon::wire::fx3::DemuxFrameMeta& meta,
-                            std::uint64_t obs_ns) override {
-      if (im.current.frame_count == 0U) {
-        im.current.first_frame_index = meta.frame_index;
-        im.current.stream_offset_bytes = im.byte_cursor;
-        im.current.host_mono_ns = obs_ns;
-      }
-      im.current.bytes.insert(im.current.bytes.end(), bytes.data, bytes.data + bytes.size);
-      ++im.current.frame_count;
-      ++im.fx3_frames_read;
-      im.byte_cursor += bytes.size;
-      if (im.current.frame_count >= target_frames) {
-        FlushCurrent();
-      }
-    }
-  } sink(*impl_, frames_per_batch_);
 
   std::vector<std::byte> io_buf(262144U);
   while (impl_->queue.empty() && !impl_->file_eof) {
@@ -145,14 +106,21 @@ bool RawDatFileSource::NextBatch(BatchFrame& frame_out,
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
+    std::vector<FramedRawChunk> produced;
     if (got > 0U) {
-      impl_->demuxer.IngestChunk(muon::wire::fx3::ByteSpan{io_buf.data(), got}, now_ns, sink);
+      impl_->framer->IngestBytes(io_buf.data(), got, now_ns, produced);
     }
     if (got < io_buf.size() || impl_->ifs.eof()) {
-      impl_->demuxer.FinishStream();
-      sink.FlushCurrent();
+      impl_->framer->Finish(produced);
       impl_->file_eof = true;
     }
+    for (auto& ch : produced) {
+      if (!ch.is_control_status) {
+        impl_->queue.push_back(std::move(ch));
+      }
+    }
+    impl_->fx3_frames_read = impl_->framer->total_frames_read();
+    impl_->status_skipped = impl_->framer->total_status_skipped();
   }
 
   if (impl_->queue.empty()) {
@@ -160,7 +128,7 @@ bool RawDatFileSource::NextBatch(BatchFrame& frame_out,
     return true;
   }
 
-  FramedBatch batch = std::move(impl_->queue.front());
+  FramedRawChunk batch = std::move(impl_->queue.front());
   impl_->queue.pop_front();
 
   auto& raw_col = frame_out.MutableColumn<RawBytesSlice>(impl_->slot);
@@ -174,10 +142,13 @@ bool RawDatFileSource::NextBatch(BatchFrame& frame_out,
   slice.flags = 0U;
   slice.stream_offset_bytes = batch.stream_offset_bytes;
   slice.host_mono_ns = batch.host_mono_ns;
-  slice.recorded_mono_ns = batch.host_mono_ns;
+  slice.recorded_mono_ns = batch.timestamp_ns > 0U ? batch.timestamp_ns : batch.host_mono_ns;
   slice.first_frame_index = batch.first_frame_index;
   slice.frame_count = batch.frame_count;
   raw_col.push_back(slice);
+  if (batch.timestamp_ns > 0U) {
+    frame_out.set_timestamp_ns(batch.timestamp_ns);
+  }
 
   const std::uint64_t id = impl_->batches_emitted++;
   batch_id_out = id;
@@ -302,6 +273,9 @@ bool AuxCsvSource::NextBatch(BatchFrame& frame_out,
   auto& col = frame_out.MutableColumn<AuxSensorSample>(impl_->slot);
   col.clear_keep_capacity();
   col.push_back(row);
+  if (row.timestamp_ns > 0U) {
+    frame_out.set_timestamp_ns(row.timestamp_ns);
+  }
 
   const std::uint64_t id = impl_->emitted++;
   batch_id_out = id;

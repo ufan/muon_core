@@ -8,6 +8,8 @@
 #include <string>
 #include <string_view>
 
+#include <CLI/CLI.hpp>
+
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
 #include "muon/preprocess/hit_calibrator.hh"
@@ -20,79 +22,6 @@ volatile std::sig_atomic_t g_stop_requested = 0;
 
 void HandleShutdownSignal(int) noexcept { g_stop_requested = 1; }
 
-void PrintUsage(std::ostream& out, const char* prog) {
-  out << "Usage: " << prog << " [options]\n\n"
-      << "Hardware-free Level-2 FX3 preprocess consumer & DQM analyzer.\n\n"
-      << "Options:\n"
-      << "  --input <path>                        Raw FX3 .dat capture path\n"
-      << "  --telemetry-jsonl <path>              Periodic JSONL telemetry output path (optional)\n"
-      << "  --telemetry-interval-s <seconds>      Telemetry interval in seconds (default: 10)\n"
-      << "  --summary-json <path>                 Write final JSON summary to file (optional)\n"
-      << "  --max-frames <n>                      Stop after N decoded USB frames (0 = unlimited)\n"
-      << "  --max-seconds <seconds>               Stop after S wall-clock seconds (0 = unlimited)\n"
-      << "  --burst-threshold-hz <n>              1-second trigger burst threshold in Hz (default: 100)\n"
-      << "  --conditions-db <dir>                 Read-only conditions.db dir for HitCalibrator (optional)\n"
-      << "  --channel-map <dir|csv>               ChannelMap path for strip neighbor seeding (optional)\n"
-      << "  --calib-mode <online|offline>         HitCalibrator IOV mode (default: online)\n"
-      << "  --run-start-utc-ns <ns>               UTC anchor (ns) for HitCalibrator frame time\n"
-      << "  --help, -h                            Show this help message and exit\n";
-}
-
-bool MatchesOption(std::string_view arg, std::string_view flag) {
-  if (arg == flag) {
-    return true;
-  }
-  return arg.size() > flag.size() && arg.substr(0, flag.size()) == flag && arg[flag.size()] == '=';
-}
-
-bool ExtractOption(int argc,
-                   char** argv,
-                   int& index,
-                   std::string_view flag,
-                   std::string& value_out) {
-  const std::string_view arg(argv[index]);
-  if (arg == flag) {
-    if (index + 1 >= argc) {
-      std::cerr << "error: missing value for " << flag << "\n";
-      return false;
-    }
-    value_out = argv[++index];
-    return true;
-  }
-  const std::string prefix = std::string(flag) + "=";
-  if (arg.size() >= prefix.size() && arg.substr(0, prefix.size()) == prefix) {
-    value_out = std::string(arg.substr(prefix.size()));
-    return true;
-  }
-  return false;
-}
-
-bool ParseUnsigned64(const std::string& value, std::uint64_t& out) {
-  if (value.empty() || value[0] == '-') {
-    return false;
-  }
-  char* end = nullptr;
-  const unsigned long long parsed = std::strtoull(value.c_str(), &end, 0);
-  if (end == nullptr || *end != '\0') {
-    return false;
-  }
-  out = static_cast<std::uint64_t>(parsed);
-  return true;
-}
-
-bool ParseDouble(const std::string& value, double& out) {
-  if (value.empty()) {
-    return false;
-  }
-  char* end = nullptr;
-  const double parsed = std::strtod(value.c_str(), &end);
-  if (end == nullptr || *end != '\0' || !std::isfinite(parsed)) {
-    return false;
-  }
-  out = parsed;
-  return true;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -103,94 +32,52 @@ int main(int argc, char** argv) {
   std::string summary_json_path;
   std::string conditions_db_dir;
   std::string channel_map_path;
+  std::string calib_mode_str = "online";
   ConditionsMode calib_mode = ConditionsMode::kOnlineCausal;
   std::int64_t run_start_utc_ns = 0;
 
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg(argv[i]);
-    if (arg == "--help" || arg == "-h") {
-      PrintUsage(std::cout, argv[0]);
-      return EXIT_SUCCESS;
-    }
+  CLI::App app{"muon_preprocess — Hardware-free Level-2 FX3 preprocess consumer & DQM analyzer"};
+  app.set_config("--cli-config", "", "Read CLI11 options from TOML/INI file", false);
+  app.add_option("--input", input_path, "Raw FX3 .dat capture path")
+      ->required()
+      ->envname("MUON_PREPROCESS_INPUT");
+  app.add_option("--telemetry-jsonl", runner_cfg.telemetry_jsonl_path,
+                 "Periodic JSONL telemetry output path");
+  app.add_option("--telemetry-interval-s", runner_cfg.telemetry_interval_s,
+                 "Telemetry interval in seconds")
+      ->check(CLI::PositiveNumber);
+  app.add_option("--summary-json", summary_json_path, "Write final JSON summary to file")
+      ->envname("MUON_PREPROCESS_SUMMARY_JSON");
+  app.add_option("--max-frames", runner_cfg.max_frames,
+                 "Stop after N decoded USB frames (0 = unlimited)");
+  app.add_option("--max-seconds", runner_cfg.max_seconds,
+                 "Stop after S wall-clock seconds (0 = unlimited)")
+      ->check(CLI::NonNegativeNumber);
+  app.add_option("--burst-threshold-hz", runner_cfg.burst_rate_threshold_hz,
+                 "1-second trigger burst threshold in Hz");
+  app.add_option("--read-timeout-ms", runner_cfg.read_timeout_ms,
+                 "Read chunk timeout in ms [1..60000]")
+      ->check(CLI::Range(1, 60000));
+  app.add_option("--conditions-db", conditions_db_dir,
+                 "Read-only conditions.db dir for HitCalibrator")
+      ->envname("MUON_PREPROCESS_CONDITIONS_DB");
+  app.add_option("--channel-map", channel_map_path,
+                 "ChannelMap path for strip neighbor seeding")
+      ->envname("MUON_PREPROCESS_CHANNEL_MAP");
+  app.add_option("--calib-mode", calib_mode_str,
+                 "HitCalibrator IOV mode (online|online_causal|offline|offline_bracketed)")
+      ->check(CLI::IsMember({"online", "online_causal", "offline", "offline_bracketed"}))
+      ->envname("MUON_PREPROCESS_CALIB_MODE");
+  app.add_option("--run-start-utc-ns", run_start_utc_ns,
+                 "UTC anchor (ns) for HitCalibrator frame time")
+      ->check(CLI::NonNegativeNumber);
 
-    std::string val;
-    if (MatchesOption(arg, "--input")) {
-      if (!ExtractOption(argc, argv, i, "--input", val)) return EXIT_FAILURE;
-      input_path = val;
-    } else if (MatchesOption(arg, "--telemetry-jsonl")) {
-      if (!ExtractOption(argc, argv, i, "--telemetry-jsonl", val)) return EXIT_FAILURE;
-      runner_cfg.telemetry_jsonl_path = val;
-    } else if (MatchesOption(arg, "--telemetry-interval-s")) {
-      if (!ExtractOption(argc, argv, i, "--telemetry-interval-s", val)) return EXIT_FAILURE;
-      double interval = 0.0;
-      if (!ParseDouble(val, interval) || interval <= 0.0) {
-        std::cerr << "error: invalid --telemetry-interval-s '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-      runner_cfg.telemetry_interval_s = interval;
-    } else if (MatchesOption(arg, "--summary-json")) {
-      if (!ExtractOption(argc, argv, i, "--summary-json", val)) return EXIT_FAILURE;
-      summary_json_path = val;
-    } else if (MatchesOption(arg, "--max-frames")) {
-      if (!ExtractOption(argc, argv, i, "--max-frames", val)) return EXIT_FAILURE;
-      if (!ParseUnsigned64(val, runner_cfg.max_frames)) {
-        std::cerr << "error: invalid --max-frames '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-    } else if (MatchesOption(arg, "--max-seconds")) {
-      if (!ExtractOption(argc, argv, i, "--max-seconds", val)) return EXIT_FAILURE;
-      double secs = 0.0;
-      if (!ParseDouble(val, secs) || secs < 0.0) {
-        std::cerr << "error: invalid --max-seconds '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-      runner_cfg.max_seconds = secs;
-    } else if (MatchesOption(arg, "--burst-threshold-hz")) {
-      if (!ExtractOption(argc, argv, i, "--burst-threshold-hz", val)) return EXIT_FAILURE;
-      if (!ParseUnsigned64(val, runner_cfg.burst_rate_threshold_hz)) {
-        std::cerr << "error: invalid --burst-threshold-hz '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-    } else if (MatchesOption(arg, "--read-timeout-ms")) {
-      if (!ExtractOption(argc, argv, i, "--read-timeout-ms", val)) return EXIT_FAILURE;
-      std::uint64_t ms = 0;
-      if (!ParseUnsigned64(val, ms) || ms == 0 || ms > 60000ULL) {
-        std::cerr << "error: invalid --read-timeout-ms '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-      runner_cfg.read_timeout_ms = static_cast<int>(ms);
-    } else if (MatchesOption(arg, "--conditions-db")) {
-      if (!ExtractOption(argc, argv, i, "--conditions-db", conditions_db_dir)) return EXIT_FAILURE;
-    } else if (MatchesOption(arg, "--channel-map")) {
-      if (!ExtractOption(argc, argv, i, "--channel-map", channel_map_path)) return EXIT_FAILURE;
-    } else if (MatchesOption(arg, "--calib-mode")) {
-      if (!ExtractOption(argc, argv, i, "--calib-mode", val)) return EXIT_FAILURE;
-      if (val == "online" || val == "online_causal") {
-        calib_mode = ConditionsMode::kOnlineCausal;
-      } else if (val == "offline" || val == "offline_bracketed") {
-        calib_mode = ConditionsMode::kOfflineBracketed;
-      } else {
-        std::cerr << "error: invalid --calib-mode '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-    } else if (MatchesOption(arg, "--run-start-utc-ns")) {
-      if (!ExtractOption(argc, argv, i, "--run-start-utc-ns", val)) return EXIT_FAILURE;
-      std::uint64_t ns = 0;
-      if (!ParseUnsigned64(val, ns)) {
-        std::cerr << "error: invalid --run-start-utc-ns '" << val << "'\n";
-        return EXIT_FAILURE;
-      }
-      run_start_utc_ns = static_cast<std::int64_t>(ns);
-    } else {
-      std::cerr << "error: unknown option '" << arg << "'\n";
-      PrintUsage(std::cerr, argv[0]);
-      return EXIT_FAILURE;
-    }
-  }
+  CLI11_PARSE(app, argc, argv);
 
-  if (input_path.empty()) {
-    std::cerr << "error: --input <file.dat> is required\n";
-    return EXIT_FAILURE;
+  if (calib_mode_str == "offline" || calib_mode_str == "offline_bracketed") {
+    calib_mode = ConditionsMode::kOfflineBracketed;
+  } else {
+    calib_mode = ConditionsMode::kOnlineCausal;
   }
 
   std::signal(SIGINT, HandleShutdownSignal);

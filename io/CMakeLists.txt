@@ -7,6 +7,7 @@ option(MUON_WITH_ROOT "Enable optional ROOT RDataFrame/TTree export hook" OFF)
 option(MUON_WITH_ARROW "Enable optional Apache Arrow/Parquet export hook" OFF)
 
 add_library(muon_core_io SHARED
+  src/raw_stream_framer.cc
   src/data_sources.cc
   src/mcap_io.cc
   src/edm_io.cc

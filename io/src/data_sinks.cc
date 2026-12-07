@@ -1,12 +1,16 @@
 #include "muon/io/data_sinks.hh"
 
+#include <algorithm>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <unordered_set>
 #include <vector>
 
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/planar_edm.hh"
+#include "muon/edm/reflection.hh"
 
 namespace muon::io {
 
@@ -15,11 +19,92 @@ namespace {
 using json = nlohmann::json;
 using namespace muon::edm;
 
+class JsonReflectedRowVisitor final : public ReflectedRowVisitor {
+ public:
+  explicit JsonReflectedRowVisitor() : rows_(json::array()) {}
+
+  void BeginRow(std::size_t /*row_index*/) override { cur_ = json::object(); }
+  void VisitBool(const char* name, bool value) override { cur_[name] = value; }
+  void VisitChar(const char* name, char value) override {
+    cur_[name] = std::string(1U, value);
+  }
+  void VisitInt64(const char* name, std::int64_t value) override { cur_[name] = value; }
+  void VisitUint64(const char* name, std::uint64_t value) override { cur_[name] = value; }
+  void VisitDouble(const char* name, double value) override { cur_[name] = value; }
+  void VisitString(const char* name, std::string_view value) override { cur_[name] = value; }
+  void VisitOneToOne(const char* name, std::uint32_t index) override {
+    if (index == kInvalidIndex) {
+      cur_[name] = nullptr;
+    } else {
+      cur_[name] = index;
+    }
+  }
+  void VisitOneToMany(const char* name,
+                      std::uint32_t offset,
+                      std::uint32_t count) override {
+    cur_[name] = json{{"offset", offset}, {"count", count}};
+  }
+  void EndRow(std::size_t /*row_index*/) override { rows_.push_back(std::move(cur_)); }
+
+  [[nodiscard]] json TakeRows() { return std::move(rows_); }
+
+ private:
+  json rows_;
+  json cur_{};
+};
+
+json BuildReflectedRows(const ITableColumn& col, std::size_t max_rows) {
+  JsonReflectedRowVisitor visitor;
+  col.VisitRows(max_rows, visitor);
+  return visitor.TakeRows();
+}
+
+std::size_t RowLimitForColumn(const ColumnSpec& sp,
+                              std::size_t row_count,
+                              bool include_samples,
+                              bool explicit_filter) {
+  if (include_samples || explicit_filter) {
+    return row_count;
+  }
+  if (sp.type_name == VoxelCell::kTypeName) {
+    return std::min<std::size_t>(row_count, 64U);
+  }
+  if (sp.type_name == Track::kTypeName || sp.type_name == FusedEvent::kTypeName ||
+      sp.type_name == RunExposure::kTypeName || sp.type_name == EventHeader::kTypeName ||
+      sp.type_name == Cluster1D::kTypeName || sp.type_name == SpacePoint::kTypeName ||
+      sp.type_name == TpcHit3D::kTypeName || sp.type_name == AuxSensorSample::kTypeName) {
+    return row_count;
+  }
+  return std::min<std::size_t>(row_count, 64U);
+}
+
 }  // namespace
+
+std::string FormatBatchColumnJson(const BatchFrame& frame,
+                                  const ColumnSpec& spec,
+                                  std::size_t max_rows) {
+  if (!frame.SlotWritten(spec.slot)) {
+    return "{}";
+  }
+  const auto* col = frame.RawConstSlot(spec.slot);
+  if (col == nullptr) {
+    return "{}";
+  }
+  const std::size_t rc = col->RowCount();
+  const std::size_t lim = (max_rows == 0U) ? rc : std::min(rc, max_rows);
+  json out{
+      {"tag", spec.tag},
+      {"type", spec.type_name},
+      {"count", rc},
+      {"rows", BuildReflectedRows(*col, lim)},
+  };
+  return out.dump();
+}
 
 std::string FormatBatchFrameSummaryJson(const BatchFrame& frame,
                                         const BatchSchema& schema,
-                                        bool include_samples) {
+                                        bool include_samples,
+                                        const std::vector<std::string>& columns_filter) {
   json j{
       {"batch_id", frame.batch_id()},
       {"seq_no", frame.seq_no()},
@@ -28,8 +113,19 @@ std::string FormatBatchFrameSummaryJson(const BatchFrame& frame,
       {"run_id", frame.run_id()},
   };
 
+  std::unordered_set<std::string> filter_set(columns_filter.begin(), columns_filter.end());
+  const bool has_filter = !filter_set.empty();
+
   json counts = json::object();
+  json columns_obj = json::object();
+  bool tracks_locked_primary = false;
+  bool fused_locked_primary = false;
+  bool exp_locked_primary = false;
+
   for (const auto& sp : schema.specs()) {
+    if (has_filter && filter_set.count(sp.tag) == 0U) {
+      continue;
+    }
     if (!frame.SlotWritten(sp.slot)) {
       continue;
     }
@@ -37,77 +133,50 @@ std::string FormatBatchFrameSummaryJson(const BatchFrame& frame,
     if (col == nullptr) {
       continue;
     }
-    counts[sp.tag] = col->RowCount();
+    const std::size_t rc = col->RowCount();
+    counts[sp.tag] = rc;
 
+    const std::size_t lim = RowLimitForColumn(sp, rc, include_samples, has_filter);
+    json rows_json = BuildReflectedRows(*col, lim);
+    columns_obj[sp.tag] = json{
+        {"type", sp.type_name},
+        {"count", rc},
+        {"rows", rows_json},
+    };
+
+    // Preserve top-level keys without later columns clobbering primary keys.
     if (sp.type_name == Track::kTypeName) {
-      const auto& tcol = frame.ConstColumn<Track>(sp.slot);
-      json arr = json::array();
-      for (const auto& tr : tcol.rows()) {
-        arr.push_back(json{
-            {"event_key", tr.event_key},
-            {"trigger_id", tr.trigger_id},
-            {"x0_mm", tr.x0_mm},
-            {"y0_mm", tr.y0_mm},
-            {"kx", tr.kx},
-            {"ky", tr.ky},
-            {"theta_deg", tr.theta_deg},
-            {"phi_deg", tr.phi_deg},
-            {"rmse_x_mm", tr.rmse_x_mm},
-            {"rmse_y_mm", tr.rmse_y_mm},
-            {"n_spacepoints", tr.n_spacepoints},
-        });
+      const bool is_pref = (sp.tag == "tracks" || sp.tag == "tracks.world");
+      if (!j.contains("tracks") || (!tracks_locked_primary && is_pref)) {
+        j["tracks"] = std::move(rows_json);
+        if (sp.tag == "tracks") {
+          tracks_locked_primary = true;
+        }
       }
-      j["tracks"] = std::move(arr);
     } else if (sp.type_name == FusedEvent::kTypeName) {
-      const auto& fcol = frame.ConstColumn<FusedEvent>(sp.slot);
-      json arr = json::array();
-      for (const auto& fe : fcol.rows()) {
-        arr.push_back(json{
-            {"event_key", fe.event_key},
-            {"trigger_id", fe.trigger_id},
-            {"world_x0_mm", fe.world_x0_mm},
-            {"world_y0_mm", fe.world_y0_mm},
-            {"dir_x", fe.dir_x},
-            {"dir_y", fe.dir_y},
-            {"dir_z", fe.dir_z},
-            {"rmse_mm", fe.rmse_mm},
-            {"sensor_temp_c", fe.sensor_temp_c},
-            {"sensor_pressure_kpa", fe.sensor_pressure_kpa},
-        });
+      const bool is_pref = (sp.tag == "events.fused");
+      if (!j.contains("fused_events") || (!fused_locked_primary && is_pref)) {
+        j["fused_events"] = std::move(rows_json);
+        if (is_pref) {
+          fused_locked_primary = true;
+        }
       }
-      j["fused_events"] = std::move(arr);
     } else if (sp.type_name == VoxelCell::kTypeName) {
-      const auto& vcol = frame.ConstColumn<VoxelCell>(sp.slot);
-      json arr = json::array();
-      const std::size_t lim = include_samples ? vcol.size() : std::min<std::size_t>(vcol.size(), 64U);
-      for (std::size_t i = 0; i < lim; ++i) {
-        const auto& vc = vcol[i];
-        arr.push_back(json{
-            {"vx", vc.vx},
-            {"vy", vc.vy},
-            {"vz", vc.vz},
-            {"track_count", vc.track_count},
-            {"total_path_mm", vc.total_path_mm},
-            {"density_score", vc.density_score},
-        });
+      if (!j.contains("voxels_sample")) {
+        j["voxels_sample"] = std::move(rows_json);
       }
-      j["voxels_sample"] = std::move(arr);
     } else if (sp.type_name == RunExposure::kTypeName) {
-      const auto& ecol = frame.ConstColumn<RunExposure>(sp.slot);
-      json arr = json::array();
-      for (const auto& ex : ecol.rows()) {
-        arr.push_back(json{
-            {"run_id", ex.run_id},
-            {"conditions_sha256", ex.conditions_sha256},
-            {"total_frames", ex.total_frames},
-            {"total_events", ex.total_events},
-            {"total_tracks", ex.total_tracks},
-        });
+      const bool is_pref = (sp.tag == "exposures");
+      if (!j.contains("exposures") || (!exp_locked_primary && is_pref)) {
+        j["exposures"] = std::move(rows_json);
+        if (is_pref) {
+          exp_locked_primary = true;
+        }
       }
-      j["exposures"] = std::move(arr);
     }
   }
   j["column_rows"] = std::move(counts);
+  j["columns"] = std::move(columns_obj);
   return j.dump();
 }
 
@@ -118,9 +187,12 @@ struct JsonlSummarySink::Impl {
   bool open{false};
 };
 
-JsonlSummarySink::JsonlSummarySink(std::string output_path, bool include_samples)
+JsonlSummarySink::JsonlSummarySink(std::string output_path,
+                                   bool include_samples,
+                                   std::vector<std::string> columns_filter)
     : output_path_(std::move(output_path)),
       include_samples_(include_samples),
+      columns_filter_(std::move(columns_filter)),
       impl_(std::make_unique<Impl>()) {}
 
 JsonlSummarySink::~JsonlSummarySink() {
@@ -145,7 +217,9 @@ bool JsonlSummarySink::Consume(const BatchFrame& frame, std::string& error_out) 
     error_out = "JsonlSummarySink not open";
     return false;
   }
-  impl_->ofs << FormatBatchFrameSummaryJson(frame, *impl_->schema, include_samples_) << '\n';
+  impl_->ofs << FormatBatchFrameSummaryJson(frame, *impl_->schema, include_samples_,
+                                            columns_filter_)
+             << '\n';
   if (!impl_->ofs.good()) {
     error_out = "JsonlSummarySink write error on '" + output_path_ + "'";
     return false;

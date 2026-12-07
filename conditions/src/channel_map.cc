@@ -294,6 +294,37 @@ const ChannelMappingEntry* ChannelMap::Lookup(std::uint8_t adm,
   return &entries_[flat];
 }
 
+const ChannelMappingEntry* ChannelMap::LookupByElecId(std::uint32_t elec_id) const noexcept {
+  const std::uint8_t adm = static_cast<std::uint8_t>((elec_id >> 20U) & 0xFFU);
+  const std::uint8_t chip = static_cast<std::uint8_t>((elec_id >> 10U) & 0xFFU);
+  const std::uint8_t ch = static_cast<std::uint8_t>(elec_id & 0x3FFU);
+  return Lookup(adm, chip, ch);
+}
+
+const std::vector<ChannelMappingEntry>& ChannelMap::MuxCandidates(
+    std::uint8_t adm,
+    std::uint8_t chip,
+    std::uint8_t ch) const noexcept {
+  const std::uint32_t key =
+      (static_cast<std::uint32_t>(adm) << 20U) | (static_cast<std::uint32_t>(chip) << 10U) |
+      static_cast<std::uint32_t>(ch);
+  const auto it = mux_index_.find(key);
+  if (it != mux_index_.end()) {
+    return it->second;
+  }
+  return EmptyPlaneVector();
+}
+
+void ChannelMap::RegisterMuxCandidates(std::uint8_t adm,
+                                       std::uint8_t chip,
+                                       std::uint8_t ch,
+                                       std::vector<ChannelMappingEntry> candidates) {
+  const std::uint32_t key =
+      (static_cast<std::uint32_t>(adm) << 20U) | (static_cast<std::uint32_t>(chip) << 10U) |
+      static_cast<std::uint32_t>(ch);
+  mux_index_[key] = std::move(candidates);
+}
+
 const std::vector<ChannelMappingEntry>& ChannelMap::PlaneChannels(
     std::int8_t layer,
     char axis) const noexcept {

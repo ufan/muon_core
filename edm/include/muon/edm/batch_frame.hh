@@ -26,22 +26,57 @@ class BatchFrame {
                       const ColumnSchemaRegistry& registry = ColumnSchemaRegistry::Instance());
 
   [[nodiscard]] std::uint64_t batch_id() const noexcept { return batch_id_; }
-  void set_batch_id(std::uint64_t id) noexcept { batch_id_ = id; }
+  void set_batch_id(std::uint64_t id) {
+    if (header_frozen()) {
+      throw std::logic_error("BatchFrame::set_batch_id header is immutable once emitted");
+    }
+    batch_id_ = id;
+  }
 
   [[nodiscard]] std::uint64_t seq_no() const noexcept { return seq_no_; }
-  void set_seq_no(std::uint64_t seq) noexcept { seq_no_ = seq; }
+  void set_seq_no(std::uint64_t seq) {
+    if (header_frozen()) {
+      throw std::logic_error("BatchFrame::set_seq_no header is immutable once emitted");
+    }
+    seq_no_ = seq;
+  }
 
   [[nodiscard]] std::uint64_t event_key() const noexcept { return event_key_; }
-  void set_event_key(std::uint64_t key) noexcept { event_key_ = key; }
+  void set_event_key(std::uint64_t key) {
+    if (header_frozen()) {
+      throw std::logic_error("BatchFrame::set_event_key header is immutable once emitted");
+    }
+    event_key_ = key;
+  }
 
   [[nodiscard]] std::uint64_t timestamp_ns() const noexcept { return timestamp_ns_; }
-  void set_timestamp_ns(std::uint64_t ts) noexcept { timestamp_ns_ = ts; }
+  void set_timestamp_ns(std::uint64_t ts) {
+    if (header_frozen()) {
+      throw std::logic_error("BatchFrame::set_timestamp_ns header is immutable once emitted");
+    }
+    timestamp_ns_ = ts;
+  }
 
   [[nodiscard]] std::uint32_t source_stream_id() const noexcept { return source_stream_id_; }
-  void set_source_stream_id(std::uint32_t id) noexcept { source_stream_id_ = id; }
+  void set_source_stream_id(std::uint32_t id) {
+    if (header_frozen()) {
+      throw std::logic_error("BatchFrame::set_source_stream_id header is immutable once emitted");
+    }
+    source_stream_id_ = id;
+  }
 
   [[nodiscard]] const std::string& run_id() const noexcept { return run_id_; }
-  void set_run_id(std::string run_id) { run_id_ = std::move(run_id); }
+  void set_run_id(std::string run_id) {
+    if (header_frozen()) {
+      throw std::logic_error("BatchFrame::set_run_id header is immutable once emitted");
+    }
+    run_id_ = std::move(run_id);
+  }
+
+  void FreezeHeader() noexcept { header_frozen_.store(true, std::memory_order_release); }
+  [[nodiscard]] bool header_frozen() const noexcept {
+    return header_frozen_.load(std::memory_order_acquire);
+  }
 
   [[nodiscard]] std::size_t slot_count() const noexcept { return slots_.size(); }
 
@@ -53,14 +88,27 @@ class BatchFrame {
     return id < written_size_ && written_[id].load(std::memory_order_acquire) != 0U;
   }
 
-  void MarkSlotWritten(SlotId id) noexcept {
+  [[nodiscard]] bool SlotStaged(SlotId id) const noexcept {
+    return id < written_size_ && staged_[id].load(std::memory_order_acquire) != 0U;
+  }
+
+  void CommitSlotWritten(SlotId id) noexcept {
     if (id < written_size_) {
+      staged_[id].store(0U, std::memory_order_relaxed);
       written_[id].store(1U, std::memory_order_release);
     }
   }
 
+  void MarkSlotWritten(SlotId id) noexcept { CommitSlotWritten(id); }
+
   [[nodiscard]] ITableColumn* RawMutableSlot(SlotId id) noexcept {
-    return (id < slots_.size()) ? slots_[id].get() : nullptr;
+    if (id < slots_.size() && slots_[id] != nullptr) {
+      if (id < written_size_) {
+        staged_[id].store(1U, std::memory_order_release);
+      }
+      return slots_[id].get();
+    }
+    return nullptr;
   }
 
   [[nodiscard]] const ITableColumn* RawConstSlot(SlotId id) const noexcept {
@@ -76,7 +124,9 @@ class BatchFrame {
     if (typed == nullptr) {
       throw std::runtime_error("BatchFrame::MutableColumn type mismatch on slot");
     }
-    MarkSlotWritten(id);
+    if (id < written_size_) {
+      staged_[id].store(1U, std::memory_order_release);
+    }
     return *typed;
   }
 
@@ -103,6 +153,7 @@ class BatchFrame {
 
   std::vector<std::unique_ptr<ITableColumn>> slots_{};
   std::unique_ptr<std::atomic<std::uint8_t>[]> written_{};
+  std::unique_ptr<std::atomic<std::uint8_t>[]> staged_{};
   std::size_t written_size_{0};
 
   std::uint64_t batch_id_{0};
@@ -111,6 +162,7 @@ class BatchFrame {
   std::uint64_t timestamp_ns_{0};
   std::uint32_t source_stream_id_{0};
   std::string run_id_{};
+  std::atomic<bool> header_frozen_{false};
 
   std::atomic<std::uint32_t> refcount_{0};
   std::weak_ptr<DepotControl> depot_ctrl_{};

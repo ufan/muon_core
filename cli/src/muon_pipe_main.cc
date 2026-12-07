@@ -10,11 +10,13 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "muon/calibration/baseline_extractor.hh"
 #include "muon/calibration/calibration_stages.hh"
 #include "muon/conditions/channel_map.hh"
+#include "muon/conditions/cli_config_env.hh"
 #include "muon/conditions/detector_geometry.hh"
 #include "muon/edm/column_schema.hh"
 #include "muon/io/data_sinks.hh"
@@ -80,24 +82,68 @@ std::vector<std::string> SplitComma(const std::string& s) {
   return out;
 }
 
+std::string DefaultExtForKind(const std::string& kind) {
+  if (kind == "edm") return ".edm";
+  if (kind == "mcap") return ".mcap";
+  return ".jsonl";
+}
+
+std::string ResolveSinkPath(const muon::pipeline::OutputSpec& os,
+                            std::size_t index,
+                            const std::string& output_path,
+                            const std::string& output_dir) {
+  if (index == 0U && !output_path.empty()) {
+    return output_path;
+  }
+  if (!output_dir.empty()) {
+    const std::filesystem::path dir(output_dir);
+    if (os.path.empty()) {
+      return (dir / (os.id + DefaultExtForKind(os.kind))).string();
+    }
+    const std::filesystem::path rel(os.path);
+    if (rel.is_relative()) {
+      return (dir / rel).string();
+    }
+    return os.path;
+  }
+  return os.path;
+}
+
 std::shared_ptr<muon::pipeline::IDataSink> MakeSinkForPath(
     const std::string& out_path,
+    const std::string& kind_hint,
     const std::string& run_id,
     const std::vector<std::string>& keep_cols) {
-  const std::string ext = std::filesystem::path(out_path).extension().string();
-  if (ext == ".edm") {
+  const auto parent = std::filesystem::path(out_path).parent_path();
+  if (!parent.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(parent, ec);
+  }
+  std::string kind = kind_hint;
+  if (kind.empty() || kind == "auto" || kind == "memory") {
+    const std::string ext = std::filesystem::path(out_path).extension().string();
+    if (ext == ".edm") {
+      kind = "edm";
+    } else if (ext == ".mcap") {
+      kind = "mcap";
+    } else {
+      kind = "jsonl";
+    }
+  }
+  if (kind == "edm") {
     return std::make_shared<muon::io::EdmBinarySink>(out_path, keep_cols);
   }
-  if (ext == ".mcap") {
-    return std::make_shared<muon::io::McapFileSink>(out_path, run_id);
+  if (kind == "mcap") {
+    return std::make_shared<muon::io::McapFileSink>(out_path, run_id, keep_cols);
   }
-  return std::make_shared<muon::io::JsonlSummarySink>(out_path, false);
+  return std::make_shared<muon::io::JsonlSummarySink>(out_path, false, keep_cols);
 }
 
 int HandleRun(const std::string& config_path,
               const std::string& input_path,
               const std::string& input_aux_path,
               const std::string& output_path,
+              const std::string& output_dir,
               const std::string& until_stage,
               const std::string& from_stage,
               const std::string& keep_csv,
@@ -218,22 +264,28 @@ int HandleRun(const std::string& config_path,
 
   // Attach outputs.
   const std::string run_id = pipe->resolved_conditions().run_id;
-  if (!output_path.empty()) {
-    auto sink = MakeSinkForPath(output_path, run_id, keep_cols);
-    const std::string out_id =
-        pipe->config().outputs.empty() ? std::string("default") : pipe->config().outputs[0].id;
-    if (!pipe->AttachSink(out_id, sink, err)) {
-      std::cerr << "attach sink error: " << err << "\n";
-      return 1;
+  const auto& outputs = pipe->config().outputs;
+  if (outputs.empty()) {
+    if (!output_path.empty()) {
+      auto sink = MakeSinkForPath(output_path, "", run_id, keep_cols);
+      if (!pipe->AttachSink("default", sink, err)) {
+        std::cerr << "attach sink error: " << err << "\n";
+        return 1;
+      }
     }
   } else {
-    for (const auto& os : pipe->config().outputs) {
-      if (!os.path.empty()) {
-        auto sink = MakeSinkForPath(os.path, run_id, os.columns.empty() ? keep_cols : os.columns);
-        if (!pipe->AttachSink(os.id, sink, err)) {
-          std::cerr << "attach sink error: " << err << "\n";
-          return 1;
-        }
+    for (std::size_t idx = 0; idx < outputs.size(); ++idx) {
+      const auto& os = outputs[idx];
+      const std::string resolved = ResolveSinkPath(os, idx, output_path, output_dir);
+      if (resolved.empty()) {
+        continue;
+      }
+      const std::string kind_hint = (idx == 0U && !output_path.empty()) ? std::string{} : os.kind;
+      const auto& cols = os.columns.empty() ? keep_cols : os.columns;
+      auto sink = MakeSinkForPath(resolved, kind_hint, run_id, cols);
+      if (!pipe->AttachSink(os.id, sink, err)) {
+        std::cerr << "attach sink error (" << os.id << "): " << err << "\n";
+        return 1;
       }
     }
   }
@@ -327,6 +379,10 @@ int HandleRun(const std::string& config_path,
   };
   nlohmann::json st_arr = nlohmann::json::array();
   for (const auto& ms : pipe->MetricsSnapshots()) {
+    nlohmann::json col_arr = nlohmann::json::array();
+    for (const auto& oc : ms.output_columns) {
+      col_arr.push_back({{"tag", oc.tag}, {"type", oc.type_name}, {"rows", oc.rows}});
+    }
     st_arr.push_back({
         {"stage_id", ms.stage_id},
         {"stage_type", ms.stage_type},
@@ -334,6 +390,7 @@ int HandleRun(const std::string& config_path,
         {"frames_out", ms.frames_out},
         {"rows_in", ms.rows_in},
         {"rows_out", ms.rows_out},
+        {"output_columns", std::move(col_arr)},
         {"tap_received", ms.tap_received},
         {"tap_delivered", ms.tap_delivered},
         {"tap_dropped", ms.tap_dropped},
@@ -486,6 +543,10 @@ int main(int argc, char** argv) {
 
   CLI::App app{"muon-pipe — Standalone Hardware-Free MuonCore Offline Science CLI"};
   app.require_subcommand(1);
+  app.fallthrough();
+  muon::conditions::ConfigureCliConfigFile(
+      app, "--cli-config", "MUON_PIPE_CLI_CONFIG", "Read CLI11 options from TOML/INI file", argc,
+      argv);
 
   // 1. run subcommand
   auto* cmd_run = app.add_subcommand("run", "Execute a declarative TOML pipeline DAG");
@@ -493,6 +554,7 @@ int main(int argc, char** argv) {
   std::string run_input;
   std::string run_input_aux;
   std::string run_output;
+  std::string run_output_dir;
   std::string run_until;
   std::string run_from;
   std::string run_keep;
@@ -503,19 +565,31 @@ int main(int argc, char** argv) {
   std::string run_detector_model;
   std::uint32_t run_workers = 0U;
   std::vector<std::string> run_taps;
-  cmd_run->add_option("--config", run_config, "Pipeline TOML recipe")->required();
-  cmd_run->add_option("--input", run_input, "Primary input (.dat, .mcap, .edm)");
-  cmd_run->add_option("--input-aux", run_input_aux, "Auxiliary sensor CSV input");
-  cmd_run->add_option("--output,-o", run_output, "Output file (.jsonl, .edm, .mcap)");
+  cmd_run->add_option("--config", run_config, "Pipeline TOML recipe")
+      ->required()
+      ->envname("MUON_PIPE_CONFIG");
+  cmd_run->add_option("--input", run_input, "Primary input (.dat, .mcap, .edm)")
+      ->envname("MUON_PIPE_INPUT");
+  cmd_run->add_option("--input-aux", run_input_aux, "Auxiliary sensor CSV input")
+      ->envname("MUON_PIPE_INPUT_AUX");
+  cmd_run->add_option("--output,-o", run_output, "Output file (.jsonl, .edm, .mcap)")
+      ->envname("MUON_PIPE_OUTPUT");
+  cmd_run->add_option("--output-dir", run_output_dir,
+                      "Directory for all [[outputs]] declared in the TOML pipeline")
+      ->envname("MUON_PIPE_OUTPUT_DIR");
   cmd_run->add_option("--until", run_until, "Truncate DAG execution at stage ID");
   cmd_run->add_option("--from", run_from, "Resume DAG execution from stage ID");
   cmd_run->add_option("--keep", run_keep, "Comma-separated stage outputs to keep in .edm");
   cmd_run->add_option("--plugin", run_plugins, "Dynamic plugin shared library (.so)");
   cmd_run->add_option("--metrics-out", run_metrics_out, "Write per-stage NodeMetrics CSV");
-  cmd_run->add_option("--metrics", run_metrics_mode, "Metrics mode (off|basic|physics_hist)");
-  cmd_run->add_option("--site-config", run_site_config, "Override detector config directory");
-  cmd_run->add_option("--detector", run_detector_model, "Detector preset (shentie|nankeda)");
-  cmd_run->add_option("--workers,-j", run_workers, "TBB worker threads (0=auto)");
+  cmd_run->add_option("--metrics", run_metrics_mode, "Metrics mode (off|basic|physics_hist)")
+      ->check(CLI::IsMember({"off", "basic", "physics_hist"}));
+  cmd_run->add_option("--site-config", run_site_config, "Override detector config directory")
+      ->envname("MUON_PIPE_SITE_CONFIG");
+  cmd_run->add_option("--detector", run_detector_model, "Detector preset (shentie|nankeda)")
+      ->envname("MUON_PIPE_DETECTOR");
+  cmd_run->add_option("--workers,-j", run_workers, "TBB worker threads (0=auto)")
+      ->envname("MUON_PIPE_WORKERS");
   cmd_run->add_option("--tap", run_taps, "Intermediate tap spec `stage[:rate_hz[:out.jsonl]]`");
 
   // 2. calibrate subcommand
@@ -551,9 +625,9 @@ int main(int argc, char** argv) {
   CLI11_PARSE(app, argc, argv);
 
   if (*cmd_run) {
-    return HandleRun(run_config, run_input, run_input_aux, run_output, run_until, run_from,
-                     run_keep, run_plugins, run_metrics_out, run_metrics_mode, run_site_config,
-                     run_detector_model, run_workers, run_taps);
+    return HandleRun(run_config, run_input, run_input_aux, run_output, run_output_dir, run_until,
+                     run_from, run_keep, run_plugins, run_metrics_out, run_metrics_mode,
+                     run_site_config, run_detector_model, run_workers, run_taps);
   }
   if (*cmd_cal) {
     return HandleCalibrate(cal_input, cal_output, cal_site_dir);

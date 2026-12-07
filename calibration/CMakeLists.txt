@@ -1,3 +1,4 @@
+muon_provide_cli11()
 muon_provide_nlohmann_json()
 muon_provide_threads()
 
@@ -5,6 +6,7 @@ add_library(muon_core_calibration SHARED
   src/pedestal_fitter.cc
   src/baseline_extractor.cc
   src/threshold_builder.cc
+  src/stages/pedestal_calibrator.cc
   src/calibration_stages.cc
 )
 add_library(Muon::Calibration ALIAS muon_core_calibration)
@@ -16,6 +18,8 @@ target_include_directories(muon_core_calibration
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
 target_link_libraries(muon_core_calibration
@@ -41,6 +45,7 @@ target_compile_definitions(muon_calib
 target_link_libraries(muon_calib
   PRIVATE
     Muon::Calibration
+    CLI11::CLI11
     nlohmann_json::nlohmann_json
     Threads::Threads
 )

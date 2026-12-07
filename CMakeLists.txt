@@ -38,6 +38,7 @@ if(NOT TARGET Muon::WireFx3)
 endif()
 
 muon_provide_catch2()
+muon_provide_nlohmann_json()
 
 add_subdirectory(edm)
 add_subdirectory(conditions)
@@ -113,6 +114,45 @@ if(BUILD_TESTING)
     )
     set_tests_properties("core.${_pid}" PROPERTIES LABELS "${_pid}")
   endforeach()
+
+  add_executable(muon_core_concurrent_fanout_same_type_test
+    tests/concurrent_fanout_same_type_test.cc
+  )
+  muon_apply_compile_options(muon_core_concurrent_fanout_same_type_test)
+  target_link_libraries(muon_core_concurrent_fanout_same_type_test
+    PRIVATE
+      Muon::Core
+      Catch2::Catch2WithMain
+  )
+  add_test(NAME core.concurrent_fanout_same_type_test
+    COMMAND muon_core_concurrent_fanout_same_type_test
+  )
+  set_tests_properties(core.concurrent_fanout_same_type_test PROPERTIES LABELS "core:issue5")
+
+  add_executable(muon_core_v2_features_test
+    tests/v2_features_test.cc
+  )
+  muon_apply_compile_options(muon_core_v2_features_test)
+  target_compile_definitions(muon_core_v2_features_test
+    PRIVATE
+      MUON_CORE_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+      MUON_CORE_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/topologies"
+      MUON_LEGACY_SHENTIE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../legacy/config/shentie"
+      MUON_PIPE_BIN="$<TARGET_FILE:muon-pipe>"
+      MUON_CALIB_BIN="$<TARGET_FILE:muon_calib>"
+      MUON_DQM_BIN="$<TARGET_FILE:muon_dqm>"
+      MUON_PREPROCESS_BIN="$<TARGET_FILE:muon_preprocess>"
+  )
+  target_link_libraries(muon_core_v2_features_test
+    PRIVATE
+      Muon::Core
+      nlohmann_json::nlohmann_json
+      Catch2::Catch2WithMain
+  )
+  add_test(NAME core.v2_features_test
+    COMMAND muon_core_v2_features_test
+  )
+  set_tests_properties(core.v2_features_test PROPERTIES LABELS "core:v2")
 
   add_test(NAME core.package_consumer
     COMMAND ${CMAKE_COMMAND}

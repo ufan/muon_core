@@ -11,8 +11,10 @@
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/ids.hh"
 #include "muon/edm/planar_edm.hh"
+#include "muon/edm/readout_edm.hh"
 #include "muon/edm/sha256.hh"
 #include "muon/edm/time.hh"
+#include "muon/edm/tpc_edm.hh"
 
 namespace {
 
@@ -24,10 +26,37 @@ TEST_CASE("EDM ID bitpacking matches ElecID32 and DetID32 layout", "[edm]") {
   REQUIRE(ElecIdChip(eid) == 1U);
   REQUIRE(ElecIdChannel(eid) == 127U);
 
+  const auto fx3_eid = MakeFx3ElecId(3U, 1U, 127U);
+  REQUIRE(fx3_eid == eid);
+  REQUIRE(Fx3ElecIdAdm(fx3_eid) == 3U);
+  REQUIRE(Fx3ElecIdChip(fx3_eid) == 1U);
+  REQUIRE(Fx3ElecIdCh(fx3_eid) == 127U);
+
+  const auto gen_eid = MakeElecId32(12U, 7U, 511U);
+  REQUIRE(ElecIdBoard(gen_eid) == 12U);
+  REQUIRE(ElecIdGroup(gen_eid) == 7U);
+  REQUIRE(ElecIdChannel16(gen_eid) == 511U);
+
   const auto did = MakeDetId32(2, 'Y', 255);
   REQUIRE(DetIdLayer(did) == 2);
   REQUIRE(DetIdAxis(did) == 'Y');
   REQUIRE(DetIdStrip(did) == 255);
+  REQUIRE(DetIdSubdetKind(did) == SubdetKind::kPlanarStrip);
+  // Preserve bit-for-bit compatibility for planar X/Y DetID32.
+  REQUIRE(did == ((2U << 24U) | (1U << 23U) | 255U));
+
+  const auto tpc_did = MakeDetId32(0, 'P', 1024, SubdetKind::kTpcPad);
+  REQUIRE(IsValidDetId32(tpc_did));
+  REQUIRE(DetIdSubdetKind(tpc_did) == SubdetKind::kTpcPad);
+  REQUIRE(DetIdAxis(tpc_did) == 'P');
+  REQUIRE(DetIdElement(tpc_did) == 1024U);
+
+  const auto u_did = MakeDetId32(1, 'U', 42, SubdetKind::kPlanarStrip);
+  const auto v_did = MakeDetId32(1, 'V', 43, SubdetKind::kPixel);
+  REQUIRE(DetIdAxis(u_did) == 'U');
+  REQUIRE(DetIdAxis(v_did) == 'V');
+  REQUIRE(DetIdSubdetKind(v_did) == SubdetKind::kPixel);
+  REQUIRE(DetIdElement(v_did) == 43U);
 }
 
 TEST_CASE("FlatTable CSR slicing, capacity retention, and binary roundtrip", "[edm]") {
@@ -113,6 +142,9 @@ TEST_CASE("FrameDepot recycles FrameLease without leaks and preserves column cap
     RawDigi d;
     d.adc_raw = 16000U;
     col.push_back(d);
+    REQUIRE(lease1->SlotStaged(digi_slot));
+    REQUIRE(!lease1->SlotWritten(digi_slot));
+    lease1->CommitSlotWritten(digi_slot);
     REQUIRE(lease1->SlotWritten(digi_slot));
 
     FrameLease copy = lease1;
@@ -176,6 +208,11 @@ TEST_CASE("FrameLease safely outlives FrameDepot destruction without UAF or UB",
     d.chip = 4U;
     d.ch = 11U;
     col.push_back(d);
+    REQUIRE(!ext_a->SlotWritten(digi_slot));
+    ext_a->CommitSlotWritten(digi_slot);
+    ext_a->FreezeHeader();
+    REQUIRE_THROWS_AS(ext_a->set_batch_id(99U), std::logic_error);
+    REQUIRE_THROWS_AS(ext_a->set_run_id("mutated"), std::logic_error);
 
     ext_b = ext_a;
     REQUIRE(ext_a.ref_count() == 2U);
@@ -215,6 +252,66 @@ TEST_CASE("FrameLease safely outlives FrameDepot destruction without UAF or UB",
 
   ext_b.reset();
   REQUIRE(!ext_b.valid());
+}
+
+TEST_CASE("Modular EDM WaveformDigi, TpcHit3D, upgraded SpacePoint3D/Track3D, and reflection",
+          "[edm]") {
+  RegisterBuiltinEdmColumns();
+  const auto& reg = ColumnSchemaRegistry::Instance();
+  REQUIRE(reg.HasType(WaveformDigi::kTypeName));
+  REQUIRE(reg.HasType(TpcHit3D::kTypeName));
+  REQUIRE(reg.HasType(SpacePoint3D::kTypeName));
+  REQUIRE(reg.HasType(Track3D::kTypeName));
+
+  FlatTable<WaveformDigi> wf;
+  WaveformDigi wd;
+  wd.event_key = 7U;
+  wd.timestamp_ns = 123456ULL;
+  wd.elec_id = MakeElecId32(1U, 2U, 300U);
+  wd.peak_adc = 950.5f;
+  wd.integral_adc = 3200.0f;
+  wd.sample_count = 64U;
+  wf.push_back(wd);
+
+  std::vector<std::byte> encoded;
+  REQUIRE(wf.SerializeBinary(encoded));
+  FlatTable<WaveformDigi> wf_dec;
+  std::size_t consumed = 0U;
+  REQUIRE(wf_dec.DeserializeBinary(encoded.data(), encoded.size(), consumed));
+  REQUIRE(consumed == encoded.size());
+  REQUIRE(wf_dec.RowCount() == 1U);
+  REQUIRE(wf_dec[0].elec_id == MakeElecId32(1U, 2U, 300U));
+  REQUIRE(wf_dec[0].sample_count == 64U);
+
+  FlatTable<TpcHit3D> tpc;
+  TpcHit3D th;
+  th.det_id = MakeDetId32(0, 'P', 42, SubdetKind::kTpcPad);
+  th.sector = 1U;
+  th.pad_row = 3U;
+  th.pad_col = 4U;
+  th.x_mm = 10.0;
+  th.y_mm = -4.0;
+  th.z_mm = 120.5;
+  th.charge_fc = 45.0f;
+  tpc.push_back(th);
+
+  struct CountingVisitor final : ReflectedRowVisitor {
+    std::size_t rows{0};
+    std::size_t fields{0};
+    void BeginRow(std::size_t) override { ++rows; }
+    void VisitBool(const char*, bool) override { ++fields; }
+    void VisitChar(const char*, char) override { ++fields; }
+    void VisitInt64(const char*, std::int64_t) override { ++fields; }
+    void VisitUint64(const char*, std::uint64_t) override { ++fields; }
+    void VisitDouble(const char*, double) override { ++fields; }
+    void VisitString(const char*, std::string_view) override { ++fields; }
+    void VisitOneToOne(const char*, std::uint32_t) override { ++fields; }
+    void VisitOneToMany(const char*, std::uint32_t, std::uint32_t) override { ++fields; }
+    void EndRow(std::size_t) override {}
+  } visitor;
+  tpc.VisitRows(10U, visitor);
+  REQUIRE(visitor.rows == 1U);
+  REQUIRE(visitor.fields == 13U);
 }
 
 }  // namespace

@@ -1,3 +1,4 @@
+muon_provide_cli11()
 muon_provide_nlohmann_json()
 muon_provide_threads()
 
@@ -5,6 +6,7 @@ add_library(muon_core_monitoring SHARED
   src/metrics_registry.cc
   src/dqm_analyzer.cc
   src/telemetry_harvester.cc
+  src/stages/dqm_monitor_stage.cc
   src/monitoring_stages.cc
 )
 add_library(Muon::Monitoring ALIAS muon_core_monitoring)
@@ -16,6 +18,8 @@ target_include_directories(muon_core_monitoring
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
 target_link_libraries(muon_core_monitoring
@@ -40,6 +44,7 @@ target_compile_definitions(muon_dqm
 target_link_libraries(muon_dqm
   PRIVATE
     Muon::Monitoring
+    CLI11::CLI11
     Threads::Threads
 )
 

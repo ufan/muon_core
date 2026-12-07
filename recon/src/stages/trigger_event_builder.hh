@@ -1,0 +1,70 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <unordered_set>
+#include <vector>
+
+#include "muon/edm/planar_edm.hh"
+#include "muon/pipeline/stage.hh"
+
+namespace muon::recon {
+
+// Ordered M:1 sliding-window trigger event builder assembling Cluster1Ds into
+// EventDepot frames while deduplicating/retiring closed event keys so lagging ADMs
+// never emit duplicate EventHeader entries.
+class TriggerEventBuilder final : public muon::pipeline::IStage {
+ public:
+  [[nodiscard]] muon::pipeline::StageDescriptor Describe() const override;
+
+  [[nodiscard]] bool Configure(const muon::pipeline::StageConfig& cfg,
+                               const muon::pipeline::ConditionsBundle& conds,
+                               const muon::edm::BatchSchema& schema,
+                               std::string& error_out) override;
+
+  [[nodiscard]] bool ProcessWindowed(const muon::edm::FrameLease& in_lease,
+                                     std::vector<muon::edm::FrameLease>& out_leases,
+                                     muon::pipeline::StageExecContext& ctx,
+                                     std::string& error_out) override;
+
+  [[nodiscard]] bool FlushWindowed(std::vector<muon::edm::FrameLease>& out_leases,
+                                   muon::pipeline::StageExecContext& ctx,
+                                   std::string& error_out) override;
+
+ private:
+  struct OpenEvent {
+    std::uint64_t event_key{0};
+    std::uint32_t trigger_id{0};
+    std::uint64_t t0_ns{0};
+    std::vector<muon::edm::Cluster1D> clusters{};
+  };
+
+  [[nodiscard]] bool EmitEventBatches(std::vector<OpenEvent>& newly_ready,
+                                      bool flush_partial,
+                                      std::vector<muon::edm::FrameLease>& out_leases,
+                                      muon::pipeline::StageExecContext& ctx,
+                                      std::string& error_out);
+
+  void MarkRetired(std::uint64_t event_key);
+
+  muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
+  muon::edm::SlotId events_slot_{muon::edm::kInvalidSlotId};
+  muon::edm::SlotId ev_clusters_slot_{muon::edm::kInvalidSlotId};
+  std::size_t window_triggers_{256U};
+  std::size_t events_per_frame_{16U};
+  std::size_t expected_layers_{3U};
+  double tick_ns_{8.0};
+  std::size_t max_retired_keys_{8192U};
+  std::map<std::uint64_t, OpenEvent> open_events_{};
+  std::deque<std::uint64_t> open_order_{};
+  std::unordered_set<std::uint64_t> retired_set_{};
+  std::deque<std::uint64_t> retired_fifo_{};
+  std::deque<OpenEvent> buffered_events_{};
+  std::uint64_t emitted_batches_{0U};
+};
+
+void RegisterTriggerEventBuilderStage();
+
+}  // namespace muon::recon

@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include <CLI/CLI.hpp>
 #include <nlohmann/json.hpp>
 
 #include "muon/calibration/baseline_extractor.hh"
@@ -16,6 +17,7 @@
 #include "muon/calibration/threshold_builder.hh"
 #include "muon/conditions/campaign_config.hh"
 #include "muon/conditions/channel_map.hh"
+#include "muon/conditions/cli_config_env.hh"
 #include "muon/conditions/conditions_store.hh"
 #include "muon/conditions/schema_validator.hh"
 #include "muon/conditions/tabular_csv.hh"
@@ -197,26 +199,6 @@ std::string ResolveContractsDir(const std::string& cli_contracts_dir) {
   return {};
 }
 
-void PrintUsage() {
-  std::cerr << "Usage:\n"
-            << "  muon_calib extract --input <baseline_run_dir|mcap|dat> --out-csv <path>\n"
-            << "                     [--out-meta <path>] [--channel-map <legacy_dir|csv>]\n"
-            << "                     [--conditions-db <dir>] [--contracts-dir <dir>]\n"
-            << "                     [--regime QUIET|EXCAVATING]\n"
-            << "                     [--hv on_nominal|on_reduced|off|unknown]\n"
-            << "                     [--device-id <id>] [--campaign-id <id>] [--snapshot-id <id>]\n"
-            << "                     [--threads <N>] [--valid-from-utc-ns <ns>] [--iov-tag <tag>]\n\n"
-            << "  muon_calib build-thresholds --pedestal-csv <path> --campaign-config <toml|json>\n"
-            << "                              --out-csv <path> [--out-meta <path>]\n"
-            << "                              [--daq-th-csv <path>] [--channel-map <legacy_dir|csv>]\n"
-            << "                              [--conditions-db <dir>] [--contracts-dir <dir>]\n"
-            << "                              [--hot-mask adm:chip:ch,...]\n"
-            << "                              [--pedestal-meta <path>] [--device-id <id>]\n"
-            << "                              [--snapshot-id <id>]\n"
-            << "                              [--field-relative-mode legacy_two_sided|negative_going_exact]\n\n"
-            << "  muon_calib inspect --input <csv|meta.json> [--contracts-dir <dir>]\n";
-}
-
 void PrintErrorJson(std::string_view subcommand, std::string_view error) {
   const nlohmann::json j{
       {"ok", false},
@@ -226,87 +208,41 @@ void PrintErrorJson(std::string_view subcommand, std::string_view error) {
   std::cout << j.dump(2) << "\n";
 }
 
-int RunExtract(int argc, char** argv) {
+struct ExtractCliOptions {
   std::string input_path;
   std::string out_csv;
   std::string out_meta;
   std::string channel_map_path;
   std::string conditions_db_dir;
   std::string contracts_dir;
-  std::string iov_tag = muon::calibration::kPedestalIovDefaultTag;
-  std::int64_t valid_from_utc_ns = 0;
+  std::string iov_tag{muon::calibration::kPedestalIovDefaultTag};
+  std::int64_t valid_from_utc_ns{0};
+  std::string regime_str;
+  std::string hv_str;
+  std::size_t threads{1U};
   muon::calibration::BaselineExtractorConfig cfg{};
+};
 
-  for (int i = 2; i < argc; ++i) {
-    const std::string_view arg = argv[i];
-    auto next_val = [&](std::string& dst) -> bool {
-      if (i + 1 >= argc) {
-        PrintErrorJson("extract", "missing value for option " + std::string(arg));
-        return false;
-      }
-      dst = argv[++i];
-      return true;
-    };
+int RunExtract(const ExtractCliOptions& opt) {
+  const std::string& input_path = opt.input_path;
+  const std::string& out_csv = opt.out_csv;
+  const std::string& out_meta = opt.out_meta;
+  const std::string& channel_map_path = opt.channel_map_path;
+  const std::string& conditions_db_dir = opt.conditions_db_dir;
+  const std::string& contracts_dir = opt.contracts_dir;
+  const std::string& iov_tag = opt.iov_tag;
+  const std::int64_t valid_from_utc_ns = opt.valid_from_utc_ns;
+  muon::calibration::BaselineExtractorConfig cfg = opt.cfg;
+  cfg.num_threads = opt.threads;
 
-    if (arg == "--input") {
-      if (!next_val(input_path)) return kExitUsage;
-    } else if (arg == "--out-csv") {
-      if (!next_val(out_csv)) return kExitUsage;
-    } else if (arg == "--out-meta") {
-      if (!next_val(out_meta)) return kExitUsage;
-    } else if (arg == "--channel-map") {
-      if (!next_val(channel_map_path)) return kExitUsage;
-    } else if (arg == "--conditions-db") {
-      if (!next_val(conditions_db_dir)) return kExitUsage;
-    } else if (arg == "--contracts-dir") {
-      if (!next_val(contracts_dir)) return kExitUsage;
-    } else if (arg == "--regime") {
-      std::string v;
-      if (!next_val(v)) return kExitUsage;
-      if (!muon::calibration::ParseOperatingRegime(v, cfg.regime)) {
-        PrintErrorJson("extract", "invalid --regime (expected QUIET or EXCAVATING): " + v);
-        return kExitUsage;
-      }
-    } else if (arg == "--hv") {
-      std::string v;
-      if (!next_val(v)) return kExitUsage;
-      if (!muon::calibration::ParseHvState(v, cfg.hv_state)) {
-        PrintErrorJson("extract", "invalid --hv: " + v);
-        return kExitUsage;
-      }
-    } else if (arg == "--device-id") {
-      if (!next_val(cfg.device_id)) return kExitUsage;
-    } else if (arg == "--campaign-id") {
-      if (!next_val(cfg.campaign_id)) return kExitUsage;
-    } else if (arg == "--snapshot-id") {
-      if (!next_val(cfg.snapshot_id)) return kExitUsage;
-    } else if (arg == "--threads") {
-      std::string v;
-      if (!next_val(v)) return kExitUsage;
-      std::int64_t n = 0;
-      if (!muon::conditions::ParseInt64Classic(v, n) || n < 1 || n > 64) {
-        PrintErrorJson("extract", "invalid --threads value: " + v);
-        return kExitUsage;
-      }
-      cfg.num_threads = static_cast<std::size_t>(n);
-    } else if (arg == "--valid-from-utc-ns") {
-      std::string v;
-      if (!next_val(v)) return kExitUsage;
-      if (!muon::conditions::ParseInt64Classic(v, valid_from_utc_ns) || valid_from_utc_ns < 0) {
-        PrintErrorJson("extract", "invalid --valid-from-utc-ns value: " + v);
-        return kExitUsage;
-      }
-    } else if (arg == "--iov-tag") {
-      if (!next_val(iov_tag)) return kExitUsage;
-    } else if (arg == "--help" || arg == "-h") {
-      PrintUsage();
-      return kExitOk;
-    } else {
-      PrintErrorJson("extract", "unknown option: " + std::string(arg));
-      return kExitUsage;
-    }
+  if (!opt.regime_str.empty() && !muon::calibration::ParseOperatingRegime(opt.regime_str, cfg.regime)) {
+    PrintErrorJson("extract", "invalid --regime (expected QUIET or EXCAVATING): " + opt.regime_str);
+    return kExitUsage;
   }
-
+  if (!opt.hv_str.empty() && !muon::calibration::ParseHvState(opt.hv_str, cfg.hv_state)) {
+    PrintErrorJson("extract", "invalid --hv: " + opt.hv_str);
+    return kExitUsage;
+  }
   if (input_path.empty() || out_csv.empty()) {
     PrintErrorJson("extract", "--input and --out-csv are required");
     return kExitUsage;
@@ -429,7 +365,7 @@ int RunExtract(int argc, char** argv) {
   return kExitOk;
 }
 
-int RunBuildThresholds(int argc, char** argv) {
+struct BuildThresholdsCliOptions {
   std::string pedestal_csv_path;
   std::string pedestal_meta_path;
   std::string campaign_config_path;
@@ -440,57 +376,29 @@ int RunBuildThresholds(int argc, char** argv) {
   std::string conditions_db_dir;
   std::string contracts_dir;
   std::string hot_mask_arg;
+  std::string field_relative_mode_str;
   muon::calibration::ThresholdBuilderOptions opts{};
+};
 
-  for (int i = 2; i < argc; ++i) {
-    const std::string_view arg = argv[i];
-    auto next_val = [&](std::string& dst) -> bool {
-      if (i + 1 >= argc) {
-        PrintErrorJson("build-thresholds", "missing value for option " + std::string(arg));
-        return false;
-      }
-      dst = argv[++i];
-      return true;
-    };
+int RunBuildThresholds(const BuildThresholdsCliOptions& opt) {
+  const std::string& pedestal_csv_path = opt.pedestal_csv_path;
+  const std::string& pedestal_meta_path = opt.pedestal_meta_path;
+  const std::string& campaign_config_path = opt.campaign_config_path;
+  const std::string& out_csv = opt.out_csv;
+  const std::string& out_meta = opt.out_meta;
+  const std::string& daq_th_csv = opt.daq_th_csv;
+  const std::string& channel_map_path = opt.channel_map_path;
+  const std::string& conditions_db_dir = opt.conditions_db_dir;
+  const std::string& contracts_dir = opt.contracts_dir;
+  const std::string& hot_mask_arg = opt.hot_mask_arg;
+  muon::calibration::ThresholdBuilderOptions opts = opt.opts;
 
-    if (arg == "--pedestal-csv") {
-      if (!next_val(pedestal_csv_path)) return kExitUsage;
-    } else if (arg == "--pedestal-meta") {
-      if (!next_val(pedestal_meta_path)) return kExitUsage;
-    } else if (arg == "--campaign-config") {
-      if (!next_val(campaign_config_path)) return kExitUsage;
-    } else if (arg == "--out-csv") {
-      if (!next_val(out_csv)) return kExitUsage;
-    } else if (arg == "--out-meta") {
-      if (!next_val(out_meta)) return kExitUsage;
-    } else if (arg == "--daq-th-csv") {
-      if (!next_val(daq_th_csv)) return kExitUsage;
-    } else if (arg == "--channel-map") {
-      if (!next_val(channel_map_path)) return kExitUsage;
-    } else if (arg == "--conditions-db") {
-      if (!next_val(conditions_db_dir)) return kExitUsage;
-    } else if (arg == "--contracts-dir") {
-      if (!next_val(contracts_dir)) return kExitUsage;
-    } else if (arg == "--hot-mask") {
-      if (!next_val(hot_mask_arg)) return kExitUsage;
-    } else if (arg == "--device-id") {
-      if (!next_val(opts.device_id)) return kExitUsage;
-    } else if (arg == "--snapshot-id") {
-      if (!next_val(opts.snapshot_id)) return kExitUsage;
-    } else if (arg == "--field-relative-mode") {
-      std::string v;
-      if (!next_val(v)) return kExitUsage;
-      if (!muon::calibration::ParseFieldRelativeMode(v, opts.field_relative_mode)) {
-        PrintErrorJson("build-thresholds", "invalid --field-relative-mode: " + v);
-        return kExitUsage;
-      }
-    } else if (arg == "--help" || arg == "-h") {
-      PrintUsage();
-      return kExitOk;
-    } else {
-      PrintErrorJson("build-thresholds", "unknown option: " + std::string(arg));
-      return kExitUsage;
-    }
+  if (!opt.field_relative_mode_str.empty() &&
+      !muon::calibration::ParseFieldRelativeMode(opt.field_relative_mode_str,
+                                                 opts.field_relative_mode)) {
+    PrintErrorJson("build-thresholds",
+                   "invalid --field-relative-mode: " + opt.field_relative_mode_str);
+    return kExitUsage;
   }
 
   if (pedestal_csv_path.empty() || campaign_config_path.empty() || out_csv.empty()) {
@@ -671,32 +579,14 @@ int RunBuildThresholds(int argc, char** argv) {
   return passed ? kExitOk : kExitFail;
 }
 
-int RunInspect(int argc, char** argv) {
+struct InspectCliOptions {
   std::string input_path;
   std::string contracts_dir;
+};
 
-  for (int i = 2; i < argc; ++i) {
-    const std::string_view arg = argv[i];
-    if (arg == "--input") {
-      if (i + 1 >= argc) {
-        PrintErrorJson("inspect", "missing value for --input");
-        return kExitUsage;
-      }
-      input_path = argv[++i];
-    } else if (arg == "--contracts-dir") {
-      if (i + 1 >= argc) {
-        PrintErrorJson("inspect", "missing value for --contracts-dir");
-        return kExitUsage;
-      }
-      contracts_dir = argv[++i];
-    } else if (arg == "--help" || arg == "-h") {
-      PrintUsage();
-      return kExitOk;
-    } else {
-      PrintErrorJson("inspect", "unknown option: " + std::string(arg));
-      return kExitUsage;
-    }
-  }
+int RunInspect(const InspectCliOptions& opt) {
+  const std::string& input_path = opt.input_path;
+  const std::string& contracts_dir = opt.contracts_dir;
 
   if (input_path.empty()) {
     PrintErrorJson("inspect", "--input is required");
@@ -844,26 +734,127 @@ int RunInspect(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  CLI::App app{"muon_calib — Pedestal extraction, threshold generation & calibration inspector"};
+  app.require_subcommand(1);
+  app.fallthrough();
+  muon::conditions::ConfigureCliConfigFile(
+      app, "--cli-config", "MUON_CALIB_CLI_CONFIG", "Read CLI11 options from TOML/INI file", argc,
+      argv);
+
+  ExtractCliOptions extract_opt;
+  CLI::App* cmd_extract =
+      app.add_subcommand("extract", "Extract pedestal baselines from raw baseline run");
+  cmd_extract->add_option("--input", extract_opt.input_path, "Baseline run dir, .mcap, or .dat")
+      ->required()
+      ->envname("MUON_CALIB_EXTRACT_INPUT");
+  cmd_extract->add_option("--out-csv", extract_opt.out_csv, "Output pedestal CSV path")
+      ->required()
+      ->envname("MUON_CALIB_EXTRACT_OUT_CSV");
+  cmd_extract->add_option("--out-meta", extract_opt.out_meta, "Output pedestal metadata JSON");
+  cmd_extract->add_option("--channel-map", extract_opt.channel_map_path,
+                          "Channel map legacy dir or CSV")
+      ->envname("MUON_CALIB_CHANNEL_MAP");
+  cmd_extract->add_option("--conditions-db", extract_opt.conditions_db_dir, "Conditions SQLite dir")
+      ->envname("MUON_CALIB_CONDITIONS_DB");
+  cmd_extract->add_option("--contracts-dir", extract_opt.contracts_dir, "Contracts JSON schema dir")
+      ->envname("MUON_CALIB_CONTRACTS_DIR");
+  cmd_extract->add_option("--regime", extract_opt.regime_str, "Operating regime (QUIET|EXCAVATING)")
+      ->envname("MUON_CALIB_REGIME");
+  cmd_extract->add_option("--hv", extract_opt.hv_str,
+                          "HV state (on_nominal|on_reduced|off|unknown)")
+      ->envname("MUON_CALIB_HV");
+  cmd_extract->add_option("--device-id", extract_opt.cfg.device_id, "Detector/device ID")
+      ->envname("MUON_CALIB_DEVICE_ID");
+  cmd_extract->add_option("--campaign-id", extract_opt.cfg.campaign_id, "Campaign ID")
+      ->envname("MUON_CALIB_CAMPAIGN_ID");
+  cmd_extract->add_option("--snapshot-id", extract_opt.cfg.snapshot_id, "Snapshot ID")
+      ->envname("MUON_CALIB_SNAPSHOT_ID");
+  cmd_extract->add_option("--threads", extract_opt.threads, "Worker thread count [1..64]")
+      ->check(CLI::Range(1ULL, 64ULL))
+      ->envname("MUON_CALIB_THREADS");
+  cmd_extract->add_option("--valid-from-utc-ns", extract_opt.valid_from_utc_ns,
+                          "Pedestal IOV start UTC nanoseconds")
+      ->check(CLI::NonNegativeNumber);
+  cmd_extract->add_option("--iov-tag", extract_opt.iov_tag, "Pedestal IOV tag");
+
+  BuildThresholdsCliOptions build_opt;
+  CLI::App* cmd_build =
+      app.add_subcommand("build-thresholds", "Generate DAQ trigger thresholds from pedestals");
+  cmd_build->add_option("--pedestal-csv", build_opt.pedestal_csv_path, "Input pedestal CSV")
+      ->required()
+      ->envname("MUON_CALIB_THRESHOLD_PEDESTAL_CSV");
+  cmd_build->add_option("--pedestal-meta", build_opt.pedestal_meta_path,
+                        "Input pedestal metadata JSON");
+  cmd_build->add_option("--campaign-config", build_opt.campaign_config_path,
+                        "Campaign config TOML/JSON")
+      ->required()
+      ->envname("MUON_CALIB_THRESHOLD_CAMPAIGN_CONFIG");
+  cmd_build->add_option("--out-csv", build_opt.out_csv, "Output threshold config CSV")
+      ->required()
+      ->envname("MUON_CALIB_THRESHOLD_OUT_CSV");
+  cmd_build->add_option("--out-meta", build_opt.out_meta, "Output threshold metadata JSON");
+  cmd_build->add_option("--daq-th-csv", build_opt.daq_th_csv, "Output DAQ wire threshold CSV");
+  cmd_build->add_option("--channel-map", build_opt.channel_map_path,
+                        "Channel map legacy dir or CSV")
+      ->envname("MUON_CALIB_CHANNEL_MAP");
+  cmd_build->add_option("--conditions-db", build_opt.conditions_db_dir, "Conditions SQLite dir")
+      ->envname("MUON_CALIB_CONDITIONS_DB");
+  cmd_build->add_option("--contracts-dir", build_opt.contracts_dir, "Contracts JSON schema dir")
+      ->envname("MUON_CALIB_CONTRACTS_DIR");
+  cmd_build->add_option("--hot-mask", build_opt.hot_mask_arg,
+                        "Comma-separated adm:chip:ch hot strip mask");
+  cmd_build->add_option("--device-id", build_opt.opts.device_id, "Detector/device ID")
+      ->envname("MUON_CALIB_DEVICE_ID");
+  cmd_build->add_option("--snapshot-id", build_opt.opts.snapshot_id, "Snapshot ID")
+      ->envname("MUON_CALIB_SNAPSHOT_ID");
+  cmd_build->add_option("--field-relative-mode", build_opt.field_relative_mode_str,
+                        "Threshold mode (legacy_two_sided|negative_going_exact)");
+
+  InspectCliOptions inspect_opt;
+  CLI::App* cmd_inspect =
+      app.add_subcommand("inspect", "Inspect and validate calibration CSV or metadata JSON");
+  cmd_inspect->add_option("--input", inspect_opt.input_path, "Input CSV or meta JSON path")
+      ->required()
+      ->envname("MUON_CALIB_INSPECT_INPUT");
+  cmd_inspect->add_option("--contracts-dir", inspect_opt.contracts_dir,
+                          "Contracts JSON schema dir")
+      ->envname("MUON_CALIB_CONTRACTS_DIR");
+
   if (argc < 2) {
-    PrintUsage();
+    PrintErrorJson("muon_calib",
+                   "subcommand required (extract|build-thresholds|inspect); pass --help for usage");
     return kExitUsage;
   }
 
-  const std::string_view cmd = argv[1];
-  if (cmd == "extract") {
-    return RunExtract(argc, argv);
-  }
-  if (cmd == "build-thresholds") {
-    return RunBuildThresholds(argc, argv);
-  }
-  if (cmd == "inspect") {
-    return RunInspect(argc, argv);
-  }
-  if (cmd == "--help" || cmd == "-h") {
-    PrintUsage();
-    return kExitOk;
+  try {
+    app.parse(argc, argv);
+  } catch (const CLI::CallForHelp& e) {
+    return app.exit(e);
+  } catch (const CLI::ParseError& e) {
+    std::string subcmd = "muon_calib";
+    if (cmd_extract->parsed()) {
+      subcmd = "extract";
+    } else if (cmd_build->parsed()) {
+      subcmd = "build-thresholds";
+    } else if (cmd_inspect->parsed()) {
+      subcmd = "inspect";
+    } else if (argc >= 2 && argv[1][0] != '-') {
+      subcmd = argv[1];
+    }
+    PrintErrorJson(subcmd, e.what());
+    return kExitUsage;
   }
 
-  PrintErrorJson(cmd, "unknown subcommand (expected extract, build-thresholds, or inspect)");
+  if (cmd_extract->parsed()) {
+    return RunExtract(extract_opt);
+  }
+  if (cmd_build->parsed()) {
+    return RunBuildThresholds(build_opt);
+  }
+  if (cmd_inspect->parsed()) {
+    return RunInspect(inspect_opt);
+  }
+
+  PrintErrorJson("muon_calib", "unknown subcommand (expected extract, build-thresholds, or inspect)");
   return kExitUsage;
 }

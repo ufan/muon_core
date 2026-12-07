@@ -1,0 +1,59 @@
+# T5 Hybrid: Planar Micromegas + TPC Pad Drift Readout Merged Into Canonical Track Fitter
+
+[pipeline]
+name = "T5_hybrid_planar_tpc"
+workers = 0
+readout_depot_capacity = 16
+event_depot_capacity = 16
+max_inflight = 8
+metrics = "basic"
+
+[conditions]
+detector_model = "shentie"
+site_config_dir = "legacy/config/shentie"
+signal_polarity = "negative"
+seed_sn = 3.0
+neighbor_sn = 2.0
+min_signal_adc = 20.0
+max_track_rmse_mm = 5.0
+
+[[sources]]
+id = "planar"
+kind = "edm"
+
+[[sources]]
+id = "tpc"
+kind = "edm"
+
+[[stages]]
+id = "planar_sp"
+type = "PlanarSpacePointBuilder"
+from = ["planar"]
+ports = { events = "events", clusters = "event.clusters", spacepoints = "spacepoints.planar" }
+
+[[stages]]
+id = "tpc_hit"
+type = "TpcDriftHitBuilder"
+from = ["tpc"]
+ports = { waveforms = "digis.waveform", tpc_hits = "hits.tpc" }
+params = { layer = 3, v_drift_mm_per_ns = 0.05, t0_ns = 0.0, z_offset_mm = -220.0 }
+
+# Merge planar SpacePoints & TpcHit3D across parallel readout sources into canonical SpacePoint3D:
+[[stages]]
+id = "sp_merge"
+type = "SpacePointMerger"
+from = ["planar_sp", "tpc_hit"]
+ports = { events = "events", spacepoints_a = "spacepoints.planar", tpc_hits = "hits.tpc", spacepoints = "spacepoints" }
+
+[[stages]]
+id = "track_fitter"
+type = "RansacWeightedTrackFitter"
+from = ["sp_merge"]
+ports = { events = "events", spacepoints = "spacepoints", tracks = "tracks" }
+params = { min_layers = 4 }
+
+[[outputs]]
+id = "default"
+kind = "jsonl"
+from = "track_fitter"
+columns = ["tracks", "spacepoints"]

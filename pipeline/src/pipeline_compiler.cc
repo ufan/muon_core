@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -111,6 +114,16 @@ std::pair<std::string, std::string> DefaultSourceColumn(const SourceSpec& src) {
             src.column_type.empty() ? muon::edm::RawBytesSlice::kTypeName : src.column_type};
   }
   return {src.column_tag, src.column_type};
+}
+
+struct SourceReaderRegistryHolder {
+  std::mutex mu{};
+  std::unordered_map<std::string, PipelineCompiler::SourceSchemaReader> readers{};
+};
+
+SourceReaderRegistryHolder& SourceSchemaReaders() {
+  static SourceReaderRegistryHolder holder;
+  return holder;
 }
 
 bool ResolveConditions(const PipelineConfig& cfg,
@@ -396,6 +409,23 @@ DepotStatsSnapshot CompiledPipeline::DepotStats() const {
 
 namespace {
 
+void CommitSlotsIfStaged(muon::edm::BatchFrame& frame,
+                         const std::vector<muon::edm::SlotId>& slots) noexcept {
+  for (const muon::edm::SlotId s : slots) {
+    if (frame.SlotStaged(s)) {
+      frame.CommitSlotWritten(s);
+    }
+  }
+}
+
+void CommitAllStagedSlots(muon::edm::BatchFrame& frame) noexcept {
+  for (muon::edm::SlotId s = 0U; s < frame.slot_count(); ++s) {
+    if (frame.SlotStaged(s)) {
+      frame.CommitSlotWritten(s);
+    }
+  }
+}
+
 std::uint64_t CountSlotsRows(const muon::edm::BatchFrame& frame,
                              const std::vector<muon::edm::SlotId>& slots) noexcept {
   std::uint64_t total = 0U;
@@ -404,6 +434,26 @@ std::uint64_t CountSlotsRows(const muon::edm::BatchFrame& frame,
       const auto* col = frame.RawConstSlot(s);
       if (col != nullptr) {
         total += col->RowCount();
+      }
+    }
+  }
+  return total;
+}
+
+std::uint64_t CountAndRecordSlotsRows(const muon::edm::BatchFrame& frame,
+                                      const std::vector<muon::edm::SlotId>& slots,
+                                      NodeMetrics* metrics) noexcept {
+  std::uint64_t total = 0U;
+  for (std::size_t idx = 0U; idx < slots.size(); ++idx) {
+    const muon::edm::SlotId s = slots[idx];
+    if (frame.SlotWritten(s)) {
+      const auto* col = frame.RawConstSlot(s);
+      if (col != nullptr) {
+        const std::uint64_t rc = col->RowCount();
+        total += rc;
+        if (metrics != nullptr) {
+          metrics->RecordOutputColumnRows(idx, rc);
+        }
       }
     }
   }
@@ -481,6 +531,122 @@ class JoinHandleN final : public IJoinHandle {
   tbb::flow::function_node<TupleT, muon::edm::FrameLease> fn_;
 };
 
+// Bounded timestamp-window multi-stream join (`|ts_p - ts_0| <= window_ns`).
+class TimestampWindowJoinHandle final : public IJoinHandle {
+ public:
+  using TsFn = std::function<std::uint64_t(const muon::edm::FrameLease&, std::size_t)>;
+  using ProcFn = std::function<muon::edm::FrameLease(std::vector<muon::edm::FrameLease>)>;
+  using TaggedItem = std::pair<std::size_t, muon::edm::FrameLease>;
+  using MfNode = tbb::flow::multifunction_node<TaggedItem, std::tuple<muon::edm::FrameLease>>;
+  using InNode = tbb::flow::function_node<muon::edm::FrameLease, TaggedItem>;
+
+  TimestampWindowJoinHandle(tbb::flow::graph& g,
+                            std::size_t n_in,
+                            std::int64_t window_ns,
+                            TsFn ts_fn,
+                            ProcFn proc_fn)
+      : window_ns_(window_ns),
+        ts_fn_(std::move(ts_fn)),
+        proc_fn_(std::move(proc_fn)),
+        buffers_(n_in),
+        out_bcast_(g),
+        mf_(g, tbb::flow::serial,
+            [this](const TaggedItem& item, MfNode::output_ports_type& out_ports) {
+              OnArrive(item.first, item.second, out_ports);
+            }) {
+    inputs_.reserve(n_in);
+    for (std::size_t p = 0U; p < n_in; ++p) {
+      auto fn = std::make_unique<InNode>(
+          g, tbb::flow::unlimited, [p](const muon::edm::FrameLease& f) {
+            return TaggedItem{p, f};
+          });
+      tbb::flow::make_edge(*fn, mf_);
+      inputs_.push_back(std::move(fn));
+    }
+    tbb::flow::make_edge(tbb::flow::output_port<0>(mf_), out_bcast_);
+  }
+
+  tbb::flow::receiver<muon::edm::FrameLease>& InputPort(std::size_t idx) override {
+    return *inputs_.at(idx);
+  }
+
+  tbb::flow::sender<muon::edm::FrameLease>& OutputSender() override { return out_bcast_; }
+
+ private:
+  struct StampedFrame {
+    std::uint64_t ts_ns{0};
+    muon::edm::FrameLease lease{};
+  };
+
+  void OnArrive(std::size_t port,
+                const muon::edm::FrameLease& lease,
+                MfNode::output_ports_type& out_ports) {
+    if (!lease.valid() || port >= buffers_.size()) {
+      return;
+    }
+    const std::uint64_t ts = ts_fn_(lease, port);
+    buffers_[port].push_back(StampedFrame{ts, lease});
+    if (buffers_[port].size() > 4096U) {
+      buffers_[port].pop_front();
+    }
+
+    // Match buffered primary port-0 items when every secondary port has a sample within window_ns_.
+    std::size_t i0 = 0U;
+    while (i0 < buffers_[0].size()) {
+      const std::uint64_t t0 = buffers_[0][i0].ts_ns;
+      std::vector<std::size_t> best_idx(buffers_.size(), 0U);
+      bool all_matched = true;
+      for (std::size_t p = 1U; p < buffers_.size(); ++p) {
+        std::int64_t best_dt = window_ns_ + 1;
+        bool found = false;
+        for (std::size_t k = 0U; k < buffers_[p].size(); ++k) {
+          const std::int64_t diff =
+              static_cast<std::int64_t>(buffers_[p][k].ts_ns) - static_cast<std::int64_t>(t0);
+          const std::int64_t abs_dt = std::llabs(diff);
+          if (abs_dt <= window_ns_ && abs_dt < best_dt) {
+            best_dt = abs_dt;
+            best_idx[p] = k;
+            found = true;
+          }
+        }
+        if (!found) {
+          all_matched = false;
+          break;
+        }
+      }
+      if (!all_matched) {
+        ++i0;
+        continue;
+      }
+
+      std::vector<muon::edm::FrameLease> matched_inputs;
+      matched_inputs.reserve(buffers_.size());
+      matched_inputs.push_back(buffers_[0][i0].lease);
+      for (std::size_t p = 1U; p < buffers_.size(); ++p) {
+        matched_inputs.push_back(buffers_[p][best_idx[p]].lease);
+      }
+
+      buffers_[0].erase(buffers_[0].begin() + static_cast<std::ptrdiff_t>(i0));
+      for (std::size_t p = 1U; p < buffers_.size(); ++p) {
+        buffers_[p].erase(buffers_[p].begin() + static_cast<std::ptrdiff_t>(best_idx[p]));
+      }
+
+      muon::edm::FrameLease out_l = proc_fn_(std::move(matched_inputs));
+      if (out_l.valid()) {
+        std::get<0>(out_ports).try_put(std::move(out_l));
+      }
+    }
+  }
+
+  std::int64_t window_ns_{0};
+  TsFn ts_fn_{};
+  ProcFn proc_fn_{};
+  std::vector<std::deque<StampedFrame>> buffers_{};
+  std::vector<std::unique_ptr<InNode>> inputs_{};
+  tbb::flow::broadcast_node<muon::edm::FrameLease> out_bcast_;
+  MfNode mf_;
+};
+
 }  // namespace
 
 bool CompiledPipeline::Run(std::string& error_out) {
@@ -551,7 +717,8 @@ bool CompiledPipeline::Run(std::string& error_out) {
 
   bool has_stream_join = false;
   for (const auto& cs_ptr : impl_->stages) {
-    if (cs_ptr->desc.kind == NodeKind::kStreamJoin) {
+    if (cs_ptr->desc.kind == NodeKind::kStreamJoin ||
+        (cs_ptr->resolved_from.size() >= 2U && cs_ptr->stage->SupportsMultiFrameJoin())) {
       has_stream_join = true;
       break;
     }
@@ -573,7 +740,9 @@ bool CompiledPipeline::Run(std::string& error_out) {
       for (std::size_t p = 0U; p < cs_ptr->resolved_from.size(); ++p) {
         if (cs_ptr->resolved_from[p] == s.id) {
           has_any_consumer = true;
-          if (cs_ptr->desc.kind == NodeKind::kStreamJoin && p >= 1U) {
+          if ((cs_ptr->desc.kind == NodeKind::kStreamJoin ||
+               cs_ptr->stage->SupportsMultiFrameJoin()) &&
+              p >= 1U) {
             all_consumers_secondary_join = true;
           } else {
             all_consumers_secondary_join = false;
@@ -729,6 +898,8 @@ bool CompiledPipeline::Run(std::string& error_out) {
               lease->set_seq_no(seq);
               lease->set_event_key(ekey);
               lease->set_run_id(impl_->conditions.run_id);
+              CommitAllStagedSlots(*lease);
+              lease->FreezeHeader();
               if (!sr_raw->loop) {
                 primary_batches_emitted.fetch_add(1U, std::memory_order_relaxed);
               }
@@ -808,18 +979,35 @@ bool CompiledPipeline::Run(std::string& error_out) {
               ctx.run_id = impl_->conditions.run_id;
 
               std::vector<muon::edm::FrameLease> produced;
+              std::uint64_t streamed_rows = 0U;
+              ctx.window_emit = [&](muon::edm::FrameLease out_l) {
+                if (!out_l.valid() || failed.load(std::memory_order_acquire)) {
+                  return;
+                }
+                CommitAllStagedSlots(*out_l);
+                out_l->FreezeHeader();
+                streamed_rows += CountAndRecordSlotsRows(
+                    *out_l, stage_obj.output_slots, stage_obj.metrics.get());
+                emit_tap(out_l);
+                std::get<0>(out_ports).try_put(std::move(out_l));
+              };
               std::string err;
               const bool ok = stage_obj.stage->ProcessWindowed(in_lease, produced, ctx, err);
               const auto dt = static_cast<std::uint64_t>(
                   std::chrono::duration_cast<std::chrono::nanoseconds>(
                       std::chrono::steady_clock::now() - t0)
                       .count());
-              std::uint64_t r_out = 0U;
-              for (auto& out_l : produced) {
-                if (out_l.valid()) {
-                  r_out += CountSlotsRows(*out_l, stage_obj.output_slots);
-                  emit_tap(out_l);
-                  std::get<0>(out_ports).try_put(std::move(out_l));
+              std::uint64_t r_out = streamed_rows;
+              if (ok) {
+                for (auto& out_l : produced) {
+                  if (out_l.valid()) {
+                    CommitAllStagedSlots(*out_l);
+                    out_l->FreezeHeader();
+                    r_out += CountAndRecordSlotsRows(
+                        *out_l, stage_obj.output_slots, stage_obj.metrics.get());
+                    emit_tap(out_l);
+                    std::get<0>(out_ports).try_put(std::move(out_l));
+                  }
                 }
               }
               if (stage_obj.metrics) {
@@ -919,13 +1107,21 @@ bool CompiledPipeline::Run(std::string& error_out) {
           muon::edm::FrameLease out_lease;
           bool ok = true;
           std::string err;
-          if (stage_obj.desc.kind == NodeKind::kStreamJoin) {
+          if (stage_obj.desc.kind == NodeKind::kStreamJoin ||
+              stage_obj.stage->SupportsMultiFrameJoin()) {
             ok = stage_obj.stage->ProcessJoin(inputs, out_lease, ctx, err);
+            if (ok && out_lease.valid()) {
+              CommitAllStagedSlots(*out_lease);
+              out_lease->FreezeHeader();
+            }
           } else {
             // Fan-in parallel transform after broadcast: merge/reuse batch frame.
             out_lease = inputs[0];
             if (out_lease.valid()) {
               ok = stage_obj.stage->Process(*out_lease, ctx, err);
+              if (ok) {
+                CommitSlotsIfStaged(*out_lease, stage_obj.output_slots);
+              }
             }
           }
           const auto dt = static_cast<std::uint64_t>(
@@ -933,7 +1129,10 @@ bool CompiledPipeline::Run(std::string& error_out) {
                   std::chrono::steady_clock::now() - t0)
                   .count());
           const std::uint64_t r_out =
-              (ok && out_lease.valid()) ? CountSlotsRows(*out_lease, stage_obj.output_slots) : 0U;
+              (ok && out_lease.valid())
+                  ? CountAndRecordSlotsRows(*out_lease, stage_obj.output_slots,
+                                            stage_obj.metrics.get())
+                  : 0U;
           if (stage_obj.metrics) {
             stage_obj.metrics->RecordCall(r_in, r_out, dt, ok);
           }
@@ -945,7 +1144,18 @@ bool CompiledPipeline::Run(std::string& error_out) {
           return out_lease;
         };
 
-        if (n_in == 2U) {
+        const std::int64_t ts_window_ns =
+            (cs.desc.kind == NodeKind::kStreamJoin || stage_raw->SupportsMultiFrameJoin())
+                ? stage_raw->JoinTimestampWindowNs()
+                : 0;
+        if (ts_window_ns > 0) {
+          rt.join_handle = std::make_unique<TimestampWindowJoinHandle>(
+              graph, n_in, ts_window_ns,
+              [stage_raw](const muon::edm::FrameLease& f, std::size_t in_idx) {
+                return stage_raw->ExtractJoinTimestampNs(f, in_idx);
+              },
+              run_join);
+        } else if (n_in == 2U) {
           using Tup2 = std::tuple<muon::edm::FrameLease, muon::edm::FrameLease>;
           rt.join_handle = std::make_unique<JoinHandleN<2>>(
               graph, key_fn, [run_join](const Tup2& t) {
@@ -1005,7 +1215,10 @@ bool CompiledPipeline::Run(std::string& error_out) {
                   aux_lease->set_batch_id(join_key);
                   aux_lease->set_event_key(join_key);
                   aux_lease->set_seq_no(f0.seq_no());
+                  aux_lease->set_timestamp_ns(f0->timestamp_ns());
                   aux_lease->set_run_id(impl_->conditions.run_id);
+                  CommitAllStagedSlots(*aux_lease);
+                  aux_lease->FreezeHeader();
                   aux_sr->bcast->try_put(std::move(aux_lease));
                 }
                 return f0;
@@ -1042,8 +1255,13 @@ bool CompiledPipeline::Run(std::string& error_out) {
                       std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - t0)
                           .count());
+                  if (ok) {
+                    CommitSlotsIfStaged(*lease, stage_obj.output_slots);
+                  }
                   const std::uint64_t r_out =
-                      ok ? CountSlotsRows(*lease, stage_obj.output_slots) : 0U;
+                      ok ? CountAndRecordSlotsRows(*lease, stage_obj.output_slots,
+                                                   stage_obj.metrics.get())
+                         : 0U;
                   if (stage_obj.metrics) {
                     stage_obj.metrics->RecordCall(r_in, r_out, dt, ok);
                   }
@@ -1134,6 +1352,24 @@ bool CompiledPipeline::Run(std::string& error_out) {
 
         if (cs.desc.kind == NodeKind::kOrderedWindow) {
           std::vector<muon::edm::FrameLease> flushed;
+          std::uint64_t flushed_frames = 0U;
+          std::uint64_t flushed_rows = 0U;
+          ctx.window_emit = [&](muon::edm::FrameLease fl) {
+            if (!fl.valid()) {
+              return;
+            }
+            CommitAllStagedSlots(*fl);
+            fl->FreezeHeader();
+            ++flushed_frames;
+            flushed_rows += CountAndRecordSlotsRows(*fl, cs.output_slots, cs.metrics.get());
+            if (cs.tap_hook.load(std::memory_order_acquire) != nullptr) {
+              rt.tap_bcast->try_put(fl);
+            }
+            rt.out_bcast->try_put(std::move(fl));
+            // Drain immediately so bounded EventDepot capacity recycles before
+            // the next FlushWindowed batch calls AcquireBlocking(), even at workers=1.
+            graph.wait_for_all();
+          };
           std::string err;
           const auto t0 = std::chrono::steady_clock::now();
           const bool ok = cs.stage->FlushWindowed(flushed, ctx, err);
@@ -1148,12 +1384,13 @@ bool CompiledPipeline::Run(std::string& error_out) {
             record_error("FlushWindowed failed on '" + cs.cfg.id + "': " + err);
             break;
           }
-          std::uint64_t flushed_frames = 0U;
-          std::uint64_t flushed_rows = 0U;
           for (auto& fl : flushed) {
             if (fl.valid()) {
+              CommitAllStagedSlots(*fl);
+              fl->FreezeHeader();
               ++flushed_frames;
-              flushed_rows += CountSlotsRows(*fl, cs.output_slots);
+              flushed_rows +=
+                  CountAndRecordSlotsRows(*fl, cs.output_slots, cs.metrics.get());
               if (cs.tap_hook.load(std::memory_order_acquire) != nullptr) {
                 rt.tap_bcast->try_put(fl);
               }
@@ -1181,7 +1418,10 @@ bool CompiledPipeline::Run(std::string& error_out) {
             break;
           }
           if (final_lease.valid()) {
-            const std::uint64_t final_rows = CountSlotsRows(*final_lease, cs.output_slots);
+            CommitAllStagedSlots(*final_lease);
+            final_lease->FreezeHeader();
+            const std::uint64_t final_rows =
+                CountAndRecordSlotsRows(*final_lease, cs.output_slots, cs.metrics.get());
             if (cs.metrics) {
               cs.metrics->RecordFlush(1U, final_rows, dt, true);
             }
@@ -1401,8 +1641,7 @@ bool LoadPipelineConfigFromTomlString(std::string_view toml_text,
         if (auto v = (*ot)["id"].value<std::string>()) os.id = *v;
         if (auto v = (*ot)["kind"].value<std::string>()) os.kind = *v;
         if (auto v = (*ot)["from"].value<std::string>()) os.from = *v;
-        if (auto v = (*ot)["path"].value<std::string>())
-          os.path = ResolveConfigPath(base_dir, *v);
+        if (auto v = (*ot)["path"].value<std::string>()) os.path = *v;
         if (const auto* cols = (*ot)["columns"].as_array()) {
           for (const auto& ce : *cols) {
             if (auto cs_v = ce.value<std::string>()) os.columns.push_back(*cs_v);
@@ -1418,6 +1657,13 @@ bool LoadPipelineConfigFromTomlString(std::string_view toml_text,
 
   out = std::move(cfg);
   return true;
+}
+
+void PipelineCompiler::RegisterSourceSchemaReader(std::string kind,
+                                                  SourceSchemaReader reader) {
+  auto& holder = SourceSchemaReaders();
+  std::lock_guard<std::mutex> lock(holder.mu);
+  holder.readers[std::move(kind)] = std::move(reader);
 }
 
 bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
@@ -1530,6 +1776,15 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
   if (topo_all.size() != cfg.stages.size()) {
     error_out = "Pipeline DAG contains a cycle";
     return false;
+  }
+
+  for (const auto& os : cfg.outputs) {
+    if (!os.from.empty() && orig_stage_idx.count(os.from) == 0U &&
+        src_map.count(os.from) == 0U) {
+      error_out =
+          "Output '" + os.id + "' references nonexistent stage/source '" + os.from + "'";
+      return false;
+    }
   }
 
   // Instantiate all stage descriptors once to inspect full schema before --until/--from slicing.
@@ -1649,6 +1904,31 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
     }
   } else {
     for (const auto& s : cfg.sources) {
+      auto pre_it = opts.preattached_sources.find(s.id);
+      if (pre_it != opts.preattached_sources.end() && pre_it->second) {
+        if (!pre_it->second->DeclareOutputColumns(schema, s.id, error_out)) {
+          return false;
+        }
+        compiled->impl_->sources[s.id] = pre_it->second;
+        continue;
+      }
+
+      PipelineCompiler::SourceSchemaReader reader;
+      {
+        auto& holder = SourceSchemaReaders();
+        std::lock_guard<std::mutex> lock(holder.mu);
+        auto rit = holder.readers.find(s.kind);
+        if (rit != holder.readers.end()) {
+          reader = rit->second;
+        }
+      }
+      if (reader && !s.path.empty()) {
+        if (!reader(s, schema, error_out)) {
+          return false;
+        }
+        continue;
+      }
+
       const auto [col_tag, col_type] = DefaultSourceColumn(s);
       if (!col_tag.empty() && !col_type.empty()) {
         if (schema.DeclareColumn(col_tag, col_type, s.id, &error_out) ==
@@ -1735,32 +2015,64 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
       return false;
     }
 
+    if (cs.metrics) {
+      std::vector<std::pair<std::string, std::string>> col_defs;
+      col_defs.reserve(cs.output_slots.size());
+      for (const auto s : cs.output_slots) {
+        if (const auto* spec = schema.Spec(s)) {
+          col_defs.emplace_back(spec->tag, spec->type_name);
+        }
+      }
+      cs.metrics->SetOutputColumns(std::move(col_defs));
+    }
+
     compiled->impl_->stage_index[cs.cfg.id] = compiled->impl_->stages.size();
     compiled->impl_->execution_order.push_back(cs.cfg.id);
     compiled->impl_->stages.push_back(std::move(cs_ptr));
   }
 
-  // Compute active leaf stages and rewrite config outputs when sliced by `--until`.
+  // Compute active leaf stages and validate/rewrite config outputs cleanly.
   for (const auto& cptr : compiled->impl_->stages) {
     if (has_downstream_consumer.count(cptr->cfg.id) == 0U) {
       compiled->impl_->active_output_stages.push_back(cptr->cfg.id);
     }
   }
-  if (!opts.until_stage.empty()) {
-    std::vector<OutputSpec> kept_outputs;
-    for (const auto& os : cfg.outputs) {
-      if (compiled->impl_->stage_index.count(os.from) > 0U) {
-        kept_outputs.push_back(os);
+  if (!cfg.outputs.empty()) {
+    std::vector<OutputSpec> resolved_outputs;
+    resolved_outputs.reserve(cfg.outputs.size());
+    for (auto os : cfg.outputs) {
+      if (os.from.empty()) {
+        if (!opts.until_stage.empty()) {
+          os.from = opts.until_stage;
+        } else if (!compiled->impl_->active_output_stages.empty()) {
+          os.from = compiled->impl_->active_output_stages.back();
+        }
+        resolved_outputs.push_back(std::move(os));
+        continue;
       }
+      const bool kept = (compiled->impl_->stage_index.count(os.from) > 0U) ||
+                        (src_map.count(os.from) > 0U);
+      if (kept) {
+        resolved_outputs.push_back(std::move(os));
+        continue;
+      }
+      // Single "default" output sliced via --until redirects to opts.until_stage;
+      // explicit multi-output or non-default pruned references fail fast.
+      if (!opts.until_stage.empty() && cfg.outputs.size() == 1U && os.id == "default") {
+        os.from = opts.until_stage;
+        resolved_outputs.push_back(std::move(os));
+        continue;
+      }
+      error_out = "Output '" + os.id + "' references pruned stage '" + os.from + "'";
+      return false;
     }
-    if (kept_outputs.empty()) {
-      OutputSpec def;
-      def.id = "default";
-      def.kind = "edm";
-      def.from = opts.until_stage;
-      kept_outputs.push_back(std::move(def));
-    }
-    compiled->impl_->config.outputs = std::move(kept_outputs);
+    compiled->impl_->config.outputs = std::move(resolved_outputs);
+  } else if (!opts.until_stage.empty()) {
+    OutputSpec def;
+    def.id = "default";
+    def.kind = "edm";
+    def.from = opts.until_stage;
+    compiled->impl_->config.outputs = {std::move(def)};
   }
 
   out = std::move(compiled);

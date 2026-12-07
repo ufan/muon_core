@@ -1,0 +1,358 @@
+#include "stages/linear_track_fitter.hh"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <vector>
+
+#include "muon/edm/batch_frame.hh"
+#include "muon/edm/canonical_tracks.hh"
+#include "muon/edm/flat_table.hh"
+#include "muon/pipeline/node_metrics.hh"
+#include "muon/pipeline/stage_registry.hh"
+#include "stages/track_fit_math.hh"
+
+namespace muon::recon {
+
+using namespace muon::edm;
+using namespace muon::pipeline;
+
+StageDescriptor LinearTrackFitter::Describe() const {
+  return {
+      "LinearTrackFitter",
+      NodeKind::kParallelTransform,
+      StageConcurrency::kParallel,
+      "Covariance-weighted 3D WLS track fitter across detector layers with N-1 fallback and 5-of-6 rescue",
+      {
+          {"events", "events", EventHeader::kTypeName, false, false},
+          {"spacepoints", "spacepoints", SpacePoint::kTypeName, true, false},
+          {"tracks", "tracks", Track::kTypeName, true, true},
+      },
+  };
+}
+
+bool LinearTrackFitter::Configure(const StageConfig& cfg,
+                                  const ConditionsBundle& conds,
+                                  const BatchSchema& schema,
+                                  std::string& error_out) {
+  const auto desc = Describe();
+  events_slot_ = ResolveConfiguredSlot(cfg, desc, "events", schema, false, error_out);
+  sp_slot_ = ResolveConfiguredSlot(cfg, desc, "spacepoints", schema, true, error_out);
+  tracks_slot_ = ResolveConfiguredSlot(cfg, desc, "tracks", schema, true, error_out);
+  min_layers_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(2, cfg.params.GetInt("min_layers", 3)));
+  max_candidates_per_layer_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(1, cfg.params.GetInt("max_candidates_per_layer", 64)));
+  max_combinations_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(64, cfg.params.GetInt("max_combinations", 16384)));
+  allow_single_missing_plane_ = cfg.params.GetBool("allow_single_missing_plane", true);
+  max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.max_track_rmse_mm);
+  return sp_slot_ != kInvalidSlotId && tracks_slot_ != kInvalidSlotId;
+}
+
+bool LinearTrackFitter::Process(BatchFrame& frame,
+                                StageExecContext& ctx,
+                                std::string& /*error_out*/) {
+  const auto& sp_tbl = frame.ConstColumn<SpacePoint>(sp_slot_);
+  auto& tracks_out = frame.MutableColumn<Track>(tracks_slot_);
+  tracks_out.clear_keep_capacity();
+
+  const FlatTable<EventHeader>* events =
+      (events_slot_ != kInvalidSlotId && frame.SlotWritten(events_slot_))
+          ? &frame.ConstColumn<EventHeader>(events_slot_)
+          : nullptr;
+
+  const TrackFitOptions full_opts{min_layers_, min_layers_, false,
+                                  max_rmse_mm_, kTrackFrameDetector};
+  const TrackFitOptions rescue_opts{min_layers_, min_layers_, allow_single_missing_plane_,
+                                    max_rmse_mm_, kTrackFrameDetector};
+
+  const std::size_t n_ev = sp_tbl.EventCount();
+  for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
+    const auto slice = sp_tbl.event_slice(ev_i);
+    if (slice.empty()) {
+      continue;
+    }
+
+    // Group SpacePoints by layer sorted by layer Z descending.
+    std::map<std::int8_t, std::vector<const SpacePoint*>> per_layer;
+    for (const auto& sp : slice) {
+      per_layer[sp.layer].push_back(&sp);
+    }
+    if (per_layer.size() < min_layers_) {
+      continue;
+    }
+
+    struct LayerBucket {
+      std::int8_t layer{-1};
+      double z_mm{0.0};
+      std::vector<const SpacePoint*> all{};
+      std::vector<const SpacePoint*> full_2d{};
+    };
+    std::vector<LayerBucket> buckets;
+    buckets.reserve(per_layer.size());
+    for (auto& kv : per_layer) {
+      LayerBucket lb;
+      lb.layer = kv.first;
+      lb.z_mm = kv.second[0]->z_mm;
+      if (kv.second.size() > max_candidates_per_layer_) {
+        kv.second.resize(max_candidates_per_layer_);
+      }
+      lb.all = std::move(kv.second);
+      for (const SpacePoint* p : lb.all) {
+        if ((p->quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY)) == 0U &&
+            p->cov_xx < 1e4f && p->cov_yy < 1e4f) {
+          lb.full_2d.push_back(p);
+        }
+      }
+      buckets.push_back(std::move(lb));
+    }
+    std::sort(buckets.begin(), buckets.end(), [](const LayerBucket& a, const LayerBucket& b) {
+      return a.z_mm > b.z_mm;
+    });
+
+    auto search_subset = [&](const std::vector<std::size_t>& sub,
+                             const TrackFitOptions& opts,
+                             Track& best_out,
+                             double& best_rmse_out) -> bool {
+      if (sub.size() < 2U) {
+        return false;
+      }
+      bool found = false;
+      best_rmse_out = std::numeric_limits<double>::max();
+      const std::size_t top_i = sub.front();
+      const std::size_t bot_i = sub.back();
+      const auto& top_pts = opts.allow_single_missing_plane ? buckets[top_i].all
+                                                            : buckets[top_i].full_2d;
+      const auto& bot_pts = opts.allow_single_missing_plane ? buckets[bot_i].all
+                                                            : buckets[bot_i].full_2d;
+      const double pred_gate =
+          (max_rmse_mm_ > 0.0) ? std::max(8.0, max_rmse_mm_ * std::sqrt(static_cast<double>(sub.size())) * 2.5)
+                               : 50.0;
+
+      // Also build X-only and Y-only per-layer views if anchor layer itself lacks 2D points.
+      const bool try_anchor = (!top_pts.empty() && !bot_pts.empty() && !opts.allow_single_missing_plane);
+      if (try_anchor && sub.size() >= 3U) {
+        std::size_t probes = 0U;
+        for (const SpacePoint* pt : buckets[top_i].full_2d) {
+          for (const SpacePoint* pb : buckets[bot_i].full_2d) {
+            if (++probes > max_combinations_) {
+              break;
+            }
+            const double dz = pb->z_mm - pt->z_mm;
+            if (std::fabs(dz) <= 1.0) continue;
+            const double kx = (pb->x_mm - pt->x_mm) / dz;
+            const double ky = (pb->y_mm - pt->y_mm) / dz;
+            const double x0 = pt->x_mm - kx * pt->z_mm;
+            const double y0 = pt->y_mm - ky * pt->z_mm;
+
+            std::vector<const SpacePoint*> chosen;
+            chosen.reserve(sub.size());
+            chosen.push_back(pt);
+            bool all_mids = true;
+            for (std::size_t si = 1U; si + 1U < sub.size(); ++si) {
+              const auto& mid_pts = buckets[sub[si]].full_2d;
+              const SpacePoint* best_mid = nullptr;
+              double best_d = pred_gate;
+              for (const SpacePoint* pm : mid_pts) {
+                const double d = std::hypot(pm->x_mm - (x0 + kx * pm->z_mm),
+                                            pm->y_mm - (y0 + ky * pm->z_mm));
+                if (d <= best_d) {
+                  best_d = d;
+                  best_mid = pm;
+                }
+              }
+              if (best_mid == nullptr) {
+                all_mids = false;
+                break;
+              }
+              chosen.push_back(best_mid);
+            }
+            if (!all_mids) continue;
+            chosen.push_back(pb);
+
+            Track cand{};
+            if (FitWeightedTrackFromPoints(chosen, opts, cand)) {
+              const double tot = std::hypot(cand.rmse_x_mm, cand.rmse_y_mm);
+              if (!found || tot < best_rmse_out) {
+                best_rmse_out = tot;
+                best_out = cand;
+                found = true;
+              }
+            }
+          }
+          if (probes > max_combinations_) break;
+        }
+        return found;
+      }
+
+      // Independent X(z) and Y(z) plane-decoupled search supporting 5-of-6 (3+2 or 2+3) rescue
+      // and arbitrary missing X or Y on anchor layers.
+      struct Cand1D {
+        double c0{0.0};
+        double slope{0.0};
+        double rmse{0.0};
+        std::vector<const SpacePoint*> pts{};
+      };
+      auto find_best_1d = [&](bool is_x, std::size_t req_min,
+                              std::vector<Cand1D>& out_cands) {
+        std::vector<std::vector<const SpacePoint*>> lpts;
+        for (std::size_t si : sub) {
+          std::vector<const SpacePoint*> v;
+          for (const SpacePoint* p : buckets[si].all) {
+            const bool ok_ax = is_x
+                                   ? ((p->quality_flags & kSpacePointSingleAxisY) == 0U && p->cov_xx < 1e4f)
+                                   : ((p->quality_flags & kSpacePointSingleAxisX) == 0U && p->cov_yy < 1e4f);
+            if (ok_ax) v.push_back(p);
+          }
+          if (!v.empty()) {
+            lpts.push_back(std::move(v));
+          }
+        }
+        if (lpts.size() < req_min) {
+          return;
+        }
+        const auto& a_pts = lpts.front();
+        const auto& b_pts = lpts.back();
+        const double max_1d = (max_rmse_mm_ > 0.0) ? max_rmse_mm_ : 15.0;
+        for (const SpacePoint* pa : a_pts) {
+          for (const SpacePoint* pb : b_pts) {
+            const double dz = pb->z_mm - pa->z_mm;
+            if (std::fabs(dz) <= 1.0) continue;
+            const double va = is_x ? pa->x_mm : pa->y_mm;
+            const double vb = is_x ? pb->x_mm : pb->y_mm;
+            const double slope = (vb - va) / dz;
+            const double c0 = va - slope * pa->z_mm;
+
+            std::vector<const SpacePoint*> seq;
+            seq.reserve(lpts.size());
+            seq.push_back(pa);
+            bool ok_mid = true;
+            for (std::size_t li = 1U; li + 1U < lpts.size(); ++li) {
+              const SpacePoint* best_m = nullptr;
+              double best_err = max_1d * 2.5;
+              for (const SpacePoint* pm : lpts[li]) {
+                const double vm = is_x ? pm->x_mm : pm->y_mm;
+                const double err = std::fabs(vm - (c0 + slope * pm->z_mm));
+                if (err <= best_err) {
+                  best_err = err;
+                  best_m = pm;
+                }
+              }
+              if (best_m == nullptr) {
+                ok_mid = false;
+                break;
+              }
+              seq.push_back(best_m);
+            }
+            if (!ok_mid) continue;
+            seq.push_back(pb);
+
+            double rss = 0.0;
+            for (const SpacePoint* pm : seq) {
+              const double vm = is_x ? pm->x_mm : pm->y_mm;
+              const double e = vm - (c0 + slope * pm->z_mm);
+              rss += e * e;
+            }
+            const double rmse = std::sqrt(rss / static_cast<double>(seq.size()));
+            if (rmse <= max_1d) {
+              out_cands.push_back(Cand1D{c0, slope, rmse, std::move(seq)});
+            }
+          }
+        }
+        std::sort(out_cands.begin(), out_cands.end(), [](const Cand1D& a, const Cand1D& b) {
+          if (a.pts.size() != b.pts.size()) return a.pts.size() > b.pts.size();
+          return a.rmse < b.rmse;
+        });
+        if (out_cands.size() > 8U) {
+          out_cands.resize(8U);
+        }
+      };
+
+      const std::size_t min_x = opts.allow_single_missing_plane && min_layers_ >= 3U
+                                    ? (min_layers_ - 1U)
+                                    : min_layers_;
+      std::vector<Cand1D> xcands, ycands;
+      find_best_1d(true, min_x, xcands);
+      find_best_1d(false, min_x, ycands);
+
+      for (const auto& xc : xcands) {
+        for (const auto& yc : ycands) {
+          std::vector<const SpacePoint*> combined;
+          combined.reserve(xc.pts.size() + yc.pts.size());
+          for (const SpacePoint* p : xc.pts) {
+            combined.push_back(p);
+          }
+          for (const SpacePoint* p : yc.pts) {
+            if (std::find(combined.begin(), combined.end(), p) == combined.end()) {
+              combined.push_back(p);
+            }
+          }
+          Track cand{};
+          if (FitWeightedTrackFromPoints(combined, opts, cand)) {
+            const double tot = std::hypot(cand.rmse_x_mm, cand.rmse_y_mm);
+            if (!found || tot < best_rmse_out) {
+              best_rmse_out = tot;
+              best_out = cand;
+              found = true;
+            }
+          }
+        }
+      }
+      return found;
+    };
+
+    bool found_best = false;
+    Track best_track{};
+    double best_rmse = std::numeric_limits<double>::max();
+
+    std::vector<std::size_t> all_idx(buckets.size());
+    for (std::size_t i = 0U; i < buckets.size(); ++i) {
+      all_idx[i] = i;
+    }
+    found_best = search_subset(all_idx, full_opts, best_track, best_rmse);
+
+    // Fallback 1: (N-1)-layer full-2D subset when N > min_layers_.
+    if (!found_best && buckets.size() > min_layers_) {
+      for (std::size_t drop = 0U; drop < buckets.size(); ++drop) {
+        std::vector<std::size_t> sub_idx;
+        sub_idx.reserve(buckets.size() - 1U);
+        for (std::size_t i = 0U; i < buckets.size(); ++i) {
+          if (i != drop) sub_idx.push_back(i);
+        }
+        Track sub_tr{};
+        double sub_rmse = 0.0;
+        if (search_subset(sub_idx, full_opts, sub_tr, sub_rmse)) {
+          if (!found_best || sub_rmse < best_rmse) {
+            found_best = true;
+            best_rmse = sub_rmse;
+            best_track = sub_tr;
+          }
+        }
+      }
+    }
+
+    // Fallback 2: 5-of-6 single-missing-plane rescue across all layers.
+    if (!found_best && allow_single_missing_plane_ && min_layers_ >= 3U) {
+      found_best = search_subset(all_idx, rescue_opts, best_track, best_rmse);
+    }
+
+    if (found_best) {
+      if (events != nullptr && ev_i < events->size()) {
+        best_track.t0_ns = (*events)[ev_i].t0_ns;
+      }
+      tracks_out.push_back(best_track);
+      if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
+        ctx.metrics->ObservePhysics("track_theta_deg", best_track.theta_deg, 0.0, 90.0, 45U);
+      }
+    }
+  }
+  return true;
+}
+
+void RegisterLinearTrackFitterStage() {
+  StageRegistry::Instance().RegisterType<LinearTrackFitter>();
+}
+
+}  // namespace muon::recon

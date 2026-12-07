@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -40,6 +41,7 @@ class ITableColumn {
   [[nodiscard]] virtual bool DeserializeBinary(const std::byte* data,
                                                std::size_t size,
                                                std::size_t& consumed) = 0;
+  virtual void VisitRows(std::size_t max_rows, ReflectedRowVisitor& visitor) const = 0;
 };
 
 namespace detail {
@@ -325,6 +327,17 @@ class FlatTable final : public ITableColumn {
     }
     consumed = pos;
     return true;
+  }
+
+  void VisitRows(std::size_t max_rows, ReflectedRowVisitor& visitor) const override {
+    const std::size_t count = std::min(rows_.size(), max_rows);
+    for (std::size_t r = 0; r < count; ++r) {
+      visitor.BeginRow(r);
+      ForEachReflectedField<T>([&](const auto& field) {
+        VisitReflectedValue(field.name, rows_[r].*(field.ptr), visitor);
+      });
+      visitor.EndRow(r);
+    }
   }
 
  private:

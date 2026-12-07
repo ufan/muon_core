@@ -5,6 +5,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -55,6 +56,19 @@ class ChannelMap {
   [[nodiscard]] const ChannelMappingEntry* Lookup(std::uint8_t adm,
                                                   std::uint8_t chip,
                                                   std::uint8_t ch) const noexcept;
+  // Lookup by packed FX3/ElecID32.
+  [[nodiscard]] const ChannelMappingEntry* LookupByElecId(std::uint32_t elec_id) const noexcept;
+
+  // Multi-candidate multiplexed channel helpers.
+  [[nodiscard]] const std::vector<ChannelMappingEntry>& MuxCandidates(
+      std::uint8_t adm,
+      std::uint8_t chip,
+      std::uint8_t ch) const noexcept;
+  [[nodiscard]] bool HasMuxMappings() const noexcept { return !mux_index_.empty(); }
+  void RegisterMuxCandidates(std::uint8_t adm,
+                             std::uint8_t chip,
+                             std::uint8_t ch,
+                             std::vector<ChannelMappingEntry> candidates);
 
   // Returns all connected entries on a given detector plane (layer, axis).
   [[nodiscard]] const std::vector<ChannelMappingEntry>& PlaneChannels(
@@ -109,6 +123,7 @@ class ChannelMap {
   std::size_t mapped_count_{0};
   std::size_t unconnected_count_{0};
   std::map<std::pair<std::int8_t, char>, std::vector<ChannelMappingEntry>> plane_index_{};
+  std::unordered_map<std::uint32_t, std::vector<ChannelMappingEntry>> mux_index_{};
 };
 
 // Read-only importer for legacy site configuration directories such as `legacy/config/shentie`

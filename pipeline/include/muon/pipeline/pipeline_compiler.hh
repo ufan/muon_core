@@ -2,10 +2,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "muon/edm/batch_frame.hh"
@@ -67,6 +69,7 @@ struct CompileOptions {
   std::optional<MetricsMode> override_metrics{};
   std::optional<ConditionsBundle> override_conditions{};
   std::shared_ptr<IDataSource> resume_source{};  // Explicit source used when `from_stage` is set
+  std::unordered_map<std::string, std::shared_ptr<IDataSource>> preattached_sources{};
 };
 
 struct DepotStatsSnapshot {
@@ -138,6 +141,11 @@ class CompiledPipeline {
 
 class PipelineCompiler {
  public:
+  using SourceSchemaReader = std::function<bool(
+      const SourceSpec&, muon::edm::BatchSchema&, std::string&)>;
+
+  static void RegisterSourceSchemaReader(std::string kind, SourceSchemaReader reader);
+
   // Validates DAG acyclicity, port types, single-writer slot immutability, --until/--from/--keep
   // slicing, loads plugins & conditions, resolves all SlotIds, and allocates depots.
   [[nodiscard]] static bool Compile(const PipelineConfig& cfg,

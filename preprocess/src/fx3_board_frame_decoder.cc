@@ -1,10 +1,14 @@
 #include "muon/preprocess/fx3_board_frame_decoder.hh"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 
 #include <muon/wire/fx3/codec.hh>
 #include <muon/wire/fx3/common.hh>
+#include <muon/wire/fx3/protocol.hh>
 
 namespace muon::preprocess {
 namespace {
@@ -30,8 +34,17 @@ inline void PutBe64(std::uint8_t* dst, std::uint64_t v) noexcept {
 }  // namespace
 
 struct Fx3BoardFrameDecoder::Impl {
-  muon::wire::fx3::WrappingTickUnwrapper32 tick_unwrapper{};
+  std::array<muon::wire::fx3::WrappingTickUnwrapper32, muon::wire::fx3::kMaxAdms>
+      adm_unwrappers{};
+  std::unordered_map<std::uint8_t, muon::wire::fx3::WrappingTickUnwrapper32> ext_unwrappers{};
   muon::wire::fx3::DecodedUsbFrame wire_decoded{};
+
+  muon::wire::fx3::WrappingTickUnwrapper32& UnwrapperFor(std::uint8_t source_index) {
+    if (source_index < muon::wire::fx3::kMaxAdms) {
+      return adm_unwrappers[source_index];
+    }
+    return ext_unwrappers[source_index];
+  }
 };
 
 Fx3BoardFrameDecoder::Fx3BoardFrameDecoder() : impl_(std::make_unique<Impl>()) {}
@@ -106,12 +119,25 @@ void HashDecodedFrame(muon::edm::Sha256Hasher& hasher,
 
 void Fx3BoardFrameDecoder::Reset() noexcept {
   if (impl_) {
-    impl_->tick_unwrapper.Reset();
+    for (auto& u : impl_->adm_unwrappers) {
+      u.Reset();
+    }
+    impl_->ext_unwrappers.clear();
   }
 }
 
 std::uint64_t Fx3BoardFrameDecoder::timestamp_wraps() const noexcept {
-  return impl_ ? impl_->tick_unwrapper.wrap_count() : 0U;
+  if (!impl_) {
+    return 0U;
+  }
+  std::uint64_t max_wraps = 0U;
+  for (const auto& u : impl_->adm_unwrappers) {
+    max_wraps = std::max(max_wraps, u.wrap_count());
+  }
+  for (const auto& kv : impl_->ext_unwrappers) {
+    max_wraps = std::max(max_wraps, kv.second.wrap_count());
+  }
+  return max_wraps;
 }
 
 bool Fx3BoardFrameDecoder::DecodeFrame(muon::edm::ByteSpan usb_frame,
@@ -134,7 +160,7 @@ bool Fx3BoardFrameDecoder::DecodeFrame(muon::edm::ByteSpan usb_frame,
   out.device_timestamp_ticks = wd.device_timestamp_ticks;
   out.unwrapped_device_ticks =
       (usb_frame.size >= muon::wire::fx3::kMinUsbFrameBytes && (usb_frame.size % 4U) == 0U)
-          ? impl_->tick_unwrapper.Unwrap(wd.device_timestamp_ticks)
+          ? impl_->UnwrapperFor(wd.source_index).Unwrap(wd.device_timestamp_ticks)
           : 0U;
   out.host_receive_mono_ns = ctx.host_receive_mono_ns;
   out.recorded_mono_ns = ctx.recorded_mono_ns;

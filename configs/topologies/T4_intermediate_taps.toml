@@ -15,7 +15,7 @@ signal_polarity = "negative"
 seed_sn = 3.0
 neighbor_sn = 2.0
 min_signal_adc = 20.0
-max_track_rmse_mm = 15.0
+max_track_rmse_mm = 3.0
 
 [[sources]]
 id = "primary"
@@ -71,7 +71,7 @@ from = ["strip_cluster"]
 id = "event_builder"
 type = "TriggerEventBuilder"
 from = ["centroid_fitter"]
-params = { window_triggers = 32, events_per_frame = 8 }
+params = { window_triggers = 256, events_per_frame = 8 }
 
 [[stages]]
 id = "spacepoint_builder"

@@ -39,6 +39,12 @@ struct LayerGeom {
   // Legacy alignmentbase row (8 numbers) & rotatebase 3x3 row-major matrix.
   std::array<double, 8> alignment_params{{0, 0, 0, 0, 0, 0, 0, 0}};
   std::array<double, 9> rotation_3x3{{1, 0, 0, 0, 1, 0, 0, 0, 1}};
+  // Optional fiducial hitrange bounds in local plane coordinates (detector_hitrange).
+  bool has_hitrange{false};
+  double hit_min_x_mm{-1e6};
+  double hit_max_x_mm{1e6};
+  double hit_min_y_mm{-1e6};
+  double hit_max_y_mm{1e6};
 };
 
 // Detector geometry & alignment parameters for planar Micromegas stations
@@ -79,6 +85,10 @@ class DetectorGeometry {
                     double& world_x_mm,
                     double& world_y_mm,
                     double& world_z_mm) const noexcept;
+
+  [[nodiscard]] bool WithinFiducialHitRange(std::int8_t layer,
+                                            double local_x_mm,
+                                            double local_y_mm) const noexcept;
 
   [[nodiscard]] const std::string& detector_model() const noexcept { return detector_model_; }
   [[nodiscard]] const std::array<double, 3>& site_origin_mm() const noexcept {

@@ -9,17 +9,17 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <muon/wire/fx3/common.hh>
-#include <muon/wire/fx3/stream_demuxer.hh>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
 #include "muon/io/data_sinks.hh"
+#include "muon/io/raw_stream_framer.hh"
 
 namespace muon::io {
 
@@ -161,15 +161,8 @@ std::string McapChunkSource::last_error() const {
 }
 
 struct McapFileSource::Impl {
-  struct FramedBatch {
-    std::vector<std::byte> bytes{};
-    std::uint32_t frame_count{0};
-    std::uint16_t first_frame_index{0};
-    std::uint64_t stream_offset_bytes{0};
-    std::uint64_t host_mono_ns{0};
-  };
   SlotId slot{kInvalidSlotId};
-  std::deque<FramedBatch> batches{};
+  std::deque<FramedRawChunk> batches{};
   std::uint64_t batches_emitted{0};
   bool open{false};
 };
@@ -209,46 +202,15 @@ bool McapFileSource::Open(const BatchSchema& schema, std::string& error_out) {
   }
   (void)reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
 
-  muon::wire::fx3::Fx3StreamDemuxer demuxer;
-  Impl::FramedBatch current{};
-  std::uint64_t byte_cursor = 0U;
-
-  struct Sink final : muon::wire::fx3::IDemuxSink {
-    Impl& im;
-    Impl::FramedBatch& cur;
-    std::uint64_t& cursor;
-    std::size_t target;
-
-    Sink(Impl& i, Impl::FramedBatch& c, std::uint64_t& cur_off, std::size_t t)
-        : im(i), cur(c), cursor(cur_off), target(t) {}
-
-    void FlushCur() {
-      if (cur.frame_count > 0U && !cur.bytes.empty()) {
-        im.batches.push_back(std::move(cur));
-        cur = Impl::FramedBatch{};
-      }
-    }
-
-    void OnControlStatusBytes(muon::wire::fx3::ByteSpan bytes, std::uint64_t) override {
-      cursor += bytes.size;
-    }
-
-    void OnAcquisitionFrame(muon::wire::fx3::ByteSpan bytes,
-                            const muon::wire::fx3::DemuxFrameMeta& meta,
-                            std::uint64_t obs_ns) override {
-      if (cur.frame_count == 0U) {
-        cur.first_frame_index = meta.frame_index;
-        cur.stream_offset_bytes = cursor;
-        cur.host_mono_ns = obs_ns;
-      }
-      cur.bytes.insert(cur.bytes.end(), bytes.data, bytes.data + bytes.size);
-      ++cur.frame_count;
-      cursor += bytes.size;
-      if (cur.frame_count >= target) {
-        FlushCur();
-      }
-    }
-  } sink(*impl_, current, byte_cursor, frames_per_batch_);
+  auto framer = RawStreamFramerRegistry::Instance().Create("fx3_raw");
+  if (!framer) {
+    error_out = "McapFileSource: missing 'fx3_raw' stream framer";
+    return false;
+  }
+  std::uint64_t base_utc = ParseRunStartUtcNsFromPath(mcap_path_);
+  framer->Reset();
+  framer->SetMaxFramesPerBatch(frames_per_batch_);
+  framer->SetBaseTimestampUtcNs(base_utc);
 
   auto view = reader.readMessages([](const mcap::Status&) {});
   for (const auto& msg_view : view) {
@@ -256,13 +218,29 @@ bool McapFileSource::Open(const BatchSchema& schema, std::string& error_out) {
     const std::string_view sch_name =
         msg_view.schema ? std::string_view(msg_view.schema->name) : std::string_view{};
     if (IsRawFramesTopic(ch.topic, sch_name)) {
-      demuxer.IngestChunk(
-          muon::wire::fx3::ByteSpan{msg_view.message.data, msg_view.message.dataSize},
-          msg_view.message.logTime, sink);
+      if (base_utc == 0U && msg_view.message.logTime > 1000000000000000000ULL) {
+        base_utc = msg_view.message.logTime;
+        framer->SetBaseTimestampUtcNs(base_utc);
+      }
+      std::vector<FramedRawChunk> chunks;
+      framer->IngestBytes(msg_view.message.data, msg_view.message.dataSize,
+                          msg_view.message.logTime, chunks);
+      for (auto& ck : chunks) {
+        if (!ck.is_control_status) {
+          impl_->batches.push_back(std::move(ck));
+        }
+      }
     }
   }
-  demuxer.FinishStream();
-  sink.FlushCur();
+  {
+    std::vector<FramedRawChunk> tail;
+    framer->Finish(tail);
+    for (auto& ck : tail) {
+      if (!ck.is_control_status) {
+        impl_->batches.push_back(std::move(ck));
+      }
+    }
+  }
   reader.close();
 
   impl_->batches_emitted = 0U;
@@ -299,10 +277,13 @@ bool McapFileSource::NextBatch(BatchFrame& frame_out,
   slice.flags = 0U;
   slice.stream_offset_bytes = batch.stream_offset_bytes;
   slice.host_mono_ns = batch.host_mono_ns;
-  slice.recorded_mono_ns = batch.host_mono_ns;
+  slice.recorded_mono_ns = batch.timestamp_ns > 0U ? batch.timestamp_ns : batch.host_mono_ns;
   slice.first_frame_index = batch.first_frame_index;
   slice.frame_count = batch.frame_count;
   raw_col.push_back(slice);
+  if (batch.timestamp_ns > 0U) {
+    frame_out.set_timestamp_ns(batch.timestamp_ns);
+  }
 
   const std::uint64_t id = impl_->batches_emitted++;
   batch_id_out = id;
@@ -324,17 +305,27 @@ std::uint64_t McapFileSource::TotalBatchesRead() const noexcept {
 }
 
 struct McapFileSink::Impl {
+  struct EdmColTopic {
+    ColumnSpec spec{};
+    mcap::ChannelId channel_id{0};
+  };
   mcap::McapWriter writer{};
   const BatchSchema* schema{nullptr};
+  std::unordered_set<std::string> filter_set{};
+  bool emit_raw{true};
   mcap::ChannelId raw_channel_id{0};
   mcap::ChannelId summary_channel_id{0};
+  std::vector<EdmColTopic> edm_channels{};
   std::uint32_t seq{0};
   bool open{false};
 };
 
-McapFileSink::McapFileSink(std::string mcap_path, std::string run_id)
+McapFileSink::McapFileSink(std::string mcap_path,
+                           std::string run_id,
+                           std::vector<std::string> columns_filter)
     : mcap_path_(std::move(mcap_path)),
       run_id_(std::move(run_id)),
+      columns_filter_(std::move(columns_filter)),
       impl_(std::make_unique<Impl>()) {}
 
 McapFileSink::~McapFileSink() {
@@ -344,6 +335,13 @@ McapFileSink::~McapFileSink() {
 
 bool McapFileSink::Open(const BatchSchema& schema, std::string& error_out) {
   impl_->schema = &schema;
+  impl_->filter_set.clear();
+  for (const auto& c : columns_filter_) {
+    impl_->filter_set.insert(c);
+  }
+  const bool has_filter = !impl_->filter_set.empty();
+  impl_->emit_raw = !has_filter || impl_->filter_set.count("raw.bytes") > 0U;
+
   mcap::McapWriterOptions opts("mcap.v1");
   opts.compression = mcap::Compression::Zstd;
   opts.chunkSize = 262144U;
@@ -364,6 +362,21 @@ bool McapFileSink::Open(const BatchSchema& schema, std::string& error_out) {
   mcap::Channel sum_ch("/core/summary", "json", sum_schema.id);
   impl_->writer.addChannel(sum_ch);
   impl_->summary_channel_id = sum_ch.id;
+
+  mcap::Schema col_schema("muon.edm.ReflectiveJson.v1", "jsonschema", "{}");
+  impl_->writer.addSchema(col_schema);
+  impl_->edm_channels.clear();
+  for (const auto& sp : schema.specs()) {
+    if (has_filter && impl_->filter_set.count(sp.tag) == 0U) {
+      continue;
+    }
+    if (sp.tag == "raw.bytes") {
+      continue;
+    }
+    mcap::Channel col_ch("/edm/" + sp.tag, "json", col_schema.id);
+    impl_->writer.addChannel(col_ch);
+    impl_->edm_channels.push_back(Impl::EdmColTopic{sp, col_ch.id});
+  }
 
   mcap::Metadata prov;
   prov.name = "muon.run_provenance";
@@ -389,30 +402,52 @@ bool McapFileSink::Consume(const BatchFrame& frame, std::string& error_out) {
                                       std::chrono::steady_clock::now().time_since_epoch())
                                       .count());
 
-  // Write raw frame slices if present.
-  const auto raw_slot = impl_->schema->FindSlot("raw.bytes");
-  if (raw_slot != kInvalidSlotId && frame.SlotWritten(raw_slot)) {
-    const auto& raw_col = frame.ConstColumn<RawBytesSlice>(raw_slot);
-    for (const auto& sl : raw_col.rows()) {
-      const std::byte* ptr = raw_col.bytes_at(sl.byte_offset, sl.byte_length);
-      if (ptr != nullptr && sl.byte_length > 0U) {
-        mcap::Message msg;
-        msg.channelId = impl_->raw_channel_id;
-        msg.sequence = impl_->seq++;
-        msg.logTime = sl.host_mono_ns > 0U ? sl.host_mono_ns : now_ns;
-        msg.publishTime = msg.logTime;
-        msg.data = ptr;
-        msg.dataSize = sl.byte_length;
-        const auto wst = impl_->writer.write(msg);
-        if (!wst.ok()) {
-          error_out = "McapFileSink raw write failed: " + wst.message;
-          return false;
+  // Write raw frame slices if present and selected.
+  if (impl_->emit_raw) {
+    const auto raw_slot = impl_->schema->FindSlot("raw.bytes");
+    if (raw_slot != kInvalidSlotId && frame.SlotWritten(raw_slot)) {
+      const auto& raw_col = frame.ConstColumn<RawBytesSlice>(raw_slot);
+      for (const auto& sl : raw_col.rows()) {
+        const std::byte* ptr = raw_col.bytes_at(sl.byte_offset, sl.byte_length);
+        if (ptr != nullptr && sl.byte_length > 0U) {
+          mcap::Message msg;
+          msg.channelId = impl_->raw_channel_id;
+          msg.sequence = impl_->seq++;
+          msg.logTime = sl.host_mono_ns > 0U ? sl.host_mono_ns : now_ns;
+          msg.publishTime = msg.logTime;
+          msg.data = ptr;
+          msg.dataSize = sl.byte_length;
+          const auto wst = impl_->writer.write(msg);
+          if (!wst.ok()) {
+            error_out = "McapFileSink raw write failed: " + wst.message;
+            return false;
+          }
         }
       }
     }
   }
 
-  const std::string line = FormatBatchFrameSummaryJson(frame, *impl_->schema, false);
+  for (const auto& ec : impl_->edm_channels) {
+    if (!frame.SlotWritten(ec.spec.slot)) {
+      continue;
+    }
+    const std::string col_json = FormatBatchColumnJson(frame, ec.spec, 0U);
+    mcap::Message cmsg;
+    cmsg.channelId = ec.channel_id;
+    cmsg.sequence = impl_->seq++;
+    cmsg.logTime = now_ns;
+    cmsg.publishTime = now_ns;
+    cmsg.data = reinterpret_cast<const std::byte*>(col_json.data());
+    cmsg.dataSize = col_json.size();
+    const auto cst = impl_->writer.write(cmsg);
+    if (!cst.ok()) {
+      error_out = "McapFileSink edm column write failed on '" + ec.spec.tag + "': " + cst.message;
+      return false;
+    }
+  }
+
+  const std::string line =
+      FormatBatchFrameSummaryJson(frame, *impl_->schema, false, columns_filter_);
   mcap::Message smsg;
   smsg.channelId = impl_->summary_channel_id;
   smsg.sequence = impl_->seq++;
@@ -440,12 +475,25 @@ bool ConvertDatToMcap(const std::string& dat_path,
                       const std::string& mcap_path,
                       const std::string& run_id,
                       std::size_t frames_per_message,
-                      std::string& error_out) {
+                      std::string& error_out,
+                      std::uint64_t start_utc_ns) {
   std::ifstream ifs(dat_path, std::ios::binary);
   if (!ifs.is_open()) {
     error_out = "ConvertDatToMcap: failed to open '" + dat_path + "'";
     return false;
   }
+
+  auto framer = RawStreamFramerRegistry::Instance().Create("fx3_raw");
+  if (!framer) {
+    error_out = "ConvertDatToMcap: missing 'fx3_raw' stream framer";
+    return false;
+  }
+  const std::uint64_t base_utc_ns =
+      (start_utc_ns > 0U) ? start_utc_ns : ParseRunStartUtcNsFromPath(dat_path);
+  framer->Reset();
+  framer->SetMaxFramesPerBatch(frames_per_message == 0U ? 32U : frames_per_message);
+  framer->SetBaseTimestampUtcNs(base_utc_ns);
+  framer->SetEmitControlStatus(true);
 
   mcap::McapWriterOptions opts("mcap.v1");
   opts.compression = mcap::Compression::Zstd;
@@ -473,61 +521,31 @@ bool ConvertDatToMcap(const std::string& dat_path,
   prov.metadata["run_id"] = run_id.empty() ? std::filesystem::path(dat_path).stem().string() : run_id;
   prov.metadata["target_id"] = "fx3/gen1";
   prov.metadata["source_file"] = dat_path;
+  prov.metadata["framer"] = "fx3_raw";
+  if (base_utc_ns > 0U) {
+    prov.metadata["start_utc_ns"] = std::to_string(base_utc_ns);
+  }
   (void)writer.write(prov);
 
-  const std::size_t batch_lim = (frames_per_message == 0U) ? 32U : frames_per_message;
-  muon::wire::fx3::Fx3StreamDemuxer demuxer;
-  struct Sink final : muon::wire::fx3::IDemuxSink {
-    mcap::McapWriter& w;
-    mcap::ChannelId raw_cid;
-    mcap::ChannelId ctl_cid;
-    std::size_t lim;
-    std::vector<std::byte> buf{};
-    std::size_t buffered_frames{0};
-    std::uint32_t seq{0};
-    std::uint64_t ts_ns{1700000000000000000ULL};
-    std::string err{};
-
-    Sink(mcap::McapWriter& wr, mcap::ChannelId rc, mcap::ChannelId cc, std::size_t l)
-        : w(wr), raw_cid(rc), ctl_cid(cc), lim(l) {}
-
-    void FlushRaw() {
-      if (buf.empty()) return;
+  std::uint32_t seq = 0U;
+  auto write_chunks = [&](const std::vector<FramedRawChunk>& chunks) -> bool {
+    for (const auto& ck : chunks) {
+      if (ck.bytes.empty()) continue;
       mcap::Message msg;
-      msg.channelId = raw_cid;
+      msg.channelId = ck.is_control_status ? ctl_ch.id : raw_ch.id;
       msg.sequence = seq++;
-      msg.logTime = ts_ns;
-      msg.publishTime = ts_ns;
-      ts_ns += 100000ULL;
-      msg.data = buf.data();
-      msg.dataSize = buf.size();
-      const auto st = w.write(msg);
-      if (!st.ok() && err.empty()) err = st.message;
-      buf.clear();
-      buffered_frames = 0U;
-    }
-
-    void OnControlStatusBytes(muon::wire::fx3::ByteSpan frame, std::uint64_t) override {
-      mcap::Message msg;
-      msg.channelId = ctl_cid;
-      msg.sequence = seq++;
-      msg.logTime = ts_ns;
-      msg.publishTime = ts_ns;
-      msg.data = frame.data;
-      msg.dataSize = frame.size;
-      const auto st = w.write(msg);
-      if (!st.ok() && err.empty()) err = st.message;
-    }
-
-    void OnAcquisitionFrame(muon::wire::fx3::ByteSpan frame,
-                            const muon::wire::fx3::DemuxFrameMeta&,
-                            std::uint64_t) override {
-      buf.insert(buf.end(), frame.data, frame.data + frame.size);
-      if (++buffered_frames >= lim) {
-        FlushRaw();
+      msg.logTime = ck.timestamp_ns;
+      msg.publishTime = ck.timestamp_ns;
+      msg.data = ck.bytes.data();
+      msg.dataSize = ck.bytes.size();
+      const auto st = writer.write(msg);
+      if (!st.ok()) {
+        error_out = "ConvertDatToMcap write error: " + st.message;
+        return false;
       }
     }
-  } sink(writer, raw_ch.id, ctl_ch.id, batch_lim);
+    return true;
+  };
 
   std::vector<std::byte> io_buf(262144U);
   while (ifs.good()) {
@@ -535,16 +553,22 @@ bool ConvertDatToMcap(const std::string& dat_path,
              static_cast<std::streamsize>(io_buf.size()));
     const auto got = static_cast<std::size_t>(ifs.gcount());
     if (got == 0U) break;
-    demuxer.IngestChunk(muon::wire::fx3::ByteSpan{io_buf.data(), got}, 0U, sink);
+    std::vector<FramedRawChunk> chunks;
+    framer->IngestBytes(io_buf.data(), got, 0U, chunks);
+    if (!write_chunks(chunks)) {
+      writer.close();
+      return false;
+    }
   }
-  demuxer.FinishStream();
-  sink.FlushRaw();
+  {
+    std::vector<FramedRawChunk> tail;
+    framer->Finish(tail);
+    if (!write_chunks(tail)) {
+      writer.close();
+      return false;
+    }
+  }
   writer.close();
-
-  if (!sink.err.empty()) {
-    error_out = "ConvertDatToMcap write error: " + sink.err;
-    return false;
-  }
   return true;
 }
 
@@ -580,17 +604,11 @@ bool InspectMcapFile(const std::string& mcap_path,
   }
 
   std::set<std::string> topic_set;
-  muon::wire::fx3::Fx3StreamDemuxer demuxer;
-  struct CounterSink final : muon::wire::fx3::IDemuxSink {
-    std::uint64_t& frames;
-    explicit CounterSink(std::uint64_t& f) : frames(f) {}
-    void OnControlStatusBytes(muon::wire::fx3::ByteSpan, std::uint64_t) override {}
-    void OnAcquisitionFrame(muon::wire::fx3::ByteSpan,
-                            const muon::wire::fx3::DemuxFrameMeta&,
-                            std::uint64_t) override {
-      ++frames;
-    }
-  } csink(out.fx3_frames);
+  auto framer = RawStreamFramerRegistry::Instance().Create("fx3_raw");
+  if (framer) {
+    framer->Reset();
+    framer->SetMaxFramesPerBatch(1U);
+  }
 
   auto view = reader.readMessages([](const mcap::Status&) {});
   for (const auto& mv : view) {
@@ -601,11 +619,17 @@ bool InspectMcapFile(const std::string& mcap_path,
     if (IsRawFramesTopic(mv.channel->topic, sch_name)) {
       ++out.raw_frame_messages;
       out.raw_bytes_total += mv.message.dataSize;
-      demuxer.IngestChunk(
-          muon::wire::fx3::ByteSpan{mv.message.data, mv.message.dataSize}, 0U, csink);
+      if (framer) {
+        std::vector<FramedRawChunk> ignored;
+        framer->IngestBytes(mv.message.data, mv.message.dataSize, 0U, ignored);
+      }
     }
   }
-  demuxer.FinishStream();
+  if (framer) {
+    std::vector<FramedRawChunk> tail;
+    framer->Finish(tail);
+    out.fx3_frames = framer->total_frames_read();
+  }
   reader.close();
   out.topics.assign(topic_set.begin(), topic_set.end());
   return true;

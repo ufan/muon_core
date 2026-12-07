@@ -59,6 +59,13 @@ struct Histogram1D {
 };
 
 inline constexpr std::size_t kLatencyLog2Bins = 40U;
+inline constexpr std::size_t kMaxTrackedOutputCols = 16U;
+
+struct ColumnRowMetric {
+  std::string tag{};
+  std::string type_name{};
+  std::uint64_t rows{0};
+};
 
 struct StageMetricsSnapshot {
   std::string stage_id{};
@@ -78,6 +85,7 @@ struct StageMetricsSnapshot {
   std::uint64_t flush_latency_ns_sum{0};
   std::uint64_t flush_latency_ns_max{0};
   std::array<std::uint64_t, kLatencyLog2Bins> latency_log2_ns_bins{};
+  std::vector<ColumnRowMetric> output_columns{};
   std::vector<Histogram1D> physics_hists{};
 
   [[nodiscard]] double PercentileExecUs(double quantile = 0.99) const noexcept;
@@ -113,6 +121,9 @@ class NodeMetrics {
                       double min_val,
                       double max_val,
                       std::size_t n_bins);
+
+  void SetOutputColumns(std::vector<std::pair<std::string, std::string>> cols);
+  void RecordOutputColumnRows(std::size_t col_idx, std::uint64_t rows) noexcept;
 
   void UpdateTapCounters(std::uint64_t received,
                          std::uint64_t delivered,
