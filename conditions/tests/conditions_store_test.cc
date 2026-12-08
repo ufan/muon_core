@@ -435,6 +435,13 @@ void TestIovAndDqmLifecycle(const std::string& scratch_dir) {
   EXPECT(blob_read.bytes == "pedestal-payload-v1");
   EXPECT(blob_read.kind == "pedestal");
   EXPECT(blob_read.payload_format == "csv.zst.v1");
+  EXPECT(CountTempFilesRecursive(store_dir + "/blobs") == 0U);
+  {
+    // Verify small inline blobs create zero files inside blobs/pedestal/.
+    DIR* pdir = ::opendir((store_dir + "/blobs/pedestal").c_str());
+    EXPECT(pdir == nullptr);
+    if (pdir != nullptr) ::closedir(pdir);
+  }
 
   // Publish IOV intervals: [1000, 2000) -> v1, [2000, +inf) -> v2, then supersede [2000, +inf) -> v2b.
   IovRecord iov1{};
@@ -707,6 +714,7 @@ void TestForkSigkillCrashRecovery(const std::string& scratch_dir) {
     // Re-open in parent, sweep any orphans (also plant a dead-PID orphan on cycle 0
     // after the crash to verify deterministic orphan sweep), and verify full integrity!
     if (cycle == 0) {
+      ::mkdir((store_dir + "/blobs/pedestal").c_str(), 0755);
       const std::string orphan_path =
           store_dir + "/blobs/pedestal/deadbeef.tmp." +
           std::to_string(static_cast<long>(writer_pid)) + ".999";

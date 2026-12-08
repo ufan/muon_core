@@ -1,6 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "muon/conditions/channel_map.hh"
 #include "muon/pipeline/stage.hh"
@@ -31,6 +35,12 @@ class ZeroSuppressor final : public muon::pipeline::IStage {
   float neighbor_sn_{3.0f};
   float min_signal_adc_{10.0f};
   int neighbor_radius_{1};
+  double hot_strip_occupancy_limit_{0.0};
+  std::size_t hot_strip_window_events_{1000U};
+  mutable std::mutex hot_mu_{};
+  std::uint64_t hot_window_events_{0};
+  std::unordered_map<std::uint32_t, std::uint64_t> hot_seed_counts_{};
+  std::unordered_set<std::uint32_t> quarantined_eids_{};
 };
 
 void RegisterZeroSuppressorStage();

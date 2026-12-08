@@ -15,6 +15,7 @@ struct TrackFitOptions {
   std::size_t min_layers_y{3U};
   bool allow_single_missing_plane{true};
   double max_rmse_mm{10.0};
+  double fiducial_half_width_mm{210.0};
   std::uint8_t frame_id{muon::edm::kTrackFrameDetector};
 };
 

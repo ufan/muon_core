@@ -30,6 +30,8 @@ class CommonModeFilter final : public muon::pipeline::IStage {
   std::size_t min_chip_occupancy_{96U};
   std::size_t min_channels_{32U};
   double outlier_sigma_{3.5};
+  double coherent_cm_threshold_adc_{120.0};
+  std::size_t coherent_channel_threshold_{48U};
 };
 
 void RegisterCommonModeFilterStage();

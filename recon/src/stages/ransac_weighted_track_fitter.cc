@@ -5,6 +5,7 @@
 #include <limits>
 #include <map>
 #include <random>
+#include <tuple>
 #include <vector>
 
 #include "muon/edm/batch_frame.hh"
@@ -66,7 +67,7 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
           : nullptr;
 
   const TrackFitOptions fit_opts{min_layers_, min_layers_, allow_single_missing_plane_,
-                                 max_rmse_mm_, kTrackFrameDetector};
+                                 max_rmse_mm_, 210.0, kTrackFrameDetector};
 
   const std::size_t n_ev = sp_tbl.EventCount();
   for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
@@ -91,41 +92,37 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
       anchors = all_pts;
     }
 
-    // Generate hypothesis pairs (exhaustive when small, seeded deterministic sample when large).
+    // Generate hypothesis pairs prioritizing outer-layer long-lever anchors (e.g. L0-L2)
+    // first so max_iterations_ truncation never drops full 6-of-6 lever seeds.
     std::vector<std::pair<const SpacePoint*, const SpacePoint*>> pairs;
-    if (anchors.size() <= 24U) {
-      for (std::size_t i = 0U; i < anchors.size(); ++i) {
-        for (std::size_t j = i + 1U; j < anchors.size(); ++j) {
-          if (anchors[i]->layer != anchors[j]->layer &&
-              std::fabs(anchors[i]->z_mm - anchors[j]->z_mm) > 1.0) {
-            pairs.emplace_back(anchors[i], anchors[j]);
-          }
+    for (std::size_t i = 0U; i < anchors.size(); ++i) {
+      for (std::size_t j = i + 1U; j < anchors.size(); ++j) {
+        if (anchors[i]->layer != anchors[j]->layer &&
+            std::fabs(anchors[i]->z_mm - anchors[j]->z_mm) > 1.0) {
+          pairs.emplace_back(anchors[i], anchors[j]);
         }
       }
-      if (pairs.size() > max_iterations_) {
-        pairs.resize(max_iterations_);
-      }
-    } else {
-      std::mt19937_64 rng(seed_ ^ all_pts[0]->event_key);
-      std::uniform_int_distribution<std::size_t> dist(0U, anchors.size() - 1U);
-      pairs.reserve(max_iterations_);
-      for (std::size_t it = 0U; it < max_iterations_; ++it) {
-        const auto* a = anchors[dist(rng)];
-        const auto* b = anchors[dist(rng)];
-        if (a->layer != b->layer && std::fabs(a->z_mm - b->z_mm) > 1.0) {
-          pairs.emplace_back(a, b);
-        }
-      }
+    }
+    std::stable_sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) {
+      const double dza = std::fabs(a.first->z_mm - a.second->z_mm);
+      const double dzb = std::fabs(b.first->z_mm - b.second->z_mm);
+      return dza > dzb;
+    });
+    if (pairs.size() > max_iterations_) {
+      pairs.resize(max_iterations_);
     }
 
     bool found_best = false;
     Track best_track{};
+    std::size_t best_planes = 0U;
     std::size_t best_inliers = 0U;
     double best_score = std::numeric_limits<double>::max();
 
     auto evaluate_hypothesis = [&](double x0, double kx, double y0, double ky) {
-      // Pick closest inlier per layer (for planar strip/pad layers) or multiple z-separated TPC hits.
-      std::map<std::pair<std::int8_t, int>, std::pair<double, const SpacePoint*>> closest_by_bucket;
+      // Pick closest inlier per layer (separating full 2D vs SingleAxisX/Y buckets if needed)
+      // so a noisy 3D point cannot mask a valid orthogonal plane cluster on that layer.
+      std::map<std::tuple<std::int8_t, int, int>, std::pair<double, const SpacePoint*>>
+          closest_by_bucket;
       for (const SpacePoint* p : all_pts) {
         const bool has_x = (p->quality_flags & kSpacePointSingleAxisY) == 0U && p->cov_xx < 1e4f;
         const bool has_y = (p->quality_flags & kSpacePointSingleAxisX) == 0U && p->cov_yy < 1e4f;
@@ -139,7 +136,8 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
             (p->subdet_kind == static_cast<std::uint8_t>(SubdetKind::kTpcPad))
                 ? static_cast<int>(std::llround(p->z_mm / 4.0))
                 : 0;
-        const std::pair<std::int8_t, int> bk{p->layer, z_bucket};
+        const int axis_kind = (has_x && has_y) ? 0 : (has_x ? 1 : 2);
+        const std::tuple<std::int8_t, int, int> bk{p->layer, z_bucket, axis_kind};
         auto it = closest_by_bucket.find(bk);
         if (it == closest_by_bucket.end() || err < it->second.first) {
           closest_by_bucket[bk] = {err, p};
@@ -159,10 +157,16 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
       if (!FitWeightedTrackFromPoints(consensus, fit_opts, refit)) {
         return;
       }
+      const std::size_t n_planes =
+          static_cast<std::size_t>(refit.n_layers_x) + static_cast<std::size_t>(refit.n_layers_y);
       const double rmse_tot = std::hypot(refit.rmse_x_mm, refit.rmse_y_mm);
-      if (!found_best || consensus.size() > best_inliers ||
-          (consensus.size() == best_inliers && rmse_tot < best_score)) {
+      const bool better = !found_best || n_planes > best_planes ||
+                          (n_planes == best_planes && consensus.size() > best_inliers) ||
+                          (n_planes == best_planes && consensus.size() == best_inliers &&
+                           rmse_tot < best_score);
+      if (better) {
         found_best = true;
+        best_planes = n_planes;
         best_inliers = consensus.size();
         best_score = rmse_tot;
         best_track = refit;

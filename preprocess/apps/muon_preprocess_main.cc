@@ -15,8 +15,30 @@
 #include "muon/preprocess/hit_calibrator.hh"
 #include "muon/preprocess/preprocess_runner.hh"
 #include "muon/preprocess/raw_chunk_source.hh"
+#ifdef MUON_WITH_IO_MCAP
+#include "muon/io/mcap_io.hh"
+#endif
 
 namespace {
+
+bool IsMcapContainerInput(const std::string& path) {
+  auto ends_ci = [&](std::string_view sfx) {
+    if (path.size() < sfx.size()) return false;
+    for (std::size_t i = 0; i < sfx.size(); ++i) {
+      if (std::tolower(static_cast<unsigned char>(path[path.size() - sfx.size() + i])) != sfx[i]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (ends_ci(".mcap")) return true;
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) return false;
+  char magic[8]{};
+  ifs.read(magic, sizeof(magic));
+  static constexpr char kMagic[8] = {'\x89', 'M', 'C', 'A', 'P', '0', '\r', '\n'};
+  return ifs.gcount() == 8 && std::memcmp(magic, kMagic, 8) == 0;
+}
 
 volatile std::sig_atomic_t g_stop_requested = 0;
 
@@ -84,7 +106,17 @@ int main(int argc, char** argv) {
   std::signal(SIGTERM, HandleShutdownSignal);
   runner_cfg.external_stop_flag = &g_stop_requested;
 
-  RawDatChunkSource source(input_path);
+  std::unique_ptr<IRawChunkSource> source;
+  if (IsMcapContainerInput(input_path)) {
+#ifdef MUON_WITH_IO_MCAP
+    source = std::make_unique<muon::io::McapChunkSource>(input_path);
+#else
+    std::cerr << "error: MCAP input requested but MUON_WITH_IO_MCAP is disabled\n";
+    return EXIT_FAILURE;
+#endif
+  } else {
+    source = std::make_unique<RawDatChunkSource>(input_path);
+  }
 
   std::unique_ptr<muon::conditions::SqliteConditionsStore> ro_store;
   std::optional<muon::conditions::ChannelMap> cmap;
@@ -121,7 +153,7 @@ int main(int argc, char** argv) {
   }
 
   PreprocessRunner runner(runner_cfg);
-  const PreprocessSummary summary = runner.Run(source, calib_sink.get());
+  const PreprocessSummary summary = runner.Run(*source, calib_sink.get());
 
   std::string summary_json = PreprocessSummaryToJson(summary, /*pretty=*/true);
   if (calibrator) {

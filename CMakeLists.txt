@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MuonCore VERSION 0.3.0 LANGUAGES CXX)
+project(MuonCore VERSION 0.3.0 LANGUAGES C CXX)
 
 include(CTest)
 include(GNUInstallDirs)
@@ -50,6 +50,16 @@ add_subdirectory(monitoring)
 add_subdirectory(io)
 add_subdirectory(plugins/demo_voxel)
 add_subdirectory(cli)
+
+# Allow hardware-free calibration/dqm/preprocess CLIs to consume .mcap inputs via Muon::Io
+# without introducing a cyclic shared-library dependency in libmuon_core_{calibration,monitoring,preprocess}.
+foreach(_cli_target IN ITEMS muon_calib muon_dqm muon_preprocess)
+  if(TARGET ${_cli_target})
+    target_link_libraries(${_cli_target} PRIVATE Muon::Io)
+    target_include_directories(${_cli_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/io/include")
+    target_compile_definitions(${_cli_target} PRIVATE MUON_WITH_IO_MCAP=1)
+  endif()
+endforeach()
 
 add_library(muon_core_umbrella INTERFACE)
 add_library(Muon::Core ALIAS muon_core_umbrella)

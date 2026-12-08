@@ -1,5 +1,6 @@
 #include "muon/preprocess/raw_chunk_source.hh"
 
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <utility>
@@ -26,11 +27,29 @@ RawDatChunkSource::~RawDatChunkSource() { Close(); }
 
 bool RawDatChunkSource::Open() {
   Close();
+  auto has_mcap_ext = [&]() {
+    if (file_path_.size() < 5U) return false;
+    const std::string ext = file_path_.substr(file_path_.size() - 5U);
+    return ext == ".mcap" || ext == ".MCAP";
+  };
   impl_->ifs.open(file_path_, std::ios::binary);
   if (!impl_->ifs.is_open()) {
     impl_->last_error = "Failed to open raw .dat file: " + file_path_;
     return false;
   }
+  char magic[8]{};
+  impl_->ifs.read(magic, sizeof(magic));
+  const auto got_magic = impl_->ifs.gcount();
+  static constexpr char kMcapMagic[8] = {'\x89', 'M', 'C', 'A', 'P', '0', '\r', '\n'};
+  if ((got_magic == 8 && std::equal(std::begin(kMcapMagic), std::end(kMcapMagic), magic)) ||
+      has_mcap_ext()) {
+    impl_->ifs.close();
+    impl_->last_error =
+        "Input '" + file_path_ + "' is an MCAP container, not raw .dat (use McapChunkSource)";
+    return false;
+  }
+  impl_->ifs.clear();
+  impl_->ifs.seekg(0, std::ios::beg);
   impl_->seq = 0U;
   impl_->offset = 0U;
   impl_->last_error.clear();

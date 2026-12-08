@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <set>
 #include <vector>
 
 #include "muon/edm/batch_frame.hh"
@@ -51,6 +52,9 @@ bool CommonModeFilter::Configure(const StageConfig& cfg,
   min_channels_ = static_cast<std::size_t>(
       std::max<std::int64_t>(2, cfg.params.GetInt("min_channels", 32)));
   outlier_sigma_ = cfg.params.GetDouble("outlier_sigma", 3.5);
+  coherent_cm_threshold_adc_ = cfg.params.GetDouble("coherent_cm_threshold_adc", 120.0);
+  coherent_channel_threshold_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(8, cfg.params.GetInt("coherent_channel_threshold", 48)));
   return true;
 }
 
@@ -85,6 +89,7 @@ bool CommonModeFilter::Process(BatchFrame& frame,
   };
 
   std::map<ChipGroupKey, std::size_t> chip_occupancy;
+  std::map<ChipGroupKey, std::size_t> chip_high_sn_count;
   std::map<ChipGroupKey, std::vector<float>> group_vals;
   for (const auto& d : in.rows()) {
     if ((d.flags & kCalibFlagMasked) != 0U) {
@@ -92,6 +97,9 @@ bool CommonModeFilter::Process(BatchFrame& frame,
     }
     const ChipGroupKey gk = group_of(d);
     ++chip_occupancy[gk];
+    if (d.signal_adc >= 20.0f && d.sn_ratio >= 3.0f) {
+      ++chip_high_sn_count[gk];
+    }
     const double outlier_thresh = outlier_sigma_ * static_cast<double>(d.pedestal_sigma);
     if (std::fabs(static_cast<double>(d.signal_adc)) <= outlier_thresh) {
       group_vals[gk].push_back(d.signal_adc);
@@ -102,6 +110,14 @@ bool CommonModeFilter::Process(BatchFrame& frame,
       (mode_ == "dense_only") ? std::max(min_chip_occupancy_, min_channels_) : min_channels_;
 
   std::map<ChipGroupKey, float> cm_offsets;
+  double cm_sq_sum = 0.0;
+  std::size_t cm_count = 0U;
+  std::set<std::uint64_t> burst_event_keys;
+  for (const auto& kv : chip_high_sn_count) {
+    if (kv.second >= coherent_channel_threshold_) {
+      burst_event_keys.insert(kv.first.event_key);
+    }
+  }
   for (auto& kv : group_vals) {
     const std::size_t total_chip_ch = chip_occupancy[kv.first];
     auto& v = kv.second;
@@ -113,7 +129,24 @@ bool CommonModeFilter::Process(BatchFrame& frame,
     const std::size_t lo = v.size() / 4U;
     const std::size_t hi = v.size() - lo;
     const std::size_t mid = lo + (hi - lo) / 2U;
-    cm_offsets[kv.first] = v[mid];
+    const float cm_val = v[mid];
+    cm_offsets[kv.first] = cm_val;
+    cm_sq_sum += static_cast<double>(cm_val) * static_cast<double>(cm_val);
+    ++cm_count;
+    if (std::fabs(static_cast<double>(cm_val)) >= coherent_cm_threshold_adc_) {
+      burst_event_keys.insert(kv.first.event_key);
+    }
+  }
+
+  if (ctx.metrics != nullptr) {
+    if (!burst_event_keys.empty()) {
+      ctx.metrics->AddCustomGauge("coherent_burst_count",
+                                  static_cast<double>(burst_event_keys.size()));
+    }
+    if (cm_count > 0U) {
+      ctx.metrics->SetCustomGauge("cm_shift_rms_adc",
+                                  std::sqrt(cm_sq_sum / static_cast<double>(cm_count)));
+    }
   }
 
   for (auto d : in.rows()) {

@@ -9,6 +9,7 @@
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
 #include "muon/edm/readout_edm.hh"
+#include "muon/pipeline/node_metrics.hh"
 #include "muon/pipeline/stage_registry.hh"
 
 namespace muon::preprocess {
@@ -50,6 +51,13 @@ bool PedestalSubtractor::Configure(const StageConfig& cfg,
       static_cast<float>(cfg.params.GetDouble("default_pedestal", 16384.0));
   const float default_sigma =
       static_cast<float>(cfg.params.GetDouble("default_sigma", 640.0));
+  online_ema_alpha_ = std::clamp(cfg.params.GetDouble("online_ema_alpha", 0.0), 0.0, 0.25);
+  online_ema_guard_sigma_ =
+      std::max(1.0, cfg.params.GetDouble("online_ema_guard_sigma", 3.0));
+  {
+    std::lock_guard<std::mutex> lk(ema_mu_);
+    online_means_.clear();
+  }
   store_.Clear();
   store_.SetDefaults(default_mean, default_sigma);
 
@@ -75,24 +83,39 @@ bool PedestalSubtractor::Configure(const StageConfig& cfg,
 }
 
 bool PedestalSubtractor::Process(BatchFrame& frame,
-                                   StageExecContext& /*ctx*/,
+                                   StageExecContext& ctx,
                                    std::string& /*error_out*/) {
   const auto& raw = frame.ConstColumn<RawDigi>(in_slot_);
   auto& out = frame.MutableColumn<CalibDigi>(out_slot_);
   out.clear_keep_capacity();
   out.reserve(raw.size());
 
+  std::size_t ema_updates = 0U;
   for (const auto& r : raw.rows()) {
     const std::uint32_t eid = r.effective_elec_id();
     const PedestalCalibEntry ped = store_.Lookup(eid);
     const float adc_f = static_cast<float>(r.adc_signed);
+    float mean_used = ped.mean;
+    if (online_ema_alpha_ > 0.0) {
+      std::lock_guard<std::mutex> lk(ema_mu_);
+      auto [it, inserted] = online_means_.emplace(eid, ped.mean);
+      mean_used = it->second;
+      const float diff = adc_f - mean_used;
+      const float sig_guard = (ped.sigma > 0.5f) ? ped.sigma : 1.0f;
+      if (!ped.masked && std::fabs(diff) <= static_cast<float>(online_ema_guard_sigma_) * sig_guard) {
+        it->second = static_cast<float>(
+            (1.0 - online_ema_alpha_) * static_cast<double>(mean_used) +
+            online_ema_alpha_ * static_cast<double>(adc_f));
+        ++ema_updates;
+      }
+    }
     float sig = 0.0f;
     if (polarity_ == SignalPolarity::kNegative) {
-      sig = ped.mean - adc_f;
+      sig = mean_used - adc_f;
     } else if (polarity_ == SignalPolarity::kPositive) {
-      sig = adc_f - ped.mean;
+      sig = adc_f - mean_used;
     } else {
-      sig = std::fabs(adc_f - ped.mean);
+      sig = std::fabs(adc_f - mean_used);
     }
 
     CalibDigi c;
@@ -101,7 +124,7 @@ bool PedestalSubtractor::Process(BatchFrame& frame,
     c.trigger_id = r.trigger_id;
     c.elec_id32 = eid;
     c.adc_signed = r.adc_signed;
-    c.pedestal_mean = ped.mean;
+    c.pedestal_mean = mean_used;
     c.pedestal_sigma = (ped.sigma > 0.5f) ? ped.sigma : 1.0f;
     c.signal_adc = sig;
     c.gain_scale = 1.0f;
@@ -118,6 +141,9 @@ bool PedestalSubtractor::Process(BatchFrame& frame,
       c.flags |= kCalibFlagMasked;
     }
     out.push_back(c);
+  }
+  if (online_ema_alpha_ > 0.0 && ctx.metrics != nullptr && ema_updates > 0U) {
+    ctx.metrics->AddCustomGauge("online_ped_updates", static_cast<double>(ema_updates));
   }
   return true;
 }

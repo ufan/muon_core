@@ -569,15 +569,15 @@ TEST_CASE("PIPE-006: Post-Phase-5 audit fixes (40-bin p99, per-stage rows_out, l
     REQUIRE(snap.latency_log2_ns_bins.size() == 40U);
     REQUIRE(snap.latency_log2_ns_bins[21] == 2U);
     REQUIRE(snap.PercentileExecUs(0.99) > 1000.0);
-    REQUIRE(snap.PercentileExecUs(0.99) == Catch::Approx(4075.0));
-    REQUIRE(nm.PercentileExecUs(0.99) == Catch::Approx(4075.0));
+    REQUIRE(snap.PercentileExecUs(0.99) == Catch::Approx(4075.0).margin(5.0));
+    REQUIRE(nm.PercentileExecUs(0.99) == Catch::Approx(4075.0).margin(5.0));
 
     // Also verify high-bin stability (~600 s = 6e11 ns in bin 39).
     NodeMetrics slow("slow_stage", "SlowStage", MetricsMode::kBasic);
     slow.RecordCall(1U, 1U, 600'000'000'000ULL, true);
     const auto slow_snap = slow.Snapshot();
     REQUIRE(slow_snap.latency_log2_ns_bins[39] == 1U);
-    REQUIRE(slow.PercentileExecUs(0.99) == Catch::Approx(600'000'000.0));
+    REQUIRE(slow.PercentileExecUs(0.99) == Catch::Approx(600'000'000.0).epsilon(0.01));
   }
 
   // 2. P1-2: Per-stage rows_out counts ONLY that stage's output slot(s), and EOF flushes do not

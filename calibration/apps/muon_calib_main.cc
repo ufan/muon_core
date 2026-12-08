@@ -22,6 +22,13 @@
 #include "muon/conditions/schema_validator.hh"
 #include "muon/conditions/tabular_csv.hh"
 #include "muon/preprocess/raw_chunk_source.hh"
+#ifdef MUON_WITH_IO_MCAP
+#include "muon/io/mcap_io.hh"
+#endif
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
 
 namespace {
 
@@ -37,6 +44,25 @@ bool PathExists(const std::string& path) {
 bool IsDirectory(const std::string& path) {
   struct stat st {};
   return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool IsMcapContainerInput(const std::string& path) {
+  auto ends_ci = [&](std::string_view sfx) {
+    if (path.size() < sfx.size()) return false;
+    for (std::size_t i = 0; i < sfx.size(); ++i) {
+      if (std::tolower(static_cast<unsigned char>(path[path.size() - sfx.size() + i])) != sfx[i]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (ends_ci(".mcap")) return true;
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) return false;
+  char magic[8]{};
+  ifs.read(magic, sizeof(magic));
+  static constexpr char kMagic[8] = {'\x89', 'M', 'C', 'A', 'P', '0', '\r', '\n'};
+  return ifs.gcount() == 8 && std::memcmp(magic, kMagic, 8) == 0;
 }
 
 bool ReadFileToString(const std::string& path, std::string& out, std::string& error_out) {
@@ -265,12 +291,28 @@ int RunExtract(const ExtractCliOptions& opt) {
     cmap_ptr = &cmap;
   }
 
-  muon::preprocess::RawDatChunkSource source(input_path);
+  std::unique_ptr<muon::preprocess::IRawChunkSource> source;
+  if (IsMcapContainerInput(input_path)) {
+#ifdef MUON_WITH_IO_MCAP
+    source = std::make_unique<muon::io::McapChunkSource>(input_path);
+#else
+    PrintErrorJson("extract", "MCAP input requested but MUON_WITH_IO_MCAP is disabled");
+    return kExitFail;
+#endif
+  } else {
+    source = std::make_unique<muon::preprocess::RawDatChunkSource>(input_path);
+  }
 
   const muon::calibration::BaselineExtractor extractor(cfg);
-  const auto res = extractor.Extract(source, cmap_ptr);
+  const auto res = extractor.Extract(*source, cmap_ptr);
   if (!res.ok) {
     PrintErrorJson("extract", res.error);
+    return kExitFail;
+  }
+  if (res.snapshot.meta.frames_per_adm_min == 0U) {
+    PrintErrorJson(
+        "extract",
+        "decoded 0 complete frames across active ADMs (frames_per_adm_min=0; check input format)");
     return kExitFail;
   }
 
@@ -725,9 +767,64 @@ int RunInspect(const InspectCliOptions& opt) {
     return kExitOk;
   }
 
+  // Try 4-column DAQ hardware wire threshold CSV (adm,chip,ch,wire_threshold).
+  muon::conditions::TabularCsvDocument wire_doc;
+  std::string wire_err;
+  if (muon::conditions::ParseTabularCsv(text, {"adm", "chip", "ch", "wire_threshold"}, wire_doc,
+                                        wire_err)) {
+    std::map<std::int64_t, std::vector<std::int64_t>> by_adm;
+    std::uint32_t masked = 0U;
+    std::int64_t min_wire = 0x7FFFFFFFLL;
+    std::int64_t max_wire = 0LL;
+    for (const auto& row : wire_doc.rows) {
+      std::int64_t adm = 0;
+      std::int64_t th = 0;
+      if (!muon::conditions::ParseInt64Classic(row[0], adm) ||
+          !muon::conditions::ParseInt64Classic(row[3], th)) {
+        wire_err = "invalid integer in wire threshold row";
+        by_adm.clear();
+        break;
+      }
+      if (th >= 0x4000LL) {
+        ++masked;
+      } else {
+        min_wire = std::min(min_wire, th);
+        max_wire = std::max(max_wire, th);
+      }
+      by_adm[adm].push_back(th);
+    }
+    if (!by_adm.empty()) {
+      nlohmann::json per_adm = nlohmann::json::object();
+      for (auto& kv : by_adm) {
+        auto& vals = kv.second;
+        std::sort(vals.begin(), vals.end());
+        per_adm["adm_" + std::to_string(kv.first)] = {
+            {"channels", vals.size()},
+            {"min", vals.front()},
+            {"median", vals[vals.size() / 2U]},
+            {"max", vals.back()},
+        };
+      }
+      const nlohmann::json summary{
+          {"ok", true},
+          {"command", "inspect"},
+          {"kind", "daq_wire_thresholds_csv"},
+          {"input", input_path},
+          {"sha256", muon::conditions::ComputeSha256Hex(text)},
+          {"channel_count", wire_doc.rows.size()},
+          {"masked_count", masked},
+          {"min_wire_threshold", min_wire <= max_wire ? min_wire : 0LL},
+          {"max_wire_threshold", max_wire},
+          {"per_adm", std::move(per_adm)},
+      };
+      std::cout << summary.dump(2) << "\n";
+      return kExitOk;
+    }
+  }
+
   PrintErrorJson("inspect",
                  "unrecognized calibration file (pedestal err: " + ped_err +
-                     "; threshold err: " + th_err + ")");
+                     "; threshold err: " + th_err + "; wire err: " + wire_err + ")");
   return kExitFail;
 }
 

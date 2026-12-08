@@ -43,6 +43,16 @@ bool ZeroSuppressor::Configure(const StageConfig& cfg,
       cfg.params.GetDouble("min_signal_adc", conds.min_signal_adc));
   neighbor_radius_ = static_cast<int>(
       std::max<std::int64_t>(1, cfg.params.GetInt("neighbor_radius", 1)));
+  hot_strip_occupancy_limit_ =
+      std::max(0.0, cfg.params.GetDouble("hot_strip_occupancy_limit", 0.0));
+  hot_strip_window_events_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(100, cfg.params.GetInt("hot_strip_window_events", 1000)));
+  {
+    std::lock_guard<std::mutex> lk(hot_mu_);
+    hot_window_events_ = 0;
+    hot_seed_counts_.clear();
+    quarantined_eids_.clear();
+  }
   return in_slot_ != kInvalidSlotId && out_slot_ != kInvalidSlotId;
 }
 
@@ -75,6 +85,50 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
   det_seeds.reserve(in.size() / 4U + 8U);
   elec_seeds.reserve(in.size() / 4U + 8U);
 
+  if (hot_strip_occupancy_limit_ > 0.0) {
+    std::unordered_set<std::uint64_t> batch_events;
+    std::vector<std::uint32_t> batch_seed_eids;
+    for (const auto& d : in.rows()) {
+      batch_events.insert(d.event_key);
+      if ((d.flags & kCalibFlagMasked) != 0U) continue;
+      if (d.signal_adc >= min_signal_adc_ && d.sn_ratio >= seed_sn_) {
+        const std::uint32_t eid =
+            (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
+        batch_seed_eids.push_back(eid);
+      }
+    }
+    std::size_t quarantined_n = 0U;
+    {
+      std::lock_guard<std::mutex> lk(hot_mu_);
+      hot_window_events_ += static_cast<std::uint64_t>(std::max<std::size_t>(1U, batch_events.size()));
+      for (const auto eid : batch_seed_eids) {
+        ++hot_seed_counts_[eid];
+      }
+      if (hot_window_events_ >= 100U) {
+        const double denom = static_cast<double>(hot_window_events_);
+        for (const auto& kv : hot_seed_counts_) {
+          if (static_cast<double>(kv.second) / denom >= hot_strip_occupancy_limit_) {
+            quarantined_eids_.insert(kv.first);
+          }
+        }
+        if (hot_window_events_ >= hot_strip_window_events_) {
+          hot_window_events_ = 0;
+          hot_seed_counts_.clear();
+        }
+      }
+      quarantined_n = quarantined_eids_.size();
+    }
+    if (ctx.metrics != nullptr && quarantined_n > 0U) {
+      ctx.metrics->SetCustomGauge("hot_strips_quarantined", static_cast<double>(quarantined_n));
+    }
+  }
+
+  auto is_quarantined = [&](std::uint32_t eid) -> bool {
+    if (hot_strip_occupancy_limit_ <= 0.0) return false;
+    std::lock_guard<std::mutex> lk(hot_mu_);
+    return quarantined_eids_.count(eid) > 0U;
+  };
+
   for (const auto& d : in.rows()) {
     if ((d.flags & kCalibFlagMasked) != 0U) {
       continue;
@@ -84,6 +138,9 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
     }
     const std::uint32_t eid =
         (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
+    if (is_quarantined(eid)) {
+      continue;
+    }
     elec_seeds.insert(SeedKey{d.event_key, eid});
     if (cmap_) {
       if (const auto* entry = cmap_->LookupByElecId(eid);
@@ -100,6 +157,11 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       continue;
     }
     if (d.signal_adc < min_signal_adc_ || d.sn_ratio < neighbor_sn_) {
+      continue;
+    }
+    const std::uint32_t row_eid =
+        (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
+    if (is_quarantined(row_eid)) {
       continue;
     }
     const bool is_seed = (d.sn_ratio >= seed_sn_);

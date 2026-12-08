@@ -312,6 +312,7 @@ struct SqliteConditionsStore::Impl {
   std::string blobs_dir;
   std::unique_ptr<SQLite::Database> db;
   bool read_only{false};
+  bool has_payload_blob_col{true};
   std::size_t last_swept_orphans{0};
 };
 
@@ -369,7 +370,8 @@ bool SqliteConditionsStore::Open(const std::string& store_dir, std::string& erro
         payload_format TEXT NOT NULL,
         byte_size INTEGER NOT NULL,
         meta_json TEXT NOT NULL,
-        created_utc_ns INTEGER NOT NULL
+        created_utc_ns INTEGER NOT NULL,
+        payload_blob BLOB
       );
 
       CREATE TABLE IF NOT EXISTS conditions_iov (
@@ -385,6 +387,9 @@ bool SqliteConditionsStore::Open(const std::string& store_dir, std::string& erro
         origin_tier TEXT NOT NULL DEFAULT 'online_causal'
       );
     )sql");
+    if (!TableHasColumn(*database, "conditions_blobs", "payload_blob")) {
+      database->exec("ALTER TABLE conditions_blobs ADD COLUMN payload_blob BLOB;");
+    }
     if (!TableHasColumn(*database, "conditions_iov", "revision")) {
       database->exec("ALTER TABLE conditions_iov ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;");
     }
@@ -411,6 +416,7 @@ bool SqliteConditionsStore::Open(const std::string& store_dir, std::string& erro
     impl_->store_dir = store_dir;
     impl_->blobs_dir = blobs_dir;
     impl_->read_only = false;
+    impl_->has_payload_blob_col = true;
     impl_->db = std::move(database);
     return true;
   } catch (const std::exception& ex) {
@@ -434,6 +440,7 @@ bool SqliteConditionsStore::OpenReadOnly(const std::string& store_dir, std::stri
     impl_->store_dir = store_dir;
     impl_->blobs_dir = JoinPath(store_dir, "blobs");
     impl_->read_only = true;
+    impl_->has_payload_blob_col = TableHasColumn(*database, "conditions_blobs", "payload_blob");
     impl_->db = std::move(database);
     return true;
   } catch (const std::exception& ex) {
@@ -505,10 +512,13 @@ bool SqliteConditionsStore::PutBlob(std::string_view kind,
 
   const std::string sha256 = ComputeSha256Hex(bytes);
   const std::string kind_str(kind);
-  const std::string kind_dir = JoinPath(impl_->blobs_dir, kind_str);
-
-  if (!AtomicWriteBlobFile(kind_dir, sha256, bytes, error_out)) {
-    return false;
+  constexpr std::size_t kInlineBlobLimitBytes = 4U * 1024U * 1024U;
+  const bool store_inline = (bytes.size() <= kInlineBlobLimitBytes);
+  if (!store_inline) {
+    const std::string kind_dir = JoinPath(impl_->blobs_dir, kind_str);
+    if (!AtomicWriteBlobFile(kind_dir, sha256, bytes, error_out)) {
+      return false;
+    }
   }
 
   const std::int64_t ts_ns = (created_utc_ns > 0) ? created_utc_ns : NowUtcNs();
@@ -518,14 +528,19 @@ bool SqliteConditionsStore::PutBlob(std::string_view kind,
     SQLite::Statement stmt(
         *impl_->db,
         "INSERT OR IGNORE INTO conditions_blobs "
-        "(sha256, kind, payload_format, byte_size, meta_json, created_utc_ns) "
-        "VALUES (?, ?, ?, ?, ?, ?);");
+        "(sha256, kind, payload_format, byte_size, meta_json, created_utc_ns, payload_blob) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?);");
     stmt.bind(1, sha256);
     stmt.bind(2, kind_str);
     stmt.bind(3, std::string(payload_format));
     stmt.bind(4, static_cast<std::int64_t>(bytes.size()));
     stmt.bind(5, std::string(meta_json));
     stmt.bind(6, static_cast<std::int64_t>(ts_ns));
+    if (store_inline) {
+      stmt.bind(7, bytes.data(), static_cast<int>(bytes.size()));
+    } else {
+      stmt.bind(7);
+    }
     stmt.exec();
     txn.commit();
 
@@ -550,10 +565,13 @@ bool SqliteConditionsStore::GetBlob(std::string_view sha256,
   }
 
   try {
-    SQLite::Statement stmt(
-        *impl_->db,
-        "SELECT sha256, kind, payload_format, byte_size, meta_json, created_utc_ns "
-        "FROM conditions_blobs WHERE sha256 = ?;");
+    const char* sql =
+        impl_->has_payload_blob_col
+            ? "SELECT sha256, kind, payload_format, byte_size, meta_json, created_utc_ns, "
+              "payload_blob FROM conditions_blobs WHERE sha256 = ?;"
+            : "SELECT sha256, kind, payload_format, byte_size, meta_json, created_utc_ns "
+              "FROM conditions_blobs WHERE sha256 = ?;";
+    SQLite::Statement stmt(*impl_->db, sql);
     stmt.bind(1, std::string(sha256));
     if (!stmt.executeStep()) {
       error_out = "blob not found: " + std::string(sha256);
@@ -568,9 +586,16 @@ bool SqliteConditionsStore::GetBlob(std::string_view sha256,
     rec.meta_json = stmt.getColumn(4).getString();
     rec.created_utc_ns = static_cast<std::int64_t>(stmt.getColumn(5).getInt64());
 
-    const std::string blob_path = JoinPath(JoinPath(impl_->blobs_dir, rec.kind), rec.sha256);
-    if (!ReadFileExact(blob_path, rec.bytes, error_out)) {
-      return false;
+    if (impl_->has_payload_blob_col && !stmt.getColumn(6).isNull()) {
+      const auto col = stmt.getColumn(6);
+      const void* raw = col.getBlob();
+      const auto sz = static_cast<std::size_t>(col.getBytes());
+      rec.bytes.assign(reinterpret_cast<const char*>(raw), sz);
+    } else {
+      const std::string blob_path = JoinPath(JoinPath(impl_->blobs_dir, rec.kind), rec.sha256);
+      if (!ReadFileExact(blob_path, rec.bytes, error_out)) {
+        return false;
+      }
     }
     if (rec.bytes.size() != rec.byte_size) {
       error_out = "blob byte size mismatch for " + rec.sha256;
@@ -800,19 +825,29 @@ bool SqliteConditionsStore::VerifyIntegrity(std::string& detail_out) const {
 
     std::size_t verified_blobs = 0;
     {
-      SQLite::Statement stmt(
-          *impl_->db, "SELECT sha256, kind, byte_size FROM conditions_blobs;");
+      const char* sql =
+          impl_->has_payload_blob_col
+              ? "SELECT sha256, kind, byte_size, payload_blob FROM conditions_blobs;"
+              : "SELECT sha256, kind, byte_size FROM conditions_blobs;";
+      SQLite::Statement stmt(*impl_->db, sql);
       while (stmt.executeStep()) {
         const std::string sha256 = stmt.getColumn(0).getString();
         const std::string kind = stmt.getColumn(1).getString();
         const std::uint64_t expected_size =
             static_cast<std::uint64_t>(stmt.getColumn(2).getInt64());
-        const std::string path = JoinPath(JoinPath(impl_->blobs_dir, kind), sha256);
         std::string bytes;
-        std::string read_err;
-        if (!ReadFileExact(path, bytes, read_err)) {
-          detail_out = "missing committed blob " + sha256 + ": " + read_err;
-          return false;
+        if (impl_->has_payload_blob_col && !stmt.getColumn(3).isNull()) {
+          const auto col = stmt.getColumn(3);
+          const void* raw = col.getBlob();
+          const auto sz = static_cast<std::size_t>(col.getBytes());
+          bytes.assign(reinterpret_cast<const char*>(raw), sz);
+        } else {
+          const std::string path = JoinPath(JoinPath(impl_->blobs_dir, kind), sha256);
+          std::string read_err;
+          if (!ReadFileExact(path, bytes, read_err)) {
+            detail_out = "missing committed blob " + sha256 + ": " + read_err;
+            return false;
+          }
         }
         if (bytes.size() != expected_size) {
           detail_out = "torn blob size for " + sha256 + ": expected " +

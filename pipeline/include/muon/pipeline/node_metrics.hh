@@ -67,6 +67,11 @@ struct ColumnRowMetric {
   std::uint64_t rows{0};
 };
 
+struct CustomGaugeMetric {
+  std::string name{};
+  double value{0.0};
+};
+
 struct StageMetricsSnapshot {
   std::string stage_id{};
   std::string stage_type{};
@@ -85,8 +90,12 @@ struct StageMetricsSnapshot {
   std::uint64_t flush_latency_ns_sum{0};
   std::uint64_t flush_latency_ns_max{0};
   std::array<std::uint64_t, kLatencyLog2Bins> latency_log2_ns_bins{};
+  double p50_exec_us{0.0};
+  double p95_exec_us{0.0};
+  double p99_exec_us{0.0};
   std::vector<ColumnRowMetric> output_columns{};
   std::vector<Histogram1D> physics_hists{};
+  std::vector<CustomGaugeMetric> custom_gauges{};
 
   [[nodiscard]] double PercentileExecUs(double quantile = 0.99) const noexcept;
 };
@@ -128,6 +137,9 @@ class NodeMetrics {
   void UpdateTapCounters(std::uint64_t received,
                          std::uint64_t delivered,
                          std::uint64_t dropped) noexcept;
+
+  void SetCustomGauge(std::string_view name, double value);
+  void AddCustomGauge(std::string_view name, double delta);
 
   [[nodiscard]] StageMetricsSnapshot Snapshot() const;
   [[nodiscard]] double PercentileExecUs(double quantile = 0.99) const;

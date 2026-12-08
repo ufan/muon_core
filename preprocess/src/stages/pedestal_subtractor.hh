@@ -1,5 +1,9 @@
 #pragma once
 
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
+
 #include "muon/pipeline/stage.hh"
 #include "stages/pedestal_calib_store.hh"
 
@@ -24,6 +28,10 @@ class PedestalSubtractor final : public muon::pipeline::IStage {
   muon::edm::SlotId out_slot_{muon::edm::kInvalidSlotId};
   muon::pipeline::SignalPolarity polarity_{muon::pipeline::SignalPolarity::kNegative};
   PedestalCalibStore store_{};
+  double online_ema_alpha_{0.0};
+  double online_ema_guard_sigma_{3.0};
+  mutable std::mutex ema_mu_{};
+  std::unordered_map<std::uint32_t, float> online_means_{};
 };
 
 void RegisterPedestalSubtractorStage();

@@ -80,7 +80,7 @@ from = ["event_builder"]
 
 [[stages]]
 id = "track_fitter"
-type = "LinearTrackFitter"
+type = "RansacWeightedTrackFitter"
 from = ["spacepoint_builder"]
 
 [[stages]]

@@ -1,5 +1,6 @@
 #include "muon/pipeline/node_metrics.hh"
 
+#include <hdr/hdr_histogram.h>
 #include <tbb/enumerable_thread_specific.h>
 
 #include <algorithm>
@@ -26,6 +27,10 @@ std::size_t Log2Bin(std::uint64_t val) noexcept {
 }  // namespace
 
 double StageMetricsSnapshot::PercentileExecUs(double quantile) const noexcept {
+  const double q = std::clamp(quantile, 0.0, 1.0);
+  if (std::fabs(q - 0.50) < 1e-6 && p50_exec_us > 0.0) return p50_exec_us;
+  if (std::fabs(q - 0.95) < 1e-6 && p95_exec_us > 0.0) return p95_exec_us;
+  if (std::fabs(q - 0.99) < 1e-6 && p99_exec_us > 0.0) return p99_exec_us;
   std::uint64_t total = 0U;
   for (std::uint64_t c : latency_log2_ns_bins) {
     total += c;
@@ -97,6 +102,7 @@ struct WorkerStats {
   std::atomic<std::uint64_t> flush_latency_ns_max{0};
   std::array<std::atomic<std::uint64_t>, kLatencyLog2Bins> latency_bins{};
   std::array<std::atomic<std::uint64_t>, kMaxTrackedOutputCols> output_col_rows{};
+  hdr_histogram* hdr{nullptr};
   std::mutex hist_mu;
   std::unordered_map<std::string, Histogram1D> hists;
 
@@ -106,6 +112,16 @@ struct WorkerStats {
     }
     for (auto& c : output_col_rows) {
       c.store(0U, std::memory_order_relaxed);
+    }
+    if (::hdr_init(1LL, 1000000000000LL, 3, &hdr) != 0) {
+      hdr = nullptr;
+    }
+  }
+
+  ~WorkerStats() {
+    if (hdr != nullptr) {
+      ::hdr_close(hdr);
+      hdr = nullptr;
     }
   }
 };
@@ -119,6 +135,8 @@ struct NodeMetrics::Impl {
   std::atomic<std::uint64_t> tap_received{0};
   std::atomic<std::uint64_t> tap_delivered{0};
   std::atomic<std::uint64_t> tap_dropped{0};
+  mutable std::mutex gauge_mu;
+  std::unordered_map<std::string, double> custom_gauges{};
 
   Impl(std::string id, std::string type, MetricsMode m)
       : stage_id(std::move(id)), stage_type(std::move(type)), mode(m) {}
@@ -161,6 +179,11 @@ void NodeMetrics::RecordCall(std::uint64_t rows_in,
                                                   std::memory_order_relaxed)) {
   }
   ws.latency_bins[Log2Bin(latency_ns)].fetch_add(1U, std::memory_order_relaxed);
+  if (ws.hdr != nullptr) {
+    const std::int64_t clamped_ns = std::clamp<std::int64_t>(
+        static_cast<std::int64_t>(latency_ns), 1LL, 1000000000000LL);
+    ::hdr_record_value_atomic(ws.hdr, clamped_ns);
+  }
 }
 
 void NodeMetrics::RecordFlush(std::uint64_t frames_out,
@@ -231,6 +254,16 @@ void NodeMetrics::UpdateTapCounters(std::uint64_t received,
   impl_->tap_dropped.store(dropped, std::memory_order_relaxed);
 }
 
+void NodeMetrics::SetCustomGauge(std::string_view name, double value) {
+  std::lock_guard<std::mutex> lock(impl_->gauge_mu);
+  impl_->custom_gauges[std::string(name)] = value;
+}
+
+void NodeMetrics::AddCustomGauge(std::string_view name, double delta) {
+  std::lock_guard<std::mutex> lock(impl_->gauge_mu);
+  impl_->custom_gauges[std::string(name)] += delta;
+}
+
 StageMetricsSnapshot NodeMetrics::Snapshot() const {
   StageMetricsSnapshot snap;
   snap.stage_id = impl_->stage_id;
@@ -250,6 +283,11 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
     snap.output_columns.push_back(std::move(cm));
   }
 
+  hdr_histogram* merged_hdr = nullptr;
+  if (::hdr_init(1LL, 1000000000000LL, 3, &merged_hdr) != 0) {
+    merged_hdr = nullptr;
+  }
+
   std::unordered_map<std::string, Histogram1D> merged_hists;
   for (auto& ws : impl_->workers) {
     snap.frames_in += ws.frames_in.load(std::memory_order_relaxed);
@@ -266,6 +304,9 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
         snap.flush_latency_ns_max, ws.flush_latency_ns_max.load(std::memory_order_relaxed));
     for (std::size_t i = 0U; i < kLatencyLog2Bins; ++i) {
       snap.latency_log2_ns_bins[i] += ws.latency_bins[i].load(std::memory_order_relaxed);
+    }
+    if (merged_hdr != nullptr && ws.hdr != nullptr) {
+      (void)::hdr_add(merged_hdr, ws.hdr);
     }
     for (std::size_t c = 0U; c < tracked_cols; ++c) {
       snap.output_columns[c].rows += ws.output_col_rows[c].load(std::memory_order_relaxed);
@@ -285,6 +326,30 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
         }
       }
     }
+  }
+
+  if (merged_hdr != nullptr) {
+    if (merged_hdr->total_count > 0) {
+      snap.p50_exec_us =
+          static_cast<double>(::hdr_value_at_percentile(merged_hdr, 50.0)) / 1000.0;
+      snap.p95_exec_us =
+          static_cast<double>(::hdr_value_at_percentile(merged_hdr, 95.0)) / 1000.0;
+      snap.p99_exec_us =
+          static_cast<double>(::hdr_value_at_percentile(merged_hdr, 99.0)) / 1000.0;
+    }
+    ::hdr_close(merged_hdr);
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(impl_->gauge_mu);
+    snap.custom_gauges.reserve(impl_->custom_gauges.size());
+    for (const auto& kv : impl_->custom_gauges) {
+      snap.custom_gauges.push_back(CustomGaugeMetric{kv.first, kv.second});
+    }
+    std::sort(snap.custom_gauges.begin(), snap.custom_gauges.end(),
+              [](const CustomGaugeMetric& a, const CustomGaugeMetric& b) {
+                return a.name < b.name;
+              });
   }
 
   snap.physics_hists.reserve(merged_hists.size());

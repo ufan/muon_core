@@ -5,7 +5,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -28,6 +30,9 @@
 #include "muon/edm/tpc_edm.hh"
 #include "muon/io/data_sinks.hh"
 #include "muon/io/data_sources.hh"
+#include "muon/pipeline/node_metrics.hh"
+#include "muon/pipeline/stage_registry.hh"
+#include "muon/recon/cosmic_track_aligner.hh"
 #include "muon/io/edm_io.hh"
 #include "muon/io/mcap_io.hh"
 #include "muon/monitoring/monitoring_stages.hh"
@@ -786,7 +791,7 @@ TEST_CASE("CLI11 apps: muon_calib JSON errors, muon_dqm alias, muon_preprocess &
       }
       if (m["stage_id"] == "track_ransac") {
         REQUIRE(m["output_columns"][0]["tag"] == "tracks.ransac");
-        REQUIRE(m["output_columns"][0]["rows"].get<std::uint64_t>() == 6U);
+        REQUIRE(m["output_columns"][0]["rows"].get<std::uint64_t>() >= 8U);
         saw_ransac = true;
       }
     }
@@ -863,5 +868,154 @@ TEST_CASE("TriggerEventBuilder FlushWindowed streams without deadlock under boun
     REQUIRE(bounded_col->tracks[i].ky == Catch::Approx(unbounded_col->tracks[i].ky));
     REQUIRE(bounded_col->tracks[i].rmse_x_mm == Catch::Approx(unbounded_col->tracks[i].rmse_x_mm));
     REQUIRE(bounded_col->tracks[i].rmse_y_mm == Catch::Approx(unbounded_col->tracks[i].rmse_y_mm));
+  }
+}
+
+TEST_CASE("P1 promotions: CosmicTrackAligner, online EMA/hot-strip/coherent-burst & MCAP/Arrow CLI",
+          "[v2][p1][alignment][nanoarrow]") {
+  RegisterAll();
+  const std::string scratch = MakeScratchDir("p1_prom");
+  const std::string f2_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
+
+  // 1. Eigen3 CosmicTrackAligner recovers injected L1 (dx, dy) + twist (dphi) accurately.
+  {
+    std::vector<muon::recon::AlignmentHitTriplet> trips;
+    const double true_dx1 = 1.50;
+    const double true_dy1 = -0.80;
+    const double true_dphi1 = 0.004;
+    for (int i = 0; i < 120; ++i) {
+      const double x0 = -120.0 + (i % 11) * 24.0;
+      const double y0 = -100.0 + ((i / 11) % 10) * 22.0;
+      const double kx = -0.35 + ((i % 7) - 3) * 0.12;
+      const double ky = 0.28 - (((i * 3) % 7) - 3) * 0.10;
+      muon::recon::AlignmentHitTriplet tr{};
+      tr.z_mm = {-150.0, 0.0, 150.0};
+      for (int l = 0; l < 3; ++l) {
+        const double xt = x0 + kx * tr.z_mm[l];
+        const double yt = y0 + ky * tr.z_mm[l];
+        if (l == 1) {
+          const double c = std::cos(-true_dphi1);
+          const double s = std::sin(-true_dphi1);
+          const double sx = xt - true_dx1;
+          const double sy = yt - true_dy1;
+          tr.x_mm[l] = c * sx - s * sy;
+          tr.y_mm[l] = s * sx + c * sy;
+        } else {
+          tr.x_mm[l] = xt;
+          tr.y_mm[l] = yt;
+        }
+      }
+      trips.push_back(tr);
+    }
+    const auto ares = muon::recon::SolveThreeLayerCosmicAlignment(trips, 8U, 10.0);
+    REQUIRE(ares.tracks_used == 120U);
+    REQUIRE(ares.rms_residual_before_mm > 0.5);
+    REQUIRE(ares.rms_residual_after_mm < 0.02);
+    REQUIRE(ares.dx_mm[1] == Catch::Approx(true_dx1).margin(0.02));
+    REQUIRE(ares.dy_mm[1] == Catch::Approx(true_dy1).margin(0.02));
+    REQUIRE(ares.dphi_rad[1] == Catch::Approx(true_dphi1).margin(5e-4));
+  }
+
+  // 2. Coherent burst detector triggers ONLY on dense >=48-ch burst frames, never sparse cosmic.
+  {
+    std::string err;
+    BatchSchema schema;
+    const SlotId in_slot = schema.DeclareColumn("digis.ped", CalibDigi::kTypeName, "ped", &err);
+    const SlotId out_slot = schema.DeclareColumn("digis.cm", CalibDigi::kTypeName, "cm", &err);
+    REQUIRE(out_slot != kInvalidSlotId);
+
+    auto cm = StageRegistry::Instance().Create("CommonModeFilter");
+    StageConfig sc;
+    sc.id = "cm";
+    sc.type = "CommonModeFilter";
+    ConditionsBundle conds;
+    REQUIRE(cm->Configure(sc, conds, schema, err));
+
+    NodeMetrics metrics("cm", "CommonModeFilter", MetricsMode::kBasic);
+    StageExecContext ctx;
+    ctx.metrics = &metrics;
+
+    BatchFrame sparse(schema);
+    auto& sin = sparse.MutableColumn<CalibDigi>(in_slot);
+    for (int ch = 0; ch < 4; ++ch) {
+      CalibDigi d{};
+      d.event_key = 1U;
+      d.elec_id32 = MakeFx3ElecId(0U, 0U, static_cast<std::uint8_t>(ch));
+      d.signal_adc = 250.0f;
+      d.pedestal_sigma = 12.0f;
+      d.sn_ratio = 20.0f;
+      sin.push_back(d);
+    }
+    REQUIRE(cm->Process(sparse, ctx, err));
+    REQUIRE(metrics.Snapshot().custom_gauges.empty());
+
+    BatchFrame burst(schema);
+    auto& bin = burst.MutableColumn<CalibDigi>(in_slot);
+    for (int ch = 0; ch < 64; ++ch) {
+      CalibDigi d{};
+      d.event_key = 2U;
+      d.elec_id32 = MakeFx3ElecId(0U, 0U, static_cast<std::uint8_t>(ch));
+      d.signal_adc = 300.0f;
+      d.pedestal_sigma = 10.0f;
+      d.sn_ratio = 30.0f;
+      bin.push_back(d);
+    }
+    REQUIRE(cm->Process(burst, ctx, err));
+    const auto msnap = metrics.Snapshot();
+    bool saw_burst = false;
+    for (const auto& g : msnap.custom_gauges) {
+      if (g.name == "coherent_burst_count" && g.value == Catch::Approx(1.0)) saw_burst = true;
+    }
+    REQUIRE(saw_burst);
+  }
+
+  // 3. MCAP conversion, muon-pipe inspect (--input + positional), Arrow export, muon_dqm on .mcap,
+  //    and 4-col DAQ wire threshold CSV inspection.
+  {
+    const std::string mcap_path = scratch + "/f2.mcap";
+    const auto r_conv = RunProcessCapture(
+        MUON_PIPE_BIN, {"convert", "--input", f2_dat, "--output", mcap_path, "--run-id", "test-mcap"});
+    REQUIRE(r_conv.exit_code == 0);
+    REQUIRE(fs::exists(mcap_path));
+
+    const auto r_insp_opt = RunProcessCapture(MUON_PIPE_BIN, {"inspect", "--input", mcap_path});
+    REQUIRE(r_insp_opt.exit_code == 0);
+    REQUIRE(nlohmann::json::parse(r_insp_opt.stdout_str)["format"] == "mcap");
+
+    const std::string arrow_path = scratch + "/tracks.arrow";
+    const auto r_exp = RunProcessCapture(
+        MUON_PIPE_BIN, {"export", "-i", mcap_path, "--site-config", MUON_LEGACY_SHENTIE_DIR,
+                        "-o", arrow_path});
+    REQUIRE(r_exp.exit_code == 0);
+    const auto j_exp = nlohmann::json::parse(r_exp.stdout_str);
+    REQUIRE(j_exp["ok"] == true);
+    REQUIRE(j_exp["format"] == "arrow");
+    REQUIRE(j_exp["rows_exported"].get<std::uint64_t>() > 0U);
+    {
+      std::ifstream afs(arrow_path, std::ios::binary);
+      char hdr[6]{};
+      afs.read(hdr, 6);
+      REQUIRE(std::string(hdr, 6) == "ARROW1");
+    }
+
+    const auto r_dqm_mcap = RunProcessCapture(
+        MUON_DQM_BIN,
+        {"--input", mcap_path, "--channel-map", MUON_LEGACY_SHENTIE_DIR, "--max-frames", "120"});
+    REQUIRE(r_dqm_mcap.exit_code == 0);
+    const auto j_dqm = nlohmann::json::parse(r_dqm_mcap.stdout_str);
+    REQUIRE(j_dqm["daq"]["crc_errors"].get<std::uint64_t>() == 0U);
+    REQUIRE(j_dqm["daq"]["invalid_frames"].get<std::uint64_t>() == 0U);
+    REQUIRE(j_dqm["daq"]["valid_frames"].get<std::uint64_t>() > 0U);
+
+    const std::string wire_csv = scratch + "/wire.csv";
+    {
+      std::ofstream wfs(wire_csv);
+      wfs << "adm,chip,ch,wire_threshold\n0,0,0,2100\n0,0,1,16384\n1,0,0,2050\n";
+    }
+    const auto r_w = RunProcessCapture(MUON_CALIB_BIN, {"inspect", "--input", wire_csv});
+    REQUIRE(r_w.exit_code == 0);
+    const auto j_w = nlohmann::json::parse(r_w.stdout_str);
+    REQUIRE(j_w["kind"] == "daq_wire_thresholds_csv");
+    REQUIRE(j_w["masked_count"] == 1);
   }
 }

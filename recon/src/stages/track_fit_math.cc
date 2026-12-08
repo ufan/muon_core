@@ -126,6 +126,20 @@ bool FitWeightedTrackFromPoints(const std::vector<const SpacePoint*>& pts,
   if (opts.max_rmse_mm > 0.0 && rmse_tot > opts.max_rmse_mm) {
     return false;
   }
+  if (!full_pass && single_missing_ok && opts.fiducial_half_width_mm > 0.0) {
+    // Reject unphysical 5-of-6 ghost slopes (ndf=0 on the 2-hit axis) whose projected
+    // intersection leaves the active detector envelope on any traversed layer.
+    for (const SpacePoint* p : pts) {
+      if (p == nullptr) continue;
+      const double px = x0 + kx * p->z_mm;
+      const double py = y0 + ky * p->z_mm;
+      if (!std::isfinite(px) || !std::isfinite(py) ||
+          std::fabs(px) > opts.fiducial_half_width_mm ||
+          std::fabs(py) > opts.fiducial_half_width_mm) {
+        return false;
+      }
+    }
+  }
 
   out = Track{};
   out.event_key = pts[0]->event_key;

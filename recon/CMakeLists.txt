@@ -1,4 +1,5 @@
 muon_provide_threads()
+muon_provide_eigen3()
 muon_provide_nlohmann_json()
 
 add_library(muon_core_recon SHARED
@@ -6,6 +7,7 @@ add_library(muon_core_recon SHARED
   src/planar/cluster_centroid_fitter.cc
   src/planar/planar_space_point_builder.cc
   src/tpc/tpc_drift_hit_builder.cc
+  src/cosmic_track_aligner.cc
   src/stages/track_fit_math.cc
   src/stages/space_point_merger.cc
   src/stages/trigger_event_builder.cc
@@ -34,6 +36,7 @@ target_link_libraries(muon_core_recon
     Muon::Conditions
     Muon::Pipeline
   PRIVATE
+    $<BUILD_INTERFACE:Muon::Eigen3>
     nlohmann_json::nlohmann_json
     Threads::Threads
 )
