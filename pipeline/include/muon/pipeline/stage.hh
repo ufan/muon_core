@@ -13,6 +13,7 @@
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
 #include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/layer_tuning_profile.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/column_schema.hh"
 
@@ -103,6 +104,8 @@ struct ConditionsBundle {
   std::string channel_map_dir{};
   std::string pedestal_csv_path{};
   std::string gain_csv_path{};
+  std::string layer_tuning_json_path{};
+  std::string geometry_json_path{};
   std::string run_id{"offline-run"};
 
   SignalPolarity signal_polarity{SignalPolarity::kNegative};
@@ -116,6 +119,7 @@ struct ConditionsBundle {
   std::shared_ptr<const muon::conditions::ChannelMap> channel_map{};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geometry{};
   std::shared_ptr<const muon::conditions::CampaignConfig> campaign{};
+  std::shared_ptr<const muon::conditions::LayerTuningProfilePayload> layer_tuning{};
   std::shared_ptr<muon::conditions::SqliteConditionsStore> conditions_store{};
   std::unordered_map<std::string, std::string> extra{};
 };

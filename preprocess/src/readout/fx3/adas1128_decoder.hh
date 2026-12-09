@@ -27,6 +27,7 @@ class Adas1128Decoder final : public muon::pipeline::IStage {
   muon::edm::SlotId digis_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId diags_slot_{muon::edm::kInvalidSlotId};
   bool drop_crc_errors_{true};
+  std::uint8_t accept_trigger_mode_{0};  // 0 = accept all modes; 0x0B = cosmic; 0x0F = baseline
   tbb::enumerable_thread_specific<muon::wire::fx3::DecodedUsbFrame> tls_decoded_{};
 };
 

@@ -1,0 +1,60 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "muon/conditions/layer_tuning_profile.hh"
+#include "muon/pipeline/data_endpoint.hh"
+#include "muon/pipeline/pipeline_compiler.hh"
+
+namespace muon::calib {
+
+// Options for the dedicated 5-stage offline/testbench parameter-tuning procedure (T1..T5),
+// cleanly separated from runtime Preprocess and Recon stages.
+struct LayerTuningOptions {
+  std::vector<std::string> input_files{};
+  std::vector<std::string> negative_control_files{};  // optional HV-off / baseline captures
+  std::string config_path{};
+  std::string site_config_dir{};
+  std::string detector_model{};
+  std::string conditions_db_dir{};
+  std::string contracts_dir{};
+  std::string profile_id{"tuned-profile"};
+  std::string scorer_mode{"analytic_baseline"};
+  std::string iov_tag{muon::conditions::kLayerTuningDefaultTag};
+  std::int64_t valid_from_utc_ns{0};
+  std::uint64_t min_tracks_for_qualification{100U};
+  bool publish_conditions{false};
+  bool force_publish{false};
+  std::function<std::shared_ptr<muon::pipeline::IDataSource>(
+      const muon::pipeline::SourceSpec&, std::string&)>
+      source_factory{};
+};
+
+struct LayerTuningReport {
+  bool ok{false};
+  bool qualified{false};
+  bool published{false};
+  std::uint64_t tuning_epoch_id{1U};
+  std::int64_t iov_id{0};
+  std::string blob_sha256{};
+  std::uint64_t neg_control_events{0U};
+  std::uint64_t neg_control_fake_tracks{0U};
+  std::string error{};
+  muon::conditions::LayerTuningProfilePayload payload{};
+  std::string payload_json{};
+};
+
+// Executes the 5-stage offline/testbench parameter-tuning procedure (T1..T5):
+//   T1: Unconstrained live-strip & 3-zone spatial aperture profiling (readout/fiducial/calib_core)
+//   T2: Per-layer core avalanche Landau MPV Q_mpv_l estimation
+//   T3: Per-layer studentized pull sigma_MAD calibration (pos_sigma_scale -> pull MAD ~ 1.00)
+//   T4: Optional HV-off negative-control fake-track audit
+//   T5: Qualification gate + LayerTuningProfilePayload JSON & optional conditions.db IOV publish
+[[nodiscard]] LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts);
+
+}  // namespace muon::calib

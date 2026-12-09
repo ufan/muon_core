@@ -1,0 +1,37 @@
+# Fast online / post-calibration canary QC profile (ADR-021)
+profile_id = "canary_fast"
+description = "Fast online / post-calibration canary QC profile with low-latency statistical floors"
+
+[stats]
+min_events_qc = 50
+min_tracks_qc = 20
+min_tags_efficiency = 10
+
+[thresholds]
+min_plane_balance_ratio = 0.50
+reject_plane_balance_ratio = 0.25
+area_normalize_plane_balance = true
+max_top_strip_occupancy = 0.20
+max_ped_fallback_fraction = 0.02
+min_full_plane_fraction = 0.60
+reject_full_plane_fraction = 0.30
+max_rmse_p90_mm = 2.8
+
+[efficiency]
+enable_tag_and_probe = true
+min_eff_2d_science = 0.75
+min_eff_2d_degraded = 0.50
+min_eff_2d_active_layer = 0.25
+min_eff_single_axis_science = 0.85
+
+[alignment]
+enable_pull_and_alignment_qc = true
+max_abs_pull_mean = 0.15
+min_pull_mad_sigma = 0.75
+max_pull_mad_sigma = 1.30
+max_abs_align_residual_mm = 0.25
+
+[angular]
+enable_angular_tvd_check = false
+max_angular_tvd_vs_cos2 = 1.0
+reject_angular_tvd_vs_cos2 = 1.0

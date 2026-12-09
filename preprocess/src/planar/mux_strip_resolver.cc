@@ -111,8 +111,12 @@ bool MuxStripResolver::Process(BatchFrame& frame,
         const auto* pg = geom_ ? geom_->Plane(base_entry->layer, base_entry->axis) : nullptr;
         const int n_strips = pg ? static_cast<int>(pg->n_strips) : 1024;
         for (int k = 0; k < mux_factor_; ++k) {
+          const int cand_strip = static_cast<int>(base_entry->strip) + k * mux_stride_;
+          if (cand_strip < 0 || cand_strip >= n_strips) {
+            continue;
+          }
           muon::conditions::ChannelMappingEntry ce = *base_entry;
-          ce.strip = static_cast<std::int16_t>((base_entry->strip + k * mux_stride_) % n_strips);
+          ce.strip = static_cast<std::int16_t>(cand_strip);
           cands.push_back(ce);
         }
       } else {

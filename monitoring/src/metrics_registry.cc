@@ -1,11 +1,117 @@
 #include "muon/monitoring/metrics_registry.hh"
 
+#include <boost/histogram.hpp>
+
 #include <cmath>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <utility>
 
 namespace muon::mon {
+
+namespace bh = boost::histogram;
+
+struct BoostHist1D::Impl {
+  using AxisT = bh::axis::regular<double>;
+  using HistT = decltype(bh::make_histogram(AxisT(1U, 0.0, 1.0)));
+
+  mutable std::mutex mu{};
+  std::size_t n_bins{1U};
+  double min_edge{0.0};
+  double max_edge{1.0};
+  std::uint64_t total{0U};
+  HistT hist;
+
+  Impl(std::size_t bins, double lo, double hi)
+      : n_bins(bins > 0U ? bins : 1U),
+        min_edge(lo),
+        max_edge(hi > lo ? hi : (lo + 1.0)),
+        hist(bh::make_histogram(AxisT(static_cast<unsigned>(n_bins), min_edge, max_edge))) {}
+};
+
+BoostHist1D::BoostHist1D(std::size_t n_bins, double min_edge, double max_edge)
+    : impl_(std::make_unique<Impl>(n_bins, min_edge, max_edge)) {}
+
+BoostHist1D::~BoostHist1D() = default;
+
+void BoostHist1D::Fill(double value) noexcept {
+  if (!std::isfinite(value) || !impl_) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->hist(value);
+  ++impl_->total;
+}
+
+std::uint64_t BoostHist1D::BinCount(std::size_t idx) const noexcept {
+  if (!impl_ || idx >= impl_->n_bins) {
+    return 0U;
+  }
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return static_cast<std::uint64_t>(impl_->hist.at(static_cast<int>(idx)));
+}
+
+std::uint64_t BoostHist1D::Underflow() const noexcept {
+  if (!impl_) {
+    return 0U;
+  }
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return static_cast<std::uint64_t>(impl_->hist.at(-1));
+}
+
+std::uint64_t BoostHist1D::Overflow() const noexcept {
+  if (!impl_) {
+    return 0U;
+  }
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return static_cast<std::uint64_t>(impl_->hist.at(static_cast<int>(impl_->n_bins)));
+}
+
+std::uint64_t BoostHist1D::Total() const noexcept {
+  if (!impl_) {
+    return 0U;
+  }
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->total;
+}
+
+double BoostHist1D::min_edge() const noexcept { return impl_ ? impl_->min_edge : 0.0; }
+double BoostHist1D::max_edge() const noexcept { return impl_ ? impl_->max_edge : 1.0; }
+std::size_t BoostHist1D::num_bins() const noexcept { return impl_ ? impl_->n_bins : 0U; }
+
+void BoostHist1D::Reset() noexcept {
+  if (!impl_) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->hist.reset();
+  impl_->total = 0U;
+}
+
+muon::pipeline::ExportedHist1D BoostHist1D::Snapshot(std::string id,
+                                                     std::string axis_name,
+                                                     std::string unit) const {
+  muon::pipeline::ExportedHist1D out{};
+  out.id = std::move(id);
+  if (!impl_) {
+    return out;
+  }
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  out.axis.name = std::move(axis_name);
+  out.axis.unit = std::move(unit);
+  out.axis.n_bins = static_cast<std::uint32_t>(impl_->n_bins);
+  out.axis.min_val = impl_->min_edge;
+  out.axis.max_val = impl_->max_edge;
+  out.entries = impl_->total;
+  out.underflow = static_cast<std::uint64_t>(impl_->hist.at(-1));
+  out.overflow = static_cast<std::uint64_t>(impl_->hist.at(static_cast<int>(impl_->n_bins)));
+  out.counts.resize(impl_->n_bins, 0.0);
+  for (std::size_t i = 0U; i < impl_->n_bins; ++i) {
+    out.counts[i] = static_cast<double>(impl_->hist.at(static_cast<int>(i)));
+  }
+  return out;
+}
 
 namespace {
 

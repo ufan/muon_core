@@ -12,7 +12,9 @@ add_library(muon_core_conditions SHARED
   src/tabular_csv.cc
   src/campaign_config.cc
   src/channel_map.cc
+  src/detector_alignment.cc
   src/detector_geometry.cc
+  src/layer_tuning_profile.cc
   src/conditions_store.cc
 )
 add_library(Muon::Conditions ALIAS muon_core_conditions)

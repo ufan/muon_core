@@ -225,13 +225,27 @@ bool StageRegistry::LoadPlugin(const std::string& so_path, std::string& error_ou
                exe_dir / name,
                exe_dir / raw,
                exe_dir / "plugins" / name,
-               exe_dir / "plugins/demo_voxel" / name,
                exe_dir / "../lib" / name,
-               exe_dir / "../plugins/demo_voxel" / name,
-               exe_dir / "../../plugins/demo_voxel" / name,
+               exe_dir / "../../lib" / name,
            }) {
         if (fs::exists(cand)) {
           return cand.lexically_normal().string();
+        }
+      }
+      for (const fs::path& plugins_root :
+           {exe_dir / "plugins", exe_dir / "../plugins", exe_dir / "../../plugins"}) {
+        std::error_code ec;
+        if (!fs::is_directory(plugins_root, ec)) {
+          continue;
+        }
+        for (const auto& entry : fs::directory_iterator(plugins_root, ec)) {
+          if (!entry.is_directory(ec)) {
+            continue;
+          }
+          const fs::path cand = entry.path() / name;
+          if (fs::exists(cand, ec)) {
+            return cand.lexically_normal().string();
+          }
         }
       }
     }

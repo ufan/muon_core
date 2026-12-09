@@ -38,6 +38,7 @@ class TpcDriftHitBuilder final : public muon::pipeline::IStage {
   double fc_per_adc_{0.05};
   double sigma_xy_mm_{0.6};
   double sigma_z_mm_{1.2};
+  double max_drift_time_ns_{20000.0};
 };
 
 void RegisterTpcDriftHitBuilderStage();

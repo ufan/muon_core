@@ -1,6 +1,6 @@
 muon_provide_tbb()
 muon_provide_tomlplusplus()
-muon_provide_hdr_histogram()
+muon_provide_boost_histogram()
 muon_provide_threads()
 
 add_library(muon_core_pipeline SHARED
@@ -28,7 +28,7 @@ target_link_libraries(muon_core_pipeline
   PRIVATE
     TBB::tbb
     Muon::TomlPlusPlus
-    $<BUILD_INTERFACE:Muon::HdrHistogram>
+    $<BUILD_INTERFACE:Muon::BoostHistogram>
     ${CMAKE_DL_LIBS}
     Threads::Threads
 )

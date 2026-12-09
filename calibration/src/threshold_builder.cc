@@ -203,8 +203,16 @@ WireThresholdEvaluation ComputeWireThreshold(double fit_mean,
   if (cfg.firmware_convention == muon::conditions::FirmwareConvention::kFieldRelative) {
     double raw_wire = 0.0;
     if (cfg.field_relative_mode == FieldRelativeMode::kLegacyTwoSided) {
-      raw_wire =
-          std::floor(fit_mean + cfg.k_sigma * fit_sigma) - static_cast<double>(kDefaultPedestalCenterAdc);
+      // Two-sided hardware comparator fires on |adc - 0x4000| > wire_threshold:
+      // guard BOTH (0x4000 + wire >= fit_mean + k*sigma) AND (0x4000 - wire <= fit_mean - k*sigma)
+      // so baselines drifted below 0x4000 never enter a free-run trigger storm (HIGH-11).
+      const double upper_wire =
+          std::floor(fit_mean + cfg.k_sigma * fit_sigma) -
+          static_cast<double>(kDefaultPedestalCenterAdc);
+      const double lower_safe_wire =
+          static_cast<double>(kDefaultPedestalCenterAdc) -
+          std::floor(fit_mean - cfg.k_sigma * fit_sigma);
+      raw_wire = std::max(upper_wire, lower_safe_wire);
     } else {
       raw_wire =
           static_cast<double>(kDefaultPedestalCenterAdc) - std::floor(fit_mean - cfg.k_sigma * fit_sigma);
@@ -224,8 +232,14 @@ WireThresholdEvaluation ComputeWireThreshold(double fit_mean,
       eval.wire_threshold = static_cast<std::uint32_t>(raw_wire);
     }
     eval.wire_threshold = std::min(eval.wire_threshold, kMaxWireThreshold24);
-    eval.abs_threshold =
-        std::min(kMaxWireThreshold24, eval.wire_threshold + kDefaultPedestalCenterAdc);
+    if (cfg.field_relative_mode == FieldRelativeMode::kNegativeGoingExact) {
+      eval.abs_threshold = (eval.wire_threshold <= kDefaultPedestalCenterAdc)
+                               ? (kDefaultPedestalCenterAdc - eval.wire_threshold)
+                               : 0U;
+    } else {
+      eval.abs_threshold =
+          std::min(kMaxWireThreshold24, eval.wire_threshold + kDefaultPedestalCenterAdc);
+    }
     return eval;
   }
 
@@ -317,6 +331,9 @@ ThresholdBuildResult ThresholdBuilder::Build(
   }
   if (channel_map != nullptr) {
     for (const auto& m : channel_map->entries()) {
+      if (!channel_map->IsPhysicalChannel(m.adm, m.chip, m.ch)) {
+        continue;
+      }
       all_keys.emplace(m.adm, m.chip, m.ch);
     }
   }
@@ -383,6 +400,13 @@ ThresholdBuildResult ThresholdBuilder::Build(
       entry.abs_threshold = mask_abs;
       ++masked_total;
       ++masked_noisy;
+    } else if (options.mask_open_bond_channels && ped->possible_open_bond) {
+      entry.masked = true;
+      entry.reason = "possible_open_bond";
+      entry.wire_threshold = mask_wire;
+      entry.abs_threshold = mask_abs;
+      ++masked_total;
+      ++masked_noisy;
     } else {
       const WireThresholdEvaluation eval =
           ComputeWireThreshold(ped->fit_mean, ped->fit_sigma, formula);
@@ -420,10 +444,29 @@ ThresholdBuildResult ThresholdBuilder::Build(
       const auto& plane_channels = channel_map->PlaneChannels(layer, axis);
       std::uint32_t connected = static_cast<std::uint32_t>(plane_channels.size());
       std::uint32_t masked_on_plane = 0;
+      std::uint32_t open_bond_unmasked_on_plane = 0;
       for (const auto& m : plane_channels) {
-        const auto it = masked_by_key.find({m.adm, m.chip, m.ch});
+        const ChannelKey ck{m.adm, m.chip, m.ch};
+        const auto it = masked_by_key.find(ck);
         if (it == masked_by_key.end() || it->second) {
           ++masked_on_plane;
+        } else {
+          const auto pit = ped_by_key.find(ck);
+          if (pit != ped_by_key.end() && pit->second != nullptr && pit->second->possible_open_bond) {
+            ++open_bond_unmasked_on_plane;
+          }
+        }
+      }
+      if (open_bond_unmasked_on_plane > 0U && connected > 0U) {
+        const double eff_frac =
+            static_cast<double>(masked_on_plane + open_bond_unmasked_on_plane) /
+            static_cast<double>(connected);
+        if (eff_frac > campaign_config.health_budgets.plane_warn_masked_frac) {
+          std::ostringstream oss;
+          oss << "plane (layer=" << static_cast<int>(layer) << ", axis=" << axis << ") has "
+              << open_bond_unmasked_on_plane << " possible_open_bond channels (effective dead+masked="
+              << std::fixed << std::setprecision(4) << eff_frac << ")";
+          result.warnings.push_back(oss.str());
         }
       }
       const double frac = (connected > 0U)

@@ -49,6 +49,11 @@
       "enum": ["alert_only", "bounded_mask_overlay"],
       "default": "bounded_mask_overlay"
     },
+    "alignment_policy": {
+      "type": "string",
+      "enum": ["stage_for_approval", "auto_shadow_canary", "monitor_only"],
+      "default": "stage_for_approval"
+    },
     "trigger": {
       "type": "object",
       "additionalProperties": false,
@@ -136,7 +141,7 @@
           "type": "string",
           "enum": ["record_and_tag", "dual_profile", "standby_vibration_backoff"]
         },
-        "coherent_strip_threshold": { "type": "integer", "minimum": 10, "maximum": 256 },
+        "coherent_strip_threshold": { "type": "integer", "minimum": 10, "maximum": 2048 },
         "excavating_burst_rate_hz": { "type": "number", "minimum": 1.0, "default": 5.0 },
         "excavating_enter_seconds": { "type": "integer", "minimum": 1, "maximum": 600 },
         "quiet_exit_seconds": { "type": "integer", "minimum": 5, "maximum": 1800 },

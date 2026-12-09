@@ -8,6 +8,7 @@
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
 #include "muon/pipeline/stage_registry.hh"
+#include "muon/recon/track_fit_math.hh"
 
 namespace muon::recon {
 
@@ -112,7 +113,7 @@ bool MultiSourceSynchronizer::ProcessJoin(const std::vector<FrameLease>& inputs,
   const auto& tracks = inputs[0]->ConstColumn<Track>(tracks_slot_);
   const auto& aux = inputs[1]->ConstColumn<AuxSensorSample>(aux_slot_);
 
-  out_lease = out_depot->AcquireBlocking();
+  out_lease = out_depot->AcquireOrGrow();
   if (!out_lease.valid()) {
     error_out = "MultiSourceSynchronizer failed to acquire EventDepot FrameLease";
     return false;
@@ -155,17 +156,46 @@ bool MultiSourceSynchronizer::ProcessJoin(const std::vector<FrameLease>& inputs,
       }
     }
 
+    Track world_tr = tr;
+    const std::array<double, 3> aux_rot_deg{chosen_aux.roll_deg, chosen_aux.pitch_deg,
+                                            chosen_aux.yaw_deg};
+    const std::array<double, 3> aux_origin_mm{chosen_aux.pos_x_mm, chosen_aux.pos_y_mm,
+                                              chosen_aux.pos_z_mm};
+    const bool has_aux_rot =
+        (aux_rot_deg[0] != 0.0 || aux_rot_deg[1] != 0.0 || aux_rot_deg[2] != 0.0);
+    if (has_aux_rot) {
+      TransformTrackToWorldFrame(aux_rot_deg, aux_origin_mm, world_tr, kTrackFrameWorld);
+    } else {
+      world_tr.x0_mm += chosen_aux.pos_x_mm;
+      world_tr.y0_mm += chosen_aux.pos_y_mm;
+      world_tr.ref_z_mm += chosen_aux.pos_z_mm;
+    }
+
+    double dx = static_cast<double>(world_tr.dir_x);
+    double dy = static_cast<double>(world_tr.dir_y);
+    double dz = static_cast<double>(world_tr.dir_z);
+    const double dnorm = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (dnorm <= 1e-6) {
+      const double sn = std::sqrt(world_tr.kx * world_tr.kx + world_tr.ky * world_tr.ky + 1.0);
+      dx = world_tr.kx / sn;
+      dy = world_tr.ky / sn;
+      dz = 1.0 / sn;
+    } else {
+      dx /= dnorm;
+      dy /= dnorm;
+      dz /= dnorm;
+    }
+
     FusedEvent fe;
     fe.event_key = tr.event_key;
     fe.trigger_id = tr.trigger_id;
     fe.t0_ns = tr.t0_ns;
-    fe.world_x0_mm = tr.x0_mm + chosen_aux.pos_x_mm;
-    fe.world_y0_mm = tr.y0_mm + chosen_aux.pos_y_mm;
-    fe.world_z0_mm = tr.ref_z_mm + chosen_aux.pos_z_mm;
-    const double norm = std::sqrt(tr.kx * tr.kx + tr.ky * tr.ky + 1.0);
-    fe.dir_x = tr.kx / norm;
-    fe.dir_y = tr.ky / norm;
-    fe.dir_z = 1.0 / norm;
+    fe.world_x0_mm = world_tr.x0_mm;
+    fe.world_y0_mm = world_tr.y0_mm;
+    fe.world_z0_mm = world_tr.ref_z_mm;
+    fe.dir_x = dx;
+    fe.dir_y = dy;
+    fe.dir_z = dz;
     fe.rmse_mm = std::hypot(tr.rmse_x_mm, tr.rmse_y_mm);
     fe.sensor_temp_c = chosen_aux.temp_c;
     fe.sensor_pressure_kpa = chosen_aux.pressure_kpa;

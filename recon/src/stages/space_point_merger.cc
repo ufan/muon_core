@@ -96,24 +96,29 @@ bool SpacePointMerger::Process(BatchFrame& frame,
     }
   }
 
-  if (!event_order.empty()) {
+  const bool has_explicit_events =
+      (events_slot_ != kInvalidSlotId && frame.SlotWritten(events_slot_));
+  if (has_explicit_events) {
     for (const std::uint64_t ek : event_order) {
       out.begin_event();
-      auto& vec = by_event[ek];
+      auto it = by_event.find(ek);
+      if (it != by_event.end()) {
+        for (const auto& sp : it->second) {
+          out.push_back(sp);
+        }
+        by_event.erase(it);
+      }
+      out.end_event();
+    }
+  } else {
+    for (auto& [ek, vec] : by_event) {
+      (void)ek;
+      out.begin_event();
       for (const auto& sp : vec) {
         out.push_back(sp);
       }
       out.end_event();
-      by_event.erase(ek);
     }
-  }
-  for (auto& [ek, vec] : by_event) {
-    (void)ek;
-    out.begin_event();
-    for (const auto& sp : vec) {
-      out.push_back(sp);
-    }
-    out.end_event();
   }
   return true;
 }
@@ -135,7 +140,7 @@ bool SpacePointMerger::ProcessJoin(const std::vector<FrameLease>& inputs,
     error_out = "SpacePointMerger::ProcessJoin missing join_depot";
     return false;
   }
-  out_lease = ctx.join_depot->AcquireBlocking();
+  out_lease = ctx.join_depot->AcquireOrGrow();
   if (!out_lease.valid()) {
     return false;
   }
@@ -201,21 +206,27 @@ bool SpacePointMerger::ProcessJoin(const std::vector<FrameLease>& inputs,
 
   auto& out = out_lease->MutableColumn<SpacePoint>(out_slot_);
   out.clear_keep_capacity();
-  for (const std::uint64_t ek : event_order) {
-    out.begin_event();
-    for (const auto& sp : by_event[ek]) {
-      out.push_back(sp);
+  if (!event_order.empty()) {
+    for (const std::uint64_t ek : event_order) {
+      out.begin_event();
+      auto it = by_event.find(ek);
+      if (it != by_event.end()) {
+        for (const auto& sp : it->second) {
+          out.push_back(sp);
+        }
+        by_event.erase(it);
+      }
+      out.end_event();
     }
-    out.end_event();
-    by_event.erase(ek);
-  }
-  for (auto& [ek, vec] : by_event) {
-    (void)ek;
-    out.begin_event();
-    for (const auto& sp : vec) {
-      out.push_back(sp);
+  } else {
+    for (auto& [ek, vec] : by_event) {
+      (void)ek;
+      out.begin_event();
+      for (const auto& sp : vec) {
+        out.push_back(sp);
+      }
+      out.end_event();
     }
-    out.end_event();
   }
   return true;
 }

@@ -1,8 +1,11 @@
 #include "stages/pedestal_subtractor.hh"
 
+#include <algorithm>
 #include <cmath>
-#include <optional>
+#include <memory>
 #include <string>
+
+#include <muon/wire/fx3/protocol.hh>
 
 #include "muon/conditions/conditions_store.hh"
 #include "muon/edm/batch_frame.hh"
@@ -47,76 +50,106 @@ bool PedestalSubtractor::Configure(const StageConfig& cfg,
   if (pol_override == "positive") polarity_ = SignalPolarity::kPositive;
   if (pol_override == "abs") polarity_ = SignalPolarity::kAbs;
 
-  const float default_mean =
-      static_cast<float>(cfg.params.GetDouble("default_pedestal", 16384.0));
-  const float default_sigma =
-      static_cast<float>(cfg.params.GetDouble("default_sigma", 640.0));
+  default_mean_ = static_cast<float>(cfg.params.GetDouble("default_pedestal", 16384.0));
+  default_sigma_ = static_cast<float>(cfg.params.GetDouble("default_sigma", 640.0));
   online_ema_alpha_ = std::clamp(cfg.params.GetDouble("online_ema_alpha", 0.0), 0.0, 0.25);
   online_ema_guard_sigma_ =
       std::max(1.0, cfg.params.GetDouble("online_ema_guard_sigma", 3.0));
+  online_ema_baseline_only_ = cfg.params.GetBool("online_ema_baseline_only", true);
   {
     std::lock_guard<std::mutex> lk(ema_mu_);
     online_means_.clear();
   }
   store_.Clear();
-  store_.SetDefaults(default_mean, default_sigma);
+  store_.SetDefaults(default_mean_, default_sigma_);
+  use_static_csv_ = false;
+  ped_iov_resolver_.Reset();
 
   const std::string ped_path = cfg.params.GetString("pedestal_csv", conds.pedestal_csv_path);
-  std::string load_err;
   if (!ped_path.empty()) {
-    (void)store_.LoadFromCsvFile(ped_path, load_err);
-  } else if (conds.conditions_store != nullptr && conds.conditions_store->IsOpen()) {
-    std::optional<muon::conditions::IovRecord> iov;
-    std::string iov_err;
-    if (conds.conditions_store->ResolveIovAt("pedestal", "default", 0, iov, iov_err) &&
-        iov.has_value()) {
-      muon::conditions::BlobRecord blob;
-      if (conds.conditions_store->GetBlob(iov->blob_sha256, blob, iov_err) &&
-          !blob.bytes.empty()) {
-        const std::string_view csv_sv(reinterpret_cast<const char*>(blob.bytes.data()),
-                                      blob.bytes.size());
-        (void)store_.LoadFromCsvString(csv_sv, iov_err);
-      }
+    if (!store_.LoadFromCsvFile(ped_path, error_out)) {
+      error_out = "PedestalSubtractor failed loading pedestal_csv '" + ped_path + "': " + error_out;
+      return false;
     }
+    use_static_csv_ = true;
+  } else if (conds.conditions_store != nullptr && conds.conditions_store->IsOpen()) {
+    const float def_m = default_mean_;
+    const float def_s = default_sigma_;
+    const std::string ped_tag = cfg.params.GetString("pedestal_tag", "default");
+    ped_iov_resolver_.Configure(
+        conds.conditions_store, "pedestal", ped_tag,
+        [def_m, def_s](const muon::conditions::BlobRecord& blob,
+                       const muon::conditions::IovRecord& /*iov*/,
+                       PedestalCalibStore& parsed_out,
+                       std::string& perr) -> bool {
+          parsed_out.SetDefaults(def_m, def_s);
+          return parsed_out.LoadFromBlob(blob, perr);
+        });
   }
   return true;
 }
 
 bool PedestalSubtractor::Process(BatchFrame& frame,
-                                   StageExecContext& ctx,
-                                   std::string& /*error_out*/) {
+                                 StageExecContext& ctx,
+                                 std::string& error_out) {
   const auto& raw = frame.ConstColumn<RawDigi>(in_slot_);
   auto& out = frame.MutableColumn<CalibDigi>(out_slot_);
   out.clear_keep_capacity();
   out.reserve(raw.size());
 
+  const PedestalCalibStore* active_store = &store_;
+  std::shared_ptr<const PedestalCalibStore> iov_store;
+  if (!use_static_csv_ && ped_iov_resolver_.enabled()) {
+    if (!ped_iov_resolver_.Resolve(static_cast<std::int64_t>(frame.timestamp_ns()), iov_store,
+                                   error_out)) {
+      return false;
+    }
+    if (iov_store) {
+      active_store = iov_store.get();
+    }
+  }
+
   std::size_t ema_updates = 0U;
+  std::size_t fallback_digis = 0U;
   for (const auto& r : raw.rows()) {
     const std::uint32_t eid = r.effective_elec_id();
-    const PedestalCalibEntry ped = store_.Lookup(eid);
-    const float adc_f = static_cast<float>(r.adc_signed);
-    float mean_used = ped.mean;
-    if (online_ema_alpha_ > 0.0) {
+    const PedestalCalibEntry ped = active_store->Lookup(eid);
+    const double adc_d = static_cast<double>(r.adc_signed);
+    double mean_used = static_cast<double>(ped.mean);
+
+    // Online EMA pedestal tracking is restricted to non-zero-suppressed 0x0F baseline frames by
+    // default so zero-suppressed 0x0B cosmic pulses never bias the baseline mean (HIGH-06).
+    const bool allow_ema_here =
+        online_ema_alpha_ > 0.0 &&
+        (!online_ema_baseline_only_ || r.trigger_mode == muon::wire::fx3::kUsbModeBaseline);
+    if (allow_ema_here) {
       std::lock_guard<std::mutex> lk(ema_mu_);
-      auto [it, inserted] = online_means_.emplace(eid, ped.mean);
+      auto [it, inserted] = online_means_.emplace(eid, mean_used);
       mean_used = it->second;
-      const float diff = adc_f - mean_used;
-      const float sig_guard = (ped.sigma > 0.5f) ? ped.sigma : 1.0f;
-      if (!ped.masked && std::fabs(diff) <= static_cast<float>(online_ema_guard_sigma_) * sig_guard) {
-        it->second = static_cast<float>(
-            (1.0 - online_ema_alpha_) * static_cast<double>(mean_used) +
-            online_ema_alpha_ * static_cast<double>(adc_f));
+      const double diff = adc_d - mean_used;
+      const double sig_guard = (ped.sigma > 0.5f) ? static_cast<double>(ped.sigma) : 1.0;
+      if (!ped.masked && std::fabs(diff) <= online_ema_guard_sigma_ * sig_guard) {
+        it->second = (1.0 - online_ema_alpha_) * mean_used + online_ema_alpha_ * adc_d;
         ++ema_updates;
       }
+    } else if (online_ema_alpha_ > 0.0) {
+      std::lock_guard<std::mutex> lk(ema_mu_);
+      const auto it = online_means_.find(eid);
+      if (it != online_means_.end()) {
+        mean_used = it->second;
+      }
     }
-    float sig = 0.0f;
+
+    // Perform 24-bit ADC subtraction in double precision before narrowing delta to float32.
+    double sig_d = 0.0;
     if (polarity_ == SignalPolarity::kNegative) {
-      sig = mean_used - adc_f;
+      sig_d = mean_used - adc_d;
     } else if (polarity_ == SignalPolarity::kPositive) {
-      sig = adc_f - mean_used;
+      sig_d = adc_d - mean_used;
     } else {
-      sig = std::fabs(adc_f - mean_used);
+      sig_d = std::fabs(adc_d - mean_used);
     }
+    const float sig = static_cast<float>(sig_d);
 
     CalibDigi c;
     c.event_key = r.event_key;
@@ -124,7 +157,7 @@ bool PedestalSubtractor::Process(BatchFrame& frame,
     c.trigger_id = r.trigger_id;
     c.elec_id32 = eid;
     c.adc_signed = r.adc_signed;
-    c.pedestal_mean = mean_used;
+    c.pedestal_mean = static_cast<float>(mean_used);
     c.pedestal_sigma = (ped.sigma > 0.5f) ? ped.sigma : 1.0f;
     c.signal_adc = sig;
     c.gain_scale = 1.0f;
@@ -136,14 +169,21 @@ bool PedestalSubtractor::Process(BatchFrame& frame,
     c.flags = kCalibFlagNone;
     if (!ped.valid) {
       c.flags |= kCalibFlagPedFallback;
+      ++fallback_digis;
     }
     if (ped.masked) {
       c.flags |= kCalibFlagMasked;
     }
     out.push_back(c);
   }
-  if (online_ema_alpha_ > 0.0 && ctx.metrics != nullptr && ema_updates > 0U) {
-    ctx.metrics->AddCustomGauge("online_ped_updates", static_cast<double>(ema_updates));
+  if (ctx.metrics != nullptr) {
+    if (online_ema_alpha_ > 0.0 && ema_updates > 0U) {
+      ctx.metrics->AddCustomGauge("online_ped_updates", static_cast<double>(ema_updates));
+    }
+    if (fallback_digis > 0U) {
+      ctx.metrics->AddCustomGauge("pedestal_fallback_digis",
+                                  static_cast<double>(fallback_digis));
+    }
   }
   return true;
 }

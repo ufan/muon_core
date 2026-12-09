@@ -1,6 +1,7 @@
 muon_provide_cli11()
 muon_provide_nlohmann_json()
 muon_provide_threads()
+muon_provide_boost_histogram()
 
 add_library(muon_core_monitoring SHARED
   src/metrics_registry.cc
@@ -29,6 +30,7 @@ target_link_libraries(muon_core_monitoring
     Muon::Pipeline
     Muon::Preprocess
   PRIVATE
+    $<BUILD_INTERFACE:Muon::BoostHistogram>
     nlohmann_json::nlohmann_json
     Threads::Threads
 )

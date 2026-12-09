@@ -2,9 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <map>
-#include <set>
-#include <vector>
 
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/flat_table.hh"
@@ -23,7 +20,7 @@ StageDescriptor CommonModeFilter::Describe() const {
       "CommonModeFilter",
       NodeKind::kParallelTransform,
       StageConcurrency::kParallel,
-      "Per-(event, chip) outlier-trimmed common-mode noise subtraction",
+      "Two-pass median + signal-clipped mean per-(event, chip) common-mode noise subtraction",
       {
           {"digis_in", "digis.ped", CalibDigi::kTypeName, true, false},
           {"digis_out", "digis.cm", CalibDigi::kTypeName, true, true},
@@ -64,84 +61,126 @@ bool CommonModeFilter::Process(BatchFrame& frame,
   const auto& in = frame.ConstColumn<CalibDigi>(in_slot_);
   auto& out = frame.MutableColumn<CalibDigi>(out_slot_);
   out.clear_keep_capacity();
-  out.reserve(in.size());
+  const std::size_t n_rows = in.size();
+  out.reserve(n_rows);
 
-  if (mode_ == "off") {
+  if (mode_ == "off" || n_rows == 0U) {
     for (const auto& d : in.rows()) {
       out.push_back(d);
     }
     return true;
   }
 
-  struct ChipGroupKey {
-    std::uint64_t event_key;
-    std::uint32_t chip_prefix;  // elec_id[31..10] covers (board/adm, group/chip)
-    bool operator<(const ChipGroupKey& o) const noexcept {
-      if (event_key != o.event_key) return event_key < o.event_key;
-      return chip_prefix < o.chip_prefix;
-    }
-  };
-
-  auto group_of = [](const CalibDigi& d) noexcept -> ChipGroupKey {
+  auto chip_prefix_of = [](const CalibDigi& d) noexcept -> std::uint32_t {
     const std::uint32_t eid =
         (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
-    return ChipGroupKey{d.event_key, eid >> 10U};
+    return eid >> 10U;  // (board/adm, group/chip)
   };
 
-  std::map<ChipGroupKey, std::size_t> chip_occupancy;
-  std::map<ChipGroupKey, std::size_t> chip_high_sn_count;
-  std::map<ChipGroupKey, std::vector<float>> group_vals;
-  for (const auto& d : in.rows()) {
+  auto& scratch = tls_scratch_.local();
+  scratch.items.clear();
+  scratch.items.reserve(n_rows);
+  scratch.chip_offsets.assign(n_rows, 0.0f);
+  scratch.burst_events.clear();
+
+  const auto& rows = in.rows();
+  for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(n_rows); ++i) {
+    const auto& d = rows[i];
     if ((d.flags & kCalibFlagMasked) != 0U) {
       continue;
     }
-    const ChipGroupKey gk = group_of(d);
-    ++chip_occupancy[gk];
-    if (d.signal_adc >= 20.0f && d.sn_ratio >= 3.0f) {
-      ++chip_high_sn_count[gk];
-    }
-    const double outlier_thresh = outlier_sigma_ * static_cast<double>(d.pedestal_sigma);
-    if (std::fabs(static_cast<double>(d.signal_adc)) <= outlier_thresh) {
-      group_vals[gk].push_back(d.signal_adc);
-    }
+    scratch.items.push_back(IndexedDigi{d.event_key, chip_prefix_of(d), i});
   }
+
+  std::sort(scratch.items.begin(), scratch.items.end(),
+            [](const IndexedDigi& a, const IndexedDigi& b) noexcept {
+              if (a.event_key != b.event_key) return a.event_key < b.event_key;
+              if (a.chip_prefix != b.chip_prefix) return a.chip_prefix < b.chip_prefix;
+              return a.row_idx < b.row_idx;
+            });
 
   const std::size_t required_occupancy =
       (mode_ == "dense_only") ? std::max(min_chip_occupancy_, min_channels_) : min_channels_;
 
-  std::map<ChipGroupKey, float> cm_offsets;
   double cm_sq_sum = 0.0;
   std::size_t cm_count = 0U;
-  std::set<std::uint64_t> burst_event_keys;
-  for (const auto& kv : chip_high_sn_count) {
-    if (kv.second >= coherent_channel_threshold_) {
-      burst_event_keys.insert(kv.first.event_key);
+
+  std::size_t pos = 0U;
+  while (pos < scratch.items.size()) {
+    const std::uint64_t ev_key = scratch.items[pos].event_key;
+    const std::uint32_t cp = scratch.items[pos].chip_prefix;
+    std::size_t end = pos + 1U;
+    while (end < scratch.items.size() && scratch.items[end].event_key == ev_key &&
+           scratch.items[end].chip_prefix == cp) {
+      ++end;
     }
-  }
-  for (auto& kv : group_vals) {
-    const std::size_t total_chip_ch = chip_occupancy[kv.first];
-    auto& v = kv.second;
-    if (total_chip_ch < required_occupancy || v.size() < min_channels_) {
-      continue;
+
+    const std::size_t occ = end - pos;
+    std::size_t high_sn_count = 0U;
+    for (std::size_t k = pos; k < end; ++k) {
+      const auto& d = rows[scratch.items[k].row_idx];
+      if (d.signal_adc >= 20.0f && d.sn_ratio >= 3.0f) {
+        ++high_sn_count;
+      }
     }
-    std::sort(v.begin(), v.end());
-    // Trimmed median over central 50% of baseline channels.
-    const std::size_t lo = v.size() / 4U;
-    const std::size_t hi = v.size() - lo;
-    const std::size_t mid = lo + (hi - lo) / 2U;
-    const float cm_val = v[mid];
-    cm_offsets[kv.first] = cm_val;
-    cm_sq_sum += static_cast<double>(cm_val) * static_cast<double>(cm_val);
-    ++cm_count;
-    if (std::fabs(static_cast<double>(cm_val)) >= coherent_cm_threshold_adc_) {
-      burst_event_keys.insert(kv.first.event_key);
+    if (high_sn_count >= coherent_channel_threshold_) {
+      scratch.burst_events.push_back(ev_key);
     }
+
+    if (occ >= required_occupancy) {
+      // Pass 1: unclipped chip median m0 across all unmasked channels on this (event, chip).
+      scratch.vals.clear();
+      scratch.vals.reserve(occ);
+      for (std::size_t k = pos; k < end; ++k) {
+        scratch.vals.push_back(rows[scratch.items[k].row_idx].signal_adc);
+      }
+      const std::size_t mid = occ / 2U;
+      std::nth_element(scratch.vals.begin(),
+                       scratch.vals.begin() + static_cast<std::ptrdiff_t>(mid),
+                       scratch.vals.end());
+      double m0 = static_cast<double>(scratch.vals[mid]);
+      if ((occ & 1U) == 0U && mid > 0U) {
+        const float lo = *std::max_element(scratch.vals.begin(),
+                                           scratch.vals.begin() + static_cast<std::ptrdiff_t>(mid));
+        m0 = 0.5 * (static_cast<double>(lo) + m0);
+      }
+
+      // Pass 2: signal-clipped baseline mean around m0 (|s_i - m0| <= outlier_sigma * sigma_i).
+      double sum_clipped = 0.0;
+      std::size_t cnt_clipped = 0U;
+      for (std::size_t k = pos; k < end; ++k) {
+        const auto& d = rows[scratch.items[k].row_idx];
+        const double sig_i = (d.pedestal_sigma > 0.5f) ? static_cast<double>(d.pedestal_sigma) : 1.0;
+        if (std::fabs(static_cast<double>(d.signal_adc) - m0) <= outlier_sigma_ * sig_i) {
+          sum_clipped += static_cast<double>(d.signal_adc);
+          ++cnt_clipped;
+        }
+      }
+
+      if (cnt_clipped >= min_channels_ || occ >= min_chip_occupancy_) {
+        const float cm_val = static_cast<float>(
+            (cnt_clipped >= min_channels_) ? (sum_clipped / static_cast<double>(cnt_clipped)) : m0);
+        for (std::size_t k = pos; k < end; ++k) {
+          scratch.chip_offsets[scratch.items[k].row_idx] = cm_val;
+        }
+        cm_sq_sum += static_cast<double>(cm_val) * static_cast<double>(cm_val);
+        ++cm_count;
+        if (std::fabs(static_cast<double>(cm_val)) >= coherent_cm_threshold_adc_) {
+          scratch.burst_events.push_back(ev_key);
+        }
+      }
+    }
+
+    pos = end;
   }
 
   if (ctx.metrics != nullptr) {
-    if (!burst_event_keys.empty()) {
-      ctx.metrics->AddCustomGauge("coherent_burst_count",
-                                  static_cast<double>(burst_event_keys.size()));
+    if (!scratch.burst_events.empty()) {
+      std::sort(scratch.burst_events.begin(), scratch.burst_events.end());
+      const auto uniq_end = std::unique(scratch.burst_events.begin(), scratch.burst_events.end());
+      const auto uniq_n =
+          static_cast<std::size_t>(std::distance(scratch.burst_events.begin(), uniq_end));
+      ctx.metrics->AddCustomGauge("coherent_burst_count", static_cast<double>(uniq_n));
     }
     if (cm_count > 0U) {
       ctx.metrics->SetCustomGauge("cm_shift_rms_adc",
@@ -149,10 +188,10 @@ bool CommonModeFilter::Process(BatchFrame& frame,
     }
   }
 
-  for (auto d : in.rows()) {
-    const auto it = cm_offsets.find(group_of(d));
-    const float cm = (it != cm_offsets.end()) ? it->second : 0.0f;
-    if (cm != 0.0f) {
+  for (std::size_t i = 0U; i < n_rows; ++i) {
+    CalibDigi d = rows[i];
+    const float cm = scratch.chip_offsets[i];
+    if (cm != 0.0f && (d.flags & kCalibFlagMasked) == 0U) {
       d.common_mode_offset = cm;
       const float old_sig = d.signal_adc;
       d.signal_adc -= cm;

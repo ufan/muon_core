@@ -62,6 +62,7 @@ set(_muon_core_supported
   Recon
   Calibration
   Monitoring
+  Qc
   Io
   Core
 )

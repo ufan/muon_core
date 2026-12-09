@@ -1,0 +1,198 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "muon/pipeline/node_metrics.hh"
+
+namespace muon::qc {
+
+enum class QcSeverity : std::uint8_t {
+  kPass = 0,
+  kInfo = 1,
+  kWarn = 2,
+  kFail = 3,
+  kInconclusiveLowStats = 4,
+};
+
+[[nodiscard]] inline const char* QcSeverityName(QcSeverity s) noexcept {
+  switch (s) {
+    case QcSeverity::kPass:
+      return "PASS";
+    case QcSeverity::kInfo:
+      return "INFO";
+    case QcSeverity::kWarn:
+      return "WARN";
+    case QcSeverity::kFail:
+      return "FAIL";
+    case QcSeverity::kInconclusiveLowStats:
+      return "INCONCLUSIVE_LOW_STATS";
+  }
+  return "INFO";
+}
+
+// Self-describing operational run usability status (ADR-021 §5 & telemetry.proto).
+enum class UsabilityStatus : std::uint8_t {
+  kScienceReady = 0,
+  kRecalibrationNeeded = 1,
+  kDegradedUsable = 2,
+  kRejectUnusable = 3,
+  kInconclusiveLowStats = 4,
+};
+
+[[nodiscard]] inline const char* UsabilityStatusName(UsabilityStatus s) noexcept {
+  switch (s) {
+    case UsabilityStatus::kScienceReady:
+      return "SCIENCE_READY";
+    case UsabilityStatus::kRecalibrationNeeded:
+      return "RECALIBRATION_NEEDED";
+    case UsabilityStatus::kDegradedUsable:
+      return "DEGRADED_USABLE";
+    case UsabilityStatus::kRejectUnusable:
+      return "REJECT_UNUSABLE";
+    case UsabilityStatus::kInconclusiveLowStats:
+      return "INCONCLUSIVE_LOW_STATS";
+  }
+  return "INCONCLUSIVE_LOW_STATS";
+}
+
+struct QcCheckFinding {
+  std::string component_id{};
+  std::string check_id{};
+  QcSeverity severity{QcSeverity::kPass};
+  double observed_value{0.0};
+  std::string threshold_expr{};
+  std::string message{};
+};
+
+struct PlaneEfficiencySummary {
+  std::int32_t layer{0};
+  char axis{'X'};
+  std::string plane_name{};
+  std::uint64_t tags_2d{0U};
+  double raw_eff_2d{0.0};
+  double acc_prob_2d{0.0};
+  double net_eff_2d{0.0};
+  double stat_err_2d{0.0};
+  std::uint64_t tags_single_axis{0U};
+  double raw_eff_single_axis{0.0};
+  double acc_prob_single_axis{0.0};
+  double net_eff_single_axis{0.0};
+  double stat_err_single_axis{0.0};
+};
+
+struct LayerPullSummary {
+  std::int32_t layer{0};
+  std::uint64_t entries_x{0U};
+  std::uint64_t entries_y{0U};
+  double pull_mean_x{0.0};
+  double pull_mean_y{0.0};
+  double pull_mad_sigma_x{1.0};
+  double pull_mad_sigma_y{1.0};
+  double res_mean_x_mm{0.0};
+  double res_mean_y_mm{0.0};
+  double rot_shear_x_per_m{0.0};
+};
+
+struct QcProfile {
+  std::string profile_id{"open_sky_bench"};
+  std::string description{"Default open-sky / lab bench QC profile"};
+
+  // Statistical floors preventing shot-noise false failures on micro-runs:
+  std::uint64_t min_events_qc{200U};
+  std::uint64_t min_tracks_qc{100U};
+  std::uint64_t min_tags_efficiency{30U};
+
+  // Plane balance & strip occupancy bounds:
+  double min_plane_balance_ratio{0.55};
+  double reject_plane_balance_ratio{0.25};
+  bool area_normalize_plane_balance{true};
+  double max_top_strip_occupancy{0.15};
+  double max_ped_fallback_fraction{0.01};
+
+  // Full-plane fraction & tracking bounds:
+  double min_full_plane_fraction{0.65};
+  double reject_full_plane_fraction{0.35};
+  double max_rmse_p90_mm{2.5};
+
+  // Unbiased Tag-and-Probe efficiency bounds:
+  bool enable_tag_and_probe{true};
+  double min_eff_2d_science{0.80};
+  double min_eff_2d_degraded{0.55};
+  double min_eff_2d_active_layer{0.25};
+  double min_eff_single_axis_science{0.88};
+
+  // Studentized pull & alignment residual bounds:
+  bool enable_pull_and_alignment_qc{true};
+  double max_abs_pull_mean{0.12};
+  double min_pull_mad_sigma{0.80};
+  double max_pull_mad_sigma{1.25};
+  double max_abs_align_residual_mm{0.20};
+
+  // Angular acceptance bounds (disabled for underground/tunnel overburden profiles):
+  bool enable_angular_tvd_check{true};
+  double max_angular_tvd_vs_cos2{0.18};
+  double reject_angular_tvd_vs_cos2{0.40};
+
+  // Optional explicit list of enabled component IDs (empty = all registered built-ins).
+  std::vector<std::string> enabled_components{};
+};
+
+struct QcReport {
+  std::string profile_id{"open_sky_bench"};
+  std::string run_id{};
+  std::string run_dir{};
+  std::uint64_t geometry_epoch_id{1U};
+  std::size_t segments_checked{0U};
+
+  UsabilityStatus usability_status{UsabilityStatus::kInconclusiveLowStats};
+  bool overall_pass{false};
+
+  std::uint64_t events_evaluated{0U};
+  std::uint64_t clusters_evaluated{0U};
+  std::uint64_t tracks_total{0U};
+  std::uint64_t tracks_full_planes{0U};
+  std::uint64_t tracks_missing_plane{0U};
+  double full_plane_fraction{0.0};
+
+  std::unordered_map<std::string, std::uint64_t> plane_clusters{};
+  double plane_min_max_ratio{0.0};
+  double top_strip_occupancy{0.0};
+  double rmse_p50_mm{0.0};
+  double rmse_p90_mm{0.0};
+  double rmse_p99_mm{0.0};
+  double theta_p50_deg{0.0};
+  double angular_tvd_vs_cos2{0.0};
+  double chi2_median{0.0};
+  double chi2_pvalue_tvd{0.0};
+
+  // Backward-compatible legacy 4 boolean gates:
+  bool plane_balance_ok{false};
+  bool six_plane_fraction_ok{false};
+  bool hot_strip_ok{false};
+  bool angular_tvd_ok{true};
+
+  std::vector<PlaneEfficiencySummary> plane_efficiencies{};
+  std::vector<LayerPullSummary> layer_pulls{};
+  std::vector<QcCheckFinding> findings{};
+  std::vector<muon::pipeline::ExportedHist1D> histograms_1d{};
+  std::vector<muon::pipeline::ExportedHist2D> histograms_2d{};
+};
+
+// Loads a declarative QC profile from a TOML file or built-in preset name
+// ("open_sky_bench" | "tunnel_quiet" | "tunnel_excavating" | "canary_fast" | "mixed_testbench").
+[[nodiscard]] bool LoadQcProfile(std::string_view name_or_path,
+                                 QcProfile& out,
+                                 std::string& error_out,
+                                 std::string_view configs_root = {});
+
+// Serializes a QcReport to JSON, preserving all 21 legacy muon-pipe qc keys plus new
+// findings, tag_and_probe_efficiency, pull_statistics, and optional histogram summaries.
+[[nodiscard]] std::string QcReportToJsonString(const QcReport& report,
+                                               bool include_histograms = false);
+
+}  // namespace muon::qc

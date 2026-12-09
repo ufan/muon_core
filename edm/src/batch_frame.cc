@@ -11,10 +11,13 @@ namespace muon::edm {
 struct BatchFrame::DepotControl {
   std::mutex mu;
   std::condition_variable cv;
+  BatchSchema schema{};
+  const ColumnSchemaRegistry* registry{nullptr};
   std::vector<std::unique_ptr<BatchFrame>> storage;
   std::deque<BatchFrame*> free_list;
   FrameDepot::RecycleCallback on_recycle;
   std::size_t capacity{0};
+  std::size_t overflow_allocated{0};
   std::atomic<std::uint64_t> acquired{0};
   std::atomic<std::uint64_t> recycled{0};
   bool shutting_down{false};
@@ -147,6 +150,8 @@ FrameDepot::FrameDepot(std::size_t capacity,
                        const ColumnSchemaRegistry& registry)
     : kind_(kind), ctrl_(std::make_shared<BatchFrame::DepotControl>()) {
   RegisterBuiltinEdmColumns();
+  ctrl_->schema = schema;
+  ctrl_->registry = &registry;
   ctrl_->capacity = (capacity == 0U) ? 1U : capacity;
   ctrl_->storage.reserve(ctrl_->capacity);
   for (std::size_t i = 0; i < ctrl_->capacity; ++i) {
@@ -201,13 +206,63 @@ FrameLease FrameDepot::AcquireBlocking(const std::atomic<bool>* stop_flag) noexc
   return FrameLease(frame, ctrl_);
 }
 
+FrameLease FrameDepot::AcquireOrGrow() {
+  if (!ctrl_) {
+    return {};
+  }
+  {
+    std::lock_guard<std::mutex> lock(ctrl_->mu);
+    if (ctrl_->shutting_down) {
+      return {};
+    }
+    if (!ctrl_->free_list.empty()) {
+      BatchFrame* frame = ctrl_->free_list.front();
+      ctrl_->free_list.pop_front();
+      ctrl_->acquired.fetch_add(1U, std::memory_order_relaxed);
+      return FrameLease(frame, ctrl_);
+    }
+  }
+  const ColumnSchemaRegistry& reg =
+      (ctrl_->registry != nullptr) ? *ctrl_->registry : ColumnSchemaRegistry::Instance();
+  auto overflow_frame = std::make_unique<BatchFrame>(ctrl_->schema, reg);
+  overflow_frame->depot_ctrl_ = ctrl_;
+  std::lock_guard<std::mutex> lock(ctrl_->mu);
+  if (ctrl_->shutting_down) {
+    return {};
+  }
+  BatchFrame* raw = overflow_frame.get();
+  ctrl_->storage.push_back(std::move(overflow_frame));
+  ++ctrl_->overflow_allocated;
+  ctrl_->acquired.fetch_add(1U, std::memory_order_relaxed);
+  return FrameLease(raw, ctrl_);
+}
+
 void FrameDepot::SetOnRecycle(RecycleCallback cb) {
   std::lock_guard<std::mutex> lock(ctrl_->mu);
   ctrl_->on_recycle = std::move(cb);
 }
 
+void FrameDepot::NotifyWaiters() noexcept {
+  if (ctrl_) {
+    std::lock_guard<std::mutex> lock(ctrl_->mu);
+    ctrl_->cv.notify_all();
+  }
+}
+
 std::size_t FrameDepot::capacity() const noexcept {
-  return ctrl_ ? ctrl_->capacity : 0U;
+  if (!ctrl_) {
+    return 0U;
+  }
+  std::lock_guard<std::mutex> lock(ctrl_->mu);
+  return ctrl_->storage.size();
+}
+
+std::size_t FrameDepot::overflow_allocated() const noexcept {
+  if (!ctrl_) {
+    return 0U;
+  }
+  std::lock_guard<std::mutex> lock(ctrl_->mu);
+  return ctrl_->overflow_allocated;
 }
 
 std::size_t FrameDepot::available() const noexcept {
@@ -223,7 +278,7 @@ std::size_t FrameDepot::active_leases() const noexcept {
     return 0U;
   }
   std::lock_guard<std::mutex> lock(ctrl_->mu);
-  return ctrl_->capacity - ctrl_->free_list.size();
+  return ctrl_->storage.size() - ctrl_->free_list.size();
 }
 
 std::uint64_t FrameDepot::total_acquired() const noexcept {

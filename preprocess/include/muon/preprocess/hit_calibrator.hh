@@ -149,6 +149,8 @@ class CalibratingFrameSink final : public IDecodedFrameSink {
  private:
   HitCalibrator& calibrator_;
   std::int64_t run_start_utc_ns_{0};
+  bool has_tick_anchor_{false};
+  std::uint64_t first_unwrapped_ticks_{0};
   Callback on_calibrated_;
   IDecodedFrameSink* passthrough_raw_sink_{nullptr};
   std::uint64_t error_count_{0};

@@ -4,241 +4,645 @@
 
 #include <algorithm>
 #include <cmath>
-#include <numeric>
+#include <limits>
+#include <sstream>
 #include <vector>
 
 namespace muon::recon {
 namespace {
 
-struct LineFit4D {
+struct SampleLineFit {
   double x0{0.0};
   double kx{0.0};
   double y0{0.0};
   double ky{0.0};
   double rms_tot{0.0};
-  double res_x1{0.0};
-  double res_y1{0.0};
   bool ok{false};
 };
 
-void ApplyLayerCorrection(const AlignmentHitTriplet& raw,
-                          const std::array<double, 3>& dx,
-                          const std::array<double, 3>& dy,
-                          const std::array<double, 3>& dphi,
-                          int l,
-                          double& x_out,
-                          double& y_out) noexcept {
-  const double x = raw.x_mm[static_cast<std::size_t>(l)];
-  const double y = raw.y_mm[static_cast<std::size_t>(l)];
-  const double c = std::cos(dphi[static_cast<std::size_t>(l)]);
-  const double s = std::sin(dphi[static_cast<std::size_t>(l)]);
-  x_out = c * x - s * y + dx[static_cast<std::size_t>(l)];
-  y_out = s * x + c * y + dy[static_cast<std::size_t>(l)];
+void TransformPoint2D(double x_raw,
+                      double y_raw,
+                      double dx,
+                      double dy,
+                      double dphi,
+                      double& x_out,
+                      double& y_out) noexcept {
+  const double c = std::cos(dphi);
+  const double s = std::sin(dphi);
+  x_out = c * x_raw - s * y_raw + dx;
+  y_out = s * x_raw + c * y_raw + dy;
 }
 
-LineFit4D FitSixPlaneTriplet(const AlignmentHitTriplet& raw,
-                             const std::array<double, 3>& dx,
-                             const std::array<double, 3>& dy,
-                             const std::array<double, 3>& dphi) noexcept {
-  LineFit4D out{};
-  double swx = 0.0, swzx = 0.0, swx_val = 0.0;
-  double swy = 0.0, swzy = 0.0, swy_val = 0.0;
-  std::array<double, 3> xc{}, yc{};
-  for (int l = 0; l < 3; ++l) {
-    ApplyLayerCorrection(raw, dx, dy, dphi, l, xc[static_cast<std::size_t>(l)],
-                         yc[static_cast<std::size_t>(l)]);
-    const double sx = std::max(0.05, raw.sigma_x_mm[static_cast<std::size_t>(l)]);
-    const double sy = std::max(0.05, raw.sigma_y_mm[static_cast<std::size_t>(l)]);
+SampleLineFit FitSampleTrack(const AlignmentTrackSample& s,
+                             const std::vector<double>& dx,
+                             const std::vector<double>& dy,
+                             const std::vector<double>& dphi,
+                             std::size_t n_layers) noexcept {
+  SampleLineFit out{};
+  const std::size_t m = s.layers.size();
+  if (m < 3U || s.x_mm.size() != m || s.y_mm.size() != m || s.z_mm.size() != m) {
+    return out;
+  }
+
+  double swx = 0.0, swzx = 0.0, swvx = 0.0;
+  double swy = 0.0, swzy = 0.0, swvy = 0.0;
+  std::size_t valid = 0U;
+  for (std::size_t k = 0U; k < m; ++k) {
+    const int l = s.layers[k];
+    if (l < 0 || static_cast<std::size_t>(l) >= n_layers) continue;
+    double xc = 0.0, yc = 0.0;
+    TransformPoint2D(s.x_mm[k], s.y_mm[k], dx[static_cast<std::size_t>(l)],
+                     dy[static_cast<std::size_t>(l)], dphi[static_cast<std::size_t>(l)], xc, yc);
+    const double sx =
+        (k < s.sigma_x_mm.size()) ? std::max(0.05, s.sigma_x_mm[k]) : 0.5;
+    const double sy =
+        (k < s.sigma_y_mm.size()) ? std::max(0.05, s.sigma_y_mm[k]) : 0.5;
     const double wx = 1.0 / (sx * sx);
     const double wy = 1.0 / (sy * sy);
-    const double z = raw.z_mm[static_cast<std::size_t>(l)];
+    const double z = s.z_mm[k];
     swx += wx;
     swzx += wx * z;
-    swx_val += wx * xc[static_cast<std::size_t>(l)];
+    swvx += wx * xc;
     swy += wy;
     swzy += wy * z;
-    swy_val += wy * yc[static_cast<std::size_t>(l)];
+    swvy += wy * yc;
+    ++valid;
   }
+  if (valid < 3U || swx <= 1e-12 || swy <= 1e-12) {
+    return out;
+  }
+
   const double mzx = swzx / swx;
-  const double mxc = swx_val / swx;
+  const double mxc = swvx / swx;
   const double mzy = swzy / swy;
-  const double myc = swy_val / swy;
+  const double myc = swvy / swy;
+
   double num_x = 0.0, den_x = 0.0, num_y = 0.0, den_y = 0.0;
-  for (int l = 0; l < 3; ++l) {
-    const double sx = std::max(0.05, raw.sigma_x_mm[static_cast<std::size_t>(l)]);
-    const double sy = std::max(0.05, raw.sigma_y_mm[static_cast<std::size_t>(l)]);
+  for (std::size_t k = 0U; k < m; ++k) {
+    const int l = s.layers[k];
+    if (l < 0 || static_cast<std::size_t>(l) >= n_layers) continue;
+    double xc = 0.0, yc = 0.0;
+    TransformPoint2D(s.x_mm[k], s.y_mm[k], dx[static_cast<std::size_t>(l)],
+                     dy[static_cast<std::size_t>(l)], dphi[static_cast<std::size_t>(l)], xc, yc);
+    const double sx =
+        (k < s.sigma_x_mm.size()) ? std::max(0.05, s.sigma_x_mm[k]) : 0.5;
+    const double sy =
+        (k < s.sigma_y_mm.size()) ? std::max(0.05, s.sigma_y_mm[k]) : 0.5;
     const double wx = 1.0 / (sx * sx);
     const double wy = 1.0 / (sy * sy);
-    const double dzx = raw.z_mm[static_cast<std::size_t>(l)] - mzx;
-    const double dzy = raw.z_mm[static_cast<std::size_t>(l)] - mzy;
+    const double dzx = s.z_mm[k] - mzx;
+    const double dzy = s.z_mm[k] - mzy;
     den_x += wx * dzx * dzx;
-    num_x += wx * dzx * (xc[static_cast<std::size_t>(l)] - mxc);
+    num_x += wx * dzx * (xc - mxc);
     den_y += wy * dzy * dzy;
-    num_y += wy * dzy * (yc[static_cast<std::size_t>(l)] - myc);
+    num_y += wy * dzy * (yc - myc);
   }
   if (den_x <= 1e-6 || den_y <= 1e-6) {
     return out;
   }
+
   out.kx = num_x / den_x;
   out.x0 = mxc - out.kx * mzx;
   out.ky = num_y / den_y;
   out.y0 = myc - out.ky * mzy;
 
   double rss = 0.0;
-  for (int l = 0; l < 3; ++l) {
-    const double z = raw.z_mm[static_cast<std::size_t>(l)];
-    const double rx = xc[static_cast<std::size_t>(l)] - (out.x0 + out.kx * z);
-    const double ry = yc[static_cast<std::size_t>(l)] - (out.y0 + out.ky * z);
+  for (std::size_t k = 0U; k < m; ++k) {
+    const int l = s.layers[k];
+    if (l < 0 || static_cast<std::size_t>(l) >= n_layers) continue;
+    double xc = 0.0, yc = 0.0;
+    TransformPoint2D(s.x_mm[k], s.y_mm[k], dx[static_cast<std::size_t>(l)],
+                     dy[static_cast<std::size_t>(l)], dphi[static_cast<std::size_t>(l)], xc, yc);
+    const double rx = xc - (out.x0 + out.kx * s.z_mm[k]);
+    const double ry = yc - (out.y0 + out.ky * s.z_mm[k]);
     rss += rx * rx + ry * ry;
-    if (l == 1) {
-      out.res_x1 = rx;
-      out.res_y1 = ry;
-    }
   }
-  out.rms_tot = std::sqrt(rss / 6.0);
+  out.rms_tot = std::sqrt(rss / static_cast<double>(2U * valid));
   out.ok = std::isfinite(out.rms_tot);
   return out;
 }
 
 }  // namespace
 
-LayerAlignmentResult SolveThreeLayerCosmicAlignment(const std::vector<AlignmentHitTriplet>& triplets,
-                                                    std::size_t max_iterations,
-                                                    double residual_cut_mm) {
-  LayerAlignmentResult res{};
-  if (triplets.empty()) {
-    return res;
+bool EvaluateAlignmentShadowCanary(CosmicAlignmentSolution& sol,
+                                   const ShadowCanaryConfig& cfg) {
+  auto& p = sol.payload;
+  std::ostringstream reason;
+  bool pass = true;
+
+  if (p.tracks_used < cfg.min_tracks) {
+    pass = false;
+    reason << "insufficient_tracks(" << p.tracks_used << "<" << cfg.min_tracks << ");";
+  }
+  if (!p.converged) {
+    pass = false;
+    reason << "solver_not_converged;";
+  }
+  if (!std::isfinite(p.condition_number) || p.condition_number <= 0.0 ||
+      p.condition_number > cfg.max_condition_number) {
+    pass = false;
+    reason << "ill_conditioned_hessian(" << p.condition_number << ");";
+  }
+  if (!std::isfinite(p.rms_residual_after_mm) || p.rms_residual_after_mm > cfg.max_rms_after_mm) {
+    pass = false;
+    reason << "rms_after_exceeds_limit(" << p.rms_residual_after_mm << "mm);";
+  }
+  if (p.rms_residual_after_mm > p.rms_residual_before_mm + cfg.max_rms_regression_mm) {
+    pass = false;
+    reason << "rms_regressed(" << p.rms_residual_before_mm << "->" << p.rms_residual_after_mm
+           << "mm);";
+  }
+  for (const auto& le : p.layers) {
+    if (std::fabs(le.dx_mm) > cfg.max_abs_shift_mm ||
+        std::fabs(le.dy_mm) > cfg.max_abs_shift_mm) {
+      pass = false;
+      reason << "layer_" << le.layer << "_shift_exceeds_limit;";
+      break;
+    }
+    if (std::fabs(le.dphi_rad) > cfg.max_abs_rot_rad) {
+      pass = false;
+      reason << "layer_" << le.layer << "_rotation_exceeds_limit;";
+      break;
+    }
+    if (std::fabs(le.mean_res_x_after_mm) > cfg.max_abs_layer_mean_after_mm ||
+        std::fabs(le.mean_res_y_after_mm) > cfg.max_abs_layer_mean_after_mm) {
+      pass = false;
+      reason << "layer_" << le.layer << "_residual_bias_above_limit;";
+      break;
+    }
   }
 
-  std::array<double, 3> dx{0.0, 0.0, 0.0};
-  std::array<double, 3> dy{0.0, 0.0, 0.0};
-  std::array<double, 3> dphi{0.0, 0.0, 0.0};
+  p.shadow_canary_passed = pass;
+  p.shadow_canary_reason = pass ? "QUALIFIED_PASS" : reason.str();
+  return pass;
+}
 
-  auto compute_stats = [&](double& rms_out, double& mean_dx1, double& mean_dy1) -> std::size_t {
-    double sq_sum = 0.0;
-    double sx1 = 0.0;
-    double sy1 = 0.0;
-    std::size_t cnt = 0U;
-    for (const auto& t : triplets) {
-      const auto f = FitSixPlaneTriplet(t, dx, dy, dphi);
-      if (!f.ok || f.rms_tot > residual_cut_mm) continue;
-      sq_sum += f.rms_tot * f.rms_tot;
-      sx1 += f.res_x1;
-      sy1 += f.res_y1;
-      ++cnt;
+CosmicAlignmentSolution SolveCosmicLayerAlignment(
+    const std::vector<AlignmentTrackSample>& samples,
+    const CosmicAlignmentOptions& opts,
+    const ShadowCanaryConfig& canary_cfg) {
+  CosmicAlignmentSolution sol{};
+  const std::size_t n_layers = std::max<std::size_t>(3U, opts.layer_count);
+  auto& pay = sol.payload;
+  pay.schema_version = 1;
+  pay.detector_model = opts.detector_model.empty() ? "shentie" : opts.detector_model;
+  pay.geometry_epoch_id = std::max<std::uint64_t>(1U, opts.geometry_epoch_id);
+  pay.base_geometry_sha256 = opts.base_geometry_sha256;
+  pay.trigger_reason =
+      opts.trigger_reason.empty() ? "manual_calibration" : opts.trigger_reason;
+  pay.layer_count = static_cast<std::uint32_t>(n_layers);
+  pay.pinned_translation_layers = {0, static_cast<std::int32_t>(n_layers - 1U)};
+  pay.pinned_rotation_layers = {0};
+  pay.layers.resize(n_layers);
+  for (std::size_t l = 0U; l < n_layers; ++l) {
+    pay.layers[l].layer = static_cast<std::int32_t>(l);
+  }
+
+  if (samples.empty()) {
+    (void)EvaluateAlignmentShadowCanary(sol, canary_cfg);
+    return sol;
+  }
+
+  // Filter samples to each layer's undistorted calib_core_box_mm when geometry is provided,
+  // avoiding drift-frame E-field inward pull at chamber edges.
+  std::vector<const AlignmentTrackSample*> active_samples;
+  active_samples.reserve(samples.size());
+  std::vector<double> z_sum_init(n_layers, 0.0);
+  std::vector<std::size_t> z_cnt_init(n_layers, 0U);
+  for (const auto& s : samples) {
+    bool in_core = true;
+    if (opts.geometry != nullptr && opts.restrict_to_calib_core) {
+      for (std::size_t k = 0U; k < s.layers.size(); ++k) {
+        const int l = s.layers[k];
+        if (l < 0 || static_cast<std::size_t>(l) >= n_layers) continue;
+        double lx = s.x_mm[k];
+        double ly = s.y_mm[k];
+        opts.geometry->GlobalToLocalMm(static_cast<std::int8_t>(l), s.x_mm[k], s.y_mm[k], lx, ly);
+        if (!opts.geometry->WithinCalibCoreBox(static_cast<std::int8_t>(l), lx, ly)) {
+          in_core = false;
+          break;
+        }
+      }
     }
-    rms_out = (cnt > 0U) ? std::sqrt(sq_sum / static_cast<double>(cnt)) : 0.0;
-    mean_dx1 = (cnt > 0U) ? (sx1 / static_cast<double>(cnt)) : 0.0;
-    mean_dy1 = (cnt > 0U) ? (sy1 / static_cast<double>(cnt)) : 0.0;
-    return cnt;
+    if (!in_core) continue;
+    active_samples.push_back(&s);
+    for (std::size_t k = 0U; k < s.layers.size(); ++k) {
+      const int l = s.layers[k];
+      if (l >= 0 && static_cast<std::size_t>(l) < n_layers && k < s.z_mm.size()) {
+        z_sum_init[static_cast<std::size_t>(l)] += s.z_mm[k];
+        ++z_cnt_init[static_cast<std::size_t>(l)];
+      }
+    }
+  }
+  if (active_samples.empty()) {
+    (void)EvaluateAlignmentShadowCanary(sol, canary_cfg);
+    return sol;
+  }
+
+  // Pin physical outer Z-extremum layers (maximizing lever arm even when layer indices are
+  // non-monotonic in Z, e.g. mixed testbenches like 150test/fullsys).
+  std::vector<double> layer_z_est(n_layers, 0.0);
+  bool have_all_z = true;
+  for (std::size_t l = 0U; l < n_layers; ++l) {
+    if (z_cnt_init[l] > 0U) {
+      layer_z_est[l] = z_sum_init[l] / static_cast<double>(z_cnt_init[l]);
+    } else if (opts.geometry != nullptr && opts.geometry->Layer(static_cast<std::int8_t>(l))) {
+      layer_z_est[l] = opts.geometry->Layer(static_cast<std::int8_t>(l))->z_mm;
+    } else {
+      have_all_z = false;
+    }
+  }
+  std::size_t pin_a = 0U;
+  std::size_t pin_b = n_layers - 1U;
+  if (have_all_z) {
+    std::size_t idx_max = 0U;
+    std::size_t idx_min = 0U;
+    for (std::size_t l = 1U; l < n_layers; ++l) {
+      if (layer_z_est[l] > layer_z_est[idx_max]) idx_max = l;
+      if (layer_z_est[l] < layer_z_est[idx_min]) idx_min = l;
+    }
+    if (idx_max != idx_min) {
+      pin_a = idx_max;
+      pin_b = idx_min;
+    }
+  }
+  pay.pinned_translation_layers = {static_cast<std::int32_t>(pin_a),
+                                   static_cast<std::int32_t>(pin_b)};
+  pay.pinned_rotation_layers = {static_cast<std::int32_t>(pin_a)};
+
+  // Map active parameters cleanly:
+  //   free layers (l != pin_a && l != pin_b): 3 params [dx_l, dy_l, dphi_l]
+  //   pin_b:                                  1 param  [dphi_{pin_b}]
+  //   pin_a:                                  0 params (fully pinned gauge reference)
+  std::vector<int> param_base(n_layers, -1);
+  int next_p = 0;
+  for (std::size_t l = 0U; l < n_layers; ++l) {
+    if (l == pin_a || l == pin_b) continue;
+    param_base[l] = next_p;
+    next_p += 3;
+  }
+  const int pin_b_rot_idx = next_p;
+  const int n_params = next_p + 1;
+
+  std::vector<double> dx(n_layers, 0.0);
+  std::vector<double> dy(n_layers, 0.0);
+  std::vector<double> dphi(n_layers, 0.0);
+  std::vector<double> layer_z_mean(n_layers, 0.0);
+  std::vector<std::size_t> layer_z_cnt(n_layers, 0U);
+
+  const double final_cut = std::max(0.5, opts.final_residual_cut_mm);
+  const double init_cut = std::max(final_cut, opts.initial_residual_cut_mm);
+
+  auto compute_residual_stats = [&](double cut_mm,
+                                    double& rms_out,
+                                    std::vector<double>& mean_rx_out,
+                                    std::vector<double>& mean_ry_out,
+                                    double& radial_sag_out) -> std::size_t {
+    mean_rx_out.assign(n_layers, 0.0);
+    mean_ry_out.assign(n_layers, 0.0);
+    std::vector<std::size_t> cnt_l(n_layers, 0U);
+    double sq_sum = 0.0;
+    std::size_t used = 0U;
+    double rad_num = 0.0;
+    double rad_den = 0.0;
+
+    for (const auto* sp : active_samples) {
+      const auto& s = *sp;
+      const auto f = FitSampleTrack(s, dx, dy, dphi, n_layers);
+      if (!f.ok || f.rms_tot > cut_mm) continue;
+      sq_sum += f.rms_tot * f.rms_tot;
+      ++used;
+      for (std::size_t k = 0U; k < s.layers.size(); ++k) {
+        const int l = s.layers[k];
+        if (l < 0 || static_cast<std::size_t>(l) >= n_layers) continue;
+        const auto lu = static_cast<std::size_t>(l);
+        double xc = 0.0, yc = 0.0;
+        TransformPoint2D(s.x_mm[k], s.y_mm[k], dx[lu], dy[lu], dphi[lu], xc, yc);
+        const double px = f.x0 + f.kx * s.z_mm[k];
+        const double py = f.y0 + f.ky * s.z_mm[k];
+        const double rx = xc - px;
+        const double ry = yc - py;
+        mean_rx_out[lu] += rx;
+        mean_ry_out[lu] += ry;
+        ++cnt_l[lu];
+        if (lu != pin_a && lu != pin_b) {
+          // Radial magnification correlation probing axial delta_z offset: r_vec . k_vec
+          rad_num += rx * f.kx + ry * f.ky;
+          rad_den += f.kx * f.kx + f.ky * f.ky;
+        }
+        layer_z_mean[lu] += s.z_mm[k];
+        ++layer_z_cnt[lu];
+      }
+    }
+    rms_out = (used > 0U) ? std::sqrt(sq_sum / static_cast<double>(used)) : 0.0;
+    for (std::size_t l = 0U; l < n_layers; ++l) {
+      if (cnt_l[l] > 0U) {
+        mean_rx_out[l] /= static_cast<double>(cnt_l[l]);
+        mean_ry_out[l] /= static_cast<double>(cnt_l[l]);
+      }
+    }
+    radial_sag_out = (rad_den > 1e-6) ? (rad_num / rad_den) : 0.0;
+    return used;
   };
 
-  double b_rms = 0.0, b_dx1 = 0.0, b_dy1 = 0.0;
-  res.tracks_used = compute_stats(b_rms, b_dx1, b_dy1);
-  res.rms_residual_before_mm = b_rms;
-  res.mean_dx1_before_after_mm[0] = b_dx1;
-  res.mean_dy1_before_after_mm[0] = b_dy1;
-  if (res.tracks_used < 6U) {
-    res.rms_residual_after_mm = b_rms;
-    return res;
+  std::vector<double> mean_rx_before, mean_ry_before;
+  double before_rms = 0.0;
+  double dummy_sag = 0.0;
+  std::size_t init_used =
+      compute_residual_stats(init_cut, before_rms, mean_rx_before, mean_ry_before, dummy_sag);
+  pay.tracks_used = init_used;
+  pay.rms_residual_before_mm = before_rms;
+  for (std::size_t l = 0U; l < n_layers; ++l) {
+    pay.layers[l].mean_res_x_before_mm = mean_rx_before[l];
+    pay.layers[l].mean_res_y_before_mm = mean_ry_before[l];
+  }
+  if (init_used < 6U) {
+    pay.rms_residual_after_mm = before_rms;
+    (void)EvaluateAlignmentShadowCanary(sol, canary_cfg);
+    return sol;
   }
 
-  // Active alignment unknowns: alpha = [dx_1, dy_1, dphi_1, dphi_2]
-  const std::size_t iters = std::max<std::size_t>(1U, max_iterations);
-  for (std::size_t it = 0U; it < iters; ++it) {
-    Eigen::Matrix4d A_acc = Eigen::Matrix4d::Zero();
-    Eigen::Vector4d b_acc = Eigen::Vector4d::Zero();
-    std::size_t used = 0U;
+  const std::size_t max_iters = std::max<std::size_t>(1U, opts.max_iterations);
+  const double huber_k = std::max(1.0, opts.huber_k_sigma);
 
-    for (const auto& t : triplets) {
-      const auto fit = FitSixPlaneTriplet(t, dx, dy, dphi);
-      if (!fit.ok || fit.rms_tot > residual_cut_mm) {
+  Eigen::MatrixXd last_A_unreg = Eigen::MatrixXd::Zero(n_params, n_params);
+  Eigen::MatrixXd last_A_reg = Eigen::MatrixXd::Identity(n_params, n_params);
+  bool converged = false;
+
+  for (std::size_t it = 0U; it < max_iters; ++it) {
+    // Geometric annealing from init_cut -> final_cut across first 4 iterations.
+    const double anneal_frac = std::min(1.0, static_cast<double>(it) / 3.0);
+    const double cut_it =
+        init_cut * std::pow(final_cut / init_cut, anneal_frac);
+
+    Eigen::MatrixXd A_acc = Eigen::MatrixXd::Zero(n_params, n_params);
+    Eigen::VectorXd b_acc = Eigen::VectorXd::Zero(n_params);
+    std::size_t used_it = 0U;
+
+    for (const auto* sp : active_samples) {
+      const auto& s = *sp;
+      const auto fit = FitSampleTrack(s, dx, dy, dphi, n_layers);
+      if (!fit.ok || fit.rms_tot > cut_it) {
         continue;
       }
-      Eigen::Matrix<double, 6, 4> G = Eigen::Matrix<double, 6, 4>::Zero();
-      Eigen::Matrix<double, 6, 4> L = Eigen::Matrix<double, 6, 4>::Zero();
-      Eigen::Matrix<double, 6, 1> W = Eigen::Matrix<double, 6, 1>::Zero();
-      Eigen::Matrix<double, 6, 1> r0 = Eigen::Matrix<double, 6, 1>::Zero();
 
-      for (int l = 0; l < 3; ++l) {
-        double xc = 0.0, yc = 0.0;
-        ApplyLayerCorrection(t, dx, dy, dphi, l, xc, yc);
-        const double z = t.z_mm[static_cast<std::size_t>(l)];
-        const double sx = std::max(0.05, t.sigma_x_mm[static_cast<std::size_t>(l)]);
-        const double sy = std::max(0.05, t.sigma_y_mm[static_cast<std::size_t>(l)]);
+      const int m_rows = static_cast<int>(2U * s.layers.size());
+      Eigen::MatrixXd G = Eigen::MatrixXd::Zero(m_rows, 4);
+      Eigen::MatrixXd L = Eigen::MatrixXd::Zero(m_rows, n_params);
+      Eigen::VectorXd W = Eigen::VectorXd::Zero(m_rows);
+      Eigen::VectorXd r0 = Eigen::VectorXd::Zero(m_rows);
 
-        const int row_x = 2 * l;
-        const int row_y = 2 * l + 1;
-        W(row_x) = 1.0 / (sx * sx);
-        W(row_y) = 1.0 / (sy * sy);
+      for (std::size_t k = 0U; k < s.layers.size(); ++k) {
+        const int l = s.layers[k];
+        if (l < 0 || static_cast<std::size_t>(l) >= n_layers) continue;
+        const auto lu = static_cast<std::size_t>(l);
+        const double x_raw = s.x_mm[k];
+        const double y_raw = s.y_mm[k];
+        const double z = s.z_mm[k];
+        const double c = std::cos(dphi[lu]);
+        const double sn = std::sin(dphi[lu]);
+        const double xc = c * x_raw - sn * y_raw + dx[lu];
+        const double yc = sn * x_raw + c * y_raw + dy[lu];
 
-        // Residual measured(raw + alignment) - predicted(track)
-        // Changing alignment parameters by +delta shifts measurement residual by +L*delta
-        // So minimizing || (xc - x_trk) + L*delta_alpha - G*delta_tau ||^2:
-        r0(row_x) = (fit.x0 + fit.kx * z) - xc;
-        r0(row_y) = (fit.y0 + fit.ky * z) - yc;
+        const double sx =
+            (k < s.sigma_x_mm.size()) ? std::max(0.05, s.sigma_x_mm[k]) : 0.5;
+        const double sy =
+            (k < s.sigma_y_mm.size()) ? std::max(0.05, s.sigma_y_mm[k]) : 0.5;
+
+        const int row_x = static_cast<int>(2U * k);
+        const int row_y = row_x + 1;
+        const double rx = (fit.x0 + fit.kx * z) - xc;
+        const double ry = (fit.y0 + fit.ky * z) - yc;
+
+        // Huber IRLS down-weighting for delta-ray / non-Gaussian tail hits.
+        const double ux = std::fabs(rx) / sx;
+        const double uy = std::fabs(ry) / sy;
+        const double hwx = (ux > huber_k) ? (huber_k / ux) : 1.0;
+        const double hwy = (uy > huber_k) ? (huber_k / uy) : 1.0;
+
+        W(row_x) = hwx / (sx * sx);
+        W(row_y) = hwy / (sy * sy);
+        r0(row_x) = rx;
+        r0(row_y) = ry;
+
         G(row_x, 0) = -1.0;
         G(row_x, 1) = -z;
         G(row_y, 2) = -1.0;
         G(row_y, 3) = -z;
 
-        if (l == 1) {
-          L(row_x, 0) = 1.0;
-          L(row_y, 1) = 1.0;
-          L(row_x, 2) = -t.y_mm[1];
-          L(row_y, 2) = t.x_mm[1];
-        } else if (l == 2) {
-          L(row_x, 3) = -t.y_mm[2];
-          L(row_y, 3) = t.x_mm[2];
+        // Exact rotated derivative wrt dphi_l:
+        // d(xc)/d(dphi_l) = -sin(dphi)*x_raw - cos(dphi)*y_raw
+        // d(yc)/d(dphi_l) =  cos(dphi)*x_raw - sin(dphi)*y_raw
+        const double dxc_dphi = -sn * x_raw - c * y_raw;
+        const double dyc_dphi = c * x_raw - sn * y_raw;
+
+        if (param_base[lu] >= 0) {
+          const int base = param_base[lu];
+          L(row_x, base + 0) = 1.0;
+          L(row_y, base + 1) = 1.0;
+          L(row_x, base + 2) = dxc_dphi;
+          L(row_y, base + 2) = dyc_dphi;
+        } else if (lu == pin_b) {
+          L(row_x, pin_b_rot_idx) = dxc_dphi;
+          L(row_y, pin_b_rot_idx) = dyc_dphi;
         }
       }
 
-      const auto WG = W.asDiagonal() * G;
-      const auto WL = W.asDiagonal() * L;
+      const Eigen::MatrixXd WG = W.asDiagonal() * G;
+      const Eigen::MatrixXd WL = W.asDiagonal() * L;
       const Eigen::Matrix4d C_tt = G.transpose() * WG + 1e-12 * Eigen::Matrix4d::Identity();
-      const Eigen::Matrix4d C_aa = L.transpose() * WL;
-      const Eigen::Matrix4d C_at = L.transpose() * WG;
+      const Eigen::MatrixXd C_aa = L.transpose() * WL;
+      const Eigen::MatrixXd C_at = L.transpose() * WG;
       const Eigen::Vector4d b_t = G.transpose() * (W.asDiagonal() * r0);
-      const Eigen::Vector4d b_a = L.transpose() * (W.asDiagonal() * r0);
+      const Eigen::VectorXd b_a = L.transpose() * (W.asDiagonal() * r0);
 
       const Eigen::Matrix4d C_tt_inv = C_tt.inverse();
-      A_acc += C_aa - C_at * C_tt_inv * C_at.transpose();
-      b_acc += b_a - C_at * C_tt_inv * b_t;
-      ++used;
+      A_acc.noalias() += C_aa - C_at * C_tt_inv * C_at.transpose();
+      b_acc.noalias() += b_a - C_at * C_tt_inv * b_t;
+      ++used_it;
     }
 
-    if (used < 6U) {
+    if (used_it < 6U) {
       break;
     }
-    // Mild Tikhonov regularization in case rotation leverage is tiny on narrow spots.
-    A_acc(0, 0) += 1e-6;
-    A_acc(1, 1) += 1e-6;
-    A_acc(2, 2) += 1e-3;
-    A_acc(3, 3) += 1e-3;
-    const Eigen::Vector4d step = A_acc.ldlt().solve(b_acc);
+    last_A_unreg = 0.5 * (A_acc + A_acc.transpose());
+    Eigen::MatrixXd A_reg = last_A_unreg;
+    for (std::size_t l = 0U; l < n_layers; ++l) {
+      if (param_base[l] < 0) continue;
+      const int base = param_base[l];
+      A_reg(base + 0, base + 0) += 1e-6;
+      A_reg(base + 1, base + 1) += 1e-6;
+      A_reg(base + 2, base + 2) += 1e-3;
+    }
+    A_reg(pin_b_rot_idx, pin_b_rot_idx) += 1e-3;
+    last_A_reg = A_reg;
+
+    const Eigen::VectorXd step = A_reg.ldlt().solve(b_acc);
     if (!step.allFinite()) {
       break;
     }
-    dx[1] += step(0);
-    dy[1] += step(1);
-    dphi[1] += step(2);
-    dphi[2] += step(3);
-    ++res.iterations_run;
-    if (std::hypot(step(0), step(1)) < 1e-4 &&
-        std::hypot(step(2), step(3)) < 1e-6) {
+
+    double max_shift_step = 0.0;
+    double max_rot_step = 0.0;
+    for (std::size_t l = 0U; l < n_layers; ++l) {
+      if (param_base[l] < 0) continue;
+      const int base = param_base[l];
+      dx[l] += step(base + 0);
+      dy[l] += step(base + 1);
+      dphi[l] += step(base + 2);
+      max_shift_step = std::max(max_shift_step, std::hypot(step(base + 0), step(base + 1)));
+      max_rot_step = std::max(max_rot_step, std::fabs(step(base + 2)));
+    }
+    dphi[pin_b] += step(pin_b_rot_idx);
+    max_rot_step = std::max(max_rot_step, std::fabs(step(pin_b_rot_idx)));
+
+    ++pay.iterations_run;
+    pay.tracks_used = used_it;
+    if (it >= 3U && max_shift_step < 1e-4 && max_rot_step < 1e-6) {
+      converged = true;
       break;
+    }
+    if (it + 1U == max_iters && max_shift_step < 5e-3 && max_rot_step < 5e-5) {
+      converged = true;
     }
   }
 
-  double a_rms = 0.0, a_dx1 = 0.0, a_dy1 = 0.0;
-  (void)compute_stats(a_rms, a_dx1, a_dy1);
-  res.rms_residual_after_mm = a_rms;
-  res.mean_dx1_before_after_mm[1] = a_dx1;
-  res.mean_dy1_before_after_mm[1] = a_dy1;
-  res.dx_mm = dx;
-  res.dy_mm = dy;
-  res.dphi_rad = dphi;
-  return res;
+  // Recompute before/after stats at identical final_cut so RMS comparison is apples-to-apples.
+  {
+    std::vector<double> zero_v(n_layers, 0.0);
+    std::swap(dx, zero_v);
+    std::vector<double> zero_y(n_layers, 0.0);
+    std::swap(dy, zero_y);
+    std::vector<double> zero_p(n_layers, 0.0);
+    std::swap(dphi, zero_p);
+    double b_rms_matched = 0.0;
+    double b_sag = 0.0;
+    std::vector<double> b_rx, b_ry;
+    const std::size_t b_cnt =
+        compute_residual_stats(final_cut, b_rms_matched, b_rx, b_ry, b_sag);
+    if (b_cnt >= 6U) {
+      pay.rms_residual_before_mm = b_rms_matched;
+      for (std::size_t l = 0U; l < n_layers; ++l) {
+        pay.layers[l].mean_res_x_before_mm = b_rx[l];
+        pay.layers[l].mean_res_y_before_mm = b_ry[l];
+      }
+    }
+    std::swap(dx, zero_v);
+    std::swap(dy, zero_y);
+    std::swap(dphi, zero_p);
+  }
+
+  std::vector<double> mean_rx_after, mean_ry_after;
+  double after_rms = 0.0;
+  double z_sag_mm = 0.0;
+  pay.tracks_used =
+      compute_residual_stats(final_cut, after_rms, mean_rx_after, mean_ry_after, z_sag_mm);
+  pay.rms_residual_after_mm = after_rms;
+  pay.converged = converged;
+  pay.z_sag_slope_mm = z_sag_mm;
+
+  // Eigenvalue condition number & parameter covariance matrix Sigma_alpha = A_reg^{-1}.
+  Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(last_A_unreg);
+  if (eig.info() == Eigen::Success && eig.eigenvalues().size() == n_params) {
+    const double l_min = eig.eigenvalues()(0);
+    const double l_max = eig.eigenvalues()(n_params - 1);
+    pay.condition_number =
+        (l_min > 1e-12 && l_max > 0.0) ? (l_max / l_min) : 1.0e12;
+  } else {
+    pay.condition_number = 1.0e12;
+  }
+
+  const Eigen::MatrixXd cov =
+      last_A_reg.ldlt().solve(Eigen::MatrixXd::Identity(n_params, n_params));
+  if (cov.allFinite()) {
+    pay.covariance_row_major.resize(static_cast<std::size_t>(n_params * n_params));
+    for (int r = 0; r < n_params; ++r) {
+      for (int c = 0; c < n_params; ++c) {
+        pay.covariance_row_major[static_cast<std::size_t>(r * n_params + c)] = cov(r, c);
+      }
+    }
+    for (std::size_t l = 0U; l < n_layers; ++l) {
+      if (param_base[l] < 0) continue;
+      const int base = param_base[l];
+      pay.layers[l].sigma_dx_mm = std::sqrt(std::max(0.0, cov(base + 0, base + 0)));
+      pay.layers[l].sigma_dy_mm = std::sqrt(std::max(0.0, cov(base + 1, base + 1)));
+      pay.layers[l].sigma_dphi_rad = std::sqrt(std::max(0.0, cov(base + 2, base + 2)));
+    }
+    pay.layers[pin_b].sigma_dphi_rad =
+        std::sqrt(std::max(0.0, cov(pin_b_rot_idx, pin_b_rot_idx)));
+  }
+
+  for (std::size_t l = 0U; l < n_layers; ++l) {
+    pay.layers[l].dx_mm = dx[l];
+    pay.layers[l].dy_mm = dy[l];
+    pay.layers[l].dz_mm = 0.0;
+    pay.layers[l].dphi_rad = dphi[l];
+    pay.layers[l].mean_res_x_after_mm = mean_rx_after[l];
+    pay.layers[l].mean_res_y_after_mm = mean_ry_after[l];
+  }
+
+  if (layer_z_cnt[pin_a] > 0U && layer_z_cnt[pin_b] > 0U) {
+    const double z0 = layer_z_mean[pin_a] / static_cast<double>(layer_z_cnt[pin_a]);
+    const double zn = layer_z_mean[pin_b] / static_cast<double>(layer_z_cnt[pin_b]);
+    const double dz_m = std::fabs(z0 - zn) * 1.0e-3;
+    if (dz_m > 1e-3) {
+      pay.twist_weak_mode_mrad_per_m = (dphi[pin_b] * 1000.0) / dz_m;
+    }
+  }
+
+  sol.ok = (pay.tracks_used >= 6U);
+  (void)EvaluateAlignmentShadowCanary(sol, canary_cfg);
+  return sol;
+}
+
+LayerAlignmentResult SolveThreeLayerCosmicAlignment(
+    const std::vector<AlignmentHitTriplet>& triplets,
+    std::size_t max_iterations,
+    double residual_cut_mm) {
+  LayerAlignmentResult out{};
+  if (triplets.empty()) {
+    return out;
+  }
+  std::vector<AlignmentTrackSample> samples;
+  samples.reserve(triplets.size());
+  for (const auto& t : triplets) {
+    AlignmentTrackSample s;
+    s.layers = {0, 1, 2};
+    s.x_mm.assign(t.x_mm.begin(), t.x_mm.end());
+    s.y_mm.assign(t.y_mm.begin(), t.y_mm.end());
+    s.z_mm.assign(t.z_mm.begin(), t.z_mm.end());
+    s.sigma_x_mm.assign(t.sigma_x_mm.begin(), t.sigma_x_mm.end());
+    s.sigma_y_mm.assign(t.sigma_y_mm.begin(), t.sigma_y_mm.end());
+    samples.push_back(std::move(s));
+  }
+
+  CosmicAlignmentOptions opts;
+  opts.layer_count = 3U;
+  opts.max_iterations = max_iterations;
+  opts.initial_residual_cut_mm = std::max(residual_cut_mm, 50.0);
+  opts.final_residual_cut_mm = residual_cut_mm;
+
+  const auto sol = SolveCosmicLayerAlignment(samples, opts);
+  const auto& p = sol.payload;
+  out.tracks_used = static_cast<std::size_t>(p.tracks_used);
+  out.iterations_run = p.iterations_run;
+  out.converged = p.converged;
+  out.shadow_canary_passed = p.shadow_canary_passed;
+  out.condition_number = p.condition_number;
+  out.rms_residual_before_mm = p.rms_residual_before_mm;
+  out.rms_residual_after_mm = p.rms_residual_after_mm;
+  if (p.layers.size() >= 3U) {
+    out.mean_dx1_before_after_mm[0] = p.layers[1].mean_res_x_before_mm;
+    out.mean_dx1_before_after_mm[1] = p.layers[1].mean_res_x_after_mm;
+    out.mean_dy1_before_after_mm[0] = p.layers[1].mean_res_y_before_mm;
+    out.mean_dy1_before_after_mm[1] = p.layers[1].mean_res_y_after_mm;
+    for (std::size_t l = 0U; l < 3U; ++l) {
+      out.dx_mm[l] = p.layers[l].dx_mm;
+      out.dy_mm[l] = p.layers[l].dy_mm;
+      out.dphi_rad[l] = p.layers[l].dphi_rad;
+    }
+  }
+  return out;
 }
 
 }  // namespace muon::recon

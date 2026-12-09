@@ -1,9 +1,12 @@
-#include "stages/track_fit_math.hh"
+#include "muon/recon/track_fit_math.hh"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
-#include <set>
+
+#include "muon/edm/ids.hh"
 
 namespace muon::recon {
 
@@ -11,125 +14,87 @@ using namespace muon::edm;
 
 namespace {
 
-bool Fit1DWeighted(const std::vector<std::tuple<double, double, double>>& samples,
-                   double& c0_out,
-                   double& slope_out,
-                   double& cov_c0_slope_out,
-                   double& rmse_out,
-                   double& chi2_out,
-                   double& r2_out) noexcept {
-  if (samples.size() < 2U) {
-    return false;
-  }
-  double sw = 0.0;
-  double swz = 0.0;
-  double swx = 0.0;
-  for (const auto& [z, v, w] : samples) {
-    sw += w;
-    swz += w * z;
-    swx += w * v;
-  }
-  if (sw <= 1e-12) {
-    return false;
-  }
-  const double mz = swz / sw;
-  const double mx = swx / sw;
+constexpr double kHalfPi = 0.5 * kPi;
 
-  double swzz = 0.0;
-  double swzx = 0.0;
-  double swxx = 0.0;
-  for (const auto& [z, v, w] : samples) {
-    const double dz = z - mz;
-    const double dx = v - mx;
-    swzz += w * dz * dz;
-    swzx += w * dz * dx;
-    swxx += w * dx * dx;
+std::size_t Popcount64(std::uint64_t mask) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+  return static_cast<std::size_t>(__builtin_popcountll(mask));
+#else
+  std::size_t c = 0U;
+  while (mask != 0ULL) {
+    c += static_cast<std::size_t>(mask & 1ULL);
+    mask >>= 1U;
   }
-  if (swzz <= 1e-9) {
-    return false;
-  }
-
-  slope_out = swzx / swzz;
-  c0_out = mx - slope_out * mz;
-  cov_c0_slope_out = -mz / swzz;
-
-  double unweighted_rss = 0.0;
-  double weighted_chi2 = 0.0;
-  double weighted_rss = 0.0;
-  for (const auto& [z, v, w] : samples) {
-    const double err = v - (c0_out + slope_out * z);
-    const double e2 = err * err;
-    unweighted_rss += e2;
-    weighted_chi2 += w * e2;
-    weighted_rss += w * e2;
-  }
-  rmse_out = std::sqrt(unweighted_rss / static_cast<double>(samples.size()));
-  chi2_out = weighted_chi2;
-  r2_out = (swxx > 1e-12) ? std::max(0.0, 1.0 - weighted_rss / swxx) : 1.0;
-  return true;
+  return c;
+#endif
 }
 
-}  // namespace
-
-bool FitWeightedTrackFromPoints(const std::vector<const SpacePoint*>& pts,
-                                const TrackFitOptions& opts,
-                                Track& out) noexcept {
-  if (pts.size() < 2U) {
-    return false;
+std::uint64_t LayerBitFor(const SpacePoint& p) noexcept {
+  // Reserve bits 0..15 for planar strip layers and map TPC drift Z-rows into bits 16..63 so
+  // hybrid planar + TPC configurations never collide in layer bitmasks.
+  if (p.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kTpcPad)) {
+    const std::int64_t raw = static_cast<std::int64_t>(std::llround(p.z_mm / 4.0));
+    const std::uint64_t bucket = static_cast<std::uint64_t>((raw % 48LL + 48LL) % 48LL);
+    return 1ULL << (16U + static_cast<unsigned>(bucket));
   }
+  if (p.layer >= 0 && p.layer < 16) {
+    return 1ULL << static_cast<unsigned>(p.layer);
+  }
+  return 1ULL << 63U;
+}
 
-  std::vector<std::tuple<double, double, double>> x_samples;
-  std::vector<std::tuple<double, double, double>> y_samples;
-  x_samples.reserve(pts.size());
-  y_samples.reserve(pts.size());
-
-  std::set<std::int8_t> layers_x;
-  std::set<std::int8_t> layers_y;
-
-  for (const SpacePoint* p : pts) {
-    if (p == nullptr) {
-      continue;
+void LayerBroadeningTerms(const SpacePoint& p,
+                          const TrackFitOptions& opts,
+                          bool enable_drift,
+                          double& drift_var_per_k2_out,
+                          double& mcs_var_out) noexcept {
+  const bool is_planar =
+      (p.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip));
+  double c_drift = opts.drift_broadening_mm_per_slope;
+  double s_mcs = opts.mcs_sigma_mm;
+  if (opts.geometry != nullptr) {
+    if (const auto* lg = opts.geometry->Layer(p.layer)) {
+      if (lg->drift_gap_mm > 0.0) {
+        c_drift = 0.116 * lg->drift_gap_mm;
+      }
+      if (lg->mcs_sigma_mm >= 0.0) {
+        s_mcs = lg->mcs_sigma_mm;
+      }
     }
-    const bool has_x = (p->quality_flags & kSpacePointSingleAxisY) == 0U && p->cov_xx < 1e4f;
-    const bool has_y = (p->quality_flags & kSpacePointSingleAxisX) == 0U && p->cov_yy < 1e4f;
-    if (has_x) {
-      const double vx = (p->cov_xx > 1e-4f) ? static_cast<double>(p->cov_xx) : 1.0;
-      x_samples.emplace_back(p->z_mm, p->x_mm, 1.0 / vx);
-      layers_x.insert(p->layer);
+  }
+  drift_var_per_k2_out = (enable_drift && opts.include_drift_angle_broadening && is_planar)
+                             ? (c_drift * c_drift)
+                             : 0.0;
+  mcs_var_out = is_planar ? (s_mcs * s_mcs) : 0.0;
+}
+
+bool CheckMissingPlaneFiducial(const SpacePoint* const* pts,
+                               std::size_t n_pts,
+                               double x0,
+                               double kx,
+                               double y0,
+                               double ky,
+                               const TrackFitOptions& opts) noexcept {
+  if (opts.geometry != nullptr) {
+    for (std::size_t i = 0U; i < n_pts; ++i) {
+      const SpacePoint* p = pts[i];
+      if (p == nullptr) continue;
+      if (p->subdet_kind != static_cast<std::uint8_t>(SubdetKind::kPlanarStrip)) continue;
+      const double px = x0 + kx * p->z_mm;
+      const double py = y0 + ky * p->z_mm;
+      if (!std::isfinite(px) || !std::isfinite(py)) return false;
+      double lx = px;
+      double ly = py;
+      opts.geometry->GlobalToLocalMm(p->layer, px, py, lx, ly);
+      if (!opts.geometry->WithinFiducialHitRange(p->layer, lx, ly)) {
+        return false;
+      }
     }
-    if (has_y) {
-      const double vy = (p->cov_yy > 1e-4f) ? static_cast<double>(p->cov_yy) : 1.0;
-      y_samples.emplace_back(p->z_mm, p->y_mm, 1.0 / vy);
-      layers_y.insert(p->layer);
-    }
+    return true;
   }
-
-  const std::size_t nx = layers_x.size();
-  const std::size_t ny = layers_y.size();
-  const bool full_pass = (nx >= opts.min_layers_x && ny >= opts.min_layers_y);
-  const bool single_missing_ok =
-      opts.allow_single_missing_plane && opts.min_layers_x >= 3U && opts.min_layers_y >= 3U &&
-      ((nx >= opts.min_layers_x && ny >= opts.min_layers_y - 1U) ||
-       (ny >= opts.min_layers_y && nx >= opts.min_layers_x - 1U));
-  if (!full_pass && !single_missing_ok) {
-    return false;
-  }
-
-  double x0 = 0.0, kx = 0.0, cov_x0_kx = 0.0, rmse_x = 0.0, chi2_x = 0.0, r2_x = 1.0;
-  double y0 = 0.0, ky = 0.0, cov_y0_ky = 0.0, rmse_y = 0.0, chi2_y = 0.0, r2_y = 1.0;
-  if (!Fit1DWeighted(x_samples, x0, kx, cov_x0_kx, rmse_x, chi2_x, r2_x) ||
-      !Fit1DWeighted(y_samples, y0, ky, cov_y0_ky, rmse_y, chi2_y, r2_y)) {
-    return false;
-  }
-
-  const double rmse_tot = std::hypot(rmse_x, rmse_y);
-  if (opts.max_rmse_mm > 0.0 && rmse_tot > opts.max_rmse_mm) {
-    return false;
-  }
-  if (!full_pass && single_missing_ok && opts.fiducial_half_width_mm > 0.0) {
-    // Reject unphysical 5-of-6 ghost slopes (ndf=0 on the 2-hit axis) whose projected
-    // intersection leaves the active detector envelope on any traversed layer.
-    for (const SpacePoint* p : pts) {
+  if (opts.fiducial_half_width_mm > 0.0) {
+    for (std::size_t i = 0U; i < n_pts; ++i) {
+      const SpacePoint* p = pts[i];
       if (p == nullptr) continue;
       const double px = x0 + kx * p->z_mm;
       const double py = y0 + ky * p->z_mm;
@@ -140,11 +105,441 @@ bool FitWeightedTrackFromPoints(const std::vector<const SpacePoint*>& pts,
       }
     }
   }
+  return true;
+}
+
+bool CheckLayerRequirements(std::size_t nx,
+                            std::size_t ny,
+                            const TrackFitOptions& opts,
+                            bool& full_pass_out,
+                            bool& single_missing_ok_out) noexcept {
+  full_pass_out = (nx >= opts.min_layers_x && ny >= opts.min_layers_y);
+  single_missing_ok_out =
+      opts.allow_single_missing_plane && opts.min_layers_x >= 3U && opts.min_layers_y >= 3U &&
+      ((nx >= opts.min_layers_x && ny >= opts.min_layers_y - 1U) ||
+       (ny >= opts.min_layers_y && nx >= opts.min_layers_x - 1U));
+  return full_pass_out || single_missing_ok_out;
+}
+
+// Solves A * x = b and computes A_inv = A^{-1} for a 4x4 symmetric positive-definite system
+// via Gauss-Jordan elimination with partial pivoting on stack arrays.
+bool SolveAndInvert4x4(const double a_in[4][4],
+                       const double b_in[4],
+                       double x_out[4],
+                       double inv_out[4][4]) noexcept {
+  double aug[4][9]{};
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      aug[r][c] = a_in[r][c];
+      aug[r][4 + c] = (r == c) ? 1.0 : 0.0;
+    }
+    aug[r][8] = b_in[r];
+  }
+
+  for (int col = 0; col < 4; ++col) {
+    int piv = col;
+    double max_abs = std::fabs(aug[col][col]);
+    for (int r = col + 1; r < 4; ++r) {
+      const double v = std::fabs(aug[r][col]);
+      if (v > max_abs) {
+        max_abs = v;
+        piv = r;
+      }
+    }
+    if (!std::isfinite(max_abs) || max_abs <= 1e-13) {
+      return false;
+    }
+    if (piv != col) {
+      for (int c = col; c < 9; ++c) {
+        std::swap(aug[col][c], aug[piv][c]);
+      }
+    }
+    const double inv_diag = 1.0 / aug[col][col];
+    for (int c = col; c < 9; ++c) {
+      aug[col][c] *= inv_diag;
+    }
+    for (int r = 0; r < 4; ++r) {
+      if (r == col) continue;
+      const double factor = aug[r][col];
+      if (factor == 0.0) continue;
+      for (int c = col; c < 9; ++c) {
+        aug[r][c] -= factor * aug[col][c];
+      }
+    }
+  }
+
+  for (int r = 0; r < 4; ++r) {
+    if (!std::isfinite(aug[r][8])) {
+      return false;
+    }
+    x_out[r] = aug[r][8];
+    for (int c = 0; c < 4; ++c) {
+      if (!std::isfinite(aug[r][4 + c])) {
+        return false;
+      }
+      inv_out[r][c] = aug[r][4 + c];
+    }
+  }
+  return true;
+}
+
+bool Is1DMeasurement(const SpacePoint& p, double& alpha_out, double& sigma_out) noexcept {
+  const bool single_x = (p.quality_flags & kSpacePointSingleAxisX) != 0U;
+  const bool single_y = (p.quality_flags & kSpacePointSingleAxisY) != 0U;
+  const bool proj_1d = (p.quality_flags & kSpacePoint1DProjected) != 0U;
+  if (!proj_1d && !single_x && !single_y && p.cov_xx < 1e4f && p.cov_yy < 1e4f) {
+    return false;
+  }
+  if (proj_1d) {
+    alpha_out = static_cast<double>(p.meas_angle_rad);
+    sigma_out = (p.meas_sigma_mm > 1e-3f) ? static_cast<double>(p.meas_sigma_mm) : 0.46;
+    return true;
+  }
+  if (single_x || (p.cov_xx < 1e4f && p.cov_yy >= 1e4f)) {
+    alpha_out = 0.0;
+    sigma_out = std::sqrt(std::max(1e-4, static_cast<double>(p.cov_xx)));
+    return true;
+  }
+  if (single_y || (p.cov_yy < 1e4f && p.cov_xx >= 1e4f)) {
+    alpha_out = kHalfPi;
+    sigma_out = std::sqrt(std::max(1e-4, static_cast<double>(p.cov_yy)));
+    return true;
+  }
+  return false;
+}
+
+void BuildRotationMatrix3x3(const std::array<double, 3>& rot_deg, double R[3][3]) noexcept {
+  std::array<double, 3> ex{1.0, 0.0, 0.0};
+  std::array<double, 3> ey{0.0, 1.0, 0.0};
+  std::array<double, 3> ez{0.0, 0.0, 1.0};
+  const std::array<double, 3> zero{0.0, 0.0, 0.0};
+  ApplyEulerRotationAndTranslation(rot_deg, zero, ex[0], ex[1], ex[2]);
+  ApplyEulerRotationAndTranslation(rot_deg, zero, ey[0], ey[1], ey[2]);
+  ApplyEulerRotationAndTranslation(rot_deg, zero, ez[0], ez[1], ez[2]);
+  for (int r = 0; r < 3; ++r) {
+    R[r][0] = ex[static_cast<std::size_t>(r)];
+    R[r][1] = ey[static_cast<std::size_t>(r)];
+    R[r][2] = ez[static_cast<std::size_t>(r)];
+  }
+}
+
+}  // namespace
+
+double ComputeSpacePointLineResidualMm(const SpacePoint& sp,
+                                       double x0,
+                                       double kx,
+                                       double y0,
+                                       double ky) noexcept {
+  const double px = x0 + kx * sp.z_mm;
+  const double py = y0 + ky * sp.z_mm;
+  double alpha = 0.0;
+  double sig = 0.46;
+  if (Is1DMeasurement(sp, alpha, sig)) {
+    const double ca = std::cos(alpha);
+    const double sa = std::sin(alpha);
+    return std::fabs(ca * (sp.x_mm - px) + sa * (sp.y_mm - py));
+  }
+  return std::hypot(sp.x_mm - px, sp.y_mm - py);
+}
+
+bool FitCoupled3dTrackFromPoints(const SpacePoint* const* pts,
+                                 std::size_t n_pts,
+                                 const TrackFitOptions& opts,
+                                 Track& out) noexcept {
+  if (pts == nullptr || n_pts < 2U) {
+    return false;
+  }
+
+  std::uint64_t layers_x_mask = 0ULL;
+  std::uint64_t layers_y_mask = 0ULL;
+  double z_sum = 0.0;
+  std::size_t valid_pts = 0U;
+  const SpacePoint* first_pt = nullptr;
+
+  for (std::size_t i = 0U; i < n_pts; ++i) {
+    const SpacePoint* p = pts[i];
+    if (p == nullptr) continue;
+    double alpha = 0.0;
+    double sig = 0.0;
+    if (Is1DMeasurement(*p, alpha, sig)) {
+      const double ca = std::fabs(std::cos(alpha));
+      const double sa = std::fabs(std::sin(alpha));
+      const std::uint64_t bit = LayerBitFor(*p);
+      if (ca >= 0.5) layers_x_mask |= bit;
+      if (sa >= 0.5) layers_y_mask |= bit;
+    } else {
+      const std::uint64_t bit = LayerBitFor(*p);
+      if (p->cov_xx < 1e4f) layers_x_mask |= bit;
+      if (p->cov_yy < 1e4f) layers_y_mask |= bit;
+    }
+    if (first_pt == nullptr) first_pt = p;
+    z_sum += p->z_mm;
+    ++valid_pts;
+  }
+  if (valid_pts < 2U || first_pt == nullptr) {
+    return false;
+  }
+
+  const std::size_t nx = Popcount64(layers_x_mask);
+  const std::size_t ny = Popcount64(layers_y_mask);
+  bool full_pass = false;
+  bool single_missing_ok = false;
+  if (!CheckLayerRequirements(nx, ny, opts, full_pass, single_missing_ok)) {
+    return false;
+  }
+
+  // Center Z around z_bar during 4x4 solve for optimal conditioning, then shift back to ref_z = 0.
+  const double z_bar = z_sum / static_cast<double>(valid_pts);
+
+  double tau[4] = {0.0, 0.0, 0.0, 0.0};  // [x_bar, kx, y_bar, ky]
+  double cov_bar[4][4]{};
+  std::size_t n_scalar_meas = 0U;
+
+  // 2-pass iterative WLS: pass 0 uses nominal cov_xx/xy/yy; pass 1 adds slope-coupled
+  // k^2*cov_zz and Micromegas 5 mm drift-gap inclined-track broadening (0.18 * k)^2 mm^2.
+  for (int pass = 0; pass < 2; ++pass) {
+    double M[4][4]{};
+    double rhs[4]{};
+    n_scalar_meas = 0U;
+    const double kx_prev = (pass == 0) ? 0.0 : tau[1];
+    const double ky_prev = (pass == 0) ? 0.0 : tau[3];
+
+    for (std::size_t i = 0U; i < n_pts; ++i) {
+      const SpacePoint* p = pts[i];
+      if (p == nullptr) continue;
+      const double dz = p->z_mm - z_bar;
+      const double v_zz = std::max(0.0, static_cast<double>(p->cov_zz));
+      double drift_coeff = 0.0;
+      double mcs_var = 0.0;
+      LayerBroadeningTerms(*p, opts, pass > 0, drift_coeff, mcs_var);
+
+      double alpha = 0.0;
+      double sig_1d = 0.46;
+      if (Is1DMeasurement(*p, alpha, sig_1d)) {
+        const double ca = std::cos(alpha);
+        const double sa = std::sin(alpha);
+        const double k_proj = ca * kx_prev + sa * ky_prev;
+        const double var_u =
+            std::max(1e-4, sig_1d * sig_1d + mcs_var + k_proj * k_proj * (v_zz + drift_coeff));
+        const double wu = 1.0 / var_u;
+        const double um = ca * p->x_mm + sa * p->y_mm;
+        const double h[4] = {ca, ca * dz, sa, sa * dz};
+        for (int r = 0; r < 4; ++r) {
+          rhs[r] += wu * um * h[r];
+          for (int c = 0; c < 4; ++c) {
+            M[r][c] += wu * h[r] * h[c];
+          }
+        }
+        ++n_scalar_meas;
+      } else {
+        double cxx = std::max(1e-4, static_cast<double>(p->cov_xx) + mcs_var);
+        double cyy = std::max(1e-4, static_cast<double>(p->cov_yy) + mcs_var);
+        double cxy = static_cast<double>(p->cov_xy);
+        if (pass > 0) {
+          const double cxz = static_cast<double>(p->cov_xz);
+          const double cyz = static_cast<double>(p->cov_yz);
+          cxx += kx_prev * kx_prev * (v_zz + drift_coeff) - 2.0 * kx_prev * cxz;
+          cyy += ky_prev * ky_prev * (v_zz + drift_coeff) - 2.0 * ky_prev * cyz;
+          cxy += kx_prev * ky_prev * v_zz - kx_prev * cyz - ky_prev * cxz;
+          cxx = std::max(1e-4, cxx);
+          cyy = std::max(1e-4, cyy);
+        }
+        double det = cxx * cyy - cxy * cxy;
+        if (det <= 1e-9 * cxx * cyy) {
+          cxy = 0.0;
+          det = cxx * cyy;
+        }
+        const double inv_det = 1.0 / det;
+        const double wxx = cyy * inv_det;
+        const double wyy = cxx * inv_det;
+        const double wxy = -cxy * inv_det;
+
+        // Accumulate 2x4 block: h_x = [1, dz, 0, 0], h_y = [0, 0, 1, dz]
+        const double dz2 = dz * dz;
+        M[0][0] += wxx;
+        M[0][1] += wxx * dz;
+        M[1][0] += wxx * dz;
+        M[1][1] += wxx * dz2;
+
+        M[2][2] += wyy;
+        M[2][3] += wyy * dz;
+        M[3][2] += wyy * dz;
+        M[3][3] += wyy * dz2;
+
+        M[0][2] += wxy;
+        M[0][3] += wxy * dz;
+        M[1][2] += wxy * dz;
+        M[1][3] += wxy * dz2;
+        M[2][0] += wxy;
+        M[3][0] += wxy * dz;
+        M[2][1] += wxy * dz;
+        M[3][1] += wxy * dz2;
+
+        const double fx = wxx * p->x_mm + wxy * p->y_mm;
+        const double fy = wxy * p->x_mm + wyy * p->y_mm;
+        rhs[0] += fx;
+        rhs[1] += fx * dz;
+        rhs[2] += fy;
+        rhs[3] += fy * dz;
+        n_scalar_meas += 2U;
+      }
+    }
+
+    if (n_scalar_meas < 4U) {
+      return false;
+    }
+    if (!SolveAndInvert4x4(M, rhs, tau, cov_bar)) {
+      return false;
+    }
+  }
+
+  const double kx = tau[1];
+  const double ky = tau[3];
+  const double x0 = tau[0] - kx * z_bar;
+  const double y0 = tau[2] - ky * z_bar;
+
+  // Propagate 4x4 covariance from z_bar back to ref_z = 0:
+  // [x0, kx, y0, ky]^T = J_shift * [x_bar, kx, y_bar, ky]^T
+  // where x0 = x_bar - z_bar * kx, y0 = y_bar - z_bar * ky.
+  double J[4][4] = {
+      {1.0, -z_bar, 0.0, 0.0},
+      {0.0, 1.0, 0.0, 0.0},
+      {0.0, 0.0, 1.0, -z_bar},
+      {0.0, 0.0, 0.0, 1.0},
+  };
+  double JC[4][4]{};
+  double cov0[4][4]{};
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      for (int k = 0; k < 4; ++k) {
+        JC[r][c] += J[r][k] * cov_bar[k][c];
+      }
+    }
+  }
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      for (int k = 0; k < 4; ++k) {
+        cov0[r][c] += JC[r][k] * J[c][k];
+      }
+    }
+  }
+
+  // Evaluate exact chi2, projection-decomposed RMSE (x, y), and R^2.
+  double rss_x = 0.0;
+  double rss_y = 0.0;
+  double cnt_x = 0.0;
+  double cnt_y = 0.0;
+  double w_x_sum = 0.0, wx_mean_num = 0.0;
+  double w_y_sum = 0.0, wy_mean_num = 0.0;
+  double chi2 = 0.0;
+
+  for (std::size_t i = 0U; i < n_pts; ++i) {
+    const SpacePoint* p = pts[i];
+    if (p == nullptr) continue;
+    const double px = x0 + kx * p->z_mm;
+    const double py = y0 + ky * p->z_mm;
+    const double v_zz = std::max(0.0, static_cast<double>(p->cov_zz));
+    double drift_coeff = 0.0;
+    double mcs_var = 0.0;
+    LayerBroadeningTerms(*p, opts, true, drift_coeff, mcs_var);
+
+    double alpha = 0.0;
+    double sig_1d = 0.46;
+    if (Is1DMeasurement(*p, alpha, sig_1d)) {
+      const double ca = std::cos(alpha);
+      const double sa = std::sin(alpha);
+      const double ru = (ca * p->x_mm + sa * p->y_mm) - (ca * px + sa * py);
+      const double k_proj = ca * kx + sa * ky;
+      const double var_u =
+          std::max(1e-4, sig_1d * sig_1d + mcs_var + k_proj * k_proj * (v_zz + drift_coeff));
+      chi2 += (ru * ru) / var_u;
+      if (std::fabs(ca) >= std::fabs(sa)) {
+        rss_x += ru * ru;
+        cnt_x += 1.0;
+        const double w = 1.0 / var_u;
+        w_x_sum += w;
+        wx_mean_num += w * (ca * p->x_mm + sa * p->y_mm);
+      } else {
+        rss_y += ru * ru;
+        cnt_y += 1.0;
+        const double w = 1.0 / var_u;
+        w_y_sum += w;
+        wy_mean_num += w * (ca * p->x_mm + sa * p->y_mm);
+      }
+    } else {
+      const double rx = p->x_mm - px;
+      const double ry = p->y_mm - py;
+      rss_x += rx * rx;
+      rss_y += ry * ry;
+      cnt_x += 1.0;
+      cnt_y += 1.0;
+
+      const double cxz = static_cast<double>(p->cov_xz);
+      const double cyz = static_cast<double>(p->cov_yz);
+      const double cxx = std::max(
+          1e-4, static_cast<double>(p->cov_xx) + mcs_var + kx * kx * (v_zz + drift_coeff) -
+                    2.0 * kx * cxz);
+      const double cyy = std::max(
+          1e-4, static_cast<double>(p->cov_yy) + mcs_var + ky * ky * (v_zz + drift_coeff) -
+                    2.0 * ky * cyz);
+      double cxy = static_cast<double>(p->cov_xy) + kx * ky * v_zz - kx * cyz - ky * cxz;
+      double det = cxx * cyy - cxy * cxy;
+      if (det <= 1e-9 * cxx * cyy) {
+        cxy = 0.0;
+        det = cxx * cyy;
+      }
+      const double inv_det = 1.0 / det;
+      chi2 += (cyy * rx * rx - 2.0 * cxy * rx * ry + cxx * ry * ry) * inv_det;
+      w_x_sum += 1.0 / cxx;
+      wx_mean_num += p->x_mm / cxx;
+      w_y_sum += 1.0 / cyy;
+      wy_mean_num += p->y_mm / cyy;
+    }
+  }
+
+  const double rmse_x = (cnt_x > 0.0) ? std::sqrt(rss_x / cnt_x) : 0.0;
+  const double rmse_y = (cnt_y > 0.0) ? std::sqrt(rss_y / cnt_y) : 0.0;
+  const double rmse_tot = std::hypot(rmse_x, rmse_y);
+  if (!std::isfinite(rmse_tot) || (opts.max_rmse_mm > 0.0 && rmse_tot > opts.max_rmse_mm)) {
+    return false;
+  }
+  if (full_pass && opts.max_chi2_full_plane > 0.0 && chi2 > opts.max_chi2_full_plane) {
+    return false;
+  }
+  if (!full_pass && single_missing_ok && opts.max_chi2_missing_plane > 0.0 &&
+      chi2 > opts.max_chi2_missing_plane) {
+    return false;
+  }
+
+  if (!full_pass && single_missing_ok &&
+      !CheckMissingPlaneFiducial(pts, n_pts, x0, kx, y0, ky, opts)) {
+    return false;
+  }
+
+  double tss_x = 0.0, wrss_x = 0.0;
+  double tss_y = 0.0, wrss_y = 0.0;
+  const double mx = (w_x_sum > 0.0) ? (wx_mean_num / w_x_sum) : 0.0;
+  const double my = (w_y_sum > 0.0) ? (wy_mean_num / w_y_sum) : 0.0;
+  for (std::size_t i = 0U; i < n_pts; ++i) {
+    const SpacePoint* p = pts[i];
+    if (p == nullptr) continue;
+    double alpha = 0.0, sig_1d = 0.46;
+    if (!Is1DMeasurement(*p, alpha, sig_1d)) {
+      const double wx = 1.0 / std::max(1e-4, static_cast<double>(p->cov_xx));
+      const double wy = 1.0 / std::max(1e-4, static_cast<double>(p->cov_yy));
+      const double rx = p->x_mm - (x0 + kx * p->z_mm);
+      const double ry = p->y_mm - (y0 + ky * p->z_mm);
+      wrss_x += wx * rx * rx;
+      tss_x += wx * (p->x_mm - mx) * (p->x_mm - mx);
+      wrss_y += wy * ry * ry;
+      tss_y += wy * (p->y_mm - my) * (p->y_mm - my);
+    }
+  }
 
   out = Track{};
-  out.event_key = pts[0]->event_key;
-  out.trigger_id = pts[0]->trigger_id;
-  out.t0_ns = pts[0]->time_ns;
+  out.event_key = first_pt->event_key;
+  out.trigger_id = first_pt->trigger_id;
+  out.t0_ns = first_pt->time_ns;
   out.ref_z_mm = 0.0;
   out.x0_mm = x0;
   out.y0_mm = y0;
@@ -154,23 +549,206 @@ bool FitWeightedTrackFromPoints(const std::vector<const SpacePoint*>& pts,
   out.dir_x = static_cast<float>(kx / norm);
   out.dir_y = static_cast<float>(ky / norm);
   out.dir_z = static_cast<float>(1.0 / norm);
-  out.cov_x0_kx = cov_x0_kx;
-  out.cov_y0_ky = cov_y0_ky;
+  out.cov_x0_x0 = std::max(0.0, cov0[0][0]);
+  out.cov_kx_kx = std::max(0.0, cov0[1][1]);
+  out.cov_y0_y0 = std::max(0.0, cov0[2][2]);
+  out.cov_ky_ky = std::max(0.0, cov0[3][3]);
+  out.cov_x0_kx = cov0[0][1];
+  out.cov_y0_ky = cov0[2][3];
+  out.cov_x0_y0 = static_cast<float>(cov0[0][2]);
+  out.cov_kx_ky = static_cast<float>(cov0[1][3]);
+  out.cov_x0_ky = static_cast<float>(cov0[0][3]);
+  out.cov_y0_kx = static_cast<float>(cov0[2][1]);
   out.rmse_x_mm = rmse_x;
   out.rmse_y_mm = rmse_y;
-  out.r2_x = r2_x;
-  out.r2_y = r2_y;
-  out.chi2 = chi2_x + chi2_y;
-  const std::size_t n_meas = x_samples.size() + y_samples.size();
-  out.ndf = static_cast<std::uint16_t>((n_meas > 4U) ? (n_meas - 4U) : 1U);
+  out.r2_x = (tss_x > 1e-12) ? std::max(0.0, 1.0 - wrss_x / tss_x) : 1.0;
+  out.r2_y = (tss_y > 1e-12) ? std::max(0.0, 1.0 - wrss_y / tss_y) : 1.0;
+  out.chi2 = chi2;
+  out.ndf = static_cast<std::uint16_t>((n_scalar_meas > 4U) ? (n_scalar_meas - 4U) : 1U);
   out.theta_deg = std::atan(std::hypot(kx, ky)) * (180.0 / kPi);
   out.phi_deg = std::atan2(ky, kx) * (180.0 / kPi);
-  out.n_spacepoints = static_cast<std::uint16_t>(pts.size());
+  out.n_spacepoints = static_cast<std::uint16_t>(valid_pts);
   out.n_layers_x = static_cast<std::uint16_t>(nx);
   out.n_layers_y = static_cast<std::uint16_t>(ny);
   out.quality_flags = full_pass ? 0U : 1U;
   out.frame_id = opts.frame_id;
   return true;
+}
+
+bool FitDecoupled2dTrackFromPoints(const SpacePoint* const* pts,
+                                   std::size_t n_pts,
+                                   const TrackFitOptions& opts,
+                                   Track& out) noexcept {
+  if (pts == nullptr || n_pts < 2U) {
+    return false;
+  }
+
+  std::uint64_t layers_x_mask = 0ULL;
+  std::uint64_t layers_y_mask = 0ULL;
+  double sw_x = 0.0, swz_x = 0.0, swv_x = 0.0;
+  double sw_y = 0.0, swz_y = 0.0, swv_y = 0.0;
+  std::size_t cnt_x = 0U, cnt_y = 0U, valid_pts = 0U;
+  const SpacePoint* first_pt = nullptr;
+
+  for (std::size_t i = 0U; i < n_pts; ++i) {
+    const SpacePoint* p = pts[i];
+    if (p == nullptr) continue;
+    if (first_pt == nullptr) first_pt = p;
+    ++valid_pts;
+    const bool has_x = (p->quality_flags & kSpacePointSingleAxisY) == 0U && p->cov_xx < 1e4f;
+    const bool has_y = (p->quality_flags & kSpacePointSingleAxisX) == 0U && p->cov_yy < 1e4f;
+    const std::uint64_t bit = LayerBitFor(*p);
+    if (has_x) {
+      const double vx = (p->cov_xx > 1e-4f) ? static_cast<double>(p->cov_xx) : 1.0;
+      const double w = 1.0 / vx;
+      sw_x += w;
+      swz_x += w * p->z_mm;
+      swv_x += w * p->x_mm;
+      layers_x_mask |= bit;
+      ++cnt_x;
+    }
+    if (has_y) {
+      const double vy = (p->cov_yy > 1e-4f) ? static_cast<double>(p->cov_yy) : 1.0;
+      const double w = 1.0 / vy;
+      sw_y += w;
+      swz_y += w * p->z_mm;
+      swv_y += w * p->y_mm;
+      layers_y_mask |= bit;
+      ++cnt_y;
+    }
+  }
+
+  if (cnt_x < 2U || cnt_y < 2U || sw_x <= 1e-12 || sw_y <= 1e-12 || first_pt == nullptr) {
+    return false;
+  }
+
+  const std::size_t nx = Popcount64(layers_x_mask);
+  const std::size_t ny = Popcount64(layers_y_mask);
+  bool full_pass = false;
+  bool single_missing_ok = false;
+  if (!CheckLayerRequirements(nx, ny, opts, full_pass, single_missing_ok)) {
+    return false;
+  }
+
+  const double mzx = swz_x / sw_x;
+  const double mx = swv_x / sw_x;
+  const double mzy = swz_y / sw_y;
+  const double my = swv_y / sw_y;
+
+  double swzz_x = 0.0, swzx_x = 0.0, swxx_x = 0.0;
+  double swzz_y = 0.0, swzy_y = 0.0, swyy_y = 0.0;
+  for (std::size_t i = 0U; i < n_pts; ++i) {
+    const SpacePoint* p = pts[i];
+    if (p == nullptr) continue;
+    const bool has_x = (p->quality_flags & kSpacePointSingleAxisY) == 0U && p->cov_xx < 1e4f;
+    const bool has_y = (p->quality_flags & kSpacePointSingleAxisX) == 0U && p->cov_yy < 1e4f;
+    if (has_x) {
+      const double w = 1.0 / ((p->cov_xx > 1e-4f) ? static_cast<double>(p->cov_xx) : 1.0);
+      const double dz = p->z_mm - mzx;
+      const double dx = p->x_mm - mx;
+      swzz_x += w * dz * dz;
+      swzx_x += w * dz * dx;
+      swxx_x += w * dx * dx;
+    }
+    if (has_y) {
+      const double w = 1.0 / ((p->cov_yy > 1e-4f) ? static_cast<double>(p->cov_yy) : 1.0);
+      const double dz = p->z_mm - mzy;
+      const double dy = p->y_mm - my;
+      swzz_y += w * dz * dz;
+      swzy_y += w * dz * dy;
+      swyy_y += w * dy * dy;
+    }
+  }
+  if (swzz_x <= 1e-9 || swzz_y <= 1e-9) {
+    return false;
+  }
+
+  const double kx = swzx_x / swzz_x;
+  const double x0 = mx - kx * mzx;
+  const double ky = swzy_y / swzz_y;
+  const double y0 = my - ky * mzy;
+
+  double rss_x = 0.0, chi2_x = 0.0;
+  double rss_y = 0.0, chi2_y = 0.0;
+  for (std::size_t i = 0U; i < n_pts; ++i) {
+    const SpacePoint* p = pts[i];
+    if (p == nullptr) continue;
+    const bool has_x = (p->quality_flags & kSpacePointSingleAxisY) == 0U && p->cov_xx < 1e4f;
+    const bool has_y = (p->quality_flags & kSpacePointSingleAxisX) == 0U && p->cov_yy < 1e4f;
+    if (has_x) {
+      const double w = 1.0 / ((p->cov_xx > 1e-4f) ? static_cast<double>(p->cov_xx) : 1.0);
+      const double ex = p->x_mm - (x0 + kx * p->z_mm);
+      rss_x += ex * ex;
+      chi2_x += w * ex * ex;
+    }
+    if (has_y) {
+      const double w = 1.0 / ((p->cov_yy > 1e-4f) ? static_cast<double>(p->cov_yy) : 1.0);
+      const double ey = p->y_mm - (y0 + ky * p->z_mm);
+      rss_y += ey * ey;
+      chi2_y += w * ey * ey;
+    }
+  }
+
+  const double rmse_x = std::sqrt(rss_x / static_cast<double>(cnt_x));
+  const double rmse_y = std::sqrt(rss_y / static_cast<double>(cnt_y));
+  const double rmse_tot = std::hypot(rmse_x, rmse_y);
+  if (opts.max_rmse_mm > 0.0 && rmse_tot > opts.max_rmse_mm) {
+    return false;
+  }
+  if (full_pass && opts.max_chi2_full_plane > 0.0 && (chi2_x + chi2_y) > opts.max_chi2_full_plane) {
+    return false;
+  }
+  if (!full_pass && single_missing_ok && opts.max_chi2_missing_plane > 0.0 &&
+      (chi2_x + chi2_y) > opts.max_chi2_missing_plane) {
+    return false;
+  }
+  if (!full_pass && single_missing_ok &&
+      !CheckMissingPlaneFiducial(pts, n_pts, x0, kx, y0, ky, opts)) {
+    return false;
+  }
+
+  out = Track{};
+  out.event_key = first_pt->event_key;
+  out.trigger_id = first_pt->trigger_id;
+  out.t0_ns = first_pt->time_ns;
+  out.ref_z_mm = 0.0;
+  out.x0_mm = x0;
+  out.y0_mm = y0;
+  out.kx = kx;
+  out.ky = ky;
+  const double norm = std::sqrt(kx * kx + ky * ky + 1.0);
+  out.dir_x = static_cast<float>(kx / norm);
+  out.dir_y = static_cast<float>(ky / norm);
+  out.dir_z = static_cast<float>(1.0 / norm);
+  out.cov_kx_kx = 1.0 / swzz_x;
+  out.cov_x0_x0 = (1.0 / sw_x) + (mzx * mzx) / swzz_x;
+  out.cov_x0_kx = -mzx / swzz_x;
+  out.cov_ky_ky = 1.0 / swzz_y;
+  out.cov_y0_y0 = (1.0 / sw_y) + (mzy * mzy) / swzz_y;
+  out.cov_y0_ky = -mzy / swzz_y;
+  out.rmse_x_mm = rmse_x;
+  out.rmse_y_mm = rmse_y;
+  out.r2_x = (swxx_x > 1e-12) ? std::max(0.0, 1.0 - chi2_x / swxx_x) : 1.0;
+  out.r2_y = (swyy_y > 1e-12) ? std::max(0.0, 1.0 - chi2_y / swyy_y) : 1.0;
+  out.chi2 = chi2_x + chi2_y;
+  const std::size_t n_meas = cnt_x + cnt_y;
+  out.ndf = static_cast<std::uint16_t>((n_meas > 4U) ? (n_meas - 4U) : 1U);
+  out.theta_deg = std::atan(std::hypot(kx, ky)) * (180.0 / kPi);
+  out.phi_deg = std::atan2(ky, kx) * (180.0 / kPi);
+  out.n_spacepoints = static_cast<std::uint16_t>(valid_pts);
+  out.n_layers_x = static_cast<std::uint16_t>(nx);
+  out.n_layers_y = static_cast<std::uint16_t>(ny);
+  out.quality_flags = full_pass ? 0U : 1U;
+  out.frame_id = opts.frame_id;
+  return true;
+}
+
+void RotateDirectionEulerDeg(const std::array<double, 3>& rot_deg,
+                             double& dx,
+                             double& dy,
+                             double& dz) noexcept {
+  const std::array<double, 3> zero{0.0, 0.0, 0.0};
+  ApplyEulerRotationAndTranslation(rot_deg, zero, dx, dy, dz);
 }
 
 void ApplyEulerRotationAndTranslation(const std::array<double, 3>& rot_deg,
@@ -213,18 +791,8 @@ void RotateCovarianceEulerDeg(const std::array<double, 3>& rot_deg,
   if (rot_deg[0] == 0.0 && rot_deg[1] == 0.0 && rot_deg[2] == 0.0) {
     return;
   }
-  std::array<double, 3> ex{1.0, 0.0, 0.0};
-  std::array<double, 3> ey{0.0, 1.0, 0.0};
-  std::array<double, 3> ez{0.0, 0.0, 1.0};
-  const std::array<double, 3> zero{0.0, 0.0, 0.0};
-  ApplyEulerRotationAndTranslation(rot_deg, zero, ex[0], ex[1], ex[2]);
-  ApplyEulerRotationAndTranslation(rot_deg, zero, ey[0], ey[1], ey[2]);
-  ApplyEulerRotationAndTranslation(rot_deg, zero, ez[0], ez[1], ez[2]);
-  const double R[3][3] = {
-      {ex[0], ey[0], ez[0]},
-      {ex[1], ey[1], ez[1]},
-      {ex[2], ey[2], ez[2]},
-  };
+  double R[3][3]{};
+  BuildRotationMatrix3x3(rot_deg, R);
   const double S[3][3] = {
       {sp.cov_xx, sp.cov_xy, sp.cov_xz},
       {sp.cov_xy, sp.cov_yy, sp.cov_yz},
@@ -252,6 +820,145 @@ void RotateCovarianceEulerDeg(const std::array<double, 3>& rot_deg,
   sp.cov_yy = static_cast<float>(Out[1][1]);
   sp.cov_yz = static_cast<float>(Out[1][2]);
   sp.cov_zz = static_cast<float>(Out[2][2]);
+}
+
+void TransformTrackToWorldFrame(const std::array<double, 3>& rot_deg,
+                                const std::array<double, 3>& origin_mm,
+                                Track& tr,
+                                std::uint8_t target_frame_id) noexcept {
+  // Reconstruct normalized 3D unit direction vector preserving existing sign of dir_z.
+  double dx = static_cast<double>(tr.dir_x);
+  double dy = static_cast<double>(tr.dir_y);
+  double dz = static_cast<double>(tr.dir_z);
+  const double existing_norm = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (existing_norm <= 1e-6) {
+    const double n0 = std::sqrt(tr.kx * tr.kx + tr.ky * tr.ky + 1.0);
+    dx = tr.kx / n0;
+    dy = tr.ky / n0;
+    dz = 1.0 / n0;
+  } else {
+    dx /= existing_norm;
+    dy /= existing_norm;
+    dz /= existing_norm;
+  }
+
+  double ax = tr.x0_mm;
+  double ay = tr.y0_mm;
+  double az = tr.ref_z_mm;
+  ApplyEulerRotationAndTranslation(rot_deg, origin_mm, ax, ay, az);
+  RotateDirectionEulerDeg(rot_deg, dx, dy, dz);
+
+  const double dnorm = std::sqrt(dx * dx + dy * dy + dz * dz);
+  if (dnorm > 1e-12) {
+    dx /= dnorm;
+    dy /= dnorm;
+    dz /= dnorm;
+  }
+  tr.dir_x = static_cast<float>(dx);
+  tr.dir_y = static_cast<float>(dy);
+  tr.dir_z = static_cast<float>(dz);
+
+  // Full 4*pi spherical zenith [0, 180] deg (0 = +Z zenith, 90 = horizontal, >90 = downward)
+  // and azimuth [-180, +180] deg. Identical to atan(hypot(kx, ky)) whenever dz > 0.
+  tr.theta_deg = std::acos(std::clamp(dz, -1.0, 1.0)) * (180.0 / kPi);
+  tr.phi_deg = std::atan2(dy, dx) * (180.0 / kPi);
+
+  // Propagate slopes & 4x4 covariance when track is not strictly horizontal (|dz| > 1e-4).
+  if (std::fabs(dz) > 1e-4) {
+    const double new_kx = dx / dz;
+    const double new_ky = dy / dz;
+    // Project anchor to ref_z = 0 when displacement stays bounded; keep rotated az for grazing rays.
+    const bool project_to_z0 = (std::fabs(az / dz) < 1.0e5);
+    const double new_ref_z = project_to_z0 ? 0.0 : az;
+    const double new_x0 = project_to_z0 ? (ax - new_kx * az) : ax;
+    const double new_y0 = project_to_z0 ? (ay - new_ky * az) : ay;
+
+    if (rot_deg[0] != 0.0 || rot_deg[1] != 0.0 || rot_deg[2] != 0.0 || new_ref_z != tr.ref_z_mm) {
+      double R[3][3]{};
+      BuildRotationMatrix3x3(rot_deg, R);
+      const double u_x = R[0][0] * tr.kx + R[0][1] * tr.ky + R[0][2];
+      const double u_y = R[1][0] * tr.kx + R[1][1] * tr.ky + R[1][2];
+      const double u_z = R[2][0] * tr.kx + R[2][1] * tr.ky + R[2][2];
+      if (std::fabs(u_z) > 1e-4) {
+        const double inv_uz = 1.0 / u_z;
+        const double inv_uz2 = inv_uz * inv_uz;
+        // d(new_kx)/d(kx, ky) and d(new_ky)/d(kx, ky)
+        const double dkx_dkx = (R[0][0] * u_z - u_x * R[2][0]) * inv_uz2;
+        const double dkx_dky = (R[0][1] * u_z - u_x * R[2][1]) * inv_uz2;
+        const double dky_dkx = (R[1][0] * u_z - u_y * R[2][0]) * inv_uz2;
+        const double dky_dky = (R[1][1] * u_z - u_y * R[2][1]) * inv_uz2;
+
+        // d(ax, ay, az)/d(x0, y0)
+        const double z_shift = project_to_z0 ? az : 0.0;
+        double J[4][4]{};
+        // Row 0: new_x0 = ax - (project ? new_kx * az : 0)
+        J[0][0] = R[0][0] - (project_to_z0 ? new_kx * R[2][0] : 0.0);
+        J[0][1] = -z_shift * dkx_dkx;
+        J[0][2] = R[0][1] - (project_to_z0 ? new_kx * R[2][1] : 0.0);
+        J[0][3] = -z_shift * dkx_dky;
+        // Row 1: new_kx
+        J[1][1] = dkx_dkx;
+        J[1][3] = dkx_dky;
+        // Row 2: new_y0 = ay - (project ? new_ky * az : 0)
+        J[2][0] = R[1][0] - (project_to_z0 ? new_ky * R[2][0] : 0.0);
+        J[2][1] = -z_shift * dky_dkx;
+        J[2][2] = R[1][1] - (project_to_z0 ? new_ky * R[2][1] : 0.0);
+        J[2][3] = -z_shift * dky_dky;
+        // Row 3: new_ky
+        J[3][1] = dky_dkx;
+        J[3][3] = dky_dky;
+
+        const double C_in[4][4] = {
+            {tr.cov_x0_x0, tr.cov_x0_kx, tr.cov_x0_y0, tr.cov_x0_ky},
+            {tr.cov_x0_kx, tr.cov_kx_kx, tr.cov_y0_kx, tr.cov_kx_ky},
+            {tr.cov_x0_y0, tr.cov_y0_kx, tr.cov_y0_y0, tr.cov_y0_ky},
+            {tr.cov_x0_ky, tr.cov_kx_ky, tr.cov_y0_ky, tr.cov_ky_ky},
+        };
+        double JC[4][4]{};
+        double C_out[4][4]{};
+        for (int r = 0; r < 4; ++r) {
+          for (int c = 0; c < 4; ++c) {
+            for (int k = 0; k < 4; ++k) {
+              JC[r][c] += J[r][k] * C_in[k][c];
+            }
+          }
+        }
+        for (int r = 0; r < 4; ++r) {
+          for (int c = 0; c < 4; ++c) {
+            for (int k = 0; k < 4; ++k) {
+              C_out[r][c] += JC[r][k] * J[c][k];
+            }
+          }
+        }
+        tr.cov_x0_x0 = std::max(0.0, C_out[0][0]);
+        tr.cov_kx_kx = std::max(0.0, C_out[1][1]);
+        tr.cov_y0_y0 = std::max(0.0, C_out[2][2]);
+        tr.cov_ky_ky = std::max(0.0, C_out[3][3]);
+        tr.cov_x0_kx = C_out[0][1];
+        tr.cov_y0_ky = C_out[2][3];
+        tr.cov_x0_y0 = static_cast<float>(C_out[0][2]);
+        tr.cov_kx_ky = static_cast<float>(C_out[1][3]);
+        tr.cov_x0_ky = static_cast<float>(C_out[0][3]);
+        tr.cov_y0_kx = static_cast<float>(C_out[2][1]);
+      }
+    }
+
+    tr.kx = new_kx;
+    tr.ky = new_ky;
+    tr.x0_mm = new_x0;
+    tr.y0_mm = new_y0;
+    tr.ref_z_mm = new_ref_z;
+  } else {
+    // Horizontal viewing ray (dz ~ 0): preserve exact rotated anchor point & unit direction vector
+    // while clamping finite diagnostic slope fields without NaN/Inf blowup (HIGH-04).
+    tr.x0_mm = ax;
+    tr.y0_mm = ay;
+    tr.ref_z_mm = az;
+    const double signed_eps = (dz < 0.0) ? -1e-4 : 1e-4;
+    tr.kx = dx / signed_eps;
+    tr.ky = dy / signed_eps;
+  }
+  tr.frame_id = target_frame_id;
 }
 
 }  // namespace muon::recon

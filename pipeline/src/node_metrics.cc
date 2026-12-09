@@ -1,6 +1,6 @@
 #include "muon/pipeline/node_metrics.hh"
 
-#include <hdr/hdr_histogram.h>
+#include <boost/histogram.hpp>
 #include <tbb/enumerable_thread_specific.h>
 
 #include <algorithm>
@@ -8,20 +8,95 @@
 #include <cmath>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace muon::pipeline {
 namespace {
 
-std::size_t Log2Bin(std::uint64_t val) noexcept {
-  if (val == 0U) {
-    return 0U;
+namespace bh = boost::histogram;
+
+// 40 log2 octaves * 64 sub-bins/octave = 2560 log2-uniform bins over [1 ns, 2^40 ns (~1099.5 s)].
+// Sub-bin width is 2^(1/64) - 1 = 1.09% (+/-0.54% midpoint error) at 20.5 KB per worker
+// (12x smaller than HdrHistogram_c) while mapping 64 sub-bins deterministically onto each
+// backward-compatible log2 octave bin [0..39].
+constexpr std::size_t kSubBinsPerOctave = 64U;
+constexpr std::size_t kLatencyHistBins = kLatencyLog2Bins * kSubBinsPerOctave;
+constexpr double kMaxLatencyOctave = static_cast<double>(kLatencyLog2Bins);
+
+struct Log2Transform {
+  double forward(double x) const noexcept {
+    // Small positive bias guarantees exact integer powers 2^k land in sub-bin 64*k (octave k).
+    return (x <= 1.0) ? 0.0 : (std::log2(x) + 1e-12);
   }
-  std::size_t b = 0U;
-  while (val > 1U && b + 1U < kLatencyLog2Bins) {
-    val >>= 1U;
-    ++b;
+  double inverse(double y) const noexcept { return std::exp2(y); }
+};
+
+using LatencyAxis = bh::axis::regular<double, Log2Transform>;
+using LatencyHist = bh::histogram<std::tuple<LatencyAxis>, bh::storage_adaptor<std::vector<std::uint64_t>>>;
+
+using PhysicsAxis1D = bh::axis::regular<double>;
+using PhysicsHist1D =
+    bh::histogram<std::tuple<PhysicsAxis1D>, bh::storage_adaptor<std::vector<std::uint64_t>>>;
+
+LatencyHist MakeLatencyHist() {
+  const double max_ns = std::exp2(kMaxLatencyOctave);
+  return bh::make_histogram_with(std::vector<std::uint64_t>(),
+                                 LatencyAxis(static_cast<unsigned>(kLatencyHistBins), 1.0, max_ns));
+}
+
+PhysicsHist1D MakePhysicsHist1D(std::size_t n_bins, double min_val, double max_val) {
+  const unsigned nb = static_cast<unsigned>(std::max<std::size_t>(1U, n_bins));
+  const double hi = (max_val > min_val) ? max_val : (min_val + 1.0);
+  return bh::make_histogram_with(std::vector<std::uint64_t>(), PhysicsAxis1D(nb, min_val, hi));
+}
+
+double QuantileFromLatencyHistUs(const LatencyHist& h,
+                                 double quantile,
+                                 std::uint64_t max_ns_observed) noexcept {
+  const double q = std::clamp(quantile, 0.0, 1.0);
+  std::uint64_t total = h.at(-1) + h.at(static_cast<int>(kLatencyHistBins));
+  for (std::size_t i = 0U; i < kLatencyHistBins; ++i) {
+    total += h.at(static_cast<int>(i));
   }
-  return b;
+  if (total == 0U) {
+    return 0.0;
+  }
+  if (q <= 0.0) {
+    for (std::size_t i = 0U; i < kLatencyHistBins; ++i) {
+      if (h.at(static_cast<int>(i)) > 0U) {
+        const double lo_ns = std::exp2(static_cast<double>(i) / static_cast<double>(kSubBinsPerOctave));
+        return lo_ns / 1000.0;
+      }
+    }
+    return static_cast<double>(max_ns_observed) / 1000.0;
+  }
+
+  const double target_pos = q * static_cast<double>(total);
+  std::uint64_t accum = h.at(-1);
+  if (static_cast<double>(accum) >= target_pos) {
+    return 0.001;  // <= 1 ns
+  }
+
+  for (std::size_t i = 0U; i < kLatencyHistBins; ++i) {
+    const std::uint64_t c = h.at(static_cast<int>(i));
+    if (c == 0U) {
+      continue;
+    }
+    const std::uint64_t next_accum = accum + c;
+    if (static_cast<double>(next_accum) >= target_pos - 1e-12) {
+      const double frac =
+          std::clamp((target_pos - static_cast<double>(accum)) / static_cast<double>(c), 0.0, 1.0);
+      const double log2_val =
+          (static_cast<double>(i) + frac) / static_cast<double>(kSubBinsPerOctave);
+      double est_ns = std::exp2(log2_val);
+      if (max_ns_observed > 0U) {
+        est_ns = std::min(est_ns, static_cast<double>(max_ns_observed));
+      }
+      return est_ns / 1000.0;
+    }
+    accum = next_accum;
+  }
+  return static_cast<double>(max_ns_observed) / 1000.0;
 }
 
 }  // namespace
@@ -38,10 +113,9 @@ double StageMetricsSnapshot::PercentileExecUs(double quantile) const noexcept {
   if (total == 0U) {
     return static_cast<double>(latency_ns_max) / 1000.0;
   }
-  const double clamped_q = std::clamp(quantile, 0.0, 1.0);
   std::uint64_t target = 1U;
-  if (clamped_q > 0.0) {
-    const double raw = std::ceil(clamped_q * static_cast<double>(total) - 1e-12);
+  if (q > 0.0) {
+    const double raw = std::ceil(q * static_cast<double>(total) - 1e-12);
     target = static_cast<std::uint64_t>(std::max(1.0, raw));
     if (target > total) {
       target = total;
@@ -64,7 +138,7 @@ double StageMetricsSnapshot::PercentileExecUs(double quantile) const noexcept {
 }
 
 void Histogram1D::Fill(double val) noexcept {
-  if (bins.empty()) {
+  if (bins.empty() || !std::isfinite(val)) {
     return;
   }
   ++entries;
@@ -89,6 +163,13 @@ void Histogram1D::Fill(double val) noexcept {
   ++bins[idx];
 }
 
+struct WorkerPhysicsHistEntry {
+  double min_val{0.0};
+  double max_val{1.0};
+  std::size_t n_bins{1};
+  PhysicsHist1D hist;
+};
+
 struct WorkerStats {
   std::atomic<std::uint64_t> frames_in{0};
   std::atomic<std::uint64_t> frames_out{0};
@@ -100,28 +181,16 @@ struct WorkerStats {
   std::atomic<std::uint64_t> flush_calls{0};
   std::atomic<std::uint64_t> flush_latency_ns_sum{0};
   std::atomic<std::uint64_t> flush_latency_ns_max{0};
-  std::array<std::atomic<std::uint64_t>, kLatencyLog2Bins> latency_bins{};
   std::array<std::atomic<std::uint64_t>, kMaxTrackedOutputCols> output_col_rows{};
-  hdr_histogram* hdr{nullptr};
+
+  // Per-worker uncontended mutex (contended only during infrequent 1 Hz Snapshot() reads).
   std::mutex hist_mu;
-  std::unordered_map<std::string, Histogram1D> hists;
+  LatencyHist latency_hist{MakeLatencyHist()};
+  std::unordered_map<std::string, WorkerPhysicsHistEntry> hists;
 
   WorkerStats() {
-    for (auto& b : latency_bins) {
-      b.store(0U, std::memory_order_relaxed);
-    }
     for (auto& c : output_col_rows) {
       c.store(0U, std::memory_order_relaxed);
-    }
-    if (::hdr_init(1LL, 1000000000000LL, 3, &hdr) != 0) {
-      hdr = nullptr;
-    }
-  }
-
-  ~WorkerStats() {
-    if (hdr != nullptr) {
-      ::hdr_close(hdr);
-      hdr = nullptr;
     }
   }
 };
@@ -178,12 +247,9 @@ void NodeMetrics::RecordCall(std::uint64_t rows_in,
          !ws.latency_ns_max.compare_exchange_weak(prev_max, latency_ns,
                                                   std::memory_order_relaxed)) {
   }
-  ws.latency_bins[Log2Bin(latency_ns)].fetch_add(1U, std::memory_order_relaxed);
-  if (ws.hdr != nullptr) {
-    const std::int64_t clamped_ns = std::clamp<std::int64_t>(
-        static_cast<std::int64_t>(latency_ns), 1LL, 1000000000000LL);
-    ::hdr_record_value_atomic(ws.hdr, clamped_ns);
-  }
+  const double sample_ns = (latency_ns == 0U) ? 0.5 : static_cast<double>(latency_ns);
+  std::lock_guard<std::mutex> lock(ws.hist_mu);
+  ws.latency_hist(sample_ns);
 }
 
 void NodeMetrics::RecordFlush(std::uint64_t frames_out,
@@ -215,22 +281,21 @@ void NodeMetrics::ObservePhysics(std::string_view hist_name,
                                  double min_val,
                                  double max_val,
                                  std::size_t n_bins) {
-  if (impl_->mode.load(std::memory_order_relaxed) != MetricsMode::kPhysicsHist) {
+  if (impl_->mode.load(std::memory_order_relaxed) != MetricsMode::kPhysicsHist ||
+      !std::isfinite(value)) {
     return;
   }
+  const std::size_t safe_bins = std::max<std::size_t>(1U, n_bins);
   auto& ws = impl_->workers.local();
   std::lock_guard<std::mutex> lock(ws.hist_mu);
   const std::string key(hist_name);
   auto it = ws.hists.find(key);
   if (it == ws.hists.end()) {
-    Histogram1D h;
-    h.name = key;
-    h.min_val = min_val;
-    h.max_val = max_val;
-    h.bins.assign((n_bins == 0U) ? 1U : n_bins, 0U);
-    it = ws.hists.emplace(key, std::move(h)).first;
+    WorkerPhysicsHistEntry entry{min_val, max_val, safe_bins,
+                                 MakePhysicsHist1D(safe_bins, min_val, max_val)};
+    it = ws.hists.emplace(key, std::move(entry)).first;
   }
-  it->second.Fill(value);
+  it->second.hist(value);
 }
 
 void NodeMetrics::SetOutputColumns(std::vector<std::pair<std::string, std::string>> cols) {
@@ -283,12 +348,9 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
     snap.output_columns.push_back(std::move(cm));
   }
 
-  hdr_histogram* merged_hdr = nullptr;
-  if (::hdr_init(1LL, 1000000000000LL, 3, &merged_hdr) != 0) {
-    merged_hdr = nullptr;
-  }
+  LatencyHist merged_lat = MakeLatencyHist();
+  std::unordered_map<std::string, WorkerPhysicsHistEntry> merged_hists;
 
-  std::unordered_map<std::string, Histogram1D> merged_hists;
   for (auto& ws : impl_->workers) {
     snap.frames_in += ws.frames_in.load(std::memory_order_relaxed);
     snap.frames_out += ws.frames_out.load(std::memory_order_relaxed);
@@ -302,43 +364,36 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
     snap.flush_latency_ns_sum += ws.flush_latency_ns_sum.load(std::memory_order_relaxed);
     snap.flush_latency_ns_max = std::max(
         snap.flush_latency_ns_max, ws.flush_latency_ns_max.load(std::memory_order_relaxed));
-    for (std::size_t i = 0U; i < kLatencyLog2Bins; ++i) {
-      snap.latency_log2_ns_bins[i] += ws.latency_bins[i].load(std::memory_order_relaxed);
-    }
-    if (merged_hdr != nullptr && ws.hdr != nullptr) {
-      (void)::hdr_add(merged_hdr, ws.hdr);
-    }
     for (std::size_t c = 0U; c < tracked_cols; ++c) {
       snap.output_columns[c].rows += ws.output_col_rows[c].load(std::memory_order_relaxed);
     }
 
     std::lock_guard<std::mutex> lock(ws.hist_mu);
+    merged_lat += ws.latency_hist;
     for (const auto& kv : ws.hists) {
-      auto& dst = merged_hists[kv.first];
-      if (dst.bins.empty()) {
-        dst = kv.second;
-      } else if (dst.bins.size() == kv.second.bins.size()) {
-        dst.underflow += kv.second.underflow;
-        dst.overflow += kv.second.overflow;
-        dst.entries += kv.second.entries;
-        for (std::size_t i = 0; i < dst.bins.size(); ++i) {
-          dst.bins[i] += kv.second.bins[i];
-        }
+      auto it = merged_hists.find(kv.first);
+      if (it == merged_hists.end()) {
+        merged_hists.emplace(kv.first, kv.second);
+      } else if (it->second.n_bins == kv.second.n_bins &&
+                 it->second.min_val == kv.second.min_val &&
+                 it->second.max_val == kv.second.max_val) {
+        it->second.hist += kv.second.hist;
       }
     }
   }
 
-  if (merged_hdr != nullptr) {
-    if (merged_hdr->total_count > 0) {
-      snap.p50_exec_us =
-          static_cast<double>(::hdr_value_at_percentile(merged_hdr, 50.0)) / 1000.0;
-      snap.p95_exec_us =
-          static_cast<double>(::hdr_value_at_percentile(merged_hdr, 95.0)) / 1000.0;
-      snap.p99_exec_us =
-          static_cast<double>(::hdr_value_at_percentile(merged_hdr, 99.0)) / 1000.0;
-    }
-    ::hdr_close(merged_hdr);
+  // Project unified 2560-bin Boost.Histogram onto 40-bin log2 summary + exact quantiles.
+  snap.latency_log2_ns_bins[0] += merged_lat.at(-1);
+  for (std::size_t i = 0U; i < kLatencyHistBins; ++i) {
+    const std::size_t oct = std::min<std::size_t>(kLatencyLog2Bins - 1U, i / kSubBinsPerOctave);
+    snap.latency_log2_ns_bins[oct] += merged_lat.at(static_cast<int>(i));
   }
+  snap.latency_log2_ns_bins[kLatencyLog2Bins - 1U] +=
+      merged_lat.at(static_cast<int>(kLatencyHistBins));
+
+  snap.p50_exec_us = QuantileFromLatencyHistUs(merged_lat, 0.50, snap.latency_ns_max);
+  snap.p95_exec_us = QuantileFromLatencyHistUs(merged_lat, 0.95, snap.latency_ns_max);
+  snap.p99_exec_us = QuantileFromLatencyHistUs(merged_lat, 0.99, snap.latency_ns_max);
 
   {
     std::lock_guard<std::mutex> lock(impl_->gauge_mu);
@@ -353,8 +408,23 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
   }
 
   snap.physics_hists.reserve(merged_hists.size());
-  for (auto& kv : merged_hists) {
-    snap.physics_hists.push_back(std::move(kv.second));
+  for (const auto& kv : merged_hists) {
+    const auto& src = kv.second;
+    Histogram1D out;
+    out.name = kv.first;
+    out.min_val = src.min_val;
+    out.max_val = src.max_val;
+    out.bins.resize(src.n_bins, 0U);
+    out.underflow = src.hist.at(-1);
+    out.overflow = src.hist.at(static_cast<int>(src.n_bins));
+    std::uint64_t sum_bins = 0U;
+    for (std::size_t b = 0U; b < src.n_bins; ++b) {
+      const std::uint64_t c = src.hist.at(static_cast<int>(b));
+      out.bins[b] = c;
+      sum_bins += c;
+    }
+    out.entries = sum_bins + out.underflow + out.overflow;
+    snap.physics_hists.push_back(std::move(out));
   }
   std::sort(snap.physics_hists.begin(), snap.physics_hists.end(),
             [](const Histogram1D& a, const Histogram1D& b) { return a.name < b.name; });
@@ -362,7 +432,14 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
 }
 
 double NodeMetrics::PercentileExecUs(double quantile) const {
-  return Snapshot().PercentileExecUs(quantile);
+  LatencyHist merged_lat = MakeLatencyHist();
+  std::uint64_t max_ns = 0U;
+  for (auto& ws : impl_->workers) {
+    max_ns = std::max(max_ns, ws.latency_ns_max.load(std::memory_order_relaxed));
+    std::lock_guard<std::mutex> lock(ws.hist_mu);
+    merged_lat += ws.latency_hist;
+  }
+  return QuantileFromLatencyHistUs(merged_lat, quantile, max_ns);
 }
 
 }  // namespace muon::pipeline

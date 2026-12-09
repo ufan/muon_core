@@ -58,6 +58,38 @@ struct Histogram1D {
   void Fill(double val) noexcept;
 };
 
+struct HistogramAxisDto {
+  std::string name{};
+  std::string unit{};
+  std::uint32_t n_bins{0};
+  double min_val{0.0};
+  double max_val{1.0};
+  bool circular{false};
+  bool log_scale{false};
+};
+
+// Hardware-free 1D histogram / Welford profile snapshot matching muon.v1.Histogram1DSnapshot.
+struct ExportedHist1D {
+  std::string id{};
+  HistogramAxisDto axis{};
+  std::uint64_t entries{0};
+  std::uint64_t underflow{0};
+  std::uint64_t overflow{0};
+  std::vector<double> counts{};
+  std::vector<double> means{};
+  std::vector<double> variances{};
+};
+
+// Hardware-free 2D histogram / Welford profile snapshot matching muon.v1.Histogram2DSnapshot.
+struct ExportedHist2D {
+  std::string id{};
+  HistogramAxisDto x_axis{};
+  HistogramAxisDto y_axis{};
+  std::uint64_t entries{0};
+  std::vector<double> counts{};
+  std::vector<double> means{};
+};
+
 inline constexpr std::size_t kLatencyLog2Bins = 40U;
 inline constexpr std::size_t kMaxTrackedOutputCols = 16U;
 

@@ -2,12 +2,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <limits>
 #include <sstream>
-
-#include "muon/conditions/tabular_csv.hh"
-#include "muon/edm/ids.hh"
 
 namespace muon::preprocess {
 namespace {
@@ -25,8 +23,8 @@ std::string NormalizeHeader(std::string_view sv) {
 
 bool IsMaskedQuality(std::string_view q_raw) {
   const std::string q = NormalizeHeader(q_raw);
-  return q == "non_gaussian" || q == "noisy_emi" || q == "dead_stuck" || q == "dead" ||
-         q == "masked" || q == "saturation" || q == "saturated" ||
+  return q == "unconnected" || q == "non_gaussian" || q == "noisy_emi" || q == "dead_stuck" ||
+         q == "dead" || q == "masked" || q == "saturation" || q == "saturated" ||
          q == "underflow_excess" || q == "pedestal_out_of_range";
 }
 
@@ -38,7 +36,9 @@ bool IsTrueText(std::string_view v) {
 }  // namespace
 
 void PedestalCalibStore::Clear() noexcept {
-  entries_.clear();
+  count_ = 0U;
+  dense_.fill(PedestalCalibEntry{default_mean_, default_sigma_, false, false});
+  overflow_.clear();
 }
 
 void PedestalCalibStore::SetDefaults(float default_mean, float default_sigma) noexcept {
@@ -46,11 +46,8 @@ void PedestalCalibStore::SetDefaults(float default_mean, float default_sigma) no
   default_sigma_ = (default_sigma > 0.5f) ? default_sigma : 1.0f;
 }
 
-bool PedestalCalibStore::LoadFromCsvString(std::string_view csv_text, std::string& error_out) {
-  muon::conditions::TabularCsvDocument doc;
-  if (!muon::conditions::ParseTabularCsv(csv_text, {}, doc, error_out, true)) {
-    return false;
-  }
+bool PedestalCalibStore::LoadFromTabularDoc(const muon::conditions::TabularCsvDocument& doc,
+                                            std::string& error_out) {
   if (doc.headers.empty()) {
     error_out = "pedestal CSV missing header row";
     return false;
@@ -96,6 +93,7 @@ bool PedestalCalibStore::LoadFromCsvString(std::string_view csv_text, std::strin
     return false;
   }
 
+  Clear();
   for (const auto& row : doc.rows) {
     std::uint32_t elec_id = 0U;
     if (idx_eid != kNpos && idx_eid < row.size()) {
@@ -124,17 +122,23 @@ bool PedestalCalibStore::LoadFromCsvString(std::string_view csv_text, std::strin
       continue;
     }
     double mean = default_mean_;
-    if (!muon::conditions::ParseDoubleClassic(row[idx_mean], mean)) {
+    if (!muon::conditions::ParseDoubleClassic(row[idx_mean], mean) || !std::isfinite(mean)) {
       continue;
     }
+    bool masked = false;
     double sigma = default_sigma_;
     if (idx_sigma != kNpos && idx_sigma < row.size()) {
       double s_parsed = 0.0;
-      if (muon::conditions::ParseDoubleClassic(row[idx_sigma], s_parsed) && s_parsed > 0.5) {
-        sigma = s_parsed;
+      if (muon::conditions::ParseDoubleClassic(row[idx_sigma], s_parsed) &&
+          std::isfinite(s_parsed)) {
+        if (s_parsed <= 0.0) {
+          masked = true;
+          sigma = default_sigma_;
+        } else if (s_parsed > 0.5) {
+          sigma = s_parsed;
+        }
       }
     }
-    bool masked = false;
     if (idx_quality != kNpos && idx_quality < row.size() && IsMaskedQuality(row[idx_quality])) {
       masked = true;
     }
@@ -147,9 +151,35 @@ bool PedestalCalibStore::LoadFromCsvString(std::string_view csv_text, std::strin
     entry.sigma = static_cast<float>(sigma > 0.5 ? sigma : default_sigma_);
     entry.valid = true;
     entry.masked = masked;
-    entries_[elec_id] = entry;
+
+    const auto f = muon::edm::UnpackElecId32(elec_id);
+    if (f.board < kDenseAdms && f.group < kDenseChips && f.channel < kDenseChannels) {
+      const std::size_t idx =
+          (static_cast<std::size_t>(f.board) * kDenseChips + static_cast<std::size_t>(f.group)) *
+              kDenseChannels +
+          static_cast<std::size_t>(f.channel);
+      if (!dense_[idx].valid) {
+        ++count_;
+      }
+      dense_[idx] = entry;
+    } else {
+      const auto [it, inserted] = overflow_.emplace(elec_id, entry);
+      if (!inserted) {
+        it->second = entry;
+      } else {
+        ++count_;
+      }
+    }
   }
   return true;
+}
+
+bool PedestalCalibStore::LoadFromCsvString(std::string_view csv_text, std::string& error_out) {
+  muon::conditions::TabularCsvDocument doc;
+  if (!muon::conditions::ParseTabularCsv(csv_text, {}, doc, error_out, true)) {
+    return false;
+  }
+  return LoadFromTabularDoc(doc, error_out);
 }
 
 bool PedestalCalibStore::LoadFromCsvFile(const std::string& path, std::string& error_out) {
@@ -163,12 +193,21 @@ bool PedestalCalibStore::LoadFromCsvFile(const std::string& path, std::string& e
   return LoadFromCsvString(oss.str(), error_out);
 }
 
-PedestalCalibEntry PedestalCalibStore::Lookup(std::uint32_t elec_id) const noexcept {
-  const auto it = entries_.find(elec_id);
-  if (it != entries_.end()) {
-    return it->second;
+bool PedestalCalibStore::LoadFromBlob(const muon::conditions::BlobRecord& blob,
+                                      std::string& error_out) {
+  if (blob.bytes.empty()) {
+    error_out = "pedestal blob is empty";
+    return false;
   }
-  return PedestalCalibEntry{default_mean_, default_sigma_, false, false};
+  muon::conditions::TabularCsvDocument doc;
+  if (blob.payload_format == "csv.zst.v1" || blob.payload_format == "csv.v1") {
+    if (!muon::conditions::DecodeCanonicalCsvPayload(blob.bytes, blob.payload_format, {}, doc,
+                                                     error_out)) {
+      return false;
+    }
+    return LoadFromTabularDoc(doc, error_out);
+  }
+  return LoadFromCsvString(blob.bytes, error_out);
 }
 
 }  // namespace muon::preprocess

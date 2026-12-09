@@ -21,6 +21,7 @@ enum SpacePointQualityFlags : std::uint16_t {
   kSpacePointSingleAxisY = 1U << 1U,
   kSpacePointMuxResolved = 1U << 2U,
   kSpacePointTpcDrift = 1U << 3U,
+  kSpacePoint1DProjected = 1U << 4U,
 };
 
 // Canonical built event header (core:ADR-001).
@@ -73,11 +74,18 @@ struct SpacePoint {
   float charge_fc{0.0f};
   float x_charge_fc{0.0f};
   float y_charge_fc{0.0f};
+  float x_max_sn{0.0f};
+  float y_max_sn{0.0f};
   std::uint16_t x_cluster_size{0};
   std::uint16_t y_cluster_size{0};
+  std::uint16_t plane_cluster_mult{0};
   std::int8_t layer{-1};
   std::uint8_t subdet_kind{0};  // SubdetKind: 0=kPlanarStrip, 1=kTpcPad, 2=kPixel
   std::uint16_t quality_flags{kSpacePointNone};
+  // Exact 1D strip measurement projection normal angle & 1D resolution when
+  // (quality_flags & kSpacePoint1DProjected) != 0 (avoids 1000 mm dummy covariance bias).
+  float meas_angle_rad{0.0f};
+  float meas_sigma_mm{0.0f};
 
   static constexpr auto reflect() {
     return std::make_tuple(
@@ -99,11 +107,16 @@ struct SpacePoint {
         MakeField("charge_fc", &SpacePoint::charge_fc),
         MakeField("x_charge_fc", &SpacePoint::x_charge_fc),
         MakeField("y_charge_fc", &SpacePoint::y_charge_fc),
+        MakeField("x_max_sn", &SpacePoint::x_max_sn),
+        MakeField("y_max_sn", &SpacePoint::y_max_sn),
         MakeField("x_cluster_size", &SpacePoint::x_cluster_size),
         MakeField("y_cluster_size", &SpacePoint::y_cluster_size),
+        MakeField("plane_cluster_mult", &SpacePoint::plane_cluster_mult),
         MakeField("layer", &SpacePoint::layer),
         MakeField("subdet_kind", &SpacePoint::subdet_kind),
-        MakeField("quality_flags", &SpacePoint::quality_flags));
+        MakeField("quality_flags", &SpacePoint::quality_flags),
+        MakeField("meas_angle_rad", &SpacePoint::meas_angle_rad),
+        MakeField("meas_sigma_mm", &SpacePoint::meas_sigma_mm));
   }
 };
 
@@ -124,6 +137,10 @@ struct Track {
   float dir_x{0.0f};
   float dir_y{0.0f};
   float dir_z{1.0f};
+  double cov_x0_x0{0.0};
+  double cov_kx_kx{0.0};
+  double cov_y0_y0{0.0};
+  double cov_ky_ky{0.0};
   double cov_x0_kx{0.0};
   double cov_y0_ky{0.0};
   float cov_x0_y0{0.0f};
@@ -158,6 +175,10 @@ struct Track {
         MakeField("dir_x", &Track::dir_x),
         MakeField("dir_y", &Track::dir_y),
         MakeField("dir_z", &Track::dir_z),
+        MakeField("cov_x0_x0", &Track::cov_x0_x0),
+        MakeField("cov_kx_kx", &Track::cov_kx_kx),
+        MakeField("cov_y0_y0", &Track::cov_y0_y0),
+        MakeField("cov_ky_ky", &Track::cov_ky_ky),
         MakeField("cov_x0_kx", &Track::cov_x0_kx),
         MakeField("cov_y0_ky", &Track::cov_y0_ky),
         MakeField("cov_x0_y0", &Track::cov_x0_y0),

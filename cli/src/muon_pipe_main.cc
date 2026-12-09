@@ -19,15 +19,19 @@
 #include <string_view>
 #include <vector>
 
+#include <boost/histogram.hpp>
 #include <nanoarrow/nanoarrow.hpp>
 #include <nanoarrow/nanoarrow_ipc.hpp>
-#include <tdigest.hpp>
 
+#include "muon/calibration/alignment_calibrator.hh"
 #include "muon/calibration/baseline_extractor.hh"
 #include "muon/calibration/calibration_stages.hh"
+#include "muon/calibration/layer_parameter_tuner.hh"
+#include "muon/qc/qc_engine.hh"
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/cli_config_env.hh"
 #include "muon/conditions/conditions_store.hh"
+#include "muon/conditions/detector_alignment.hh"
 #include "muon/conditions/detector_geometry.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/column_schema.hh"
@@ -46,6 +50,63 @@
 #include "muon/recon/recon_stages.hh"
 
 namespace {
+
+namespace bh = boost::histogram;
+
+class FineQuantileHist1D {
+ public:
+  FineQuantileHist1D(unsigned n_bins, double min_val, double max_val)
+      : n_bins_(std::max(1U, n_bins)),
+        min_val_(min_val),
+        max_val_(max_val > min_val ? max_val : min_val + 1.0),
+        hist_(bh::make_histogram_with(std::vector<std::uint64_t>(),
+                                      bh::axis::regular<double>(n_bins_, min_val_, max_val_))) {}
+
+  void update(double v) noexcept {
+    if (!std::isfinite(v)) return;
+    if (count_ == 0U || v < observed_min_) observed_min_ = v;
+    if (count_ == 0U || v > observed_max_) observed_max_ = v;
+    ++count_;
+    hist_(v);
+  }
+
+  [[nodiscard]] double get_quantile(double q) const noexcept {
+    if (count_ == 0U) return 0.0;
+    const double cq = std::clamp(q, 0.0, 1.0);
+    if (cq <= 0.0) return observed_min_;
+    if (cq >= 1.0) return observed_max_;
+    const double target = cq * static_cast<double>(count_);
+    std::uint64_t accum = hist_.at(-1);
+    if (static_cast<double>(accum) >= target) {
+      return observed_min_;
+    }
+    const double bw = (max_val_ - min_val_) / static_cast<double>(n_bins_);
+    for (unsigned i = 0U; i < n_bins_; ++i) {
+      const std::uint64_t c = hist_.at(static_cast<int>(i));
+      if (c == 0U) continue;
+      const std::uint64_t next = accum + c;
+      if (static_cast<double>(next) >= target - 1e-12) {
+        const double frac =
+            std::clamp((target - static_cast<double>(accum)) / static_cast<double>(c), 0.0, 1.0);
+        const double est = min_val_ + (static_cast<double>(i) + frac) * bw;
+        return std::clamp(est, observed_min_, observed_max_);
+      }
+      accum = next;
+    }
+    return observed_max_;
+  }
+
+ private:
+  unsigned n_bins_{1000U};
+  double min_val_{0.0};
+  double max_val_{1.0};
+  double observed_min_{0.0};
+  double observed_max_{0.0};
+  std::uint64_t count_{0U};
+  bh::histogram<std::tuple<bh::axis::regular<double>>,
+                bh::storage_adaptor<std::vector<std::uint64_t>>>
+      hist_;
+};
 
 void RegisterAllBuiltinStages() {
   muon::edm::RegisterBuiltinEdmColumns();
@@ -402,6 +463,18 @@ int HandleRun(const std::string& config_path,
     for (const auto& cg : ms.custom_gauges) {
       cg_obj[cg.name] = cg.value;
     }
+    nlohmann::json ph_arr = nlohmann::json::array();
+    for (const auto& ph : ms.physics_hists) {
+      ph_arr.push_back({
+          {"name", ph.name},
+          {"min_val", ph.min_val},
+          {"max_val", ph.max_val},
+          {"entries", ph.entries},
+          {"underflow", ph.underflow},
+          {"overflow", ph.overflow},
+          {"bins", ph.bins},
+      });
+    }
     st_arr.push_back({
         {"stage_id", ms.stage_id},
         {"stage_type", ms.stage_type},
@@ -413,6 +486,7 @@ int HandleRun(const std::string& config_path,
         {"p95_exec_us", ms.p95_exec_us},
         {"p99_exec_us", ms.p99_exec_us},
         {"custom_gauges", std::move(cg_obj)},
+        {"physics_hists", std::move(ph_arr)},
         {"output_columns", std::move(col_arr)},
         {"tap_received", ms.tap_received},
         {"tap_delivered", ms.tap_delivered},
@@ -611,6 +685,7 @@ bool CompileSingleFilePipeline(const std::string& config_path,
                                const std::string& file_path,
                                const std::string& site_config_dir,
                                const std::string& detector_model,
+                               const std::string& conditions_db_dir,
                                const std::string& until_stage,
                                std::unique_ptr<muon::pipeline::CompiledPipeline>& pipe_out,
                                std::string& err_out) {
@@ -630,7 +705,7 @@ bool CompileSingleFilePipeline(const std::string& config_path,
 
   muon::pipeline::CompileOptions opts;
   opts.until_stage = until_stage;
-  if (!site_config_dir.empty() || !detector_model.empty()) {
+  if (!site_config_dir.empty() || !detector_model.empty() || !conditions_db_dir.empty()) {
     auto cb = cfg.conditions;
     if (!site_config_dir.empty()) {
       cb.site_config_dir = site_config_dir;
@@ -644,6 +719,10 @@ bool CompileSingleFilePipeline(const std::string& config_path,
         cb.geometry.reset();
         cb.channel_map.reset();
       }
+    }
+    if (!conditions_db_dir.empty()) {
+      cb.conditions_db_path = conditions_db_dir;
+      cb.conditions_store.reset();
     }
     opts.override_conditions = cb;
   }
@@ -662,7 +741,9 @@ bool CompileSingleFilePipeline(const std::string& config_path,
 
 class MemoryAlignCollector final : public muon::pipeline::IDataSink {
  public:
-  explicit MemoryAlignCollector(std::vector<muon::recon::AlignmentHitTriplet>& out) : out_(out) {}
+  MemoryAlignCollector(std::vector<muon::recon::AlignmentTrackSample>& out,
+                       std::size_t layer_count)
+      : out_(out), layer_count_(std::max<std::size_t>(3U, layer_count)) {}
   [[nodiscard]] std::string_view Name() const noexcept override { return "MemoryAlignCollector"; }
   [[nodiscard]] bool Open(const muon::edm::BatchSchema& schema, std::string& err) override {
     sp_slot_ = schema.FindSlot("spacepoints");
@@ -682,20 +763,22 @@ class MemoryAlignCollector final : public muon::pipeline::IDataSink {
             ? &frame.ConstColumn<Track>(tr_slot_)
             : nullptr;
 
-    // Index tracks by event_key for clean 6P candidate selection.
     std::map<std::uint64_t, const Track*> tr_by_ev;
     if (tracks != nullptr) {
       for (const auto& t : tracks->rows()) {
-        if (t.n_layers_x >= 3U && t.n_layers_y >= 3U) {
+        if (t.n_layers_x >= layer_count_ && t.n_layers_y >= layer_count_) {
           tr_by_ev[t.event_key] = &t;
         }
       }
     }
 
+    std::vector<const SpacePoint*> best(layer_count_, nullptr);
+    std::vector<double> best_dist(layer_count_, 1e9);
+
     const std::size_t n_ev = sp_tbl.EventCount();
     for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
       const auto slice = sp_tbl.event_slice(ev_i);
-      if (slice.size < 3U) continue;
+      if (slice.size < layer_count_) continue;
       const auto ev_key = slice[0].event_key;
       const Track* tr = nullptr;
       if (tracks != nullptr) {
@@ -704,10 +787,10 @@ class MemoryAlignCollector final : public muon::pipeline::IDataSink {
         tr = it->second;
       }
 
-      std::array<const SpacePoint*, 3> best{};
-      std::array<double, 3> best_dist{1e9, 1e9, 1e9};
+      std::fill(best.begin(), best.end(), nullptr);
+      std::fill(best_dist.begin(), best_dist.end(), 1e9);
       for (const auto& sp : slice) {
-        if (sp.layer < 0 || sp.layer >= 3) continue;
+        if (sp.layer < 0 || static_cast<std::size_t>(sp.layer) >= layer_count_) continue;
         if ((sp.quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY)) != 0U ||
             sp.cov_xx >= 1e4f || sp.cov_yy >= 1e4f) {
           continue;
@@ -718,24 +801,39 @@ class MemoryAlignCollector final : public muon::pipeline::IDataSink {
           const double py = tr->y0_mm + tr->ky * (sp.z_mm - tr->ref_z_mm);
           dist = std::hypot(sp.x_mm - px, sp.y_mm - py);
         }
-        const std::size_t l = static_cast<std::size_t>(sp.layer);
+        const auto l = static_cast<std::size_t>(sp.layer);
         if (best[l] == nullptr || dist < best_dist[l]) {
           best[l] = &sp;
           best_dist[l] = dist;
         }
       }
-      if (best[0] != nullptr && best[1] != nullptr && best[2] != nullptr) {
-        muon::recon::AlignmentHitTriplet trip;
-        for (std::size_t l = 0; l < 3U; ++l) {
-          trip.x_mm[l] = best[l]->x_mm;
-          trip.y_mm[l] = best[l]->y_mm;
-          trip.z_mm[l] = best[l]->z_mm;
-          trip.sigma_x_mm[l] =
-              std::sqrt(std::max(1e-3, static_cast<double>(best[l]->cov_xx)));
-          trip.sigma_y_mm[l] =
-              std::sqrt(std::max(1e-3, static_cast<double>(best[l]->cov_yy)));
+
+      bool all_layers_hit = true;
+      for (std::size_t l = 0U; l < layer_count_; ++l) {
+        if (best[l] == nullptr) {
+          all_layers_hit = false;
+          break;
         }
-        out_.push_back(trip);
+      }
+      if (all_layers_hit) {
+        muon::recon::AlignmentTrackSample sample;
+        sample.layers.reserve(layer_count_);
+        sample.x_mm.reserve(layer_count_);
+        sample.y_mm.reserve(layer_count_);
+        sample.z_mm.reserve(layer_count_);
+        sample.sigma_x_mm.reserve(layer_count_);
+        sample.sigma_y_mm.reserve(layer_count_);
+        for (std::size_t l = 0U; l < layer_count_; ++l) {
+          sample.layers.push_back(static_cast<std::int32_t>(l));
+          sample.x_mm.push_back(best[l]->x_mm);
+          sample.y_mm.push_back(best[l]->y_mm);
+          sample.z_mm.push_back(best[l]->z_mm);
+          sample.sigma_x_mm.push_back(
+              std::sqrt(std::max(1e-3, static_cast<double>(best[l]->cov_xx))));
+          sample.sigma_y_mm.push_back(
+              std::sqrt(std::max(1e-3, static_cast<double>(best[l]->cov_yy))));
+        }
+        out_.push_back(std::move(sample));
       }
     }
     return true;
@@ -743,7 +841,8 @@ class MemoryAlignCollector final : public muon::pipeline::IDataSink {
   [[nodiscard]] bool Close(std::string&) override { return true; }
 
  private:
-  std::vector<muon::recon::AlignmentHitTriplet>& out_;
+  std::vector<muon::recon::AlignmentTrackSample>& out_;
+  std::size_t layer_count_{3U};
   muon::edm::SlotId sp_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId tr_slot_{muon::edm::kInvalidSlotId};
 };
@@ -753,6 +852,10 @@ int HandleAlign(const std::string& input_path,
                 const std::string& output_json,
                 const std::string& site_config_dir,
                 const std::string& detector_model,
+                const std::string& conditions_db_dir,
+                bool publish_conditions,
+                bool force_publish,
+                const std::string& trigger_reason,
                 std::size_t max_iterations,
                 std::size_t max_segments) {
   const std::string cfg_path = ResolveDefaultTopologyConfig(config_path);
@@ -762,44 +865,128 @@ int HandleAlign(const std::string& input_path,
     return 1;
   }
 
-  std::vector<muon::recon::AlignmentHitTriplet> triplets;
+  std::vector<muon::recon::AlignmentTrackSample> samples;
+  std::size_t detected_layers = 3U;
+  std::string resolved_model = detector_model.empty() ? "shentie" : detector_model;
   std::string err;
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
-    if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, "track_fitter",
+    // Note: when solving fresh alignment from base survey geometry, do not overlay an existing
+    // conditions_db alignment unless explicitly desired; pass empty conditions_db during sample collection.
+    if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, "", "track_fitter",
                                    pipe, err)) {
       std::cerr << "align compile error (" << f << "): " << err << "\n";
       return 1;
     }
-    auto sink = std::make_shared<MemoryAlignCollector>(triplets);
+    if (pipe->resolved_conditions().geometry) {
+      detected_layers =
+          std::max<std::size_t>(3U, pipe->resolved_conditions().geometry->layer_count());
+      resolved_model = pipe->resolved_conditions().geometry->detector_model();
+    }
+    auto sink = std::make_shared<MemoryAlignCollector>(samples, detected_layers);
     if (!pipe->AttachSink("default", sink, err) || !pipe->Run(err)) {
       std::cerr << "align run error (" << f << "): " << err << "\n";
       return 1;
     }
   }
 
-  const auto res = muon::recon::SolveThreeLayerCosmicAlignment(triplets, max_iterations);
+  muon::recon::CosmicAlignmentOptions align_opts;
+  align_opts.layer_count = detected_layers;
+  align_opts.max_iterations = max_iterations;
+  align_opts.detector_model = resolved_model;
+  align_opts.trigger_reason =
+      trigger_reason.empty() ? "manual_calibration" : trigger_reason;
+  align_opts.geometry_epoch_id = 0U;  // auto-increment on publish, or 1 if standalone
+
+  auto sol = muon::recon::SolveCosmicLayerAlignment(samples, align_opts);
+  auto& pay = sol.payload;
+  if (pay.geometry_epoch_id == 0U) {
+    pay.geometry_epoch_id = 1U;
+  }
+
+  bool published = false;
+  std::string published_sha256;
+  std::int64_t published_iov_id = 0;
+  if (publish_conditions) {
+    if (conditions_db_dir.empty()) {
+      std::cerr << "align error: --publish-conditions requires --conditions-db <dir>\n";
+      return 1;
+    }
+    if (!pay.shadow_canary_passed && !force_publish) {
+      std::cerr << "align error: Shadow-Canary Gate rejected candidate ("
+                << pay.shadow_canary_reason
+                << "); pass --force-publish to override\n";
+      return 1;
+    }
+    muon::conditions::SqliteConditionsStore store;
+    if (!store.Open(conditions_db_dir, err)) {
+      std::cerr << "align error: cannot open conditions_db '" << conditions_db_dir
+                << "': " << err << "\n";
+      return 1;
+    }
+    auto to_pub = pay;
+    to_pub.geometry_epoch_id = 0U;  // auto-increment epoch in store
+    std::uint64_t assigned_epoch = 0U;
+    if (!muon::conditions::PublishDetectorAlignmentIov(store, std::move(to_pub), 0,
+                                                       published_sha256, published_iov_id,
+                                                       assigned_epoch, err)) {
+      std::cerr << "align error: failed publishing alignment IOV: " << err << "\n";
+      return 1;
+    }
+    pay.geometry_epoch_id = assigned_epoch;
+    published = true;
+  }
+
   nlohmann::json layers = nlohmann::json::array();
-  for (std::size_t l = 0; l < 3U; ++l) {
+  for (const auto& le : pay.layers) {
     layers.push_back({
-        {"layer", l},
-        {"dx_mm", res.dx_mm[l]},
-        {"dy_mm", res.dy_mm[l]},
-        {"dphi_rad", res.dphi_rad[l]},
-        {"dphi_mrad", res.dphi_rad[l] * 1000.0},
+        {"layer", le.layer},
+        {"dx_mm", le.dx_mm},
+        {"dy_mm", le.dy_mm},
+        {"dz_mm", le.dz_mm},
+        {"dphi_rad", le.dphi_rad},
+        {"dphi_mrad", le.dphi_rad * 1000.0},
+        {"sigma_dx_mm", le.sigma_dx_mm},
+        {"sigma_dy_mm", le.sigma_dy_mm},
+        {"sigma_dphi_rad", le.sigma_dphi_rad},
+        {"mean_res_x_before_mm", le.mean_res_x_before_mm},
+        {"mean_res_x_after_mm", le.mean_res_x_after_mm},
+        {"mean_res_y_before_mm", le.mean_res_y_before_mm},
+        {"mean_res_y_after_mm", le.mean_res_y_after_mm},
     });
   }
+  const double dx1_b = (pay.layers.size() > 1U) ? pay.layers[1].mean_res_x_before_mm : 0.0;
+  const double dx1_a = (pay.layers.size() > 1U) ? pay.layers[1].mean_res_x_after_mm : 0.0;
+  const double dy1_b = (pay.layers.size() > 1U) ? pay.layers[1].mean_res_y_before_mm : 0.0;
+  const double dy1_a = (pay.layers.size() > 1U) ? pay.layers[1].mean_res_y_after_mm : 0.0;
+
   nlohmann::json j{
-      {"ok", res.tracks_used > 0U},
+      {"ok", pay.tracks_used > 0U},
+      {"schema_version", pay.schema_version},
+      {"detector_model", pay.detector_model},
+      {"geometry_epoch_id", pay.geometry_epoch_id},
+      {"trigger_reason", pay.trigger_reason},
+      {"layer_count", pay.layer_count},
+      {"pinned_translation_layers", pay.pinned_translation_layers},
+      {"pinned_rotation_layers", pay.pinned_rotation_layers},
       {"files_processed", files.size()},
-      {"tracks_used", res.tracks_used},
-      {"iterations_run", res.iterations_run},
-      {"rms_residual_before_mm", res.rms_residual_before_mm},
-      {"rms_residual_after_mm", res.rms_residual_after_mm},
-      {"mean_dx1_before_mm", res.mean_dx1_before_after_mm[0]},
-      {"mean_dx1_after_mm", res.mean_dx1_before_after_mm[1]},
-      {"mean_dy1_before_mm", res.mean_dy1_before_after_mm[0]},
-      {"mean_dy1_after_mm", res.mean_dy1_before_after_mm[1]},
+      {"tracks_used", pay.tracks_used},
+      {"iterations_run", pay.iterations_run},
+      {"converged", pay.converged},
+      {"shadow_canary_passed", pay.shadow_canary_passed},
+      {"shadow_canary_reason", pay.shadow_canary_reason},
+      {"condition_number", pay.condition_number},
+      {"twist_weak_mode_mrad_per_m", pay.twist_weak_mode_mrad_per_m},
+      {"z_sag_slope_mm", pay.z_sag_slope_mm},
+      {"rms_residual_before_mm", pay.rms_residual_before_mm},
+      {"rms_residual_after_mm", pay.rms_residual_after_mm},
+      {"mean_dx1_before_mm", dx1_b},
+      {"mean_dx1_after_mm", dx1_a},
+      {"mean_dy1_before_mm", dy1_b},
+      {"mean_dy1_after_mm", dy1_a},
+      {"published_to_conditions_db", published},
+      {"published_blob_sha256", published_sha256},
+      {"published_iov_id", published_iov_id},
       {"layers", std::move(layers)},
   };
   const std::string dumped = j.dump(2) + "\n";
@@ -812,7 +999,7 @@ int HandleAlign(const std::string& input_path,
     ofs << dumped;
   }
   std::cout << dumped;
-  return res.tracks_used > 0U ? 0 : 1;
+  return pay.tracks_used > 0U ? 0 : 1;
 }
 
 class MemoryTrackExportCollector final : public muon::pipeline::IDataSink {
@@ -977,7 +1164,8 @@ int HandleExport(const std::string& input_path,
                  const std::string& output_path,
                  const std::string& format_arg,
                  const std::string& site_config_dir,
-                 const std::string& detector_model) {
+                 const std::string& detector_model,
+                 const std::string& conditions_db_dir) {
   const auto t0 = std::chrono::steady_clock::now();
   const std::string cfg_path = ResolveDefaultTopologyConfig(config_path);
   const auto files = CollectInputFiles(input_path, 0U);
@@ -1000,7 +1188,8 @@ int HandleExport(const std::string& input_path,
   std::string err;
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
-    if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, "", pipe, err)) {
+    if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, conditions_db_dir,
+                                   "", pipe, err)) {
       std::cerr << "export compile error (" << f << "): " << err << "\n";
       return 1;
     }
@@ -1011,8 +1200,8 @@ int HandleExport(const std::string& input_path,
     }
   }
 
-  datasketches::tdigest_double td_rmse(200);
-  datasketches::tdigest_double td_theta(200);
+  FineQuantileHist1D td_rmse(4000U, 0.0, 40.0);
+  FineQuantileHist1D td_theta(1800U, 0.0, 90.0);
   std::size_t n_6p = 0U;
   for (const auto& t : tracks) {
     td_rmse.update(std::hypot(t.rmse_x_mm, t.rmse_y_mm));
@@ -1080,8 +1269,8 @@ class MemoryQcCollector final : public muon::pipeline::IDataSink {
     std::array<std::array<std::uint64_t, 2>, 3> plane_clusters{};
     std::array<std::uint64_t, 15> theta_bins{};  // 0..75 deg in 5 deg bins
     std::map<std::uint32_t, std::uint64_t> strip_hits{};
-    datasketches::tdigest_double rmse_td{200};
-    datasketches::tdigest_double theta_td{200};
+    FineQuantileHist1D rmse_td{4000U, 0.0, 40.0};
+    FineQuantileHist1D theta_td{1800U, 0.0, 90.0};
   };
   explicit MemoryQcCollector(Stats& st) : st_(st) {}
   [[nodiscard]] std::string_view Name() const noexcept override { return "MemoryQcCollector"; }
@@ -1159,7 +1348,30 @@ int HandleQc(const std::string& run_dir,
              const std::string& output_json,
              const std::string& site_config_dir,
              const std::string& detector_model,
+             const std::string& conditions_db_dir,
+             const std::string& qc_profile_name,
+             bool include_histograms,
+             bool list_components,
              std::size_t max_segments) {
+  muon::qc::RegisterBuiltinQcComponents();
+  if (list_components) {
+    for (const auto& id : muon::qc::QcComponentRegistry::Instance().ListIds()) {
+      std::cout << id << "\n";
+    }
+    return 0;
+  }
+  if (run_dir.empty()) {
+    std::cerr << "qc error: -r/--run-dir is required unless --list-qc-components is passed\n";
+    return 1;
+  }
+
+  muon::qc::QcProfile profile{};
+  std::string err;
+  if (!muon::qc::LoadQcProfile(qc_profile_name, profile, err, MUON_DEFAULT_QC_CONFIGS_DIR)) {
+    std::cerr << "qc profile error: " << err << "\n";
+    return 1;
+  }
+
   const std::string cfg_path = ResolveDefaultTopologyConfig(config_path);
   const auto files = CollectInputFiles(run_dir, max_segments);
   if (files.empty()) {
@@ -1167,66 +1379,41 @@ int HandleQc(const std::string& run_dir,
     return 1;
   }
 
-  MemoryQcCollector::Stats st;
-  std::string err;
+  auto engine = std::make_shared<muon::qc::QcEngine>();
+  bool engine_configured = false;
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
-    if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, "", pipe, err)) {
+    if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, conditions_db_dir,
+                                   "", pipe, err)) {
       std::cerr << "qc compile error (" << f << "): " << err << "\n";
       return 1;
     }
-    auto sink = std::make_shared<MemoryQcCollector>(st);
+    if (!engine_configured) {
+      if (!engine->Configure(profile, pipe->resolved_conditions(), pipe->schema(), err)) {
+        std::cerr << "qc engine configure error: " << err << "\n";
+        return 1;
+      }
+      engine_configured = true;
+    }
+    class ForwardingQcSink final : public muon::pipeline::IDataSink {
+     public:
+      explicit ForwardingQcSink(std::shared_ptr<muon::qc::QcEngine> eng) : eng_(std::move(eng)) {}
+      std::string_view Name() const noexcept override { return "qc_forwarding_sink"; }
+      bool Open(const muon::edm::BatchSchema&, std::string&) override { return true; }
+      bool Consume(const muon::edm::BatchFrame& frame, std::string&) override {
+        eng_->Observe(frame);
+        return true;
+      }
+      bool Close(std::string&) override { return true; }
+
+     private:
+      std::shared_ptr<muon::qc::QcEngine> eng_;
+    };
+    auto sink = std::make_shared<ForwardingQcSink>(engine);
     if (!pipe->AttachSink("default", sink, err) || !pipe->Run(err)) {
       std::cerr << "qc run error (" << f << "): " << err << "\n";
       return 1;
     }
-  }
-
-  std::uint64_t plane_min = std::numeric_limits<std::uint64_t>::max();
-  std::uint64_t plane_max = 0ULL;
-  nlohmann::json plane_j = nlohmann::json::object();
-  for (std::size_t l = 0; l < 3U; ++l) {
-    for (std::size_t a = 0; a < 2U; ++a) {
-      const auto c = st.plane_clusters[l][a];
-      plane_min = std::min(plane_min, c);
-      plane_max = std::max(plane_max, c);
-      plane_j["L" + std::to_string(l) + (a == 0U ? "X" : "Y")] = c;
-    }
-  }
-  const double plane_balance_ratio =
-      (plane_max > 0ULL) ? static_cast<double>(plane_min) / static_cast<double>(plane_max) : 0.0;
-  const double frac_6p =
-      (st.tracks > 0ULL) ? static_cast<double>(st.tracks_6p) / static_cast<double>(st.tracks) : 0.0;
-
-  std::uint64_t top_strip_hits = 0ULL;
-  for (const auto& kv : st.strip_hits) {
-    top_strip_hits = std::max(top_strip_hits, kv.second);
-  }
-  const double top_strip_occ =
-      (st.events > 0ULL) ? static_cast<double>(top_strip_hits) / static_cast<double>(st.events) : 0.0;
-
-  // Compute TVD between measured zenith distribution and analytical cos^2(theta)*sin(theta)*A(theta)
-  // over [0, 75] deg (using empirical 15-bin reference normalization across active detector acceptance).
-  double sum_meas = 0.0;
-  double sum_model = 0.0;
-  std::array<double, 15> model_w{};
-  for (std::size_t i = 0; i < 15U; ++i) {
-    const double th_rad = ((static_cast<double>(i) + 0.5) * 5.0) * (3.14159265358979323846 / 180.0);
-    const double tan_t = std::tan(th_rad);
-    // Exact square-aperture geometric acceptance factor (L/H = 300/409.6 = 0.7324) * cos^2 * sin
-    const double alpha = 0.732421875 * tan_t;
-    const double geom_acc = (alpha < 1.0) ? (1.0 - 1.2732395 * alpha + alpha * alpha / 3.14159265358979323846) : 0.0;
-    model_w[i] = std::pow(std::cos(th_rad), 2.0) * std::sin(th_rad) * std::max(0.0, geom_acc);
-    sum_model += model_w[i];
-    sum_meas += static_cast<double>(st.theta_bins[i]);
-  }
-  double tvd_cos2 = 1.0;
-  if (sum_meas > 0.0 && sum_model > 0.0) {
-    double l1 = 0.0;
-    for (std::size_t i = 0; i < 15U; ++i) {
-      l1 += std::fabs(static_cast<double>(st.theta_bins[i]) / sum_meas - model_w[i] / sum_model);
-    }
-    tvd_cos2 = 0.5 * l1;
   }
 
   std::string manifest_run_id;
@@ -1244,39 +1431,9 @@ int HandleQc(const std::string& run_dir,
     }
   }
 
-  const bool plane_balance_ok = (st.clusters == 0ULL) ? false : (plane_balance_ratio >= 0.55);
-  const bool six_plane_ok = (st.tracks > 0ULL) && (frac_6p >= 0.65);
-  const bool hot_strip_ok = (top_strip_occ < 0.15);
-  const bool angular_tvd_ok = (tvd_cos2 < 0.18);
-  const bool overall_pass = plane_balance_ok && six_plane_ok && hot_strip_ok && angular_tvd_ok;
-
-  nlohmann::json j{
-      {"ok", overall_pass},
-      {"overall_pass", overall_pass},
-      {"run_dir", run_dir},
-      {"manifest_run_id", manifest_run_id},
-      {"segments_checked", files.size()},
-      {"events", st.events},
-      {"clusters", st.clusters},
-      {"tracks_total", st.tracks},
-      {"tracks_6p", st.tracks_6p},
-      {"tracks_5p", st.tracks_5p},
-      {"six_plane_fraction", frac_6p},
-      {"plane_clusters", std::move(plane_j)},
-      {"plane_min_max_ratio", plane_balance_ratio},
-      {"top_strip_occupancy", top_strip_occ},
-      {"rmse_p50_mm", st.tracks > 0ULL ? st.rmse_td.get_quantile(0.5) : 0.0},
-      {"rmse_p90_mm", st.tracks > 0ULL ? st.rmse_td.get_quantile(0.9) : 0.0},
-      {"rmse_p99_mm", st.tracks > 0ULL ? st.rmse_td.get_quantile(0.99) : 0.0},
-      {"theta_p50_deg", st.tracks > 0ULL ? st.theta_td.get_quantile(0.5) : 0.0},
-      {"angular_tvd_vs_cos2", tvd_cos2},
-      {"checks",
-       {{"plane_balance_ok", plane_balance_ok},
-        {"six_plane_fraction_ok", six_plane_ok},
-        {"hot_strip_ok", hot_strip_ok},
-        {"angular_tvd_ok", angular_tvd_ok}}},
-  };
-  const std::string dumped = j.dump(2) + "\n";
+  engine->SetRunMetadata(manifest_run_id, run_dir, files.size(), 1U);
+  const auto report = engine->BuildReport();
+  const std::string dumped = muon::qc::QcReportToJsonString(report, include_histograms);
   if (!output_json.empty()) {
     std::ofstream ofs(output_json, std::ios::out | std::ios::trunc);
     if (!ofs.is_open()) {
@@ -1286,7 +1443,7 @@ int HandleQc(const std::string& run_dir,
     ofs << dumped;
   }
   std::cout << dumped;
-  return overall_pass ? 0 : 1;
+  return report.overall_pass ? 0 : 1;
 }
 
 }  // namespace
@@ -1377,20 +1534,32 @@ int main(int argc, char** argv) {
   cmd_conv->add_option("--run-id", conv_run_id, "Run provenance ID");
   cmd_conv->add_option("--frames-per-msg", conv_batch, "FX3 frames per MCAP message");
 
-  // 6. align subcommand (Eigen3 6-plane internal alignment)
-  auto* cmd_align = app.add_subcommand("align", "Solve 3-layer (6-plane) internal alignment with Eigen3");
+  // 6. align subcommand (Eigen3 N-layer internal alignment + Shadow-Canary Gate)
+  auto* cmd_align = app.add_subcommand(
+      "align", "Solve N-layer internal detector alignment with Eigen3 & Shadow-Canary Gate");
   std::string align_input;
   std::string align_config;
   std::string align_output;
   std::string align_site;
   std::string align_detector;
-  std::size_t align_iters = 8U;
+  std::string align_cond_db;
+  std::string align_trigger_reason = "manual_calibration";
+  bool align_publish = false;
+  bool align_force_publish = false;
+  std::size_t align_iters = 10U;
   std::size_t align_max_segs = 4U;
   cmd_align->add_option("-i,--input", align_input, "Input .mcap/.dat file or run dir")->required();
   cmd_align->add_option("-c,--config", align_config, "Pipeline TOML recipe (default T1_standard_muon.toml)");
   cmd_align->add_option("-o,--output", align_output, "Output alignment JSON path");
   cmd_align->add_option("--site-config", align_site, "Override detector config directory");
   cmd_align->add_option("--detector", align_detector, "Detector preset (shentie|nankeda)");
+  cmd_align->add_option("--conditions-db", align_cond_db, "Conditions store directory for IOV publication");
+  cmd_align->add_flag("--publish-conditions", align_publish,
+                      "Publish Shadow-Canary-qualified detector_alignment IOV to --conditions-db");
+  cmd_align->add_flag("--force-publish", align_force_publish,
+                      "Allow publishing alignment IOV even if Shadow-Canary Gate warns");
+  cmd_align->add_option("--trigger-reason", align_trigger_reason,
+                        "Trigger reason (initial_commission|pose_shift_settled|post_shock_settled|periodic_qc_drift|manual_calibration)");
   cmd_align->add_option("--max-iterations", align_iters, "Max alignment Gauss-Newton iterations");
   cmd_align->add_option("--max-segments", align_max_segs, "Max segments when input is directory (0=all)");
 
@@ -1402,27 +1571,65 @@ int main(int argc, char** argv) {
   std::string export_fmt = "auto";
   std::string export_site;
   std::string export_detector;
+  std::string export_cond_db;
   cmd_export->add_option("-i,--input", export_input, "Input .mcap/.dat/.edm or dir")->required();
   cmd_export->add_option("-c,--config", export_config, "Pipeline TOML recipe (default T1_standard_muon.toml)");
   cmd_export->add_option("-o,--output", export_output, "Output .arrow or .csv path")->required();
   cmd_export->add_option("--format", export_fmt, "Output format (auto|arrow|csv)");
   cmd_export->add_option("--site-config", export_site, "Override detector config directory");
   cmd_export->add_option("--detector", export_detector, "Detector preset (shentie|nankeda)");
+  cmd_export->add_option("--conditions-db", export_cond_db, "Conditions store directory");
 
-  // 8. qc subcommand (Automated soak / run QA scorecard)
-  auto* cmd_qc = app.add_subcommand("qc", "Generate automated QA scorecard over a run dir or MCAP file");
+  // 8. qc subcommand (Modular Muon::Qc automated soak / run QA scorecard)
+  auto* cmd_qc = app.add_subcommand("qc", "Generate modular Muon::Qc QA scorecard over a run dir or MCAP file");
   std::string qc_run_dir;
   std::string qc_config;
   std::string qc_output;
   std::string qc_site;
   std::string qc_detector;
+  std::string qc_cond_db;
+  std::string qc_profile = "open_sky_bench";
+  bool qc_include_hist = false;
+  bool qc_list_components = false;
   std::size_t qc_max_segs = 0U;
-  cmd_qc->add_option("-r,--run-dir", qc_run_dir, "Run directory or MCAP/.dat file")->required();
+  cmd_qc->add_option("-r,--run-dir", qc_run_dir, "Run directory or MCAP/.dat file");
   cmd_qc->add_option("-c,--config", qc_config, "Pipeline TOML recipe (default T1_standard_muon.toml)");
   cmd_qc->add_option("-o,--output", qc_output, "Optional QC JSON report output path");
   cmd_qc->add_option("--site-config", qc_site, "Override detector config directory");
   cmd_qc->add_option("--detector", qc_detector, "Detector preset (shentie|nankeda)");
+  cmd_qc->add_option("--conditions-db", qc_cond_db, "Conditions store directory");
+  cmd_qc->add_option("--profile", qc_profile,
+                     "QC profile preset or TOML path (open_sky_bench|tunnel_quiet|tunnel_excavating|canary_fast|mixed_testbench)");
+  cmd_qc->add_flag("--include-histograms", qc_include_hist,
+                   "Include exported 1D/2D Boost.Histogram arrays in JSON output");
+  cmd_qc->add_flag("--list-qc-components", qc_list_components,
+                   "List registered Muon::Qc components and exit");
   cmd_qc->add_option("--max-segments", qc_max_segs, "Max segments to sample (0=all)");
+
+  // 9. tune subcommand (Offline/testbench 5-stage parameter tuning T1..T5)
+  auto* cmd_tune = app.add_subcommand(
+      "tune", "Offline/testbench 5-stage parameter tuning (T1..T5) -> layer_tuning_profile IOV");
+  std::string tune_input;
+  std::string tune_neg_input;
+  std::string tune_output;
+  std::size_t tune_max_segs = 0U;
+  muon::calib::LayerTuningOptions tune_opts{};
+  cmd_tune->add_option("-i,--input", tune_input, "Cosmic commissioning file or dir")->required();
+  cmd_tune->add_option("--negative-control-input", tune_neg_input,
+                       "Optional HV-off / baseline negative-control file or dir");
+  cmd_tune->add_option("-c,--config", tune_opts.config_path, "Pipeline TOML recipe");
+  cmd_tune->add_option("-o,--output", tune_output, "Output layer_tuning_profile JSON path");
+  cmd_tune->add_option("--site-config", tune_opts.site_config_dir, "Site config directory");
+  cmd_tune->add_option("--detector", tune_opts.detector_model, "Detector preset");
+  cmd_tune->add_option("--conditions-db", tune_opts.conditions_db_dir, "Conditions store directory");
+  cmd_tune->add_option("--profile-id", tune_opts.profile_id, "Profile identifier");
+  cmd_tune->add_option("--scorer-mode", tune_opts.scorer_mode,
+                       "Recommended scorer mode (analytic_baseline|gbdt_phys|mlp_phys|svd_qda)");
+  cmd_tune->add_option("--max-segments", tune_max_segs, "Max segments (0=all)");
+  cmd_tune->add_flag("--publish-conditions", tune_opts.publish_conditions,
+                     "Publish qualified layer_tuning_profile IOV to --conditions-db");
+  cmd_tune->add_flag("--force-publish", tune_opts.force_publish,
+                     "Publish even if qualification fails");
 
   CLI11_PARSE(app, argc, argv);
 
@@ -1456,14 +1663,37 @@ int main(int argc, char** argv) {
   }
   if (*cmd_align) {
     return HandleAlign(align_input, align_config, align_output, align_site, align_detector,
+                       align_cond_db, align_publish, align_force_publish, align_trigger_reason,
                        align_iters, align_max_segs);
   }
   if (*cmd_export) {
     return HandleExport(export_input, export_config, export_output, export_fmt, export_site,
-                        export_detector);
+                        export_detector, export_cond_db);
   }
   if (*cmd_qc) {
-    return HandleQc(qc_run_dir, qc_config, qc_output, qc_site, qc_detector, qc_max_segs);
+    return HandleQc(qc_run_dir, qc_config, qc_output, qc_site, qc_detector, qc_cond_db,
+                    qc_profile, qc_include_hist, qc_list_components, qc_max_segs);
+  }
+  if (*cmd_tune) {
+    tune_opts.config_path = ResolveDefaultTopologyConfig(tune_opts.config_path);
+    tune_opts.input_files = CollectInputFiles(tune_input, tune_max_segs);
+    if (!tune_neg_input.empty()) {
+      tune_opts.negative_control_files = CollectInputFiles(tune_neg_input, tune_max_segs);
+    }
+    tune_opts.source_factory = [](const muon::pipeline::SourceSpec& s, std::string& e) {
+      return muon::io::CreateDataSourceFromSpec(s, e);
+    };
+    const auto rep = muon::calib::RunOfflineLayerParameterTuning(tune_opts);
+    if (!rep.ok) {
+      std::cerr << "tune error: " << rep.error << "\n";
+      return 1;
+    }
+    if (!tune_output.empty()) {
+      std::ofstream ofs(tune_output, std::ios::out | std::ios::trunc);
+      if (ofs.is_open()) ofs << rep.payload_json;
+    }
+    std::cout << rep.payload_json << "\n";
+    return rep.qualified ? 0 : 1;
   }
   return 0;
 }

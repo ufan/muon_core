@@ -1,0 +1,37 @@
+# Open-sky / lab bench QC profile (ADR-021)
+profile_id = "open_sky_bench"
+description = "Standard open-sky cosmic-ray bench QC profile with cos^2(theta) acceptance check"
+
+[stats]
+min_events_qc = 200
+min_tracks_qc = 100
+min_tags_efficiency = 30
+
+[thresholds]
+min_plane_balance_ratio = 0.55
+reject_plane_balance_ratio = 0.25
+area_normalize_plane_balance = true
+max_top_strip_occupancy = 0.15
+max_ped_fallback_fraction = 0.01
+min_full_plane_fraction = 0.65
+reject_full_plane_fraction = 0.35
+max_rmse_p90_mm = 2.5
+
+[efficiency]
+enable_tag_and_probe = true
+min_eff_2d_science = 0.80
+min_eff_2d_degraded = 0.55
+min_eff_2d_active_layer = 0.25
+min_eff_single_axis_science = 0.88
+
+[alignment]
+enable_pull_and_alignment_qc = true
+max_abs_pull_mean = 0.12
+min_pull_mad_sigma = 0.80
+max_pull_mad_sigma = 1.25
+max_abs_align_residual_mm = 0.20
+
+[angular]
+enable_angular_tvd_check = true
+max_angular_tvd_vs_cos2 = 0.18
+reject_angular_tvd_vs_cos2 = 0.40

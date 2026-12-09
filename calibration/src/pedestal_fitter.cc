@@ -714,8 +714,20 @@ ChannelPedestalResult PedestalFitter::FitChannel(std::uint8_t adm,
     res.estimator_used = PedestalEstimator::kMedianMad;
   } else {
     res.fit_mean = mean;
-    res.fit_sigma = sigma;
     res.fit_chi2_ndf = ComputePearsonChi2Ndf(hist, amp, mean, sigma, 5.0);
+    // Sheppard deconvolution applies only to coarse integer quantization / ultra-narrow sigmas
+    // where bin width dx is comparable to sigma (dx > 0.5 * sigma); for normal fine histograms
+    // (dx / sigma ~ 0.14 on N >= 200), unweighted peak-weighted LM already suppresses the small
+    // bin-integration widening while remaining immune to 5% HV-ON left tails.
+    if (hist.dx > 0.5 * sigma) {
+      const double bin_integral_var = (hist.dx * hist.dx) / 24.0;
+      const double raw_var = sigma * sigma;
+      res.fit_sigma = (raw_var > bin_integral_var + 0.25 * raw_var)
+                          ? std::sqrt(raw_var - bin_integral_var)
+                          : sigma;
+    } else {
+      res.fit_sigma = sigma;
+    }
     res.estimator_used = PedestalEstimator::kGuoLm3x3;
   }
 

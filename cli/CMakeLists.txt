@@ -1,6 +1,6 @@
 muon_provide_cli11()
 muon_provide_nlohmann_json()
-muon_provide_tdigest()
+muon_provide_boost_histogram()
 muon_provide_nanoarrow()
 muon_provide_threads()
 
@@ -11,6 +11,7 @@ muon_apply_compile_options(muon-pipe)
 target_compile_definitions(muon-pipe
   PRIVATE
     MUON_DEFAULT_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../configs/topologies"
+    MUON_DEFAULT_QC_CONFIGS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../configs/qc"
 )
 
 target_link_libraries(muon-pipe
@@ -18,7 +19,7 @@ target_link_libraries(muon-pipe
     Muon::Core
     CLI11::CLI11
     nlohmann_json::nlohmann_json
-    Muon::TDigest
+    $<BUILD_INTERFACE:Muon::BoostHistogram>
     Muon::Nanoarrow
     Threads::Threads
 )

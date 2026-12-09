@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/conditions/layer_tuning_profile.schema.json",
+  "title": "LayerTuningProfile",
+  "description": "Versioned per-layer scientific algorithm tuning profile produced by offline/testbench tuning (muon_calib tune / muon-pipe tune) and consumed read-only by MuonCore runtime stages.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "profile_id", "detector_model", "layers"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "profile_id": { "type": "string", "minLength": 1 },
+    "detector_model": { "type": "string", "minLength": 1 },
+    "tuning_epoch_id": { "type": "integer", "minimum": 0, "default": 1 },
+    "tuning_dataset_id": { "type": "string" },
+    "qualified": { "type": "boolean", "default": false },
+    "qualification_reason": { "type": "string" },
+    "tracks_evaluated": { "type": "integer", "minimum": 0, "default": 0 },
+    "scorer_mode": {
+      "type": "string",
+      "enum": ["analytic_baseline", "gbdt_phys", "mlp_phys", "svd_qda", "box_cut", "off"],
+      "default": "analytic_baseline"
+    },
+    "scorer_threshold": { "type": "number" },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["layer"],
+        "properties": {
+          "layer": { "type": "integer", "minimum": 0, "maximum": 15 },
+          "variant_id": { "type": "string" },
+          "pitch_mm": { "type": "number", "exclusiveMinimum": 0.0 },
+          "drift_gap_mm": { "type": "number", "exclusiveMinimum": 0.0 },
+          "ref_mesh_hv_v": { "type": "number", "minimum": 0.0 },
+          "mpv_charge_fc": { "type": "number", "exclusiveMinimum": 0.0 },
+          "seed_sn": { "type": "number", "minimum": 1.0 },
+          "neighbor_sn": { "type": "number", "minimum": 0.5 },
+          "min_signal_adc": { "type": "number", "minimum": 0.0 },
+          "log_w0": { "type": "number", "minimum": 1.0, "maximum": 12.0 },
+          "pos_sigma_scale": { "type": "number", "minimum": 0.2, "maximum": 5.0 },
+          "drift_broadening_mm_per_slope": { "type": "number", "minimum": 0.0, "maximum": 5.0 },
+          "mcs_sigma_mm": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+          "readout_box_mm": {
+            "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number" }
+          },
+          "fiducial_box_mm": {
+            "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number" }
+          },
+          "calib_core_box_mm": {
+            "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number" }
+          },
+          "loo_pull_mad_x": { "type": "number" },
+          "loo_pull_mad_y": { "type": "number" },
+          "tag_probe_eff_x": { "type": "number" },
+          "tag_probe_eff_y": { "type": "number" }
+        }
+      }
+    }
+  }
+}

@@ -1,7 +1,9 @@
 #include "muon/preprocess/hit_calibrator.hh"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -28,9 +30,26 @@ constexpr std::uint32_t PackStripKey(std::int8_t layer, char axis, std::int16_t 
 struct PedestalEntry {
   double mean{16384.0};
   double sigma{32.0};
+  bool masked{false};
 };
 
 using PedestalTable = std::unordered_map<std::uint32_t, PedestalEntry>;
+
+std::string NormalizeLower(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (unsigned char c : sv) {
+    if (!std::isspace(c)) {
+      out.push_back(static_cast<char>(std::tolower(c)));
+    }
+  }
+  return out;
+}
+
+bool IsMaskedChannelQuality(std::string_view q_raw) {
+  const std::string q = NormalizeLower(q_raw);
+  return !q.empty() && q != "good" && q != "ok";
+}
 
 bool ParsePedestalBlob(const muon::conditions::BlobRecord& blob,
                        PedestalTable& out,
@@ -48,13 +67,17 @@ bool ParsePedestalBlob(const muon::conditions::BlobRecord& blob,
   int idx_ch = -1;
   int idx_mean = -1;
   int idx_sigma = -1;
+  int idx_quality = -1;
+  int idx_masked = -1;
   for (std::size_t i = 0; i < doc.headers.size(); ++i) {
-    const std::string& h = doc.headers[i];
+    const std::string h = NormalizeLower(doc.headers[i]);
     if (h == "adm") idx_adm = static_cast<int>(i);
     else if (h == "chip") idx_chip = static_cast<int>(i);
     else if (h == "ch") idx_ch = static_cast<int>(i);
     else if (h == "fit_mean" || h == "mean") idx_mean = static_cast<int>(i);
     else if (h == "fit_sigma" || h == "sigma") idx_sigma = static_cast<int>(i);
+    else if (h == "quality" || h == "quality_flag") idx_quality = static_cast<int>(i);
+    else if (h == "masked" || h == "mask") idx_masked = static_cast<int>(i);
   }
   if (idx_adm < 0 || idx_chip < 0 || idx_ch < 0 || idx_mean < 0 || idx_sigma < 0) {
     error_out = "pedestal CSV missing required columns (adm,chip,ch,fit_mean,fit_sigma)";
@@ -77,9 +100,21 @@ bool ParsePedestalBlob(const muon::conditions::BlobRecord& blob,
     if (adm < 0 || adm > 255 || chip < 0 || chip > 255 || ch < 0 || ch > 255) {
       continue;
     }
+    bool masked = (!std::isfinite(mean) || !std::isfinite(sigma) || sigma <= 0.0);
+    if (idx_quality >= 0 && static_cast<std::size_t>(idx_quality) < row.size() &&
+        IsMaskedChannelQuality(row[static_cast<std::size_t>(idx_quality)])) {
+      masked = true;
+    }
+    if (idx_masked >= 0 && static_cast<std::size_t>(idx_masked) < row.size()) {
+      const std::string m_str = NormalizeLower(row[static_cast<std::size_t>(idx_masked)]);
+      if (m_str == "1" || m_str == "true" || m_str == "yes") {
+        masked = true;
+      }
+    }
     out[PackKey(static_cast<std::uint8_t>(adm),
                 static_cast<std::uint8_t>(chip),
-                static_cast<std::uint8_t>(ch))] = PedestalEntry{mean, std::max(1.0, sigma)};
+                static_cast<std::uint8_t>(ch))] =
+        PedestalEntry{mean, std::max(1.0, sigma), masked};
   }
   return true;
 }
@@ -358,6 +393,7 @@ bool HitCalibrator::CalibrateFrame(const DecodedBoardFrame& frame,
 
       double mean = impl_->opts.default_pedestal_mean_adc;
       double sigma = impl_->opts.default_pedestal_sigma_adc;
+      bool ch_masked = false;
       const std::uint32_t key = PackKey(frame.source_index, chip.chip_id, ch0);
 
       if (ped_before != nullptr) {
@@ -365,10 +401,12 @@ bool HitCalibrator::CalibrateFrame(const DecodedBoardFrame& frame,
         if (it0 != ped_before->end()) {
           mean = it0->second.mean;
           sigma = it0->second.sigma;
+          ch_masked = it0->second.masked;
         }
         if (ped_after != nullptr && interp_alpha > 0.0) {
           const auto it1 = ped_after->find(key);
           if (it1 != ped_after->end()) {
+            ch_masked = ch_masked || it1->second.masked;
             mean = (1.0 - interp_alpha) * mean + interp_alpha * it1->second.mean;
             sigma = (1.0 - interp_alpha) * sigma + interp_alpha * it1->second.sigma;
           }
@@ -378,7 +416,11 @@ bool HitCalibrator::CalibrateFrame(const DecodedBoardFrame& frame,
         if (it1 != ped_after->end()) {
           mean = it1->second.mean;
           sigma = it1->second.sigma;
+          ch_masked = it1->second.masked;
         }
+      }
+      if (ch_masked) {
+        continue;
       }
       sigma = std::max(1.0, sigma);
 
@@ -492,9 +534,16 @@ void CalibratingFrameSink::OnDecodedFrame(const DecodedBoardFrame& frame) {
   if (passthrough_raw_sink_ != nullptr) {
     passthrough_raw_sink_->OnDecodedFrame(frame);
   }
+  if (frame.crc_ok && !has_tick_anchor_) {
+    first_unwrapped_ticks_ = frame.unwrapped_device_ticks;
+    has_tick_anchor_ = true;
+  }
+  const std::uint64_t rel_ticks =
+      (has_tick_anchor_ && frame.unwrapped_device_ticks >= first_unwrapped_ticks_)
+          ? (frame.unwrapped_device_ticks - first_unwrapped_ticks_)
+          : frame.unwrapped_device_ticks;
   const std::int64_t event_utc_ns =
-      run_start_utc_ns_ +
-      static_cast<std::int64_t>(frame.unwrapped_device_ticks * kFx3TickPeriodNs);
+      run_start_utc_ns_ + static_cast<std::int64_t>(rel_ticks * kFx3TickPeriodNs);
   CalibratedBoardFrame cal{};
   std::string err;
   if (!calibrator_.CalibrateFrame(frame, event_utc_ns, cal, err)) {

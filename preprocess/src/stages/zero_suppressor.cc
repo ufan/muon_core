@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <unordered_set>
 
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/flat_table.hh"
@@ -21,7 +20,7 @@ StageDescriptor ZeroSuppressor::Describe() const {
       "ZeroSuppressor",
       NodeKind::kParallelTransform,
       StageConcurrency::kParallel,
-      "Filters calibrated digis using seed/adjacent-neighbor S/N and minimum signal thresholds",
+      "Filters calibrated digis using seed/adjacent-neighbor S/N and minimum seed signal thresholds",
       {
           {"digis_in", "digis.gain", CalibDigi::kTypeName, true, false},
           {"digis_out", "digis.zs", CalibDigi::kTypeName, true, true},
@@ -41,12 +40,32 @@ bool ZeroSuppressor::Configure(const StageConfig& cfg,
   neighbor_sn_ = static_cast<float>(cfg.params.GetDouble("neighbor_sn", conds.neighbor_sn));
   min_signal_adc_ = static_cast<float>(
       cfg.params.GetDouble("min_signal_adc", conds.min_signal_adc));
+  layer_thresholds_.clear();
+  if (conds.layer_tuning && !conds.layer_tuning->layers.empty()) {
+    int max_layer = -1;
+    for (const auto& lt : conds.layer_tuning->layers) {
+      max_layer = std::max(max_layer, lt.layer);
+    }
+    if (max_layer >= 0 && max_layer < 64) {
+      layer_thresholds_.assign(static_cast<std::size_t>(max_layer + 1),
+                               LayerThresholds{seed_sn_, neighbor_sn_, min_signal_adc_});
+      for (const auto& lt : conds.layer_tuning->layers) {
+        if (lt.layer < 0 || lt.layer > max_layer) continue;
+        auto& dst = layer_thresholds_[static_cast<std::size_t>(lt.layer)];
+        if (lt.seed_sn > 0.0) dst.seed_sn = static_cast<float>(lt.seed_sn);
+        if (lt.neighbor_sn > 0.0) dst.neighbor_sn = static_cast<float>(lt.neighbor_sn);
+        if (lt.min_signal_adc > 0.0) dst.min_signal_adc = static_cast<float>(lt.min_signal_adc);
+      }
+    }
+  }
   neighbor_radius_ = static_cast<int>(
       std::max<std::int64_t>(1, cfg.params.GetInt("neighbor_radius", 1)));
   hot_strip_occupancy_limit_ =
       std::max(0.0, cfg.params.GetDouble("hot_strip_occupancy_limit", 0.0));
   hot_strip_window_events_ = static_cast<std::size_t>(
       std::max<std::int64_t>(100, cfg.params.GetInt("hot_strip_window_events", 1000)));
+  coherent_burst_seed_threshold_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(16, cfg.params.GetInt("coherent_burst_seed_threshold", 48)));
   {
     std::lock_guard<std::mutex> lk(hot_mu_);
     hot_window_events_ = 0;
@@ -62,47 +81,65 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
   const auto& in = frame.ConstColumn<CalibDigi>(in_slot_);
   auto& out = frame.MutableColumn<CalibDigi>(out_slot_);
   out.clear_keep_capacity();
-  out.reserve(in.size());
+  const std::size_t n_in = in.size();
+  out.reserve(n_in);
+  if (n_in == 0U) {
+    return true;
+  }
 
-  // Pass 1: collect all seeds indexed both by (event_key, det_id32) when ChannelMap
-  // is known and by (event_key, elec_id32) for electronics-channel adjacency fallback.
-  struct SeedKey {
-    std::uint64_t event_key;
-    std::uint32_t id;
-    bool operator==(const SeedKey& o) const noexcept {
-      return event_key == o.event_key && id == o.id;
-    }
-  };
-  struct SeedKeyHash {
-    std::size_t operator()(const SeedKey& k) const noexcept {
-      return std::hash<std::uint64_t>{}(k.event_key) ^
-             (std::hash<std::uint32_t>{}(k.id) * 0x9E3779B97F4A7C15ULL);
-    }
-  };
+  auto& scratch = tls_scratch_.local();
+  scratch.det_seeds.clear();
+  scratch.elec_seeds.clear();
 
-  std::unordered_set<SeedKey, SeedKeyHash> det_seeds;
-  std::unordered_set<SeedKey, SeedKeyHash> elec_seeds;
-  det_seeds.reserve(in.size() / 4U + 8U);
-  elec_seeds.reserve(in.size() / 4U + 8U);
-
+  std::unordered_set<std::uint32_t> local_quarantined;
   if (hot_strip_occupancy_limit_ > 0.0) {
-    std::unordered_set<std::uint64_t> batch_events;
-    std::vector<std::uint32_t> batch_seed_eids;
+    scratch.event_keys.clear();
+    scratch.event_seeds.clear();
+    scratch.event_keys.reserve(n_in);
+
     for (const auto& d : in.rows()) {
-      batch_events.insert(d.event_key);
+      scratch.event_keys.push_back(d.event_key);
       if ((d.flags & kCalibFlagMasked) != 0U) continue;
+      const std::uint32_t eid =
+          (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
+      if (cmap_) {
+        const auto* entry = cmap_->LookupByElecId(eid);
+        if (entry == nullptr || !entry->connected) {
+          continue;
+        }
+      }
       if (d.signal_adc >= min_signal_adc_ && d.sn_ratio >= seed_sn_) {
-        const std::uint32_t eid =
-            (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
-        batch_seed_eids.push_back(eid);
+        scratch.event_seeds.emplace_back(d.event_key, eid);
       }
     }
+
+    std::sort(scratch.event_keys.begin(), scratch.event_keys.end());
+    const auto uniq_ev_end = std::unique(scratch.event_keys.begin(), scratch.event_keys.end());
+    const std::size_t n_batch_events = std::max<std::size_t>(
+        1U, static_cast<std::size_t>(std::distance(scratch.event_keys.begin(), uniq_ev_end)));
+
+    std::sort(scratch.event_seeds.begin(), scratch.event_seeds.end(),
+              [](const auto& a, const auto& b) noexcept { return a.first < b.first; });
+
     std::size_t quarantined_n = 0U;
     {
       std::lock_guard<std::mutex> lk(hot_mu_);
-      hot_window_events_ += static_cast<std::uint64_t>(std::max<std::size_t>(1U, batch_events.size()));
-      for (const auto eid : batch_seed_eids) {
-        ++hot_seed_counts_[eid];
+      hot_window_events_ += static_cast<std::uint64_t>(n_batch_events);
+      // Exclude coherent EMI burst events (>= coherent_burst_seed_threshold_ seeds in one event)
+      // so transient blast/EMI spikes do not falsely quarantine healthy strips (MED-05).
+      std::size_t p = 0U;
+      while (p < scratch.event_seeds.size()) {
+        std::size_t q = p + 1U;
+        while (q < scratch.event_seeds.size() &&
+               scratch.event_seeds[q].first == scratch.event_seeds[p].first) {
+          ++q;
+        }
+        if ((q - p) < coherent_burst_seed_threshold_) {
+          for (std::size_t k = p; k < q; ++k) {
+            ++hot_seed_counts_[scratch.event_seeds[k].second];
+          }
+        }
+        p = q;
       }
       if (hot_window_events_ >= 100U) {
         const double denom = static_cast<double>(hot_window_events_);
@@ -111,11 +148,20 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
             quarantined_eids_.insert(kv.first);
           }
         }
+        // Re-evaluate quarantine at each completed window boundary so transient bursts recover.
         if (hot_window_events_ >= hot_strip_window_events_) {
+          std::unordered_set<std::uint32_t> refreshed;
+          for (const auto& kv : hot_seed_counts_) {
+            if (static_cast<double>(kv.second) / denom >= hot_strip_occupancy_limit_) {
+              refreshed.insert(kv.first);
+            }
+          }
+          quarantined_eids_ = std::move(refreshed);
           hot_window_events_ = 0;
           hot_seed_counts_.clear();
         }
       }
+      local_quarantined = quarantined_eids_;
       quarantined_n = quarantined_eids_.size();
     }
     if (ctx.metrics != nullptr && quarantined_n > 0U) {
@@ -123,17 +169,20 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
     }
   }
 
-  auto is_quarantined = [&](std::uint32_t eid) -> bool {
-    if (hot_strip_occupancy_limit_ <= 0.0) return false;
-    std::lock_guard<std::mutex> lk(hot_mu_);
-    return quarantined_eids_.count(eid) > 0U;
+  auto thresholds_for_layer = [&](int layer) noexcept -> LayerThresholds {
+    if (layer >= 0 && static_cast<std::size_t>(layer) < layer_thresholds_.size()) {
+      return layer_thresholds_[static_cast<std::size_t>(layer)];
+    }
+    return LayerThresholds{seed_sn_, neighbor_sn_, min_signal_adc_};
   };
 
+  auto is_quarantined = [&](std::uint32_t eid) noexcept -> bool {
+    return !local_quarantined.empty() && local_quarantined.count(eid) > 0U;
+  };
+
+  // Pass 1: collect all seeds (seed_sn_ AND min_signal_adc_).
   for (const auto& d : in.rows()) {
     if ((d.flags & kCalibFlagMasked) != 0U) {
-      continue;
-    }
-    if (d.signal_adc < min_signal_adc_ || d.sn_ratio < seed_sn_) {
       continue;
     }
     const std::uint32_t eid =
@@ -141,52 +190,78 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
     if (is_quarantined(eid)) {
       continue;
     }
-    elec_seeds.insert(SeedKey{d.event_key, eid});
     if (cmap_) {
-      if (const auto* entry = cmap_->LookupByElecId(eid);
-          entry != nullptr && entry->connected && entry->layer >= 0 && entry->strip >= 0) {
-        const std::uint32_t did = MakeDetId32(entry->layer, entry->axis, entry->strip);
-        det_seeds.insert(SeedKey{d.event_key, did});
+      const auto* entry = cmap_->LookupByElecId(eid);
+      if (entry == nullptr || !entry->connected || entry->layer < 0 || entry->strip < 0) {
+        continue;
       }
+      const auto th = thresholds_for_layer(entry->layer);
+      if (d.signal_adc < th.min_signal_adc || d.sn_ratio < th.seed_sn) {
+        continue;
+      }
+      const std::uint32_t did = MakeDetId32(entry->layer, entry->axis, entry->strip);
+      scratch.det_seeds.push_back(SeedKey{d.event_key, did});
+    } else {
+      if (d.signal_adc < min_signal_adc_ || d.sn_ratio < seed_sn_) {
+        continue;
+      }
+      scratch.elec_seeds.push_back(SeedKey{d.event_key, eid});
     }
   }
 
-  // Pass 2: emit seeds (marking kCalibFlagSeed) and adjacent neighbors above neighbor_sn_.
+  std::sort(scratch.det_seeds.begin(), scratch.det_seeds.end());
+  scratch.det_seeds.erase(std::unique(scratch.det_seeds.begin(), scratch.det_seeds.end()),
+                          scratch.det_seeds.end());
+  std::sort(scratch.elec_seeds.begin(), scratch.elec_seeds.end());
+  scratch.elec_seeds.erase(std::unique(scratch.elec_seeds.begin(), scratch.elec_seeds.end()),
+                           scratch.elec_seeds.end());
+
+  // Pass 2: emit seeds (kCalibFlagSeed) and diffused adjacent neighbors above neighbor_sn_.
+  // Note: min_signal_adc_ applies to seeds only so low-amplitude diffused neighbor tails
+  // (>= neighbor_sn_ and signal_adc > 0) are preserved for accurate centroiding (MED-05).
   for (auto d : in.rows()) {
     if ((d.flags & kCalibFlagMasked) != 0U) {
       continue;
     }
-    if (d.signal_adc < min_signal_adc_ || d.sn_ratio < neighbor_sn_) {
+    if (d.signal_adc <= 0.0f) {
       continue;
     }
-    const std::uint32_t row_eid =
+    const std::uint32_t eid =
         (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
-    if (is_quarantined(row_eid)) {
+    if (is_quarantined(eid)) {
       continue;
     }
-    const bool is_seed = (d.sn_ratio >= seed_sn_);
+
+    const muon::conditions::ChannelMappingEntry* entry = nullptr;
+    LayerThresholds th{seed_sn_, neighbor_sn_, min_signal_adc_};
+    if (cmap_) {
+      entry = cmap_->LookupByElecId(eid);
+      // Never rescue unconnected electronics channels via electronics-channel fallback (MED-04).
+      if (entry == nullptr || !entry->connected || entry->layer < 0 || entry->strip < 0) {
+        continue;
+      }
+      th = thresholds_for_layer(entry->layer);
+    }
+    if (d.sn_ratio < th.neighbor_sn) {
+      continue;
+    }
+
+    const bool is_seed = (d.sn_ratio >= th.seed_sn && d.signal_adc >= th.min_signal_adc);
     bool keep = is_seed;
     if (!keep) {
-      const std::uint32_t eid =
-          (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
-      bool checked_physical = false;
-      if (cmap_) {
-        if (const auto* entry = cmap_->LookupByElecId(eid);
-            entry != nullptr && entry->connected && entry->layer >= 0 && entry->strip >= 0) {
-          checked_physical = true;
-          for (int delta = -neighbor_radius_; delta <= neighbor_radius_; ++delta) {
-            if (delta == 0) continue;
-            const std::int32_t adj_strip = static_cast<std::int32_t>(entry->strip) + delta;
-            if (adj_strip < 0) continue;
-            const std::uint32_t adj_did = MakeDetId32(entry->layer, entry->axis, adj_strip);
-            if (det_seeds.count(SeedKey{d.event_key, adj_did}) > 0U) {
-              keep = true;
-              break;
-            }
+      if (cmap_ && entry != nullptr) {
+        for (int delta = -neighbor_radius_; delta <= neighbor_radius_; ++delta) {
+          if (delta == 0) continue;
+          const std::int32_t adj_strip = static_cast<std::int32_t>(entry->strip) + delta;
+          if (adj_strip < 0) continue;
+          const std::uint32_t adj_did = MakeDetId32(entry->layer, entry->axis, adj_strip);
+          if (std::binary_search(scratch.det_seeds.begin(), scratch.det_seeds.end(),
+                                 SeedKey{d.event_key, adj_did})) {
+            keep = true;
+            break;
           }
         }
-      }
-      if (!checked_physical) {
+      } else {
         const auto fields = UnpackElecId32(eid);
         for (int delta = -neighbor_radius_; delta <= neighbor_radius_; ++delta) {
           if (delta == 0) continue;
@@ -194,7 +269,8 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
           if (adj_ch < 0 || adj_ch >= 1024) continue;
           const std::uint32_t adj_eid =
               MakeElecId32(fields.board, fields.group, static_cast<std::uint16_t>(adj_ch));
-          if (elec_seeds.count(SeedKey{d.event_key, adj_eid}) > 0U) {
+          if (std::binary_search(scratch.elec_seeds.begin(), scratch.elec_seeds.end(),
+                                 SeedKey{d.event_key, adj_eid})) {
             keep = true;
             break;
           }

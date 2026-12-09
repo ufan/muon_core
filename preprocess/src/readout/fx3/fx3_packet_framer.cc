@@ -4,6 +4,7 @@
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/readout_edm.hh"
 #include "muon/pipeline/stage_registry.hh"
+#include "muon/preprocess/raw_chunk_source.hh"
 
 namespace muon::preprocess {
 
@@ -81,10 +82,17 @@ bool Fx3PacketFramer::Process(BatchFrame& frame,
       } else {
         ref.source_index = static_cast<std::uint8_t>(source_idx);
       }
-      auto& unwrapper = (ref.source_index < muon::wire::fx3::kMaxAdms)
-                            ? adm_unwrappers[ref.source_index]
-                            : ext_unwrappers[ref.source_index];
-      ref.unwrapped_ticks = unwrapper.Unwrap(meta.device_timestamp_ticks);
+      // Gate 32-bit timestamp unwrapper strictly on valid CRC-32 so bit-flipped corrupt frames
+      // never poison subsequent valid frames with a phantom 34.36 s wrap increment (HIGH-10).
+      if (meta.crc_ok) {
+        auto& unwrapper = (ref.source_index < muon::wire::fx3::kMaxAdms)
+                              ? adm_unwrappers[ref.source_index]
+                              : ext_unwrappers[ref.source_index];
+        ref.unwrapped_ticks =
+            unwrapper.UnwrapWithHostMono(meta.device_timestamp_ticks, host_mono_ns);
+      } else {
+        ref.unwrapped_ticks = 0U;
+      }
       base_offset += bytes.size;
       dst.push_back(ref);
     }
@@ -97,6 +105,12 @@ bool Fx3PacketFramer::Process(BatchFrame& frame,
     }
     if (slice.flags != 0U) {
       demuxer_.ResetStreamBoundary();
+      if ((slice.flags & kRawChunkFlagRunStart) != 0U) {
+        for (auto& u : adm_unwrappers_) {
+          u.Reset();
+        }
+        ext_unwrappers_.clear();
+      }
     }
     sink.base_offset = slice.stream_offset_bytes;
     sink.host_mono_ns = slice.host_mono_ns;

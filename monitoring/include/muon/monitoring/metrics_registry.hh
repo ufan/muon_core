@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 
+#include "muon/pipeline/node_metrics.hh"
+
 namespace muon::mon {
 
 // Portable cache-line alignment across x86_64 and ARM64 Cortex-A55 (GCC 9.3/10.3 C++17).
@@ -239,77 +241,37 @@ class AtomicStatAccum {
   std::atomic<std::uint64_t> max_bits_{0U};
 };
 
-// Cache-line-aligned per-worker slot for contention-free Taskflow / multi-thread updates.
+// Cache-line-aligned per-worker slot for contention-free oneTBB / multi-thread updates.
 template <typename T>
 struct alignas(kCacheLineBytes) PerWorkerSlot {
   T value{};
 };
 
-// Fixed-size lock-free 1D histogram with underflow and overflow bins.
-template <std::size_t NBins>
-class Hist1D {
+// pImpl-isolated Boost.Histogram 1D accumulator (ADR-021: <boost/histogram.hpp> stays in .cc).
+class BoostHist1D {
  public:
-  static_assert(NBins > 0U, "Hist1D requires NBins > 0");
+  BoostHist1D(std::size_t n_bins, double min_edge, double max_edge);
+  ~BoostHist1D();
 
-  Hist1D(double min_edge, double max_edge) noexcept
-      : min_edge_(min_edge),
-        max_edge_(max_edge > min_edge ? max_edge : (min_edge + 1.0)) {
-    Reset();
-  }
+  BoostHist1D(const BoostHist1D&) = delete;
+  BoostHist1D& operator=(const BoostHist1D&) = delete;
 
-  void Fill(double value) noexcept {
-    if (!std::isfinite(value)) {
-      return;
-    }
-    total_.fetch_add(1U, std::memory_order_relaxed);
-    if (value < min_edge_) {
-      underflow_.fetch_add(1U, std::memory_order_relaxed);
-      return;
-    }
-    if (value >= max_edge_) {
-      overflow_.fetch_add(1U, std::memory_order_relaxed);
-      return;
-    }
-    const double frac = (value - min_edge_) / (max_edge_ - min_edge_);
-    std::size_t idx = static_cast<std::size_t>(frac * static_cast<double>(NBins));
-    if (idx >= NBins) {
-      idx = NBins - 1U;
-    }
-    bins_[idx].fetch_add(1U, std::memory_order_relaxed);
-  }
-
-  [[nodiscard]] std::uint64_t BinCount(std::size_t idx) const noexcept {
-    return (idx < NBins) ? bins_[idx].load(std::memory_order_relaxed) : 0U;
-  }
-  [[nodiscard]] std::uint64_t Underflow() const noexcept {
-    return underflow_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] std::uint64_t Overflow() const noexcept {
-    return overflow_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] std::uint64_t Total() const noexcept {
-    return total_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] double min_edge() const noexcept { return min_edge_; }
-  [[nodiscard]] double max_edge() const noexcept { return max_edge_; }
-  [[nodiscard]] static constexpr std::size_t num_bins() noexcept { return NBins; }
-
-  void Reset() noexcept {
-    for (auto& b : bins_) {
-      b.store(0U, std::memory_order_relaxed);
-    }
-    underflow_.store(0U, std::memory_order_relaxed);
-    overflow_.store(0U, std::memory_order_relaxed);
-    total_.store(0U, std::memory_order_relaxed);
-  }
+  void Fill(double value) noexcept;
+  [[nodiscard]] std::uint64_t BinCount(std::size_t idx) const noexcept;
+  [[nodiscard]] std::uint64_t Underflow() const noexcept;
+  [[nodiscard]] std::uint64_t Overflow() const noexcept;
+  [[nodiscard]] std::uint64_t Total() const noexcept;
+  [[nodiscard]] double min_edge() const noexcept;
+  [[nodiscard]] double max_edge() const noexcept;
+  [[nodiscard]] std::size_t num_bins() const noexcept;
+  void Reset() noexcept;
+  [[nodiscard]] muon::pipeline::ExportedHist1D Snapshot(std::string id,
+                                                        std::string axis_name = {},
+                                                        std::string unit = {}) const;
 
  private:
-  double min_edge_{0.0};
-  double max_edge_{1.0};
-  std::array<std::atomic<std::uint64_t>, NBins> bins_{};
-  std::atomic<std::uint64_t> underflow_{0U};
-  std::atomic<std::uint64_t> overflow_{0U};
-  std::atomic<std::uint64_t> total_{0U};
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 // Scope 1: DAQ link, framing, continuity, and byte throughput metrics.
@@ -338,7 +300,7 @@ struct EventScopeMetrics {
   AtomicCounter coherent_burst_count{};
   AtomicGauge active_alerts{};
   AtomicCounter alerts_emitted{};
-  Hist1D<32> multiplicity_hist{0.0, 256.0};
+  BoostHist1D multiplicity_hist{64U, 0.0, 1024.0};
 };
 
 // Scope 3: Per-layer [layer][axis] occupancy, multiplicity, and coherent burst metrics.

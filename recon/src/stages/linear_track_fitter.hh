@@ -30,6 +30,7 @@ class LinearTrackFitter final : public muon::pipeline::IStage {
   std::size_t max_combinations_{4096U};
   bool allow_single_missing_plane_{true};
   double max_rmse_mm_{10.0};
+  double fiducial_half_width_mm_{215.0};
 };
 
 void RegisterLinearTrackFitterStage();

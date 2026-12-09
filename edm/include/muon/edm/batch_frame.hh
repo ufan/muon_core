@@ -235,10 +235,15 @@ class FrameDepot {
 
   [[nodiscard]] FrameLease TryAcquire() noexcept;
   [[nodiscard]] FrameLease AcquireBlocking(const std::atomic<bool>* stop_flag = nullptr) noexcept;
+  // Non-blocking acquisition for mid-graph EventDepots: returns a pooled frame when available,
+  // or dynamically grows the pool rather than blocking an active oneTBB worker thread.
+  [[nodiscard]] FrameLease AcquireOrGrow();
 
   void SetOnRecycle(RecycleCallback cb);
+  void NotifyWaiters() noexcept;
 
   [[nodiscard]] std::size_t capacity() const noexcept;
+  [[nodiscard]] std::size_t overflow_allocated() const noexcept;
   [[nodiscard]] std::size_t available() const noexcept;
   [[nodiscard]] std::size_t active_leases() const noexcept;
   [[nodiscard]] std::uint64_t total_acquired() const noexcept;

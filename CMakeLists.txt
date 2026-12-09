@@ -47,8 +47,12 @@ add_subdirectory(preprocess)
 add_subdirectory(recon)
 add_subdirectory(calibration)
 add_subdirectory(monitoring)
+add_subdirectory(qc)
 add_subdirectory(io)
 add_subdirectory(plugins/demo_voxel)
+add_subdirectory(plugins/track_fit_2d)
+add_subdirectory(plugins/clustering)
+add_subdirectory(plugins/mva_recon)
 add_subdirectory(cli)
 
 # Allow hardware-free calibration/dqm/preprocess CLIs to consume .mcap inputs via Muon::Io
@@ -73,6 +77,7 @@ target_link_libraries(muon_core_umbrella
     Muon::Recon
     Muon::Calibration
     Muon::Monitoring
+    Muon::Qc
     Muon::Io
 )
 
@@ -100,6 +105,7 @@ install(FILES
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/MuonCore
 )
 install(DIRECTORY configs/topologies/ DESTINATION ${CMAKE_INSTALL_DATADIR}/muon_core/topologies)
+install(DIRECTORY configs/qc/ DESTINATION ${CMAKE_INSTALL_DATADIR}/muon_core/qc)
 
 if(BUILD_TESTING)
   add_executable(muon_core_pipeline_integration_test
@@ -163,6 +169,48 @@ if(BUILD_TESTING)
     COMMAND muon_core_v2_features_test
   )
   set_tests_properties(core.v2_features_test PROPERTIES LABELS "core:v2")
+
+  add_executable(muon_core_phase3_science_audit_and_plugins_test
+    tests/phase3_science_audit_and_plugins_test.cc
+  )
+  muon_apply_compile_options(muon_core_phase3_science_audit_and_plugins_test)
+  target_compile_definitions(muon_core_phase3_science_audit_and_plugins_test
+    PRIVATE
+      MUON_CORE_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+      MUON_CORE_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/topologies"
+      MUON_LEGACY_SHENTIE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../legacy/config/shentie"
+      MUON_TRACK_FIT_2D_PLUGIN_PATH="$<TARGET_FILE:muon_track_fit_2d_plugin>"
+      MUON_CLUSTERING_PLUGIN_PATH="$<TARGET_FILE:muon_clustering_plugins>"
+  )
+  target_link_libraries(muon_core_phase3_science_audit_and_plugins_test
+    PRIVATE
+      Muon::Core
+      Muon::WireFx3
+      nlohmann_json::nlohmann_json
+      Catch2::Catch2WithMain
+  )
+  add_test(NAME core.phase3_science_audit_and_plugins_test
+    COMMAND muon_core_phase3_science_audit_and_plugins_test
+  )
+  set_tests_properties(core.phase3_science_audit_and_plugins_test PROPERTIES LABELS "core:phase3")
+
+  add_executable(muon_core_mixed_variants_and_tuning_test
+    tests/mixed_variants_and_tuning_test.cc
+  )
+  muon_apply_compile_options(muon_core_mixed_variants_and_tuning_test)
+  target_compile_definitions(muon_core_mixed_variants_and_tuning_test
+    PRIVATE
+      MUON_MVA_RECON_PLUGIN_PATH="$<TARGET_FILE:muon_mva_recon_plugin>"
+  )
+  target_link_libraries(muon_core_mixed_variants_and_tuning_test
+    PRIVATE
+      Muon::Core
+      Catch2::Catch2WithMain
+  )
+  add_test(NAME core.mixed_variants_and_tuning_test
+    COMMAND muon_core_mixed_variants_and_tuning_test
+  )
+  set_tests_properties(core.mixed_variants_and_tuning_test PROPERTIES LABELS "core:variants")
 
   add_test(NAME core.package_consumer
     COMMAND ${CMAKE_COMMAND}

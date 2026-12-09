@@ -1,0 +1,1141 @@
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include <muon/wire/fx3/common.hh>
+
+#include "muon/calibration/calibration_stages.hh"
+#include "muon/calibration/threshold_builder.hh"
+#include "muon/conditions/cached_iov_resolver.hh"
+#include "muon/conditions/channel_map.hh"
+#include "muon/conditions/conditions_store.hh"
+#include "muon/conditions/detector_alignment.hh"
+#include "muon/conditions/detector_geometry.hh"
+#include "muon/edm/batch_frame.hh"
+#include "muon/edm/canonical_tracks.hh"
+#include "muon/edm/column_schema.hh"
+#include "muon/edm/ids.hh"
+#include "muon/edm/planar_edm.hh"
+#include "muon/edm/readout_edm.hh"
+#include "muon/edm/sha256.hh"
+#include "muon/io/data_sinks.hh"
+#include "muon/io/data_sources.hh"
+#include "muon/monitoring/monitoring_stages.hh"
+#include "muon/pipeline/node_metrics.hh"
+#include "muon/pipeline/pipeline_compiler.hh"
+#include "muon/pipeline/stage_registry.hh"
+#include "muon/preprocess/fx3_board_frame_decoder.hh"
+#include "muon/preprocess/hit_calibrator.hh"
+#include "muon/preprocess/preprocess_stages.hh"
+#include "muon/preprocess/raw_chunk_source.hh"
+#include "muon/recon/cosmic_track_aligner.hh"
+#include "muon/recon/recon_stages.hh"
+#include "muon/recon/track_fit_math.hh"
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace muon::edm;
+using namespace muon::pipeline;
+
+void RegisterAllBuiltins() {
+  RegisterBuiltinEdmColumns();
+  muon::preprocess::RegisterPreprocessStages();
+  muon::recon::RegisterReconStages();
+  muon::calibration::RegisterCalibrationStages();
+  muon::monitoring::RegisterMonitoringStages();
+}
+
+std::string MakeScratchDir(const char* tag) {
+  const auto p = fs::temp_directory_path() /
+                 ("muon_phase3_" + std::string(tag) + "_" +
+                  std::to_string(static_cast<long>(::getpid())));
+  fs::create_directories(p);
+  return p.string();
+}
+
+bool DeclareStagePortsInSchema(const IStage& stage,
+                               std::string_view owner,
+                               BatchSchema& schema,
+                               std::string& err) {
+  const auto desc = stage.Describe();
+  for (const auto& p : desc.ports) {
+    if (p.is_output && schema.FindSlot(p.default_tag) == kInvalidSlotId) {
+      if (schema.DeclareColumn(p.default_tag, p.type_name, owner, &err) == kInvalidSlotId) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void AppendBe16(std::vector<std::byte>& out, std::uint16_t v) {
+  out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+  out.push_back(static_cast<std::byte>(v & 0xFFU));
+}
+
+void AppendBe32(std::vector<std::byte>& out, std::uint32_t v) {
+  out.push_back(static_cast<std::byte>((v >> 24U) & 0xFFU));
+  out.push_back(static_cast<std::byte>((v >> 16U) & 0xFFU));
+  out.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+  out.push_back(static_cast<std::byte>(v & 0xFFU));
+}
+
+void WriteBe32(std::byte* dst, std::uint32_t v) noexcept {
+  dst[0] = static_cast<std::byte>((v >> 24U) & 0xFFU);
+  dst[1] = static_cast<std::byte>((v >> 16U) & 0xFFU);
+  dst[2] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+  dst[3] = static_cast<std::byte>(v & 0xFFU);
+}
+
+std::vector<std::byte> BuildSyntheticUsbFrame(
+    std::uint8_t adm_index,
+    std::uint8_t trigger_mode,
+    std::uint16_t frame_index,
+    std::uint32_t trigger_id,
+    std::uint32_t dcm_sync_id,
+    std::uint32_t adm_sync_id,
+    std::uint32_t dev_ts,
+    const std::vector<std::pair<std::uint8_t, std::uint32_t>>& chip0_hits,
+    bool corrupt_crc = false) {
+  std::vector<std::byte> chip_payload;
+  const auto word_count = static_cast<std::uint8_t>(4U + chip0_hits.size());
+  chip_payload.push_back(std::byte{0xFA});
+  chip_payload.push_back(std::byte{0x00});
+  chip_payload.push_back(std::byte{0x01});
+  chip_payload.push_back(static_cast<std::byte>(word_count));
+  AppendBe32(chip_payload, 0x000A6123U);
+  for (const auto& h : chip0_hits) {
+    const std::uint32_t word =
+        (static_cast<std::uint32_t>(h.first) << 24U) | (h.second & 0x00FFFFFFU);
+    AppendBe32(chip_payload, word);
+  }
+  AppendBe32(chip_payload, 0x8103C111U);
+  AppendBe32(chip_payload, 0x8280010FU);
+  AppendBe32(chip_payload, 0x83AC0837U);
+
+  const auto adm_byte_len = static_cast<std::uint32_t>(chip_payload.size());
+  const auto adm_len_words = static_cast<std::uint16_t>((adm_byte_len / 4U) + 5U);
+
+  std::vector<std::byte> frame;
+  frame.reserve(28U + chip_payload.size() + 16U);
+  frame.push_back(std::byte{0xFF});
+  frame.push_back(std::byte{0xAB});
+  frame.push_back(std::byte{0x53});
+  frame.push_back(static_cast<std::byte>(trigger_mode));
+  AppendBe16(frame, frame_index);
+  frame.push_back(std::byte{0xD4});
+  frame.push_back(static_cast<std::byte>(adm_index));
+  AppendBe32(frame, dcm_sync_id);
+  AppendBe16(frame, 0xAC0FU);
+  AppendBe16(frame, adm_len_words);
+  AppendBe32(frame, trigger_id);
+  AppendBe32(frame, adm_sync_id);
+  AppendBe32(frame, adm_byte_len);
+  frame.insert(frame.end(), chip_payload.begin(), chip_payload.end());
+  AppendBe32(frame, 0xFFFEAAAAU);
+  AppendBe32(frame, dev_ts);
+  AppendBe32(frame, 0xFFCC0000U);
+  AppendBe32(frame, 0x00000000U);
+
+  std::uint32_t crc = ComputeCrc32Mpeg2(frame.data(), frame.size() - 4U);
+  if (corrupt_crc) {
+    crc ^= 0xDEADBEEFU;
+  }
+  WriteBe32(frame.data() + frame.size() - 4U, crc);
+  return frame;
+}
+
+class CollectOutputSink final : public IDataSink {
+ public:
+  std::mutex mu;
+  std::vector<EventHeader> events;
+  std::vector<Track> tracks;
+  std::vector<FusedEvent> fused;
+
+  std::string_view Name() const noexcept override { return "CollectOutputSink"; }
+  bool Open(const BatchSchema& s, std::string&) override {
+    ev_slot_ = s.FindSlot("events");
+    tr_slot_ = s.FindSlot("tracks.world");
+    if (tr_slot_ == kInvalidSlotId) {
+      tr_slot_ = s.FindSlot("tracks");
+    }
+    fused_slot_ = s.FindSlot("events.fused");
+    return true;
+  }
+  bool Consume(const BatchFrame& f, std::string&) override {
+    std::lock_guard<std::mutex> lock(mu);
+    if (ev_slot_ != kInvalidSlotId && f.SlotWritten(ev_slot_)) {
+      const auto& col = f.ConstColumn<EventHeader>(ev_slot_);
+      events.insert(events.end(), col.rows().begin(), col.rows().end());
+    }
+    if (tr_slot_ != kInvalidSlotId && f.SlotWritten(tr_slot_)) {
+      const auto& col = f.ConstColumn<Track>(tr_slot_);
+      tracks.insert(tracks.end(), col.rows().begin(), col.rows().end());
+    }
+    if (fused_slot_ != kInvalidSlotId && f.SlotWritten(fused_slot_)) {
+      const auto& col = f.ConstColumn<FusedEvent>(fused_slot_);
+      fused.insert(fused.end(), col.rows().begin(), col.rows().end());
+    }
+    return true;
+  }
+  bool Close(std::string&) override { return true; }
+
+ private:
+  SlotId ev_slot_{kInvalidSlotId};
+  SlotId tr_slot_{kInvalidSlotId};
+  SlotId fused_slot_{kInvalidSlotId};
+};
+
+}  // namespace
+
+TEST_CASE("Phase 1-3 Guideline #1: Unified Boost.Histogram NodeMetrics precision & NaN immunity",
+          "[phase3][histogram]") {
+  NodeMetrics metrics("stage_a", "TestStage", MetricsMode::kPhysicsHist);
+
+  // Concurrent multi-thread latency + physics histogram filling with NaN / Inf values mixed in.
+  std::vector<std::thread> workers;
+  for (int tid = 0; tid < 4; ++tid) {
+    workers.emplace_back([&, tid]() {
+      for (int i = 0; i < 250; ++i) {
+        // Constant 100 us = 100,000 ns calls.
+        metrics.RecordCall(4U, 2U, 100000ULL, true);
+        metrics.ObservePhysics("charge_fc", static_cast<double>((tid * 10 + i) % 100), 0.0, 100.0,
+                               50U);
+      }
+      // Inject non-finite values: must be safely ignored with zero crash or entry count corruption.
+      metrics.ObservePhysics("charge_fc", std::numeric_limits<double>::quiet_NaN(), 0.0, 100.0, 50U);
+      metrics.ObservePhysics("charge_fc", std::numeric_limits<double>::infinity(), 0.0, 100.0, 50U);
+      metrics.ObservePhysics("charge_fc", -std::numeric_limits<double>::infinity(), 0.0, 100.0,
+                             50U);
+      metrics.ObservePhysics("charge_fc", -5.0, 0.0, 100.0, 50U);   // underflow
+      metrics.ObservePhysics("charge_fc", 150.0, 0.0, 100.0, 50U);  // overflow
+    });
+  }
+  for (auto& t : workers) t.join();
+
+  const auto snap = metrics.Snapshot();
+  REQUIRE(snap.frames_in == 1000U);
+  // 2560-bin Log2Transform Boost.Histogram resolves 100.0 us within 0.55% (< 1.1 us).
+  REQUIRE(snap.p50_exec_us == Catch::Approx(100.0).epsilon(0.015));
+  REQUIRE(snap.p95_exec_us == Catch::Approx(100.0).epsilon(0.015));
+  REQUIRE(snap.p99_exec_us == Catch::Approx(100.0).epsilon(0.015));
+
+  std::uint64_t coarse_sum = 0U;
+  for (const auto c : snap.latency_log2_ns_bins) coarse_sum += c;
+  REQUIRE(coarse_sum == 1000U);
+
+  REQUIRE(snap.physics_hists.size() == 1U);
+  const auto& h = snap.physics_hists[0];
+  REQUIRE(h.name == "charge_fc");
+  REQUIRE(h.entries == 1008U);  // 1000 in-range + 4 underflow + 4 overflow; NaN/Inf excluded!
+  REQUIRE(h.underflow == 4U);
+  REQUIRE(h.overflow == 4U);
+}
+
+TEST_CASE("Phase 1-3 Guideline #5 & HIGH-01/06/12: GasGainNormalizer Townsend division & IOV cache",
+          "[phase3][gain][conditions]") {
+  RegisterAllBuiltins();
+  const std::string scratch = MakeScratchDir("gain_iov");
+  std::string err;
+
+  auto store = std::make_shared<muon::conditions::SqliteConditionsStore>();
+  REQUIRE(store->Open(scratch + "/cond_store", err));
+
+  // Verify CachedIovResolver executes only 1 SQLite query across repeated batch timestamps in IOV,
+  // and supports non-UTC (ts == 0) latest-causal fallback.
+  const std::string env_json = R"({
+    "schema_version": 1,
+    "box_temperature_c": 40.0,
+    "box_pressure_gauge_kpa": 0.0,
+    "ambient_baro_kpa": 101.325,
+    "mean_mesh_voltage_v": 880.0,
+    "mesh_voltages_v": [880.0, 885.0, 880.0]
+  })";
+  std::string env_sha;
+  REQUIRE(store->PutBlob("gas_gain_env", env_json, R"({"schema_version":1,"kind":"gas_gain_env"})",
+                         env_sha, err, "json.v1"));
+
+  muon::conditions::IovRecord iov{};
+  iov.subsystem = "gas_gain_env";
+  iov.tag = "default";
+  iov.valid_from_ns = 1700000000000000000LL;
+  iov.blob_sha256 = env_sha;
+  iov.run_id = "run-1";
+  iov.campaign_id = "camp-1";
+  iov.revision = 1;
+  iov.origin_tier = "online_causal";
+  std::int64_t iov_id = 0;
+  REQUIRE(store->PublishIov(iov, iov_id, err));
+
+  muon::conditions::CachedIovResolver<double> cache_probe(
+      store, "gas_gain_env", "default",
+      [](const muon::conditions::BlobRecord& b, const muon::conditions::IovRecord&, double& out,
+         std::string&) {
+        const auto j = nlohmann::json::parse(b.bytes);
+        out = j.value("box_temperature_c", 25.0);
+        return true;
+      });
+  std::shared_ptr<const double> val;
+  for (int i = 0; i < 20; ++i) {
+    REQUIRE(cache_probe.Resolve(1700000005000000000LL + i * 1000000LL, val, err));
+    REQUIRE(val != nullptr);
+    REQUIRE(*val == Catch::Approx(40.0));
+  }
+  REQUIRE(cache_probe.store_queries() == 1U);
+  REQUIRE(cache_probe.blob_parses() == 1U);
+
+  // Non-UTC ts == 0 fallback resolves the active latest causal IOV cleanly.
+  muon::conditions::CachedIovResolver<double> offline_probe(
+      store, "gas_gain_env", "default",
+      [](const muon::conditions::BlobRecord& b, const muon::conditions::IovRecord&, double& out,
+         std::string&) {
+        const auto j = nlohmann::json::parse(b.bytes);
+        out = j.value("box_temperature_c", 25.0);
+        return true;
+      });
+  REQUIRE(offline_probe.Resolve(0LL, val, err));
+  REQUIRE(val != nullptr);
+  REQUIRE(*val == Catch::Approx(40.0));
+
+  // Verify GasGainNormalizer divides raw signal by Townsend factor > 1 at T=40 C (matching
+  // HitCalibrator::CalibrateFrame) and fails fast on missing explicit gain_csv.
+  BatchSchema schema;
+  REQUIRE(schema.DeclareColumn("digis.cm", CalibDigi::kTypeName, "src", &err) != kInvalidSlotId);
+  auto stage = StageRegistry::Instance().Create("GasGainNormalizer");
+  REQUIRE(stage != nullptr);
+  REQUIRE(DeclareStagePortsInSchema(*stage, "gain", schema, err));
+
+  auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
+  REQUIRE(muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR, *geom,
+                                                                    err));
+  auto ch_map = std::make_shared<muon::conditions::ChannelMap>();
+  REQUIRE(geom->LoadChannelMapFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR, *ch_map, err));
+
+  ConditionsBundle cond;
+  cond.detector_model = "shentie";
+  cond.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
+  cond.channel_map = ch_map;
+  cond.geometry = geom;
+  cond.conditions_store = store;
+
+  // Fail-fast on non-existent explicit gain_csv (HIGH-12).
+  {
+    StageConfig bad_cfg;
+    bad_cfg.id = "gain";
+    bad_cfg.type = "GasGainNormalizer";
+    bad_cfg.params.Set("gain_csv", scratch + "/does_not_exist.csv");
+    std::string bad_err;
+    REQUIRE_FALSE(stage->Configure(bad_cfg, cond, schema, bad_err));
+  }
+
+  StageConfig ok_cfg;
+  ok_cfg.id = "gain";
+  ok_cfg.type = "GasGainNormalizer";
+  REQUIRE(stage->Configure(ok_cfg, cond, schema, err));
+
+  const double expected_f0 =
+      muon::preprocess::ComputeTownsendGainScaleFactor(40.0, 0.0, 101.325, 880.0);
+  const double expected_f1 =
+      muon::preprocess::ComputeTownsendGainScaleFactor(40.0, 0.0, 101.325, 885.0);
+  REQUIRE(expected_f0 > 1.05);
+  REQUIRE(expected_f1 > expected_f0);
+
+  BatchFrame frame(schema);
+  frame.set_timestamp_ns(1700000010000000000ULL);
+  auto& in = frame.MutableColumn<CalibDigi>(schema.FindSlot("digis.cm"));
+
+  // Pick one mapped channel on layer 0 and one mapped channel on layer 1 from shentie ChannelMap.
+  CalibDigi d0{};
+  CalibDigi d1{};
+  char axis_l0 = 'X';
+  char axis_l1 = 'X';
+  bool found_l0 = false;
+  bool found_l1 = false;
+  for (std::uint8_t adm = 0; adm < 3U && (!found_l0 || !found_l1); ++adm) {
+    for (std::uint8_t chip = 0; chip < 6U && (!found_l0 || !found_l1); ++chip) {
+      for (std::uint8_t ch = 0; ch < 128U && (!found_l0 || !found_l1); ++ch) {
+        const auto* m = ch_map->Lookup(adm, chip, ch);
+        if (m != nullptr && m->connected) {
+          if (m->layer == 0 && !found_l0) {
+            d0.adm = adm;
+            d0.chip = chip;
+            d0.ch = ch;
+            d0.elec_id32 = MakeFx3ElecId(adm, chip, ch);
+            d0.signal_adc = 1000.0f;
+            d0.sn_ratio = 10.0f;
+            d0.pedestal_sigma = 100.0f;
+            axis_l0 = m->axis;
+            found_l0 = true;
+          } else if (m->layer == 1 && !found_l1) {
+            d1.adm = adm;
+            d1.chip = chip;
+            d1.ch = ch;
+            d1.elec_id32 = MakeFx3ElecId(adm, chip, ch);
+            d1.signal_adc = 1000.0f;
+            d1.sn_ratio = 10.0f;
+            d1.pedestal_sigma = 100.0f;
+            axis_l1 = m->axis;
+            found_l1 = true;
+          }
+        }
+      }
+    }
+  }
+  REQUIRE(found_l0);
+  REQUIRE(found_l1);
+  in.push_back(d0);
+  in.push_back(d1);
+  frame.CommitSlotWritten(schema.FindSlot("digis.cm"));
+
+  NodeMetrics nm("gain", "GasGainNormalizer", MetricsMode::kBasic);
+  StageExecContext ctx;
+  ctx.metrics = &nm;
+  REQUIRE(stage->Process(frame, ctx, err));
+
+  const auto& out = frame.ConstColumn<CalibDigi>(schema.FindSlot("digis.gain"));
+  REQUIRE(out.size() == 2U);
+  const double expected_fc_l0 = geom->AdcToChargeFc(0, axis_l0, 1000.0 / expected_f0);
+  const double expected_fc_l1 = geom->AdcToChargeFc(1, axis_l1, 1000.0 / expected_f1);
+  // Division stabilizes warm-gas avalanche boost: normalized gain_scale < 1.0 and charge_fc matches!
+  REQUIRE(out[0].gain_scale == Catch::Approx(1.0 / expected_f0).epsilon(1e-4));
+  REQUIRE(out[1].gain_scale == Catch::Approx(1.0 / expected_f1).epsilon(1e-4));
+  REQUIRE(out[0].charge_fc == Catch::Approx(expected_fc_l0).epsilon(1e-4));
+  REQUIRE(out[1].charge_fc == Catch::Approx(expected_fc_l1).epsilon(1e-4));
+  // Raw signal_adc & S/N remain unscaled so ZeroSuppressor electronic noise threshold stays exact!
+  REQUIRE(out[0].signal_adc == Catch::Approx(1000.0f));
+  REQUIRE(out[0].sn_ratio == Catch::Approx(10.0f));
+
+  fs::remove_all(scratch);
+}
+
+TEST_CASE("Phase 1-3 Guideline #4 & HIGH-02/03: Coupled 3D track fit vs 2D offset-only plugin",
+          "[phase3][tracking][plugins]") {
+  RegisterAllBuiltins();
+  std::string err;
+
+  // 1. Rotated middle layer (dphi = +3 deg = 0.0523599 rad) + 5-of-6 single-axis 1D measurement
+  // near detector edge y = +160 mm: coupled 4x4 3D track fit recovers exact line with <0.02 mm
+  // residual and populates full 4x4 covariance including off-diagonal cov_x0_y0!
+  const double z_vals[3] = {424.0, 212.0, 0.0};
+  const double true_x0 = -35.0;
+  const double true_kx = 0.12;
+  const double true_y0 = 160.0;
+  const double true_ky = -0.08;
+  const double phi1 = 3.0 * muon::recon::kPi / 180.0;
+  const double c1 = std::cos(phi1);
+  const double s1 = std::sin(phi1);
+
+  std::array<SpacePoint, 3> sps{};
+  // Layer 0: full 2D point (unrotated)
+  sps[0].layer = 0;
+  sps[0].x_mm = true_x0 + true_kx * z_vals[0];
+  sps[0].y_mm = true_y0 + true_ky * z_vals[0];
+  sps[0].z_mm = z_vals[0];
+  sps[0].cov_xx = 0.16f;
+  sps[0].cov_yy = 0.16f;
+  sps[0].cov_xy = 0.0f;
+  sps[0].cov_zz = 0.25f;
+
+  // Layer 1: rotated 2D space point with non-zero cov_xy from asymmetric X/Y cluster sigmas
+  sps[1].layer = 1;
+  sps[1].x_mm = true_x0 + true_kx * z_vals[1];
+  sps[1].y_mm = true_y0 + true_ky * z_vals[1];
+  sps[1].z_mm = z_vals[1];
+  const double vx = 0.09;  // 0.3 mm
+  const double vy = 0.81;  // 0.9 mm
+  sps[1].cov_xx = static_cast<float>(c1 * c1 * vx + s1 * s1 * vy);
+  sps[1].cov_yy = static_cast<float>(s1 * s1 * vx + c1 * c1 * vy);
+  sps[1].cov_xy = static_cast<float>(s1 * c1 * (vx - vy));
+  sps[1].cov_zz = 0.25f;
+
+  // Layer 2: 5-of-6 single-axis X-only measurement (y missing -> dummy y=0, exact 1D projection!)
+  sps[2].layer = 2;
+  sps[2].x_mm = true_x0 + true_kx * z_vals[2];
+  sps[2].y_mm = 0.0;  // far from true y = 160 mm! Old 1e6 dummy variance pulled y by ~0.04 mm.
+  sps[2].z_mm = z_vals[2];
+  sps[2].meas_angle_rad = 0.0f;
+  sps[2].meas_sigma_mm = 0.4f;
+  sps[2].cov_xx = 0.16f;
+  sps[2].cov_yy = 1.0e6f;
+  sps[2].cov_zz = 0.25f;
+  sps[2].quality_flags =
+      static_cast<std::uint16_t>(kSpacePointSingleAxisX | kSpacePoint1DProjected);
+
+  std::vector<const SpacePoint*> ptrs = {&sps[0], &sps[1], &sps[2]};
+  muon::recon::TrackFitOptions opts;
+  opts.allow_single_missing_plane = true;
+
+  Track tr3d{};
+  REQUIRE(muon::recon::FitCoupled3dTrackFromPoints(ptrs, opts, tr3d));
+  REQUIRE(tr3d.x0_mm == Catch::Approx(true_x0).margin(1e-4));
+  REQUIRE(tr3d.kx == Catch::Approx(true_kx).margin(1e-6));
+  REQUIRE(tr3d.y0_mm == Catch::Approx(true_y0).margin(1e-4));
+  REQUIRE(tr3d.ky == Catch::Approx(true_ky).margin(1e-6));
+  REQUIRE(tr3d.cov_x0_x0 > 0.0);
+  REQUIRE(tr3d.cov_kx_kx > 0.0);
+  REQUIRE(tr3d.cov_y0_y0 > 0.0);
+  REQUIRE(tr3d.cov_ky_ky > 0.0);
+  REQUIRE(std::fabs(tr3d.cov_x0_y0) > 1e-6f);  // Rotated cov_xy induces real X-Y correlation!
+
+  // 2. Dynamically load libmuon_track_fit_2d_plugin.so and execute T7_planar_2d_offset_only.toml!
+  REQUIRE(StageRegistry::Instance().LoadPlugin(MUON_TRACK_FIT_2D_PLUGIN_PATH, err));
+  REQUIRE(StageRegistry::Instance().HasStage("Decoupled2dLinearTrackFitter"));
+  REQUIRE(StageRegistry::Instance().HasStage("Decoupled2dRansacTrackFitter"));
+
+  const std::string t7_toml =
+      std::string(MUON_CORE_TOPOLOGIES_DIR) + "/T7_planar_2d_offset_only.toml";
+  const std::string f2_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
+  PipelineConfig cfg;
+  REQUIRE(LoadPipelineConfigFromToml(t7_toml, cfg, err));
+  cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
+  cfg.plugins = {MUON_TRACK_FIT_2D_PLUGIN_PATH};
+
+  std::unique_ptr<CompiledPipeline> pipe;
+  REQUIRE(PipelineCompiler::Compile(cfg, {}, pipe, err));
+  REQUIRE(pipe->AttachSource("primary", std::make_shared<muon::io::RawDatFileSource>(f2_dat, 32U),
+                             err));
+  auto sink = std::make_shared<CollectOutputSink>();
+  REQUIRE(pipe->AttachSink("default", sink, err));
+  REQUIRE(pipe->Run(err));
+  REQUIRE(!sink->tracks.empty());
+  for (const auto& t : sink->tracks) {
+    // Decoupled 2D fit keeps off-diagonal X-Y covariances identically zero while filling diagonal.
+    REQUIRE(t.cov_x0_x0 > 0.0);
+    REQUIRE(t.cov_y0_y0 > 0.0);
+    REQUIRE(t.cov_x0_y0 == 0.0f);
+  }
+}
+
+TEST_CASE("Phase 1-3 HIGH-04/07/08: 4-pi SiteFrameTransformer, burst FrameDepot, sliding window join",
+          "[phase3][world][pipeline]") {
+  RegisterAllBuiltins();
+  std::string err;
+
+  // 1. HIGH-04: Horizontal (90 deg pitch) and downward (120 deg pitch) 4-pi world transformation.
+  {
+    Track horiz{};
+    horiz.x0_mm = 10.0;
+    horiz.y0_mm = -20.0;
+    horiz.kx = 0.0;
+    horiz.ky = 0.0;
+    horiz.dir_x = 0.0f;
+    horiz.dir_y = 0.0f;
+    horiz.dir_z = 1.0f;
+    horiz.cov_x0_x0 = 0.25;
+    horiz.cov_kx_kx = 1e-4;
+    horiz.cov_y0_y0 = 0.25;
+    horiz.cov_ky_ky = 1e-4;
+    // Rotate +90 deg around X axis: local +Z maps to world -Y (horizontal pointing!).
+    muon::recon::TransformTrackToWorldFrame({90.0, 0.0, 0.0}, {100.0, 200.0, 300.0}, horiz);
+    REQUIRE(horiz.frame_id == kTrackFrameWorld);
+    REQUIRE(std::isfinite(horiz.x0_mm));
+    REQUIRE(std::isfinite(horiz.kx));
+    REQUIRE(horiz.theta_deg == Catch::Approx(90.0).margin(1e-4));
+    REQUIRE(horiz.dir_z == Catch::Approx(0.0f).margin(1e-5f));
+    REQUIRE(horiz.dir_y == Catch::Approx(-1.0f).margin(1e-5f));
+
+    Track down{};
+    down.dir_x = 0.0f;
+    down.dir_y = 0.0f;
+    down.dir_z = 1.0f;
+    muon::recon::TransformTrackToWorldFrame({120.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, down);
+    REQUIRE(down.dir_z < 0.0f);
+    REQUIRE(down.theta_deg == Catch::Approx(120.0).margin(1e-4));
+  }
+
+  // 2. HIGH-07: TriggerEventBuilder burst emitting > event_depot_capacity frames at workers=1
+  // without deadlocking thanks to FrameDepot::AcquireOrGrow()!
+  {
+    const std::string f2_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
+    const std::string t1_toml = std::string(MUON_CORE_TOPOLOGIES_DIR) + "/T1_standard_muon.toml";
+    PipelineConfig cfg;
+    REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
+    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
+    cfg.workers = 1U;
+    cfg.readout_depot_capacity = 2U;
+    cfg.event_depot_capacity = 2U;  // Tiny depot capacity!
+    cfg.max_inflight = 2U;
+    for (auto& st : cfg.stages) {
+      if (st.id == "event_builder") {
+        // 110 triggers in single batch with events_per_frame = 4 -> 28 frames emitted in 1 call!
+        st.params.Set("events_per_frame", "4");
+      }
+    }
+    std::unique_ptr<CompiledPipeline> pipe;
+    REQUIRE(PipelineCompiler::Compile(cfg, {}, pipe, err));
+    REQUIRE(pipe->AttachSource("primary",
+                               std::make_shared<muon::io::RawDatFileSource>(f2_dat, 400U), err));
+    auto sink = std::make_shared<CollectOutputSink>();
+    REQUIRE(pipe->AttachSink("default", sink, err));
+    REQUIRE(pipe->Run(err));
+    REQUIRE(sink->events.size() == 110U);
+    REQUIRE(pipe->DepotStats().readout_active == 0U);
+    REQUIRE(pipe->DepotStats().event_active == 0U);
+  }
+
+  // 3. HIGH-08: TimestampWindowJoinHandle sliding-window join between 20 Hz primary track stream
+  // and 1 Hz auxiliary pose stream preserves 100% of all 20 primary track batches!
+  {
+    class TimedTrackSource final : public IDataSource {
+     public:
+      std::string_view Name() const noexcept override { return "TimedTrackSource"; }
+      bool DeclareOutputColumns(BatchSchema& s, std::string_view owner,
+                                std::string& e) const override {
+        return s.DeclareColumn("tracks.world", Track::kTypeName, owner, &e) != kInvalidSlotId;
+      }
+      bool Open(const BatchSchema& s, std::string&) override {
+        slot_ = s.FindSlot("tracks.world");
+        idx_ = 0U;
+        return slot_ != kInvalidSlotId;
+      }
+      bool NextBatch(BatchFrame& f, std::uint64_t& bid, std::uint64_t& seq, std::uint64_t& ekey,
+                     bool& eof, std::string&) override {
+        if (idx_ >= 20U) {
+          eof = true;
+          return true;
+        }
+        // 20 Hz primary stream: every 50 ms starting at 1.000 s.
+        const std::uint64_t ts_ns = 1000000000ULL + idx_ * 50000000ULL;
+        bid = idx_;
+        seq = idx_;
+        ekey = ts_ns;
+        f.set_timestamp_ns(ts_ns);
+        auto& col = f.MutableColumn<Track>(slot_);
+        col.clear_keep_capacity();
+        Track t{};
+        t.event_key = idx_;
+        t.t0_ns = ts_ns;
+        t.dir_z = 1.0f;
+        col.push_back(t);
+        f.CommitSlotWritten(slot_);
+        ++idx_;
+        return true;
+      }
+      void Close() noexcept override {}
+      std::uint64_t TotalBatchesRead() const noexcept override { return idx_; }
+
+     private:
+      SlotId slot_{kInvalidSlotId};
+      std::size_t idx_{0U};
+    };
+
+    class SlowPoseSource final : public IDataSource {
+     public:
+      std::string_view Name() const noexcept override { return "SlowPoseSource"; }
+      bool DeclareOutputColumns(BatchSchema& s, std::string_view owner,
+                                std::string& e) const override {
+        return s.DeclareColumn("aux.samples", AuxSensorSample::kTypeName, owner, &e) !=
+               kInvalidSlotId;
+      }
+      bool Open(const BatchSchema& s, std::string&) override {
+        slot_ = s.FindSlot("aux.samples");
+        idx_ = 0U;
+        return slot_ != kInvalidSlotId;
+      }
+      bool NextBatch(BatchFrame& f, std::uint64_t& bid, std::uint64_t& seq, std::uint64_t& ekey,
+                     bool& eof, std::string&) override {
+        if (idx_ >= 2U) {
+          eof = true;
+          return true;
+        }
+        // 1 Hz slow pose stream: samples at 1.000 s and 2.000 s.
+        const std::uint64_t ts_ns = 1000000000ULL + idx_ * 1000000000ULL;
+        bid = 1000U + idx_;
+        seq = idx_;
+        ekey = ts_ns;
+        f.set_timestamp_ns(ts_ns);
+        auto& col = f.MutableColumn<AuxSensorSample>(slot_);
+        col.clear_keep_capacity();
+        AuxSensorSample s{};
+        s.timestamp_ns = ts_ns;
+        s.pos_x_mm = 50.0;   // +50 mm X offset
+        s.roll_deg = 10.0;   // +10 deg roll
+        col.push_back(s);
+        f.CommitSlotWritten(slot_);
+        ++idx_;
+        return true;
+      }
+      void Close() noexcept override {}
+      std::uint64_t TotalBatchesRead() const noexcept override { return idx_; }
+
+     private:
+      SlotId slot_{kInvalidSlotId};
+      std::size_t idx_{0U};
+    };
+
+    const std::string join_toml = R"(
+[pipeline]
+name = "test_sliding_window_join"
+workers = 2
+
+[[sources]]
+id = "fast_tracks"
+kind = "edm"
+
+[[sources]]
+id = "slow_pose"
+kind = "edm"
+
+[[stages]]
+id = "sync"
+type = "MultiSourceSynchronizer"
+from = ["fast_tracks", "slow_pose"]
+params = { join_mode = "timestamp_ns", window_ns = 600000000 }
+
+[[outputs]]
+id = "default"
+kind = "jsonl"
+from = "sync"
+columns = ["events.fused"]
+)";
+
+    PipelineConfig cfg;
+    REQUIRE(LoadPipelineConfigFromTomlString(join_toml, ".", cfg, err));
+    CompileOptions copts;
+    copts.preattached_sources["fast_tracks"] = std::make_shared<TimedTrackSource>();
+    copts.preattached_sources["slow_pose"] = std::make_shared<SlowPoseSource>();
+
+    std::unique_ptr<CompiledPipeline> pipe;
+    REQUIRE(PipelineCompiler::Compile(cfg, copts, pipe, err));
+    auto sink = std::make_shared<CollectOutputSink>();
+    REQUIRE(pipe->AttachSink("default", sink, err));
+    REQUIRE(pipe->Run(err));
+    // All 20 primary track frames survive and receive 6-DOF pose translation + rotation!
+    REQUIRE(sink->fused.size() == 20U);
+    for (const auto& fe : sink->fused) {
+      REQUIRE(fe.world_x0_mm == Catch::Approx(50.0).margin(1e-3));
+      REQUIRE(std::fabs(fe.dir_y) > 0.15);  // 10 deg roll rotated dir_z into dir_y!
+    }
+  }
+}
+
+TEST_CASE("Phase 1-3 Guideline #6 & HIGH-05/10/11: sync_id warning, CRC unwrapper, ThresholdBuilder",
+          "[phase3][fx3][calibration]") {
+  RegisterAllBuiltins();
+  std::string err;
+
+  // 1. Guideline #6: dcm_sync_id != adm_sync_id is a diagnostic warning only (trigger_id is ground
+  // truth), so Adas1128Decoder preserves all hits and increments `sync_mismatch_warnings`.
+  // 2. HIGH-10: A CRC-corrupted frame with garbage device_timestamp_ticks = 0xFFFFFF00 must NOT
+  // advance the 125 MHz wrap counter for subsequent valid frames!
+  {
+    const auto f_ok1 = BuildSyntheticUsbFrame(0, 0x0B, 1, 100U, 50U, 50U, 1000U, {{10, 12000U}});
+    const auto f_bad_crc = BuildSyntheticUsbFrame(0, 0x0B, 2, 101U, 51U, 51U, 0xFFFFFF00U,
+                                                  {{10, 12000U}}, /*corrupt_crc=*/true);
+    const auto f_unsync_syncid =
+        BuildSyntheticUsbFrame(0, 0x0B, 3, 102U, /*dcm_sync_id=*/999U, /*adm_sync_id=*/52U, 2000U,
+                               {{10, 12000U}});
+
+    muon::preprocess::Fx3BoardFrameDecoder bdec;
+    muon::preprocess::Fx3DecodeContext dctx;
+    dctx.run_id = "test";
+    muon::preprocess::DecodedBoardFrame out1, out_bad, out2;
+    dctx.host_receive_mono_ns = 10000ULL;
+    REQUIRE(bdec.DecodeFrame(ByteSpan{f_ok1.data(), f_ok1.size()}, dctx, out1));
+    dctx.host_receive_mono_ns = 18000ULL;
+    REQUIRE_FALSE(bdec.DecodeFrame(ByteSpan{f_bad_crc.data(), f_bad_crc.size()}, dctx, out_bad));
+    dctx.host_receive_mono_ns = 26000ULL;
+    // Sync mismatch sets diagnostic kErrSyncMismatch flag (returns false from strict DecodeFrame),
+    // while preserving CRC validity, trigger_id=102, all hits, and clean unwrapped ticks == 2000!
+    (void)bdec.DecodeFrame(ByteSpan{f_unsync_syncid.data(), f_unsync_syncid.size()}, dctx, out2);
+    REQUIRE(out2.crc_ok);
+    REQUIRE(out2.trigger_id == 102U);
+    REQUIRE(out2.validation_flags == muon::preprocess::kErrSyncMismatch);
+    REQUIRE(out2.unwrapped_device_ticks == 2000ULL);
+    REQUIRE(out2.chips.size() == 1U);
+    REQUIRE(out2.chips[0].hits.size() == 1U);
+
+    // Run through Fx3PacketFramer -> Adas1128Decoder pipeline stages as well.
+    BatchSchema schema;
+    REQUIRE(schema.DeclareColumn("raw.bytes", RawBytesSlice::kTypeName, "src", &err) !=
+            kInvalidSlotId);
+    auto framer = StageRegistry::Instance().Create("Fx3PacketFramer");
+    auto decoder = StageRegistry::Instance().Create("Adas1128Decoder");
+    REQUIRE(DeclareStagePortsInSchema(*framer, "framer", schema, err));
+    REQUIRE(DeclareStagePortsInSchema(*decoder, "decoder", schema, err));
+    ConditionsBundle cond;
+    StageConfig sc_f{.id = "framer", .type = "Fx3PacketFramer"};
+    StageConfig sc_d{.id = "decoder", .type = "Adas1128Decoder"};
+    REQUIRE(framer->Configure(sc_f, cond, schema, err));
+    REQUIRE(decoder->Configure(sc_d, cond, schema, err));
+
+    BatchFrame bf(schema);
+    std::vector<std::byte> stream;
+    stream.insert(stream.end(), f_ok1.begin(), f_ok1.end());
+    stream.insert(stream.end(), f_bad_crc.begin(), f_bad_crc.end());
+    stream.insert(stream.end(), f_unsync_syncid.begin(), f_unsync_syncid.end());
+    auto& chunks = bf.MutableColumn<RawBytesSlice>(schema.FindSlot("raw.bytes"));
+    const auto [boff, blen] = chunks.append_bytes(stream.data(), stream.size());
+    RawBytesSlice slice{};
+    slice.byte_offset = boff;
+    slice.byte_length = blen;
+    slice.flags = muon::preprocess::kRawChunkFlagRunStart;
+    slice.host_mono_ns = 10000ULL;
+    chunks.push_back(slice);
+    bf.CommitSlotWritten(schema.FindSlot("raw.bytes"));
+
+    NodeMetrics nm_f("framer", "Fx3PacketFramer", MetricsMode::kBasic);
+    NodeMetrics nm_d("decoder", "Adas1128Decoder", MetricsMode::kBasic);
+    StageExecContext ectx_f{};
+    ectx_f.metrics = &nm_f;
+    StageExecContext ectx_d{};
+    ectx_d.metrics = &nm_d;
+    REQUIRE(framer->Process(bf, ectx_f, err));
+    bf.CommitSlotWritten(schema.FindSlot("fx3.frames"));
+    REQUIRE(decoder->Process(bf, ectx_d, err));
+
+    const auto& frefs = bf.ConstColumn<Fx3FrameRef>(schema.FindSlot("fx3.frames"));
+    REQUIRE(frefs.size() == 3U);
+    REQUIRE(frefs[2].crc_ok);
+    REQUIRE(frefs[2].unwrapped_ticks == 2000ULL);  // Unpolluted by bad-CRC frame!
+
+    const auto& digis = bf.ConstColumn<RawDigi>(schema.FindSlot("digis.raw"));
+    REQUIRE(digis.size() == 2U);  // Both f_ok1 and f_unsync_syncid preserved!
+    REQUIRE(digis[1].trigger_id == 102U);
+
+    const auto dsnap = nm_d.Snapshot();
+    bool found_sync_warn = false;
+    for (const auto& g : dsnap.custom_gauges) {
+      if (g.name == "sync_mismatch_warnings" && g.value >= 1.0) {
+        found_sync_warn = true;
+      }
+    }
+    REQUIRE(found_sync_warn);
+  }
+
+  // 3. HIGH-05: HitCalibrator masks dead_stuck / sigma<=0 channels from pedestal blob.
+  {
+    const std::string scratch = MakeScratchDir("hitcal_mask");
+    auto store = std::make_unique<muon::conditions::SqliteConditionsStore>();
+    REQUIRE(store->Open(scratch + "/cond_store", err));
+    const std::string ped_csv =
+        "adm,chip,ch,n_samples,median,mad_sigma,fit_mean,fit_sigma,fit_chi2_ndf,underflow_count,"
+        "estimator_used,quality_flag\n"
+        "0,0,0,1000,16384,0,16384,0.0,0,0,median_mad,dead_stuck\n"
+        "0,0,1,1000,16384,50,16384,50.0,1.0,0,guo_lm_3x3,good\n";
+    std::string ped_sha;
+    REQUIRE(store->PutBlob("pedestal_calibration", ped_csv,
+                           R"({"schema_version":1,"kind":"pedestal_calibration"})", ped_sha, err,
+                           "csv.v1"));
+    muon::conditions::IovRecord iov{};
+    iov.subsystem = "pedestal";
+    iov.tag = "default";
+    iov.valid_from_ns = 0LL;
+    iov.blob_sha256 = ped_sha;
+    iov.run_id = "r1";
+    iov.campaign_id = "c1";
+    iov.revision = 1;
+    iov.origin_tier = "online_causal";
+    std::int64_t iov_id = 0;
+    REQUIRE(store->PublishIov(iov, iov_id, err));
+
+    muon::preprocess::HitCalibratorOptions hopts;
+    hopts.thresholds.polarity = muon::preprocess::SignalPolarity::kNegativeGoing;
+    muon::preprocess::HitCalibrator cal(hopts, store.get());
+
+    muon::preprocess::DecodedBoardFrame dbf;
+    dbf.run_id = "r1";
+    dbf.source_index = 0;
+    dbf.event_key = 1U;
+    dbf.crc_ok = true;
+    dbf.chips.resize(1);
+    dbf.chips[0].chip_id = 0;
+    // ch 1 (0-based 0) is dead_stuck -> must be masked even with huge excursion!
+    dbf.chips[0].hits.push_back({1U, 10000U, 10000, false});
+    // ch 2 (0-based 1) is good -> selected!
+    dbf.chips[0].hits.push_back({2U, 15000U, 15000, false});
+
+    muon::preprocess::CalibratedBoardFrame cbf;
+    REQUIRE(cal.CalibrateFrame(dbf, 1000LL, cbf, err));
+    REQUIRE(cbf.selected_hits.size() == 1U);
+    REQUIRE(cbf.selected_hits[0].ch == 1U);
+    fs::remove_all(scratch);
+  }
+
+  // 4. HIGH-11: ThresholdBuilder kLegacyTwoSided below-0x4000 free-run guard & kNegativeGoingExact.
+  {
+    muon::calibration::ThresholdFormulaConfig cfg;
+    cfg.firmware_convention = muon::conditions::FirmwareConvention::kFieldRelative;
+    cfg.field_relative_mode = muon::calibration::FieldRelativeMode::kLegacyTwoSided;
+    cfg.k_sigma = 3.0;
+    cfg.min_delta_adc = 128U;
+    cfg.max_delta_adc = 8192U;
+
+    // Channel with baseline mean = 15800 (< 0x4000 = 16384) and sigma = 50:
+    // Fixed two-sided symmetric distance gives |15800 - 16384| + 150 = 584 + 150 = 734!
+    const auto ev_two = muon::calibration::ComputeWireThreshold(15800.0, 50.0, cfg);
+    REQUIRE(ev_two.wire_threshold == 734U);
+    REQUIRE_FALSE(ev_two.clamped_to_min_delta);
+
+    cfg.field_relative_mode = muon::calibration::FieldRelativeMode::kNegativeGoingExact;
+    const auto ev_neg = muon::calibration::ComputeWireThreshold(16200.0, 100.0, cfg);
+    // 0x4000 - floor(16200 - 300) = 16384 - 15900 = 484; abs_threshold = 16384 - 484 = 15900.
+    REQUIRE(ev_neg.wire_threshold == 484U);
+    REQUIRE(ev_neg.abs_threshold == 15900U);
+  }
+}
+
+TEST_CASE("Phase 1-3 Guidelines #7 & #8: Two-pass CommonModeFilter & clustering backup plugins",
+          "[phase3][clustering][cm]") {
+  RegisterAllBuiltins();
+  std::string err;
+
+  // 1. Guideline #7: Two-pass CommonModeFilter tracks a +5000 ADC (+50 sigma) common-mode jump
+  // across 64 channels of a chip while preserving a +1800 ADC muon pulse on channels 7 & 8!
+  {
+    BatchSchema schema;
+    REQUIRE(schema.DeclareColumn("digis.ped", CalibDigi::kTypeName, "src", &err) != kInvalidSlotId);
+    auto cm = StageRegistry::Instance().Create("CommonModeFilter");
+    REQUIRE(DeclareStagePortsInSchema(*cm, "cm", schema, err));
+    ConditionsBundle cond;
+    StageConfig sc{.id = "cm", .type = "CommonModeFilter"};
+    sc.params.Set("mode", "always");
+    sc.params.Set("min_chip_occupancy", "16");
+    sc.params.Set("min_channels", "16");
+    sc.params.Set("outlier_sigma", "3.5");
+    REQUIRE(cm->Configure(sc, cond, schema, err));
+
+    BatchFrame bf(schema);
+    auto& in = bf.MutableColumn<CalibDigi>(schema.FindSlot("digis.ped"));
+    for (std::uint8_t ch = 0; ch < 64U; ++ch) {
+      CalibDigi d{};
+      d.event_key = 42U;
+      d.adm = 0;
+      d.chip = 0;
+      d.ch = ch;
+      d.elec_id32 = MakeFx3ElecId(0, 0, ch);
+      d.pedestal_sigma = 100.0f;
+      // Coherent -5000 ADC CM jump on signal_adc across all 64 channels, plus +1800 ADC signal on ch 7 & 8.
+      d.signal_adc = -5000.0f + ((ch == 7U || ch == 8U) ? 1800.0f : 0.0f);
+      d.sn_ratio = d.signal_adc / d.pedestal_sigma;
+      in.push_back(d);
+    }
+    bf.CommitSlotWritten(schema.FindSlot("digis.ped"));
+
+    StageExecContext ctx{};
+    REQUIRE(cm->Process(bf, ctx, err));
+    const auto& out = bf.ConstColumn<CalibDigi>(schema.FindSlot("digis.cm"));
+    REQUIRE(out.size() == 64U);
+    // Background channels have -5000 ADC completely removed; signal channels retain +1800 ADC!
+    REQUIRE(out[0].signal_adc == Catch::Approx(0.0f).margin(1e-2f));
+    REQUIRE(out[7].signal_adc == Catch::Approx(1800.0f).margin(1e-2f));
+    REQUIRE(out[8].signal_adc == Catch::Approx(1800.0f).margin(1e-2f));
+  }
+
+  // 2. Guideline #8: Load libmuon_clustering_plugins.so and verify MathiesonPeakClusterFinder,
+  // BelauEtaCentroidFitter, and GaussianParabolaCentroidFitter execute end-to-end on real data!
+  REQUIRE(StageRegistry::Instance().LoadPlugin(MUON_CLUSTERING_PLUGIN_PATH, err));
+  REQUIRE(StageRegistry::Instance().HasStage("MathiesonPeakClusterFinder"));
+  REQUIRE(StageRegistry::Instance().HasStage("BelauEtaCentroidFitter"));
+  REQUIRE(StageRegistry::Instance().HasStage("GaussianParabolaCentroidFitter"));
+
+  const std::string f2_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
+  const std::string t1_toml = std::string(MUON_CORE_TOPOLOGIES_DIR) + "/T1_standard_muon.toml";
+
+  for (const char* centroid_type : {"BelauEtaCentroidFitter", "GaussianParabolaCentroidFitter"}) {
+    PipelineConfig cfg;
+    REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
+    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
+    cfg.plugins = {MUON_CLUSTERING_PLUGIN_PATH};
+    for (auto& st : cfg.stages) {
+      if (st.id == "strip_cluster") st.type = "MathiesonPeakClusterFinder";
+      if (st.id == "centroid_fitter") st.type = centroid_type;
+    }
+    std::unique_ptr<CompiledPipeline> pipe;
+    REQUIRE(PipelineCompiler::Compile(cfg, {}, pipe, err));
+    REQUIRE(pipe->AttachSource("primary",
+                               std::make_shared<muon::io::RawDatFileSource>(f2_dat, 32U), err));
+    auto sink = std::make_shared<CollectOutputSink>();
+    REQUIRE(pipe->AttachSink("default", sink, err));
+    REQUIRE(pipe->Run(err));
+    REQUIRE(sink->events.size() == 110U);
+    REQUIRE(sink->tracks.size() >= 8U);
+  }
+}
+
+TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canary & IOV overlay",
+          "[phase3][alignment]") {
+  RegisterAllBuiltins();
+  const std::string scratch = MakeScratchDir("align_nlayer");
+  std::string err;
+
+  // 1. 4-layer (nankeda-style) synthetic cosmic ray ensemble with injected shifts & rotations on
+  // interior layers 1 & 2 and bottom layer 3 twist: verify SolveCosmicLayerAlignment recovers all
+  // 7 active parameters to sub-60 um / sub-1 mrad and passes all 6 Shadow-Canary gates!
+  {
+    const std::array<double, 4> z_l = {600.0, 400.0, 200.0, 0.0};
+    // True alignment corrections (what TransformPoint2D adds to raw hits to recover aligned coords)
+    const std::array<double, 4> true_dx = {0.0, 2.40, -1.85, 0.0};
+    const std::array<double, 4> true_dy = {0.0, -3.10, 1.45, 0.0};
+    const std::array<double, 4> true_dphi = {0.0, 0.012, -0.009, 0.006};
+
+    std::mt19937 rng(20261209U);
+    std::uniform_real_distribution<double> pos_dist(-160.0, 160.0);
+    std::normal_distribution<double> slope_dist(0.0, 0.25);
+    std::normal_distribution<double> meas_noise(0.0, 0.25);
+
+    std::vector<muon::recon::AlignmentTrackSample> samples;
+    samples.reserve(600U);
+    for (int i = 0; i < 600; ++i) {
+      const double x0 = pos_dist(rng);
+      const double y0 = pos_dist(rng);
+      const double kx = slope_dist(rng);
+      const double ky = slope_dist(rng);
+
+      muon::recon::AlignmentTrackSample s;
+      for (int l = 0; l < 4; ++l) {
+        const double xt = x0 + kx * z_l[l] + meas_noise(rng);
+        const double yt = y0 + ky * z_l[l] + meas_noise(rng);
+        // Invert x_aligned = cos(dphi)*x_raw - sin(dphi)*y_raw + dx
+        const double sx = xt - true_dx[l];
+        const double sy = yt - true_dy[l];
+        const double c = std::cos(true_dphi[l]);
+        const double sn = std::sin(true_dphi[l]);
+        const double x_raw = c * sx + sn * sy;
+        const double y_raw = -sn * sx + c * sy;
+
+        s.layers.push_back(l);
+        s.x_mm.push_back(x_raw);
+        s.y_mm.push_back(y_raw);
+        s.z_mm.push_back(z_l[l]);
+        s.sigma_x_mm.push_back(0.25);
+        s.sigma_y_mm.push_back(0.25);
+      }
+      samples.push_back(std::move(s));
+    }
+
+    muon::recon::CosmicAlignmentOptions opts;
+    opts.layer_count = 4U;
+    opts.detector_model = "nankeda";
+    opts.trigger_reason = "pose_shift_settled";
+    const auto sol = muon::recon::SolveCosmicLayerAlignment(samples, opts);
+    REQUIRE(sol.ok);
+    REQUIRE(sol.payload.converged);
+    REQUIRE(sol.payload.shadow_canary_passed);
+    REQUIRE(sol.payload.trigger_reason == "pose_shift_settled");
+    REQUIRE(sol.payload.rms_residual_before_mm > 1.5);
+    REQUIRE(sol.payload.rms_residual_after_mm < 0.45);
+    REQUIRE(sol.payload.layers.size() == 4U);
+    for (std::size_t l = 0U; l < 4U; ++l) {
+      REQUIRE(sol.payload.layers[l].dx_mm == Catch::Approx(true_dx[l]).margin(0.06));
+      REQUIRE(sol.payload.layers[l].dy_mm == Catch::Approx(true_dy[l]).margin(0.06));
+      REQUIRE(sol.payload.layers[l].dphi_rad == Catch::Approx(true_dphi[l]).margin(0.001));
+    }
+
+    // Shadow-canary rejection gate check on low-statistics sample (< min_tracks).
+    auto low_stat_sol = sol;
+    low_stat_sol.payload.tracks_used = 15U;
+    REQUIRE_FALSE(muon::recon::EvaluateAlignmentShadowCanary(low_stat_sol));
+
+    // Publish into SQLite conditions DB and verify epoch auto-increment + PlanarSpacePointBuilder
+    // dynamic IOV geometry overlay!
+    auto store = std::make_shared<muon::conditions::SqliteConditionsStore>();
+    REQUIRE(store->Open(scratch + "/align_store", err));
+
+    auto p3 = sol.payload;
+    p3.detector_model = "shentie";
+    p3.layer_count = 3U;
+    p3.pinned_translation_layers = {0, 2};
+    p3.layers.resize(3U);
+    p3.layers[2].dx_mm = 0.0;
+    p3.layers[2].dy_mm = 0.0;
+    p3.geometry_epoch_id = 0U;
+    p3.trigger_reason = "post_shock_settled";
+
+    std::string sha1, sha2;
+    std::int64_t iov1 = 0, iov2 = 0;
+    std::uint64_t ep1 = 0, ep2 = 0;
+    REQUIRE(muon::conditions::PublishDetectorAlignmentIov(*store, p3, 1700000000000000000LL, sha1,
+                                                          iov1, ep1, err));
+    REQUIRE(ep1 == 2U);  // Epoch 1 = nominal base geometry; first calibrated alignment = Epoch 2.
+    REQUIRE(muon::conditions::PublishDetectorAlignmentIov(*store, p3, 1700001000000000000LL, sha2,
+                                                          iov2, ep2, err));
+    REQUIRE(ep2 == 3U);
+
+    // PlanarSpacePointBuilder dynamically overlays `detector_alignment` IOV on Layer 1!
+    BatchSchema schema;
+    REQUIRE(schema.DeclareColumn("events", EventHeader::kTypeName, "src", &err) != kInvalidSlotId);
+    REQUIRE(schema.DeclareColumn("event.clusters", Cluster1D::kTypeName, "src", &err) !=
+            kInvalidSlotId);
+    auto spb = StageRegistry::Instance().Create("PlanarSpacePointBuilder");
+    REQUIRE(DeclareStagePortsInSchema(*spb, "spb", schema, err));
+
+    auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
+    REQUIRE(muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR,
+                                                                      *geom, err));
+
+    ConditionsBundle cond;
+    cond.detector_model = "shentie";
+    cond.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
+    cond.geometry = geom;
+    cond.conditions_store = store;
+
+    StageConfig sc{.id = "spb", .type = "PlanarSpacePointBuilder"};
+    REQUIRE(spb->Configure(sc, cond, schema, err));
+
+    // Reference nominal layer-1 translation before IOV overlay.
+    const auto* lg1 = geom->Layer(1);
+    REQUIRE(lg1 != nullptr);
+    const double base_dx1 = lg1->alignment_params[0];
+    const double base_dy1 = lg1->alignment_params[1];
+
+    BatchFrame bf(schema);
+    bf.set_timestamp_ns(1700002000000000000ULL);
+    auto& evs = bf.MutableColumn<EventHeader>(schema.FindSlot("events"));
+    auto& cls = bf.MutableColumn<Cluster1D>(schema.FindSlot("event.clusters"));
+    EventHeader ev{};
+    ev.event_key = 1U;
+    ev.t0_ns = 1700002000000000000ULL;
+    ev.trigger_id = 1U;
+    ev.cluster_count = 2U;
+    evs.push_back(ev);
+
+    cls.begin_event();
+    Cluster1D cx{};
+    cx.event_key = 1U;
+    cx.layer = 1;
+    cx.axis = 'X';
+    cx.pos_local_mm = 0.0f;
+    cx.pos_sigma_mm = 0.3f;
+    cx.total_charge_fc = 50.0f;
+    cx.strip_count = 2U;
+    cls.push_back(cx);
+
+    Cluster1D cy = cx;
+    cy.axis = 'Y';
+    cls.push_back(cy);
+    cls.end_event();
+
+    bf.CommitSlotWritten(schema.FindSlot("events"));
+    bf.CommitSlotWritten(schema.FindSlot("event.clusters"));
+
+    StageExecContext ctx{};
+    REQUIRE(spb->Process(bf, ctx, err));
+    const auto& sps = bf.ConstColumn<SpacePoint>(schema.FindSlot("spacepoints"));
+    // 1 paired 2D SpacePoint + 2 single-axis 1D fallback candidates (for noise-hit rejection).
+    REQUIRE(sps.size() >= 1U);
+    REQUIRE(sps[0].quality_flags == kSpacePointNone);
+    REQUIRE(sps[0].x_mm == Catch::Approx(base_dx1 + p3.layers[1].dx_mm).margin(1e-2));
+    REQUIRE(sps[0].y_mm == Catch::Approx(base_dy1 + p3.layers[1].dy_mm).margin(1e-2));
+  }
+
+  fs::remove_all(scratch);
+}

@@ -134,6 +134,7 @@ struct ThresholdBuilderOptions {
   std::uint64_t threshold_epoch_id{1};
   std::string pedestal_calibration_sha256{};
   FieldRelativeMode field_relative_mode{FieldRelativeMode::kLegacyTwoSided};
+  bool mask_open_bond_channels{false};
   std::vector<muon::conditions::ChannelAddress> hot_strip_mask_overlay{};
 };
 

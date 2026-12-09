@@ -147,6 +147,23 @@ bool ResolveConditions(const PipelineConfig& cfg,
   if (!out.gain_csv_path.empty()) {
     out.gain_csv_path = ResolveConfigPath(cfg.base_dir, out.gain_csv_path);
   }
+  if (!out.geometry_json_path.empty()) {
+    out.geometry_json_path = ResolveConfigPath(cfg.base_dir, out.geometry_json_path);
+  }
+  if (!out.layer_tuning_json_path.empty()) {
+    out.layer_tuning_json_path = ResolveConfigPath(cfg.base_dir, out.layer_tuning_json_path);
+  }
+
+  if (!out.geometry) {
+    if (!out.geometry_json_path.empty() && fs::exists(out.geometry_json_path)) {
+      auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
+      if (!muon::conditions::DetectorGeometry::LoadFromJsonFile(
+              out.geometry_json_path, *geom, error_out)) {
+        return false;
+      }
+      out.geometry = geom;
+    }
+  }
 
   if (!out.geometry) {
     if (out.site_config_dir.empty() && !out.detector_model.empty()) {
@@ -238,6 +255,32 @@ bool ResolveConditions(const PipelineConfig& cfg,
       return false;
     }
     out.conditions_store = store;
+  }
+
+  if (!out.layer_tuning && !out.layer_tuning_json_path.empty()) {
+    auto lt = std::make_shared<muon::conditions::LayerTuningProfilePayload>();
+    if (!muon::conditions::LoadLayerTuningProfileFile(out.layer_tuning_json_path, *lt, error_out)) {
+      return false;
+    }
+    out.layer_tuning = std::move(lt);
+  } else if (!out.layer_tuning && out.conditions_store) {
+    std::optional<muon::conditions::IovRecord> iov;
+    std::string qerr;
+    if (out.conditions_store->ResolveIovAt(
+            muon::conditions::kLayerTuningSubsystem, muon::conditions::kLayerTuningDefaultTag,
+            std::numeric_limits<std::int64_t>::max() / 2, iov, qerr) &&
+        iov.has_value()) {
+      muon::conditions::BlobRecord blob;
+      auto lt = std::make_shared<muon::conditions::LayerTuningProfilePayload>();
+      if (out.conditions_store->GetBlob(iov->blob_sha256, blob, qerr) &&
+          muon::conditions::ParseLayerTuningProfileJson(blob.bytes, *lt, qerr)) {
+        out.layer_tuning = std::move(lt);
+      }
+    }
+  }
+  if (out.geometry && out.layer_tuning) {
+    out.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
+        out.geometry->WithLayerTuning(*out.layer_tuning));
   }
 
   return true;
@@ -466,6 +509,7 @@ class IJoinHandle {
   virtual ~IJoinHandle() = default;
   virtual tbb::flow::receiver<muon::edm::FrameLease>& InputPort(std::size_t idx) = 0;
   virtual tbb::flow::sender<muon::edm::FrameLease>& OutputSender() = 0;
+  virtual void FlushAtEof(std::vector<muon::edm::FrameLease>& /*out_leases*/) {}
 };
 
 template <std::size_t N>
@@ -572,31 +616,40 @@ class TimestampWindowJoinHandle final : public IJoinHandle {
 
   tbb::flow::sender<muon::edm::FrameLease>& OutputSender() override { return out_bcast_; }
 
+  void FlushAtEof(std::vector<muon::edm::FrameLease>& out_leases) override {
+    MatchBuffered(/*at_eof=*/true, [&](muon::edm::FrameLease out_l) {
+      if (out_l.valid()) {
+        out_leases.push_back(std::move(out_l));
+      }
+    });
+    for (auto& buf : buffers_) {
+      buf.clear();
+    }
+  }
+
  private:
   struct StampedFrame {
     std::uint64_t ts_ns{0};
     muon::edm::FrameLease lease{};
   };
 
-  void OnArrive(std::size_t port,
-                const muon::edm::FrameLease& lease,
-                MfNode::output_ports_type& out_ports) {
-    if (!lease.valid() || port >= buffers_.size()) {
-      return;
-    }
-    const std::uint64_t ts = ts_fn_(lease, port);
-    buffers_[port].push_back(StampedFrame{ts, lease});
-    if (buffers_[port].size() > 4096U) {
-      buffers_[port].pop_front();
-    }
-
-    // Match buffered primary port-0 items when every secondary port has a sample within window_ns_.
+  template <typename EmitFn>
+  void MatchBuffered(bool at_eof, EmitFn&& emit) {
     std::size_t i0 = 0U;
     while (i0 < buffers_[0].size()) {
       const std::uint64_t t0 = buffers_[0][i0].ts_ns;
       std::vector<std::size_t> best_idx(buffers_.size(), 0U);
       bool all_matched = true;
+      bool wait_for_closer_secondary = false;
       for (std::size_t p = 1U; p < buffers_.size(); ++p) {
+        if (buffers_[p].empty()) {
+          all_matched = false;
+          break;
+        }
+        // If not at EOF and secondary stream p has not yet reached t0 and its latest sample is not
+        // yet identical to t0, only wait if no sample is within window_ns_ yet; if a sample IS
+        // already within window_ns_, match against the nearest available sample immediately while
+        // retaining secondary samples in the sliding window so 1 Hz aux matches 20 Hz primary.
         std::int64_t best_dt = window_ns_ + 1;
         bool found = false;
         for (std::size_t k = 0U; k < buffers_[p].size(); ++k) {
@@ -611,12 +664,18 @@ class TimestampWindowJoinHandle final : public IJoinHandle {
         }
         if (!found) {
           all_matched = false;
+          if (!at_eof && buffers_[p].back().ts_ns < t0) {
+            wait_for_closer_secondary = true;
+          }
           break;
         }
       }
       if (!all_matched) {
-        ++i0;
-        continue;
+        if (at_eof || !wait_for_closer_secondary) {
+          ++i0;
+          continue;
+        }
+        break;
       }
 
       std::vector<muon::edm::FrameLease> matched_inputs;
@@ -627,18 +686,55 @@ class TimestampWindowJoinHandle final : public IJoinHandle {
       }
 
       buffers_[0].erase(buffers_[0].begin() + static_cast<std::ptrdiff_t>(i0));
-      for (std::size_t p = 1U; p < buffers_.size(); ++p) {
-        buffers_[p].erase(buffers_[p].begin() + static_cast<std::ptrdiff_t>(best_idx[p]));
+      if (t0 > max_matched_primary_ts_) {
+        max_matched_primary_ts_ = t0;
       }
 
       muon::edm::FrameLease out_l = proc_fn_(std::move(matched_inputs));
       if (out_l.valid()) {
-        std::get<0>(out_ports).try_put(std::move(out_l));
+        emit(std::move(out_l));
+      }
+    }
+
+    // Evict stale secondary samples strictly behind the active primary horizon - window_ns_,
+    // keeping at least the most recent secondary sample so low-rate sensors remain joinable.
+    std::uint64_t horizon_ts = max_matched_primary_ts_;
+    if (!buffers_[0].empty()) {
+      std::uint64_t min_pending = buffers_[0].front().ts_ns;
+      for (const auto& sf : buffers_[0]) {
+        min_pending = std::min(min_pending, sf.ts_ns);
+      }
+      horizon_ts = (horizon_ts == 0U) ? min_pending : std::min(horizon_ts, min_pending);
+    }
+    if (horizon_ts > static_cast<std::uint64_t>(window_ns_)) {
+      const std::uint64_t cutoff = horizon_ts - static_cast<std::uint64_t>(window_ns_);
+      for (std::size_t p = 1U; p < buffers_.size(); ++p) {
+        while (buffers_[p].size() > 1U && buffers_[p].front().ts_ns < cutoff) {
+          buffers_[p].pop_front();
+        }
       }
     }
   }
 
+  void OnArrive(std::size_t port,
+                const muon::edm::FrameLease& lease,
+                MfNode::output_ports_type& out_ports) {
+    if (!lease.valid() || port >= buffers_.size()) {
+      return;
+    }
+    const std::uint64_t ts = ts_fn_(lease, port);
+    buffers_[port].push_back(StampedFrame{ts, lease});
+    if (buffers_[port].size() > 4096U) {
+      buffers_[port].pop_front();
+    }
+
+    MatchBuffered(/*at_eof=*/false, [&](muon::edm::FrameLease out_l) {
+      std::get<0>(out_ports).try_put(std::move(out_l));
+    });
+  }
+
   std::int64_t window_ns_{0};
+  std::uint64_t max_matched_primary_ts_{0};
   TsFn ts_fn_{};
   ProcFn proc_fn_{};
   std::vector<std::deque<StampedFrame>> buffers_{};
@@ -771,10 +867,22 @@ bool CompiledPipeline::Run(std::string& error_out) {
     }
   }
 
+  // Scope ensures TBB graph and all node buffers destruct cleanly before DepotStats / closing.
+  std::vector<std::unique_ptr<SourceRuntime>> src_runtimes;
+  std::unordered_map<std::string, SourceRuntime*> src_by_id;
+
   auto record_error = [&](const std::string& msg) {
     if (!failed.exchange(true, std::memory_order_acq_rel)) {
       std::lock_guard<std::mutex> lock(err_mu);
       runtime_err = msg;
+    }
+    for (auto& sr : src_runtimes) {
+      if (sr) {
+        sr->stop_flag.store(true, std::memory_order_release);
+        if (sr->depot) {
+          sr->depot->NotifyWaiters();
+        }
+      }
     }
   };
 
@@ -782,10 +890,6 @@ bool CompiledPipeline::Run(std::string& error_out) {
                                 ? static_cast<int>(impl_->config.workers)
                                 : tbb::task_arena::automatic;
   tbb::task_arena arena(arena_threads);
-
-  // Scope ensures TBB graph and all node buffers destruct cleanly before DepotStats / closing.
-  std::vector<std::unique_ptr<SourceRuntime>> src_runtimes;
-  std::unordered_map<std::string, SourceRuntime*> src_by_id;
 
   struct ActiveDepotsGuard {
     CompiledPipeline::Impl* impl{nullptr};
@@ -1190,7 +1294,8 @@ bool CompiledPipeline::Run(std::string& error_out) {
           rt.loop_pump = std::make_unique<
               tbb::flow::function_node<muon::edm::FrameLease, muon::edm::FrameLease>>(
               graph, tbb::flow::serial,
-              [&, paced_sources, stage_raw](muon::edm::FrameLease f0) -> muon::edm::FrameLease {
+              [&, paced_sources, stage_raw, ts_window_ns](
+                  muon::edm::FrameLease f0) -> muon::edm::FrameLease {
                 if (!f0.valid() || failed.load(std::memory_order_acquire)) {
                   return {};
                 }
@@ -1215,7 +1320,9 @@ bool CompiledPipeline::Run(std::string& error_out) {
                   aux_lease->set_batch_id(join_key);
                   aux_lease->set_event_key(join_key);
                   aux_lease->set_seq_no(f0.seq_no());
-                  aux_lease->set_timestamp_ns(f0->timestamp_ns());
+                  if (ts_window_ns <= 0 || aux_lease->timestamp_ns() == 0U) {
+                    aux_lease->set_timestamp_ns(f0->timestamp_ns());
+                  }
                   aux_lease->set_run_id(impl_->conditions.run_id);
                   CommitAllStagedSlots(*aux_lease);
                   aux_lease->FreezeHeader();
@@ -1281,22 +1388,28 @@ bool CompiledPipeline::Run(std::string& error_out) {
       producers[cs.cfg.id] = rt.out_bcast.get();
     }
 
-    // 3. Wire sinks to configured outputs or terminal leaf stages.
+    // 3. Wire sinks to configured outputs or terminal leaf stages (with per-sink mutex guard).
     std::vector<SinkRuntime> sink_runtimes;
+    std::unordered_map<IDataSink*, std::shared_ptr<std::mutex>> sink_mutexes;
     auto wire_sink = [&](const std::string& from_stage, const std::shared_ptr<IDataSink>& sink) {
       auto pit = producers.find(from_stage);
       if (pit == producers.end() || !sink) {
         return;
       }
+      auto& sink_mu = sink_mutexes[sink.get()];
+      if (!sink_mu) {
+        sink_mu = std::make_shared<std::mutex>();
+      }
       SinkRuntime sr;
       sr.node = std::make_unique<
           tbb::flow::function_node<muon::edm::FrameLease, tbb::flow::continue_msg>>(
           graph, tbb::flow::serial,
-          [&, sink](const muon::edm::FrameLease& lease) {
+          [&, sink, sink_mu](const muon::edm::FrameLease& lease) {
             if (!lease.valid() || failed.load(std::memory_order_acquire)) {
               return tbb::flow::continue_msg{};
             }
             std::string err;
+            std::lock_guard<std::mutex> lock(*sink_mu);
             if (!sink->Consume(*lease, err)) {
               record_error("Sink '" + std::string(sink->Name()) + "' failed: " + err);
             }
@@ -1433,6 +1546,17 @@ bool CompiledPipeline::Run(std::string& error_out) {
             cs.metrics->RecordFlush(0U, 0U, dt, true);
           }
           graph.wait_for_all();
+        } else if (rt.join_handle != nullptr) {
+          std::vector<muon::edm::FrameLease> flushed_joins;
+          rt.join_handle->FlushAtEof(flushed_joins);
+          for (auto& fl : flushed_joins) {
+            if (fl.valid()) {
+              rt.out_bcast->try_put(std::move(fl));
+            }
+          }
+          if (!flushed_joins.empty()) {
+            graph.wait_for_all();
+          }
         }
       }
     });
@@ -1553,6 +1677,8 @@ bool LoadPipelineConfigFromTomlString(std::string_view toml_text,
       if (auto v = (*cond)["channel_map_dir"].value<std::string>()) c.channel_map_dir = *v;
       if (auto v = (*cond)["pedestal_csv"].value<std::string>()) c.pedestal_csv_path = *v;
       if (auto v = (*cond)["gain_csv"].value<std::string>()) c.gain_csv_path = *v;
+      if (auto v = (*cond)["geometry_json"].value<std::string>()) c.geometry_json_path = *v;
+      if (auto v = (*cond)["layer_tuning_json"].value<std::string>()) c.layer_tuning_json_path = *v;
       if (auto v = (*cond)["run_id"].value<std::string>()) c.run_id = *v;
       if (auto v = (*cond)["signal_polarity"].value<std::string>()) {
         if (!ParseSignalPolarity(*v, c.signal_polarity)) {

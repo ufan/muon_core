@@ -6,6 +6,8 @@ add_library(muon_core_calibration SHARED
   src/pedestal_fitter.cc
   src/baseline_extractor.cc
   src/threshold_builder.cc
+  src/alignment_calibrator.cc
+  src/layer_parameter_tuner.cc
   src/stages/pedestal_calibrator.cc
   src/calibration_stages.cc
 )
@@ -28,6 +30,7 @@ target_link_libraries(muon_core_calibration
     Muon::Conditions
     Muon::Pipeline
     Muon::Preprocess
+    Muon::Recon
   PRIVATE
     Muon::WireFx3
     nlohmann_json::nlohmann_json
@@ -41,6 +44,7 @@ muon_apply_compile_options(muon_calib)
 target_compile_definitions(muon_calib
   PRIVATE
     MUON_DEFAULT_CONTRACTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../contracts"
+    MUON_DEFAULT_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../configs/topologies"
 )
 target_link_libraries(muon_calib
   PRIVATE

@@ -158,9 +158,13 @@ bool Fx3BoardFrameDecoder::DecodeFrame(muon::edm::ByteSpan usb_frame,
   out.adm_sync_id = wd.adm_sync_id;
   out.event_key = wd.event_key;
   out.device_timestamp_ticks = wd.device_timestamp_ticks;
+  const std::uint64_t ref_mono_ns =
+      (ctx.recorded_mono_ns > 0U) ? ctx.recorded_mono_ns : ctx.host_receive_mono_ns;
   out.unwrapped_device_ticks =
-      (usb_frame.size >= muon::wire::fx3::kMinUsbFrameBytes && (usb_frame.size % 4U) == 0U)
-          ? impl_->UnwrapperFor(wd.source_index).Unwrap(wd.device_timestamp_ticks)
+      (wd.crc_ok && usb_frame.size >= muon::wire::fx3::kMinUsbFrameBytes &&
+       (usb_frame.size % 4U) == 0U)
+          ? impl_->UnwrapperFor(wd.source_index)
+                .UnwrapWithHostMono(wd.device_timestamp_ticks, ref_mono_ns)
           : 0U;
   out.host_receive_mono_ns = ctx.host_receive_mono_ns;
   out.recorded_mono_ns = ctx.recorded_mono_ns;

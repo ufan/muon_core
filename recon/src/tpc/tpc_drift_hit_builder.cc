@@ -49,6 +49,7 @@ bool TpcDriftHitBuilder::Configure(const StageConfig& cfg,
   fc_per_adc_ = cfg.params.GetDouble("fc_per_adc", 0.05);
   sigma_xy_mm_ = cfg.params.GetDouble("sigma_xy_mm", pad_pitch_x_mm_ / std::sqrt(12.0));
   sigma_z_mm_ = cfg.params.GetDouble("sigma_z_mm", 1.2);
+  max_drift_time_ns_ = std::max(1.0, cfg.params.GetDouble("max_drift_time_ns", 20000.0));
   return in_slot_ != kInvalidSlotId && out_slot_ != kInvalidSlotId;
 }
 
@@ -77,6 +78,11 @@ bool TpcDriftHitBuilder::Process(BatchFrame& frame,
     }
 
     const double drift_t = static_cast<double>(wf.t0_ns) - t0_ns_;
+    // Minimal physical drift-window & positive-charge bounds check (User #9).
+    if (!std::isfinite(drift_t) || drift_t < 0.0 || drift_t > max_drift_time_ns_ ||
+        wf.integral_adc <= 0) {
+      continue;
+    }
     TpcHit3D hit;
     hit.event_key = wf.event_key;
     hit.timestamp_ns = wf.timestamp_ns;

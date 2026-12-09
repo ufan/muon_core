@@ -31,24 +31,23 @@ Target hardware baseline: Forlinx OK3568-C (`RK3568` 4× Cortex-A55, 4 GB RAM, 3
 
 ---
 
-## `core:ADR-002`: Declarative `muon::alg::Algorithm` Framework on `Taskflow v3.11.x` (C++17)
+## `core:ADR-002`: Declarative `muon::pipeline::IStage` Framework on `oneTBB` Flow Graph (C++17)
 
 ### Decision
 
-- Every preprocessing and reconstruction stage is a compiled `muon::alg::Algorithm` (`MUON_REGISTER_ALGORITHM`, inspired by **JANA2 `JOmniFactory`** and **CERN `Gaudi::Functional`**), completely specified by member handles:
-  - `Input<T>` and `Output<T>` (remappable collection tags resolved to integer `SlotId`s at pipeline `configure()` time);
-  - `Condition<T>` (read-only handle into the run's immutable `ConditionsSnapshot`);
-  - `Parameter<T>` (runtime JSON/CLI tunable without recompilation).
-- Execution uses header-only **`Taskflow v3.11.x`** (C++17 compatible with OK3568-C GCC 9/10). At startup, `PipelineGraphBuilder` validates producer/consumer handles (acyclic, single writer per slot) and synthesizes the `tf::Pipeline` + parallel `tf::Subflow` DAG automatically (supporting multi-branch execution such as simultaneous strict `k>=3` and loose `k>=2` tracking).
-- Algorithms declare one of three traits: `kStatelessBatch` (`execute() const` across parallel batch tokens), `kStatefulWindow` (serial cross-batch assembly such as `TriggerEventBuilder` carrying partial events across segment boundaries), or `kRunReduction` (run-wide accumulation + `finalize_run()`, such as streaming Welford baseline pedestal/threshold calibration).
+- Every preprocessing and reconstruction stage is a compiled `muon::pipeline::IStage` (`StageRegistry`, inspired by **JANA2 `JOmniFactory`** and **CERN `Gaudi::Functional`**), completely specified by `StageDescriptor` ports:
+  - Remappable input/output column tags resolved to integer `SlotId`s at `PipelineCompiler::Compile()` time;
+  - Read-only `ConditionsBundle` (geometry, 3-zone apertures, channel map, `LayerTuningProfile`, alignment, pedestals);
+  - Runtime TOML parameters without recompilation (`T1_standard_muon.toml` Tier-1 analytical baseline, `T8_advanced_mva_muon.toml` Tier-2 MVA plugin).
+- Execution uses **`oneTBB`** (`tbb::flow::graph` + bounded token concurrency, C++17 compatible with OK3568-C GCC 10.3.1). At startup, `PipelineCompiler` validates producer/consumer handles (acyclic, single writer per slot) and synthesizes the parallel DAG automatically.
+- Stages declare concurrency traits (`kParallel` vs `kSerial` for stateful cross-batch assembly such as `TriggerEventBuilder` carrying partial events across segment boundaries).
 
 ---
 
-## `core:ADR-003`: Uniform Four-Scope Telemetry Engine (`muon::mon`)
+## `core:ADR-003`: Uniform Telemetry (`muon::mon`) & Modular Scientific QC (`Muon::Qc`)
 
 ### Decision
 
-- Inspired by **CERN `daqling` (`registerMetric`)** and **`Gaudi::Accumulators`**, hot-path code never allocates strings, formats JSON, or takes locks:
-  - Taskflow worker stages update cache-line-aligned per-worker slots (`PerWorkerSlot<T>`); I/O threads update `std::memory_order_relaxed` atomics (`Counter`, `Gauge`, `StatAccum`, `Hist1D<NBins>`).
-  - Metrics are organized across four uniform scopes: **`Scope::kDaq`** (bytes, CRC, `frame_index` gaps, buffer/disk watermarks, validated live exposure time), **`Scope::kEvent`** (trigger/build rates, `sync_id`/`ram_id` mismatches, per-stage latency), **`Scope::kLayer`** (`PlaneMetric` indexed `[layer][axis]`: occupancy, splash cuts, cluster width/charge MIP, efficiency), and **`Scope::kChip`** (`ChipMetric` indexed `[link][chip]`: `TEMP`, `VT`, `SR`, `CR0`/`CR1` readback SEU mismatch, pedestal RMS).
-- A cold 1 Hz `TelemetryHarvester` thread snapshots registered accumulators, computes `ACCUMULATE`, `RATE`, `AVERAGE`/`RMS`/`MAX`, and `LAST_VALUE`, evaluates threshold alarms, and fans out through pluggable `ITelemetrySink` backends (live HTTP/WebSocket, optional local SQLite DB for short offline surveys, and optional remote time-series DB for long connected deployments).
+- Inspired by **CERN `daqling`** and **`Gaudi::Accumulators`**, hot-path code never allocates strings, formats JSON, or takes locks:
+  - `oneTBB` worker stages update per-stage metrics and pImpl-isolated `Boost.Histogram` accumulators (`ADR-021`, `<boost/histogram.hpp>` strictly in `.cc`).
+  - Modular offline & online scientific Data Quality Control lives in `Muon::Qc` (`IQcComponent` registry, 8 built-in components, declarative TOML profiles in `core/configs/qc/`, and 5-state `UsabilityStatus` classification).

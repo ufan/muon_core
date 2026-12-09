@@ -48,6 +48,17 @@ bool LinearTrackFitter::Configure(const StageConfig& cfg,
       std::max<std::int64_t>(64, cfg.params.GetInt("max_combinations", 16384)));
   allow_single_missing_plane_ = cfg.params.GetBool("allow_single_missing_plane", true);
   max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.max_track_rmse_mm);
+  double default_fid = 215.0;
+  if (conds.geometry && conds.geometry->layer_count() > 0U) {
+    double max_dim = 0.0;
+    for (const auto& lg : conds.geometry->layers()) {
+      max_dim = std::max({max_dim, lg.size_x_mm, lg.size_y_mm});
+    }
+    if (max_dim > 0.0) {
+      default_fid = 0.5 * max_dim + 15.0;
+    }
+  }
+  fiducial_half_width_mm_ = cfg.params.GetDouble("fiducial_half_width_mm", default_fid);
   return sp_slot_ != kInvalidSlotId && tracks_slot_ != kInvalidSlotId;
 }
 
@@ -63,10 +74,16 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
           ? &frame.ConstColumn<EventHeader>(events_slot_)
           : nullptr;
 
-  const TrackFitOptions full_opts{min_layers_, min_layers_, false,
-                                  max_rmse_mm_, kTrackFrameDetector};
-  const TrackFitOptions rescue_opts{min_layers_, min_layers_, allow_single_missing_plane_,
-                                    max_rmse_mm_, kTrackFrameDetector};
+  TrackFitOptions full_opts{};
+  full_opts.min_layers_x = min_layers_;
+  full_opts.min_layers_y = min_layers_;
+  full_opts.allow_single_missing_plane = false;
+  full_opts.max_rmse_mm = max_rmse_mm_;
+  full_opts.fiducial_half_width_mm = fiducial_half_width_mm_;
+  full_opts.frame_id = kTrackFrameDetector;
+
+  TrackFitOptions rescue_opts = full_opts;
+  rescue_opts.allow_single_missing_plane = allow_single_missing_plane_;
 
   const std::size_t n_ev = sp_tbl.EventCount();
   for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
@@ -199,20 +216,38 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
                               std::vector<Cand1D>& out_cands) {
         std::vector<std::vector<const SpacePoint*>> lpts;
         for (std::size_t si : sub) {
-          std::vector<const SpacePoint*> v;
+          std::vector<const SpacePoint*> pure_1d;
+          std::vector<const SpacePoint*> fallback_2d;
           for (const SpacePoint* p : buckets[si].all) {
-            const bool ok_ax = is_x
-                                   ? ((p->quality_flags & kSpacePointSingleAxisY) == 0U && p->cov_xx < 1e4f)
-                                   : ((p->quality_flags & kSpacePointSingleAxisX) == 0U && p->cov_yy < 1e4f);
-            if (ok_ax) v.push_back(p);
+            if (is_x) {
+              if ((p->quality_flags & kSpacePointSingleAxisX) != 0U) {
+                pure_1d.push_back(p);
+              } else if ((p->quality_flags & kSpacePointSingleAxisY) == 0U && p->cov_xx < 1e4f) {
+                fallback_2d.push_back(p);
+              }
+            } else {
+              if ((p->quality_flags & kSpacePointSingleAxisY) != 0U) {
+                pure_1d.push_back(p);
+              } else if ((p->quality_flags & kSpacePointSingleAxisX) == 0U && p->cov_yy < 1e4f) {
+                fallback_2d.push_back(p);
+              }
+            }
           }
-          if (!v.empty()) {
-            lpts.push_back(std::move(v));
+          auto& chosen_vec = !pure_1d.empty() ? pure_1d : fallback_2d;
+          if (!chosen_vec.empty()) {
+            lpts.push_back(std::move(chosen_vec));
           }
         }
         if (lpts.size() < req_min) {
           return;
         }
+        auto coord_1d = [is_x](const SpacePoint* p) noexcept -> double {
+          if ((p->quality_flags & kSpacePoint1DProjected) != 0U) {
+            const double a = static_cast<double>(p->meas_angle_rad);
+            return std::cos(a) * p->x_mm + std::sin(a) * p->y_mm;
+          }
+          return is_x ? p->x_mm : p->y_mm;
+        };
         const auto& a_pts = lpts.front();
         const auto& b_pts = lpts.back();
         const double max_1d = (max_rmse_mm_ > 0.0) ? max_rmse_mm_ : 15.0;
@@ -220,8 +255,8 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
           for (const SpacePoint* pb : b_pts) {
             const double dz = pb->z_mm - pa->z_mm;
             if (std::fabs(dz) <= 1.0) continue;
-            const double va = is_x ? pa->x_mm : pa->y_mm;
-            const double vb = is_x ? pb->x_mm : pb->y_mm;
+            const double va = coord_1d(pa);
+            const double vb = coord_1d(pb);
             const double slope = (vb - va) / dz;
             const double c0 = va - slope * pa->z_mm;
 
@@ -233,7 +268,7 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
               const SpacePoint* best_m = nullptr;
               double best_err = max_1d * 2.5;
               for (const SpacePoint* pm : lpts[li]) {
-                const double vm = is_x ? pm->x_mm : pm->y_mm;
+                const double vm = coord_1d(pm);
                 const double err = std::fabs(vm - (c0 + slope * pm->z_mm));
                 if (err <= best_err) {
                   best_err = err;
@@ -251,7 +286,7 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
 
             double rss = 0.0;
             for (const SpacePoint* pm : seq) {
-              const double vm = is_x ? pm->x_mm : pm->y_mm;
+              const double vm = coord_1d(pm);
               const double e = vm - (c0 + slope * pm->z_mm);
               rss += e * e;
             }
@@ -280,13 +315,48 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
       for (const auto& xc : xcands) {
         for (const auto& yc : ycands) {
           std::vector<const SpacePoint*> combined;
-          combined.reserve(xc.pts.size() + yc.pts.size());
-          for (const SpacePoint* p : xc.pts) {
-            combined.push_back(p);
-          }
-          for (const SpacePoint* p : yc.pts) {
-            if (std::find(combined.begin(), combined.end(), p) == combined.end()) {
-              combined.push_back(p);
+          combined.reserve(buckets.size() + 2U);
+          for (std::size_t si : sub) {
+            const std::int8_t lid = buckets[si].layer;
+            const SpacePoint* px = nullptr;
+            const SpacePoint* py = nullptr;
+            for (const SpacePoint* p : xc.pts) {
+              if (p->layer == lid) {
+                px = p;
+                break;
+              }
+            }
+            for (const SpacePoint* p : yc.pts) {
+              if (p->layer == lid) {
+                py = p;
+                break;
+              }
+            }
+            if (px != nullptr && py != nullptr) {
+              if (px == py) {
+                combined.push_back(px);
+              } else {
+                const SpacePoint* matched_2d = nullptr;
+                for (const SpacePoint* p2 : buckets[si].full_2d) {
+                  if (p2->x_cluster.valid() && p2->y_cluster.valid() &&
+                      px->x_cluster.valid() && py->y_cluster.valid() &&
+                      p2->x_cluster.index == px->x_cluster.index &&
+                      p2->y_cluster.index == py->y_cluster.index) {
+                    matched_2d = p2;
+                    break;
+                  }
+                }
+                if (matched_2d != nullptr) {
+                  combined.push_back(matched_2d);
+                } else {
+                  combined.push_back(px);
+                  combined.push_back(py);
+                }
+              }
+            } else if (px != nullptr) {
+              combined.push_back(px);
+            } else if (py != nullptr) {
+              combined.push_back(py);
             }
           }
           Track cand{};
@@ -353,6 +423,8 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
 
 void RegisterLinearTrackFitterStage() {
   StageRegistry::Instance().RegisterType<LinearTrackFitter>();
+  StageRegistry::Instance().Register("Coupled3dLinearTrackFitter",
+                                     []() { return std::make_unique<LinearTrackFitter>(); });
 }
 
 }  // namespace muon::recon

@@ -135,6 +135,9 @@ nlohmann::json ChannelMapMetaToJson(const ChannelMapMeta& meta) {
   if (!meta.site_id.empty()) {
     j["site_id"] = meta.site_id;
   }
+  if (!meta.chips_per_adm_list.empty()) {
+    j["chips_per_adm_list"] = meta.chips_per_adm_list;
+  }
   return j;
 }
 
@@ -167,6 +170,23 @@ bool ChannelMap::Build(ChannelMapMeta meta,
   if (meta.adm_count == 0 || meta.adm_count > 8U) {
     error_out = "invalid adm_count in ChannelMapMeta";
     return false;
+  }
+  if (!meta.chips_per_adm_list.empty()) {
+    if (meta.chips_per_adm_list.size() != meta.adm_count) {
+      error_out = "chips_per_adm_list size must equal adm_count";
+      return false;
+    }
+    std::uint32_t max_c = 0U;
+    for (std::uint32_t c : meta.chips_per_adm_list) {
+      if (c == 0U || c > 24U) {
+        error_out = "invalid chip count in chips_per_adm_list";
+        return false;
+      }
+      max_c = std::max(max_c, c);
+    }
+    if (meta.chips_per_adm < max_c) {
+      meta.chips_per_adm = max_c;
+    }
   }
   if (meta.chips_per_adm == 0 || meta.chips_per_adm > 24U) {
     error_out = "invalid chips_per_adm in ChannelMapMeta";
@@ -210,7 +230,9 @@ bool ChannelMap::Build(ChannelMapMeta meta,
     seen[flat] = true;
 
     if (e.connected) {
-      if (e.layer < 0 || (e.axis != 'X' && e.axis != 'Y') || e.strip < 0) {
+      const bool valid_axis =
+          (e.axis == 'X' || e.axis == 'Y' || e.axis == 'U' || e.axis == 'V' || e.axis == 'P');
+      if (e.layer < 0 || !valid_axis || e.strip < 0) {
         error_out = "connected ChannelMappingEntry has invalid (layer, axis, strip)";
         return false;
       }
@@ -391,6 +413,9 @@ bool ChannelMap::LoadFromCanonicalPayload(std::string_view meta_json,
     meta.layer_count = j.at("layer_count").get<std::uint32_t>();
     meta.adm_count = j.at("adm_count").get<std::uint32_t>();
     meta.chips_per_adm = j.at("chips_per_adm").get<std::uint32_t>();
+    if (j.contains("chips_per_adm_list") && j["chips_per_adm_list"].is_array()) {
+      meta.chips_per_adm_list = j["chips_per_adm_list"].get<std::vector<std::uint32_t>>();
+    }
     meta.channels_per_chip = j.at("channels_per_chip").get<std::uint32_t>();
     meta.mapped_count = j.at("mapped_count").get<std::uint32_t>();
     meta.unconnected_count = j.at("unconnected_count").get<std::uint32_t>();
@@ -609,9 +634,64 @@ bool LoadChannelMapFromLegacySiteDir(const std::string& legacy_site_dir,
   }
 
   const std::uint32_t adm_count = max_active_link + 1U;
-  // Each idx group spans 3 chips (idx=0 -> chips 0,1,2; idx=1 -> chips 3,4,5; local_ch in 0..383).
-  const std::uint32_t chips_per_adm = (max_active_idx + 1U) * 3U;
   const std::uint32_t channels_per_chip = kDefaultChannelsPerChip;
+
+  // Pre-parse channel_mapping/<link>.csv per active link so 6-chip (<=384 ch/plane) and
+  // 8-chip (512 ch/plane, 0.8 mm x 512) ADMs can be freely mixed in one station.
+  std::unordered_map<std::uint8_t, std::vector<std::pair<std::uint16_t, std::int16_t>>>
+      link_tables;
+  std::unordered_map<std::uint8_t, std::uint32_t> link_chips_per_idx;
+  std::vector<std::uint32_t> adm_max_idx(adm_count, 0U);
+  const std::string cm_dir = JoinPath(legacy_site_dir, "channel_mapping");
+
+  for (const auto& group : active_groups) {
+    adm_max_idx[group.link] =
+        std::max<std::uint32_t>(adm_max_idx[group.link], static_cast<std::uint32_t>(group.idx));
+    if (link_tables.find(group.link) != link_tables.end()) {
+      continue;
+    }
+    const std::string csv_path = JoinPath(cm_dir, std::to_string(group.link) + ".csv");
+    std::string csv_text;
+    if (!ReadFileToString(csv_path, csv_text, error_out)) {
+      return false;
+    }
+    std::vector<std::vector<std::string>> rows;
+    if (!ParseTabularCsvNoHeader(csv_text, 2U, rows, error_out, true)) {
+      return false;
+    }
+    std::vector<std::pair<std::uint16_t, std::int16_t>> pairs;
+    pairs.reserve(rows.size());
+    std::uint32_t max_local_ch = 0U;
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+      std::int64_t local_ch = -1;
+      std::int64_t strip = -1;
+      if (!ParseInt64Classic(rows[r][0], local_ch) || !ParseInt64Classic(rows[r][1], strip) ||
+          local_ch < 0 || local_ch >= 1024 || strip < 0 || strip > 32767) {
+        error_out = "invalid mapping entry at row " + std::to_string(r) + " in " + csv_path;
+        return false;
+      }
+      max_local_ch = std::max<std::uint32_t>(max_local_ch, static_cast<std::uint32_t>(local_ch));
+      pairs.emplace_back(static_cast<std::uint16_t>(local_ch),
+                         static_cast<std::int16_t>(strip));
+    }
+    const std::uint32_t chips_for_idx =
+        std::max<std::uint32_t>(3U, (max_local_ch + channels_per_chip) / channels_per_chip);
+    link_chips_per_idx[group.link] = chips_for_idx;
+    link_tables.emplace(group.link, std::move(pairs));
+  }
+
+  std::vector<std::uint32_t> chips_per_adm_list(adm_count, (max_active_idx + 1U) * 3U);
+  std::uint32_t chips_per_adm = 0U;
+  bool heterogeneous_adms = false;
+  for (std::uint32_t adm = 0U; adm < adm_count; ++adm) {
+    const auto it = link_chips_per_idx.find(static_cast<std::uint8_t>(adm));
+    const std::uint32_t c_per_idx = (it != link_chips_per_idx.end()) ? it->second : 3U;
+    chips_per_adm_list[adm] = (adm_max_idx[adm] + 1U) * c_per_idx;
+    chips_per_adm = std::max(chips_per_adm, chips_per_adm_list[adm]);
+    if (adm > 0U && chips_per_adm_list[adm] != chips_per_adm_list[0]) {
+      heterogeneous_adms = true;
+    }
+  }
   const std::size_t total_channels = static_cast<std::size_t>(adm_count) *
                                      static_cast<std::size_t>(chips_per_adm) *
                                      static_cast<std::size_t>(channels_per_chip);
@@ -634,41 +714,11 @@ bool LoadChannelMapFromLegacySiteDir(const std::string& legacy_site_dir,
     }
   }
 
-  // Cache parsed channel_mapping/<link>.csv files per link.
-  std::unordered_map<std::uint8_t, std::vector<std::pair<std::uint16_t, std::int16_t>>>
-      link_tables;
-  const std::string cm_dir = JoinPath(legacy_site_dir, "channel_mapping");
-
   for (const auto& group : active_groups) {
-    auto it = link_tables.find(group.link);
-    if (it == link_tables.end()) {
-      const std::string csv_path = JoinPath(cm_dir, std::to_string(group.link) + ".csv");
-      std::string csv_text;
-      if (!ReadFileToString(csv_path, csv_text, error_out)) {
-        return false;
-      }
-      std::vector<std::vector<std::string>> rows;
-      if (!ParseTabularCsvNoHeader(csv_text, 2U, rows, error_out, true)) {
-        return false;
-      }
-      std::vector<std::pair<std::uint16_t, std::int16_t>> pairs;
-      pairs.reserve(rows.size());
-      for (std::size_t r = 0; r < rows.size(); ++r) {
-        std::int64_t local_ch = -1;
-        std::int64_t strip = -1;
-        if (!ParseInt64Classic(rows[r][0], local_ch) || !ParseInt64Classic(rows[r][1], strip) ||
-            local_ch < 0 || local_ch >= 384 || strip < 0 || strip > 32767) {
-          error_out = "invalid mapping entry at row " + std::to_string(r) + " in " + csv_path;
-          return false;
-        }
-        pairs.emplace_back(static_cast<std::uint16_t>(local_ch),
-                           static_cast<std::int16_t>(strip));
-      }
-      it = link_tables.emplace(group.link, std::move(pairs)).first;
-    }
-
+    const auto it = link_tables.find(group.link);
+    const std::uint32_t c_per_idx = link_chips_per_idx[group.link];
     for (const auto& [local_ch, strip] : it->second) {
-      const std::uint32_t chip = static_cast<std::uint32_t>(group.idx) * 3U +
+      const std::uint32_t chip = static_cast<std::uint32_t>(group.idx) * c_per_idx +
                                  static_cast<std::uint32_t>(local_ch / 128U);
       const std::uint32_t ch = static_cast<std::uint32_t>(local_ch % 128U);
       const std::size_t flat =
@@ -695,6 +745,9 @@ bool LoadChannelMapFromLegacySiteDir(const std::string& legacy_site_dir,
                                            : static_cast<std::uint32_t>(distinct_layers.size());
   meta.adm_count = adm_count;
   meta.chips_per_adm = chips_per_adm;
+  if (heterogeneous_adms) {
+    meta.chips_per_adm_list = std::move(chips_per_adm_list);
+  }
   meta.channels_per_chip = channels_per_chip;
 
   return ChannelMap::Build(std::move(meta), std::move(entries), out, error_out);

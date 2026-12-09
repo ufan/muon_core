@@ -26,6 +26,12 @@
     "layer_count": { "type": "integer", "minimum": 1, "maximum": 16 },
     "adm_count": { "type": "integer", "minimum": 1, "maximum": 8 },
     "chips_per_adm": { "type": "integer", "minimum": 1, "maximum": 24 },
+    "chips_per_adm_list": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": { "type": "integer", "minimum": 1, "maximum": 24 }
+    },
     "channels_per_chip": { "type": "integer", "const": 128 },
     "mapped_count": { "type": "integer", "minimum": 1 },
     "unconnected_count": { "type": "integer", "minimum": 0 },

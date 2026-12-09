@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.local/contracts/science/conditions/detector_geometry.schema.json",
+  "title": "DetectorGeometry",
+  "description": "Canonical per-layer detector geometry supporting homogeneous and mixed detector variants (0.4x384, 0.8x512, 1.0x384, 1.6x256, and minimal TPC prototype) with 3-zone spatial apertures.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "detector_model", "layers"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "detector_model": { "type": "string", "minLength": 1 },
+    "geometry_epoch_id": { "type": "integer", "minimum": 1, "default": 1 },
+    "site_origin_mm": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    },
+    "site_rotation_deg": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["layer", "z_mm"],
+        "properties": {
+          "layer": { "type": "integer", "minimum": 0, "maximum": 15 },
+          "variant_id": { "type": "string" },
+          "subdet_kind": { "type": "string", "enum": ["planar_strip", "tpc_pad", "pixel"], "default": "planar_strip" },
+          "z_mm": { "type": "number" },
+          "n_strips_x": { "type": "integer", "minimum": 1, "maximum": 32767 },
+          "n_strips_y": { "type": "integer", "minimum": 1, "maximum": 32767 },
+          "pitch_x_mm": { "type": "number", "exclusiveMinimum": 0.0 },
+          "pitch_y_mm": { "type": "number", "exclusiveMinimum": 0.0 },
+          "offset_x_mm": { "type": "number" },
+          "offset_y_mm": { "type": "number" },
+          "is_pos_x": { "type": "boolean", "default": true },
+          "is_pos_y": { "type": "boolean", "default": true },
+          "lsb": { "type": "integer", "minimum": 1, "maximum": 255, "default": 15 },
+          "link_x": { "type": "integer", "minimum": -1, "maximum": 255, "default": -1 },
+          "link_y": { "type": "integer", "minimum": -1, "maximum": 255, "default": -1 },
+          "idx_x": { "type": "integer", "minimum": -1, "maximum": 15, "default": 0 },
+          "idx_y": { "type": "integer", "minimum": -1, "maximum": 15, "default": 1 },
+          "drift_gap_mm": { "type": "number", "exclusiveMinimum": 0.0, "default": 5.0 },
+          "mcs_sigma_mm": { "type": "number", "minimum": 0.0, "default": 0.15 },
+          "ref_mesh_hv_v": { "type": "number", "minimum": 0.0, "default": 880.0 },
+          "mpv_charge_fc": { "type": "number", "exclusiveMinimum": 0.0, "default": 45.0 },
+          "readout_box_mm": {
+            "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number" }
+          },
+          "fiducial_box_mm": {
+            "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number" }
+          },
+          "calib_core_box_mm": {
+            "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number" }
+          }
+        }
+      }
+    }
+  }
+}

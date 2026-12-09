@@ -1,0 +1,56 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "muon/conditions/detector_alignment.hh"
+#include "muon/conditions/detector_geometry.hh"
+#include "muon/pipeline/data_endpoint.hh"
+#include "muon/pipeline/pipeline_compiler.hh"
+#include "muon/recon/cosmic_track_aligner.hh"
+
+namespace muon::calib {
+
+struct AlignmentCalibrationOptions {
+  std::vector<std::string> input_files{};
+  std::string config_path{};
+  std::string site_config_dir{};
+  std::string detector_model{};
+  std::string conditions_db_dir{};
+  std::string contracts_dir{};
+  std::string trigger_reason{"manual_calibration"};
+  std::string iov_tag{muon::conditions::kDetectorAlignmentDefaultTag};
+  std::int64_t valid_from_utc_ns{0};
+  std::size_t max_iterations{10U};
+  bool publish_conditions{false};
+  bool force_publish{false};
+  bool restrict_to_calib_core{true};
+  std::function<std::shared_ptr<muon::pipeline::IDataSource>(
+      const muon::pipeline::SourceSpec&, std::string&)>
+      source_factory{};
+};
+
+struct AlignmentCalibrationReport {
+  bool ok{false};
+  bool shadow_canary_passed{false};
+  bool published{false};
+  std::uint64_t geometry_epoch_id{1U};
+  std::int64_t iov_id{0};
+  std::string blob_sha256{};
+  std::string error{};
+  muon::recon::CosmicAlignmentSolution solution{};
+  std::string payload_json{};
+};
+
+// Shared calibration-scoped cosmic alignment driver used by both `muon_calib align` and
+// `muon-pipe align --publish-conditions`. Collects clean core-restricted full-plane tracks,
+// runs generalized N-layer Z-extremum-pinned SolveCosmicLayerAlignment + Shadow-Canary Gate,
+// and optionally publishes a validated `detector_alignment` IOV into `conditions.db`.
+[[nodiscard]] AlignmentCalibrationReport RunAlignmentCalibration(
+    const AlignmentCalibrationOptions& opts);
+
+}  // namespace muon::calib

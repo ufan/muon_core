@@ -192,7 +192,10 @@ class BaselineSampleCollector final : public muon::preprocess::IDecodedFrameSink
         }
         const std::uint8_t ch0 = static_cast<std::uint8_t>(hit.channel_id - 1U);
         const ChannelKey key{frame.source_index, chip.chip_id, ch0};
-        samples_[key].push_back(hit.adc_signed);
+        auto& vec = samples_[key];
+        if (vec.size() < kMaxSamplesPerChannel) {
+          vec.push_back(hit.adc_signed);
+        }
       }
     }
   }
@@ -207,6 +210,7 @@ class BaselineSampleCollector final : public muon::preprocess::IDecodedFrameSink
   }
 
  private:
+  static constexpr std::size_t kMaxSamplesPerChannel = 16384U;
   bool require_baseline_mode_{true};
   std::map<ChannelKey, std::vector<std::int32_t>> samples_{};
   std::array<std::uint32_t, muon::preprocess::kMaxPreprocessAdms> adm_frame_counts_{};
@@ -320,6 +324,9 @@ BaselineExtractionResult BaselineExtractor::Extract(
   }
   if (channel_map != nullptr) {
     for (const auto& entry : channel_map->entries()) {
+      if (!channel_map->IsPhysicalChannel(entry.adm, entry.chip, entry.ch)) {
+        continue;
+      }
       const ChannelKey key{entry.adm, entry.chip, entry.ch};
       key_to_samples.emplace(key, nullptr);
     }

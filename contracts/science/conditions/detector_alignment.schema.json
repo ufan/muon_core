@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://muon.platform/schemas/science/conditions/detector_alignment.schema.json",
+  "title": "DetectorAlignmentPayload",
+  "description": "Versioned N-layer internal planar detector alignment calibration IOV payload (offsets + in-plane rotation + covariance + Shadow-Canary qualification diagnostics).",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "detector_model",
+    "geometry_epoch_id",
+    "layer_count",
+    "pinned_translation_layers",
+    "pinned_rotation_layers",
+    "tracks_used",
+    "iterations_run",
+    "converged",
+    "shadow_canary_passed",
+    "rms_residual_before_mm",
+    "rms_residual_after_mm",
+    "layers"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "detector_model": { "type": "string", "minLength": 1 },
+    "geometry_epoch_id": { "type": "integer", "minimum": 1 },
+    "base_geometry_sha256": { "type": "string" },
+    "trigger_reason": {
+      "type": "string",
+      "enum": ["initial_commission", "pose_shift_settled", "post_shock_settled", "periodic_qc_drift", "manual_calibration"]
+    },
+    "layer_count": { "type": "integer", "minimum": 3 },
+    "pinned_translation_layers": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 0 }
+    },
+    "pinned_rotation_layers": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 0 }
+    },
+    "tracks_used": { "type": "integer", "minimum": 0 },
+    "iterations_run": { "type": "integer", "minimum": 0 },
+    "converged": { "type": "boolean" },
+    "shadow_canary_passed": { "type": "boolean" },
+    "shadow_canary_reason": { "type": "string" },
+    "condition_number": { "type": "number", "minimum": 0.0 },
+    "rms_residual_before_mm": { "type": "number", "minimum": 0.0 },
+    "rms_residual_after_mm": { "type": "number", "minimum": 0.0 },
+    "twist_weak_mode_mrad_per_m": { "type": "number" },
+    "z_sag_slope_mm": { "type": "number" },
+    "layers": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "required": ["layer", "dx_mm", "dy_mm", "dz_mm", "dphi_rad"],
+        "properties": {
+          "layer": { "type": "integer", "minimum": 0 },
+          "dx_mm": { "type": "number" },
+          "dy_mm": { "type": "number" },
+          "dz_mm": { "type": "number" },
+          "dphi_rad": { "type": "number" },
+          "sigma_dx_mm": { "type": "number", "minimum": 0.0 },
+          "sigma_dy_mm": { "type": "number", "minimum": 0.0 },
+          "sigma_dphi_rad": { "type": "number", "minimum": 0.0 },
+          "mean_res_x_before_mm": { "type": "number" },
+          "mean_res_x_after_mm": { "type": "number" },
+          "mean_res_y_before_mm": { "type": "number" },
+          "mean_res_y_after_mm": { "type": "number" }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": true
+}

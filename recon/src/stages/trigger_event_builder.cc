@@ -52,6 +52,7 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
   retired_fifo_.clear();
   buffered_events_.clear();
   emitted_batches_ = 0U;
+  last_run_id_.clear();
   return in_slot_ != kInvalidSlotId && events_slot_ != kInvalidSlotId &&
          ev_clusters_slot_ != kInvalidSlotId;
 }
@@ -72,6 +73,19 @@ bool TriggerEventBuilder::ProcessWindowed(const FrameLease& in_lease,
                                             std::string& error_out) {
   if (!in_lease.valid()) {
     return true;
+  }
+  // If run_id changed mid-stream (e.g. online campaign transition), flush open window and clear
+  // retired event keys so trigger_ids restarting from 0 in the new run are never suppressed.
+  if (!in_lease->run_id().empty() && !last_run_id_.empty() &&
+      in_lease->run_id() != last_run_id_) {
+    if (!FlushWindowed(out_leases, ctx, error_out)) {
+      return false;
+    }
+    retired_set_.clear();
+    retired_fifo_.clear();
+  }
+  if (!in_lease->run_id().empty()) {
+    last_run_id_ = in_lease->run_id();
   }
   const auto& in_clusters = in_lease->ConstColumn<Cluster1D>(in_slot_);
   for (const auto& c : in_clusters.rows()) {
@@ -158,7 +172,7 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
   while (buffered_events_.size() >= events_per_frame_ ||
          (flush_partial && !buffered_events_.empty())) {
     const std::size_t take = std::min(events_per_frame_, buffered_events_.size());
-    FrameLease out_lease = ctx.event_depot->AcquireBlocking();
+    FrameLease out_lease = ctx.event_depot->AcquireOrGrow();
     if (!out_lease.valid()) {
       error_out = "TriggerEventBuilder failed to acquire EventDepot FrameLease";
       return false;

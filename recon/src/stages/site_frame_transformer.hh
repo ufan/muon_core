@@ -1,9 +1,11 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <string>
 
+#include "muon/conditions/cached_iov_resolver.hh"
 #include "muon/conditions/conditions_store.hh"
 #include "muon/conditions/detector_geometry.hh"
 #include "muon/pipeline/stage.hh"
@@ -11,11 +13,16 @@
 namespace muon::recon {
 
 // Transforms detector-frame SpacePoints and Tracks (`frame_id=0`) into station/world
-// coordinates (`frame_id=2`) using "station_extrinsics" IOV from conditions_store
+// coordinates (`frame_id=2`) using cached "station_extrinsics" IOVs from conditions_store
 // (falling back to DetectorGeometry site origin & Euler rotation) WITHOUT double-applying
-// per-layer alignment already handled in PlanarSpacePointBuilder.
+// per-layer internal alignment already handled in PlanarSpacePointBuilder.
 class SiteFrameTransformer final : public muon::pipeline::IStage {
  public:
+  struct SitePose6Dof {
+    std::array<double, 3> origin_mm{0.0, 0.0, 0.0};
+    std::array<double, 3> rot_deg{0.0, 0.0, 0.0};
+  };
+
   [[nodiscard]] muon::pipeline::StageDescriptor Describe() const override;
 
   [[nodiscard]] bool Configure(const muon::pipeline::StageConfig& cfg,
@@ -27,17 +34,22 @@ class SiteFrameTransformer final : public muon::pipeline::IStage {
                              muon::pipeline::StageExecContext& ctx,
                              std::string& error_out) override;
 
+  [[nodiscard]] std::uint64_t iov_store_queries() const noexcept {
+    return pose_iov_resolver_.store_queries();
+  }
+
  private:
-  void ResolveSitePoseAt(std::uint64_t t0_ns,
-                         std::array<double, 3>& origin_mm_out,
-                         std::array<double, 3>& rot_deg_out) const;
+  [[nodiscard]] bool ResolveSitePoseAt(std::uint64_t t0_ns,
+                                       std::array<double, 3>& origin_mm_out,
+                                       std::array<double, 3>& rot_deg_out,
+                                       std::string& error_out) const;
 
   muon::edm::SlotId sp_in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId tracks_in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId sp_out_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId tracks_out_slot_{muon::edm::kInvalidSlotId};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
-  std::shared_ptr<muon::conditions::SqliteConditionsStore> cond_store_{};
+  muon::conditions::CachedIovResolver<SitePose6Dof> pose_iov_resolver_{};
   std::string extrinsics_subsystem_{"station_extrinsics"};
   std::string extrinsics_tag_{"default"};
 };

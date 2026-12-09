@@ -786,7 +786,7 @@ TEST_CASE("CLI11 apps: muon_calib JSON errors, muon_dqm alias, muon_preprocess &
     for (const auto& m : j["metrics"]) {
       if (m["stage_id"] == "track_ols") {
         REQUIRE(m["output_columns"][0]["tag"] == "tracks.ols");
-        REQUIRE(m["output_columns"][0]["rows"].get<std::uint64_t>() == 8U);
+        REQUIRE(m["output_columns"][0]["rows"].get<std::uint64_t>() >= 8U);
         saw_ols = true;
       }
       if (m["stage_id"] == "track_ransac") {

@@ -12,17 +12,26 @@
 #include <CLI/CLI.hpp>
 #include <nlohmann/json.hpp>
 
+#include "muon/calibration/alignment_calibrator.hh"
 #include "muon/calibration/baseline_extractor.hh"
+#include "muon/calibration/layer_parameter_tuner.hh"
 #include "muon/calibration/pedestal_fitter.hh"
 #include "muon/calibration/threshold_builder.hh"
 #include "muon/conditions/campaign_config.hh"
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/cli_config_env.hh"
 #include "muon/conditions/conditions_store.hh"
+#include "muon/conditions/detector_alignment.hh"
+#include "muon/conditions/layer_tuning_profile.hh"
 #include "muon/conditions/schema_validator.hh"
 #include "muon/conditions/tabular_csv.hh"
+#include "muon/edm/column_schema.hh"
+#include "muon/preprocess/preprocess_stages.hh"
 #include "muon/preprocess/raw_chunk_source.hh"
+#include "muon/recon/recon_stages.hh"
+#include <filesystem>
 #ifdef MUON_WITH_IO_MCAP
+#include "muon/io/data_sources.hh"
 #include "muon/io/mcap_io.hh"
 #endif
 
@@ -673,6 +682,12 @@ int RunInspect(const InspectCliOptions& opt) {
     } else if (parsed.contains("campaign_name") && parsed.contains("thresholds")) {
       kind = "campaign_config";
       schema_rel = "science/conditions/campaign_config.schema.json";
+    } else if (parsed.contains("geometry_epoch_id") && parsed.contains("shadow_canary_passed")) {
+      kind = "detector_alignment";
+      schema_rel = std::string(muon::conditions::kDetectorAlignmentSchemaRelPath);
+    } else if (parsed.contains("profile_id") && parsed.contains("tuning_epoch_id")) {
+      kind = "layer_tuning_profile";
+      schema_rel = std::string(muon::conditions::kLayerTuningSchemaRelPath);
     }
 
     bool schema_valid = true;
@@ -917,9 +932,111 @@ int main(int argc, char** argv) {
                           "Contracts JSON schema dir")
       ->envname("MUON_CALIB_CONTRACTS_DIR");
 
+  auto collect_inputs = [](const std::string& input, std::size_t max_segments) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> out;
+    std::error_code ec;
+    if (fs::is_directory(input, ec)) {
+      std::vector<std::string> mcaps, dats;
+      for (const auto& entry : fs::directory_iterator(input, ec)) {
+        if (!entry.is_regular_file()) continue;
+        const auto ext = entry.path().extension().string();
+        if (ext == ".mcap") mcaps.push_back(entry.path().string());
+        else if (ext == ".dat") dats.push_back(entry.path().string());
+      }
+      out = !mcaps.empty() ? std::move(mcaps) : std::move(dats);
+      std::sort(out.begin(), out.end());
+      if (max_segments > 0U && out.size() > max_segments) {
+        out.resize(max_segments);
+      }
+    } else if (!input.empty()) {
+      out.push_back(input);
+    }
+    return out;
+  };
+
+  auto default_topology_path = []() -> std::string {
+#ifdef MUON_DEFAULT_TOPOLOGIES_DIR
+    return std::string(MUON_DEFAULT_TOPOLOGIES_DIR) + "/T1_standard_muon.toml";
+#else
+    return "core/configs/topologies/T1_standard_muon.toml";
+#endif
+  };
+
+  std::string align_input;
+  std::string align_config = default_topology_path();
+  std::string align_output;
+  std::string align_site_config;
+  std::string align_detector;
+  std::string align_conditions_db;
+  std::string align_contracts_dir;
+  std::string align_trigger_reason{"manual_calibration"};
+  std::string align_iov_tag{muon::conditions::kDetectorAlignmentDefaultTag};
+  std::int64_t align_valid_from{0};
+  std::size_t align_max_iters{10U};
+  std::size_t align_max_segments{0U};
+  bool align_publish{false};
+  bool align_force_publish{false};
+  CLI::App* cmd_align = app.add_subcommand(
+      "align", "Solve internal cosmic-ray layer alignment and optionally publish conditions IOV");
+  cmd_align->add_option("-i,--input", align_input, "Input cosmic file (.dat/.mcap/.edm) or run dir")
+      ->required();
+  cmd_align->add_option("-c,--config", align_config, "Pipeline TOML recipe");
+  cmd_align->add_option("-o,--output", align_output, "Output alignment JSON file");
+  cmd_align->add_option("--site-config", align_site_config, "Site config directory");
+  cmd_align->add_option("--detector", align_detector, "Detector preset (shentie|nankeda)");
+  cmd_align->add_option("--conditions-db", align_conditions_db, "Conditions SQLite store dir");
+  cmd_align->add_option("--contracts-dir", align_contracts_dir, "Contracts JSON schema dir");
+  cmd_align->add_option("--trigger-reason", align_trigger_reason,
+                        "Alignment trigger reason (manual_calibration|pose_shift_settled|post_shock_settled|periodic_qc_drift)");
+  cmd_align->add_option("--iov-tag", align_iov_tag, "Conditions IOV tag");
+  cmd_align->add_option("--valid-from-utc-ns", align_valid_from, "IOV valid_from UTC ns");
+  cmd_align->add_option("--max-iterations", align_max_iters, "Max solver iterations");
+  cmd_align->add_option("--max-segments", align_max_segments, "Max segments from run dir (0=all)");
+  cmd_align->add_flag("--publish-conditions", align_publish, "Publish validated IOV to conditions.db");
+  cmd_align->add_flag("--force-publish", align_force_publish, "Publish even if shadow canary fails");
+
+  std::string tune_input;
+  std::string tune_neg_input;
+  std::string tune_config = default_topology_path();
+  std::string tune_output;
+  std::string tune_site_config;
+  std::string tune_detector;
+  std::string tune_conditions_db;
+  std::string tune_contracts_dir;
+  std::string tune_profile_id{"tuned-profile"};
+  std::string tune_scorer_mode{"analytic_baseline"};
+  std::string tune_iov_tag{muon::conditions::kLayerTuningDefaultTag};
+  std::int64_t tune_valid_from{0};
+  std::size_t tune_max_segments{0U};
+  std::uint64_t tune_min_tracks{100U};
+  bool tune_publish{false};
+  bool tune_force_publish{false};
+  CLI::App* cmd_tune = app.add_subcommand(
+      "tune", "Offline/testbench 5-stage parameter tuning (T1..T5) -> layer_tuning_profile IOV");
+  cmd_tune->add_option("-i,--input", tune_input, "Cosmic commissioning file or directory")
+      ->required();
+  cmd_tune->add_option("--negative-control-input", tune_neg_input,
+                       "Optional HV-off / baseline negative-control file or directory");
+  cmd_tune->add_option("-c,--config", tune_config, "Pipeline TOML recipe");
+  cmd_tune->add_option("-o,--output", tune_output, "Output layer_tuning_profile JSON path");
+  cmd_tune->add_option("--site-config", tune_site_config, "Site config directory");
+  cmd_tune->add_option("--detector", tune_detector, "Detector preset");
+  cmd_tune->add_option("--conditions-db", tune_conditions_db, "Conditions SQLite store dir");
+  cmd_tune->add_option("--contracts-dir", tune_contracts_dir, "Contracts JSON schema dir");
+  cmd_tune->add_option("--profile-id", tune_profile_id, "Profile identifier");
+  cmd_tune->add_option("--scorer-mode", tune_scorer_mode,
+                       "Recommended scorer mode (analytic_baseline|gbdt_phys|mlp_phys|svd_qda)");
+  cmd_tune->add_option("--iov-tag", tune_iov_tag, "Conditions IOV tag");
+  cmd_tune->add_option("--valid-from-utc-ns", tune_valid_from, "IOV valid_from UTC ns");
+  cmd_tune->add_option("--max-segments", tune_max_segments, "Max segments from run dir (0=all)");
+  cmd_tune->add_option("--min-tracks", tune_min_tracks, "Min full-plane tracks for qualification");
+  cmd_tune->add_flag("--publish-conditions", tune_publish, "Publish validated IOV to conditions.db");
+  cmd_tune->add_flag("--force-publish", tune_force_publish, "Publish even if qualification fails");
+
   if (argc < 2) {
     PrintErrorJson("muon_calib",
-                   "subcommand required (extract|build-thresholds|inspect); pass --help for usage");
+                   "subcommand required (extract|build-thresholds|align|tune|inspect); pass --help for usage");
     return kExitUsage;
   }
 
@@ -933,6 +1050,10 @@ int main(int argc, char** argv) {
       subcmd = "extract";
     } else if (cmd_build->parsed()) {
       subcmd = "build-thresholds";
+    } else if (cmd_align->parsed()) {
+      subcmd = "align";
+    } else if (cmd_tune->parsed()) {
+      subcmd = "tune";
     } else if (cmd_inspect->parsed()) {
       subcmd = "inspect";
     } else if (argc >= 2 && argv[1][0] != '-') {
@@ -951,7 +1072,79 @@ int main(int argc, char** argv) {
   if (cmd_inspect->parsed()) {
     return RunInspect(inspect_opt);
   }
+  if (cmd_align->parsed()) {
+    muon::edm::RegisterBuiltinEdmColumns();
+    muon::preprocess::RegisterPreprocessStages();
+    muon::recon::RegisterReconStages();
+    muon::calib::AlignmentCalibrationOptions aopts{};
+    aopts.input_files = collect_inputs(align_input, align_max_segments);
+    aopts.config_path = align_config;
+    aopts.site_config_dir = align_site_config;
+    aopts.detector_model = align_detector;
+    aopts.conditions_db_dir = align_conditions_db;
+    aopts.contracts_dir = ResolveContractsDir(align_contracts_dir);
+    aopts.trigger_reason = align_trigger_reason;
+    aopts.iov_tag = align_iov_tag;
+    aopts.valid_from_utc_ns = align_valid_from;
+    aopts.max_iterations = align_max_iters;
+    aopts.publish_conditions = align_publish;
+    aopts.force_publish = align_force_publish;
+#ifdef MUON_WITH_IO_MCAP
+    aopts.source_factory = [](const muon::pipeline::SourceSpec& s, std::string& e) {
+      return muon::io::CreateDataSourceFromSpec(s, e);
+    };
+#endif
+    const auto rep = muon::calib::RunAlignmentCalibration(aopts);
+    if (!align_output.empty() && !rep.payload_json.empty()) {
+      std::ofstream ofs(align_output, std::ios::out | std::ios::trunc);
+      ofs << rep.payload_json << "\n";
+    }
+    if (!rep.ok) {
+      PrintErrorJson("align", rep.error);
+      return kExitFail;
+    }
+    std::cout << rep.payload_json << "\n";
+    return (rep.shadow_canary_passed || !align_publish || align_force_publish) ? kExitOk : kExitFail;
+  }
+  if (cmd_tune->parsed()) {
+    muon::edm::RegisterBuiltinEdmColumns();
+    muon::preprocess::RegisterPreprocessStages();
+    muon::recon::RegisterReconStages();
+    muon::calib::LayerTuningOptions topts{};
+    topts.input_files = collect_inputs(tune_input, tune_max_segments);
+    if (!tune_neg_input.empty()) {
+      topts.negative_control_files = collect_inputs(tune_neg_input, tune_max_segments);
+    }
+    topts.config_path = tune_config;
+    topts.site_config_dir = tune_site_config;
+    topts.detector_model = tune_detector;
+    topts.conditions_db_dir = tune_conditions_db;
+    topts.contracts_dir = ResolveContractsDir(tune_contracts_dir);
+    topts.profile_id = tune_profile_id;
+    topts.scorer_mode = tune_scorer_mode;
+    topts.iov_tag = tune_iov_tag;
+    topts.valid_from_utc_ns = tune_valid_from;
+    topts.min_tracks_for_qualification = tune_min_tracks;
+    topts.publish_conditions = tune_publish;
+    topts.force_publish = tune_force_publish;
+#ifdef MUON_WITH_IO_MCAP
+    topts.source_factory = [](const muon::pipeline::SourceSpec& s, std::string& e) {
+      return muon::io::CreateDataSourceFromSpec(s, e);
+    };
+#endif
+    const auto rep = muon::calib::RunOfflineLayerParameterTuning(topts);
+    if (!tune_output.empty() && !rep.payload_json.empty()) {
+      std::ofstream ofs(tune_output, std::ios::out | std::ios::trunc);
+      ofs << rep.payload_json << "\n";
+    }
+    if (!rep.ok) {
+      PrintErrorJson("tune", rep.error);
+      return kExitFail;
+    }
+    std::cout << rep.payload_json << "\n";
+    return (rep.qualified || !tune_publish || tune_force_publish) ? kExitOk : kExitFail;
+  }
 
-  PrintErrorJson("muon_calib", "unknown subcommand (expected extract, build-thresholds, or inspect)");
+  PrintErrorJson("muon_calib", "unknown subcommand (expected extract, build-thresholds, align, tune, or inspect)");
   return kExitUsage;
 }

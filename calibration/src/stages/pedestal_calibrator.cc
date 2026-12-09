@@ -71,10 +71,14 @@ bool PedestalCalibrator::Accumulate(const BatchFrame& frame,
     return true;
   }
   ++total_frames_;
+  constexpr std::size_t kMaxSamplesPerCh = 16384U;
   if (input_is_raw_) {
     const auto& col = frame.ConstColumn<RawDigi>(digis_slot_);
     for (const auto& d : col.rows()) {
-      samples_[d.effective_elec_id()].push_back(d.adc_signed);
+      auto& vec = samples_[d.effective_elec_id()];
+      if (vec.size() < kMaxSamplesPerCh) {
+        vec.push_back(d.adc_signed);
+      }
       ++total_digis_;
     }
   } else {
@@ -82,7 +86,10 @@ bool PedestalCalibrator::Accumulate(const BatchFrame& frame,
     for (const auto& d : col.rows()) {
       const std::uint32_t eid =
           (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
-      samples_[eid].push_back(d.adc_signed);
+      auto& vec = samples_[eid];
+      if (vec.size() < kMaxSamplesPerCh) {
+        vec.push_back(d.adc_signed);
+      }
       ++total_digis_;
     }
   }
@@ -96,7 +103,7 @@ bool PedestalCalibrator::FinalizeRun(FrameLease& out_lease,
     error_out = "PedestalCalibrator::FinalizeRun requires event_depot";
     return false;
   }
-  out_lease = ctx.event_depot->AcquireBlocking();
+  out_lease = ctx.event_depot->AcquireOrGrow();
   if (!out_lease.valid()) {
     error_out = "PedestalCalibrator failed to acquire FrameLease from event_depot";
     return false;
@@ -113,12 +120,24 @@ bool PedestalCalibrator::FinalizeRun(FrameLease& out_lease,
   std::vector<ChannelPedestalResult> fitted;
   fitted.reserve(sorted_eids.size());
   std::uint64_t good = 0U;
+  std::uint32_t unconn = 0U;
+  std::uint32_t masked_cand = 0U;
   for (const std::uint32_t eid : sorted_eids) {
     const auto ef = UnpackElecId32(eid);
     auto res = fitter.FitChannel(ef.board, ef.group, static_cast<std::uint8_t>(ef.channel),
                                  samples_.at(eid));
+    if (cmap_) {
+      const auto* entry = cmap_->LookupByElecId(eid);
+      if (entry == nullptr || !entry->connected) {
+        res.quality_flag = ChannelQualityFlag::kUnconnected;
+      }
+    }
     if (res.quality_flag == ChannelQualityFlag::kGood) {
       ++good;
+    } else if (res.quality_flag == ChannelQualityFlag::kUnconnected) {
+      ++unconn;
+    } else {
+      ++masked_cand;
     }
     fitted.push_back(std::move(res));
   }
@@ -130,6 +149,8 @@ bool PedestalCalibrator::FinalizeRun(FrameLease& out_lease,
   snap.meta.created_at = CaptureHostTimestamp();
   snap.meta.channel_count = static_cast<std::uint32_t>(fitted.size());
   snap.meta.good_count = static_cast<std::uint32_t>(good);
+  snap.meta.unconnected_count = unconn;
+  snap.meta.masked_candidate_count = masked_cand;
   snap.channels = std::move(fitted);
 
   std::string meta_json;

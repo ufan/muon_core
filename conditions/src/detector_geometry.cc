@@ -12,6 +12,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "muon/conditions/detector_alignment.hh"
+#include "muon/conditions/layer_tuning_profile.hh"
 #include "muon/conditions/tabular_csv.hh"
 
 namespace muon::conditions {
@@ -119,6 +121,57 @@ void ApplyEulerDeg(double rx_deg,
 
 }  // namespace
 
+void DetectorGeometry::ComputeDefaultZones(LayerGeom& lg) noexcept {
+  const double half_x = 0.5 * std::max(1.0, lg.size_x_mm);
+  const double half_y = 0.5 * std::max(1.0, lg.size_y_mm);
+  const double px = (lg.x_plane.width_mm > 0.0) ? lg.x_plane.width_mm : 1.6;
+  const double py = (lg.y_plane.width_mm > 0.0) ? lg.y_plane.width_mm : 1.6;
+  const double fid_inset_x = std::min(half_x * 0.25, std::max(2.0 * px, 3.2));
+  const double fid_inset_y = std::min(half_y * 0.25, std::max(2.0 * py, 3.2));
+  const double core_inset_x = std::min(half_x * 0.35, std::max(15.0, 3.0 * lg.drift_gap_mm));
+  const double core_inset_y = std::min(half_y * 0.35, std::max(15.0, 3.0 * lg.drift_gap_mm));
+
+  if (!lg.has_zones) {
+    lg.readout_box_mm = Box2dMm{-half_x, half_x, -half_y, half_y};
+    if (lg.has_hitrange) {
+      lg.fiducial_box_mm =
+          Box2dMm{lg.hit_min_x_mm, lg.hit_max_x_mm, lg.hit_min_y_mm, lg.hit_max_y_mm};
+    } else {
+      lg.fiducial_box_mm =
+          Box2dMm{-half_x + fid_inset_x, half_x - fid_inset_x, -half_y + fid_inset_y,
+                  half_y - fid_inset_y};
+    }
+    lg.calib_core_box_mm = Box2dMm{
+        std::max(lg.fiducial_box_mm.min_x_mm + 4.0, -half_x + core_inset_x),
+        std::min(lg.fiducial_box_mm.max_x_mm - 4.0, half_x - core_inset_x),
+        std::max(lg.fiducial_box_mm.min_y_mm + 4.0, -half_y + core_inset_y),
+        std::min(lg.fiducial_box_mm.max_y_mm - 4.0, half_y - core_inset_y),
+    };
+    lg.has_zones = true;
+  }
+  lg.has_hitrange = true;
+  lg.hit_min_x_mm = lg.fiducial_box_mm.min_x_mm;
+  lg.hit_max_x_mm = lg.fiducial_box_mm.max_x_mm;
+  lg.hit_min_y_mm = lg.fiducial_box_mm.min_y_mm;
+  lg.hit_max_y_mm = lg.fiducial_box_mm.max_y_mm;
+
+  if (lg.variant_id.empty()) {
+    if (lg.subdet_kind == 1U) {
+      lg.variant_id = "tpc_proto";
+    } else if (std::fabs(px - 0.4) < 0.05 && lg.n_strips_x == 384U) {
+      lg.variant_id = "0.4x384";
+    } else if (std::fabs(px - 0.8) < 0.05 && lg.n_strips_x == 512U) {
+      lg.variant_id = "0.8x512";
+    } else if (std::fabs(px - 1.0) < 0.05 && lg.n_strips_x == 384U) {
+      lg.variant_id = "1.0x384";
+    } else if (std::fabs(px - 1.6) < 0.05 && lg.n_strips_x == 256U) {
+      lg.variant_id = "1.6x256";
+    } else {
+      lg.variant_id = "planar_custom";
+    }
+  }
+}
+
 DetectorGeometry DetectorGeometry::MakeDefaultShentie() {
   DetectorGeometry geom;
   geom.detector_model_ = "shentie";
@@ -127,11 +180,16 @@ DetectorGeometry DetectorGeometry::MakeDefaultShentie() {
   for (std::size_t i = 0; i < 3U; ++i) {
     auto& l = geom.layers_[i];
     l.layer = static_cast<std::int8_t>(i);
+    l.variant_id = "1.6x256";
     l.z_mm = zs[i];
     l.n_strips_x = 256U;
     l.n_strips_y = 256U;
     l.size_x_mm = 409.6;
     l.size_y_mm = 409.6;
+    l.drift_gap_mm = 5.0;
+    l.mcs_sigma_mm = 0.15;
+    l.ref_mesh_hv_v = 880.0;
+    l.mpv_charge_fc = 45.0;
     l.x_plane = PlaneGeom{l.layer, 'X', static_cast<std::int16_t>(i), 1, i != 2U, 15, 1.6,
                           -204.0, zs[i], 256U};
     l.y_plane = PlaneGeom{l.layer, 'Y', static_cast<std::int16_t>(i), 0, true, 15, 1.6, -204.0,
@@ -141,6 +199,7 @@ DetectorGeometry DetectorGeometry::MakeDefaultShentie() {
     l.hit_max_x_mm = 200.0;
     l.hit_min_y_mm = -200.0;
     l.hit_max_y_mm = 200.0;
+    ComputeDefaultZones(l);
   }
   return geom;
 }
@@ -153,11 +212,16 @@ DetectorGeometry DetectorGeometry::MakeDefaultNankeda() {
   for (std::size_t i = 0; i < 4U; ++i) {
     auto& l = geom.layers_[i];
     l.layer = static_cast<std::int8_t>(i);
+    l.variant_id = "0.4x384";
     l.z_mm = zs[i];
     l.n_strips_x = 384U;
     l.n_strips_y = 384U;
     l.size_x_mm = 153.6;
     l.size_y_mm = 153.6;
+    l.drift_gap_mm = 5.0;
+    l.mcs_sigma_mm = 0.15;
+    l.ref_mesh_hv_v = 880.0;
+    l.mpv_charge_fc = 45.0;
     l.x_plane = PlaneGeom{l.layer, 'X', static_cast<std::int16_t>(i), 0, true, 15, 0.4, -76.6,
                           zs[i], 384U};
     l.y_plane = PlaneGeom{l.layer, 'Y', static_cast<std::int16_t>(i), 1, true, 15, 0.4, -76.6,
@@ -167,8 +231,135 @@ DetectorGeometry DetectorGeometry::MakeDefaultNankeda() {
     l.hit_max_x_mm = 73.0;
     l.hit_min_y_mm = -73.0;
     l.hit_max_y_mm = 73.0;
+    ComputeDefaultZones(l);
   }
   return geom;
+}
+
+bool DetectorGeometry::LoadFromJson(std::string_view json_text,
+                                    DetectorGeometry& out,
+                                    std::string& error_out) {
+  error_out.clear();
+  try {
+    const auto j = nlohmann::json::parse(json_text.begin(), json_text.end());
+    DetectorGeometry geom;
+    geom.detector_model_ = j.value("detector_model", std::string("mixed"));
+    geom.geometry_epoch_id_ = j.value("geometry_epoch_id", 1ULL);
+    if (j.contains("site_origin_mm") && j["site_origin_mm"].is_array() &&
+        j["site_origin_mm"].size() == 3U) {
+      for (std::size_t k = 0; k < 3U; ++k) {
+        geom.site_origin_mm_[k] = j["site_origin_mm"][k].get<double>();
+      }
+    }
+    if (j.contains("site_rotation_deg") && j["site_rotation_deg"].is_array() &&
+        j["site_rotation_deg"].size() == 3U) {
+      for (std::size_t k = 0; k < 3U; ++k) {
+        geom.site_rotation_deg_[k] = j["site_rotation_deg"][k].get<double>();
+      }
+    }
+    if (!j.contains("layers") || !j["layers"].is_array() || j["layers"].empty()) {
+      error_out = "detector_geometry JSON missing non-empty 'layers' array";
+      return false;
+    }
+    geom.layers_.reserve(j["layers"].size());
+    for (const auto& lj : j["layers"]) {
+      LayerGeom lg{};
+      lg.layer = static_cast<std::int8_t>(lj.at("layer").get<int>());
+      lg.variant_id = lj.value("variant_id", std::string{});
+      const std::string sk = lj.value("subdet_kind", std::string("planar_strip"));
+      lg.subdet_kind = (sk == "tpc_pad") ? 1U : ((sk == "pixel") ? 2U : 0U);
+      lg.z_mm = lj.at("z_mm").get<double>();
+
+      // Variant defaults when pitch/strip counts are omitted.
+      std::uint32_t def_n = 256U;
+      double def_p = 1.6;
+      if (lg.variant_id == "0.4x384") {
+        def_n = 384U;
+        def_p = 0.4;
+      } else if (lg.variant_id == "0.8x512") {
+        def_n = 512U;
+        def_p = 0.8;
+      } else if (lg.variant_id == "1.0x384") {
+        def_n = 384U;
+        def_p = 1.0;
+      } else if (lg.variant_id == "1.6x256") {
+        def_n = 256U;
+        def_p = 1.6;
+      }
+      lg.n_strips_x = lj.value("n_strips_x", def_n);
+      lg.n_strips_y = lj.value("n_strips_y", def_n);
+      const double px = lj.value("pitch_x_mm", def_p);
+      const double py = lj.value("pitch_y_mm", def_p);
+      lg.size_x_mm = static_cast<double>(lg.n_strips_x) * px;
+      lg.size_y_mm = static_cast<double>(lg.n_strips_y) * py;
+      lg.drift_gap_mm = lj.value("drift_gap_mm", 5.0);
+      lg.mcs_sigma_mm = lj.value("mcs_sigma_mm", 0.15);
+      lg.ref_mesh_hv_v = lj.value("ref_mesh_hv_v", 880.0);
+      lg.mpv_charge_fc = lj.value("mpv_charge_fc", 45.0);
+
+      const double off_x = lj.value("offset_x_mm", -0.5 * lg.size_x_mm + 0.5 * px);
+      const double off_y = lj.value("offset_y_mm", -0.5 * lg.size_y_mm + 0.5 * py);
+      const int lsb = lj.value("lsb", 15);
+      lg.x_plane = PlaneGeom{lg.layer,
+                             'X',
+                             static_cast<std::int16_t>(lj.value("link_x", static_cast<int>(lg.layer))),
+                             static_cast<std::int16_t>(lj.value("idx_x", 0)),
+                             lj.value("is_pos_x", true),
+                             lsb,
+                             px,
+                             off_x,
+                             lg.z_mm,
+                             lg.n_strips_x};
+      lg.y_plane = PlaneGeom{lg.layer,
+                             'Y',
+                             static_cast<std::int16_t>(lj.value("link_y", static_cast<int>(lg.layer))),
+                             static_cast<std::int16_t>(lj.value("idx_y", 1)),
+                             lj.value("is_pos_y", true),
+                             lsb,
+                             py,
+                             off_y,
+                             lg.z_mm,
+                             lg.n_strips_y};
+
+      ComputeDefaultZones(lg);
+      auto load_box = [&](const char* key, Box2dMm& dst) {
+        if (lj.contains(key) && lj[key].is_array() && lj[key].size() == 4U) {
+          dst.min_x_mm = lj[key][0].get<double>();
+          dst.max_x_mm = lj[key][1].get<double>();
+          dst.min_y_mm = lj[key][2].get<double>();
+          dst.max_y_mm = lj[key][3].get<double>();
+        }
+      };
+      load_box("readout_box_mm", lg.readout_box_mm);
+      load_box("fiducial_box_mm", lg.fiducial_box_mm);
+      load_box("calib_core_box_mm", lg.calib_core_box_mm);
+      lg.hit_min_x_mm = lg.fiducial_box_mm.min_x_mm;
+      lg.hit_max_x_mm = lg.fiducial_box_mm.max_x_mm;
+      lg.hit_min_y_mm = lg.fiducial_box_mm.min_y_mm;
+      lg.hit_max_y_mm = lg.fiducial_box_mm.max_y_mm;
+      geom.layers_.push_back(std::move(lg));
+    }
+    std::sort(geom.layers_.begin(), geom.layers_.end(),
+              [](const LayerGeom& a, const LayerGeom& b) { return a.layer < b.layer; });
+    out = std::move(geom);
+    return true;
+  } catch (const std::exception& ex) {
+    error_out = std::string("detector_geometry JSON parse error: ") + ex.what();
+    return false;
+  }
+}
+
+bool DetectorGeometry::LoadFromJsonFile(const std::string& json_path,
+                                        DetectorGeometry& out,
+                                        std::string& error_out) {
+  std::ifstream ifs(json_path);
+  if (!ifs.is_open()) {
+    error_out = "failed to open detector_geometry JSON '" + json_path + "'";
+    return false;
+  }
+  const std::string text((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+  return LoadFromJson(text, out, error_out);
 }
 
 bool DetectorGeometry::LoadFromLegacySiteDir(const std::string& site_dir,
@@ -409,9 +600,26 @@ bool DetectorGeometry::LoadFromLegacySiteDir(const std::string& site_dir,
     }
   }
 
-  geom.detector_model_ = (geom.layers_.size() == 4U && geom.layers_[0].n_strips_x == 384U)
-                             ? "nankeda"
-                             : "shentie";
+  for (auto& lg : geom.layers_) {
+    ComputeDefaultZones(lg);
+  }
+
+  bool all_same_variant = !geom.layers_.empty();
+  for (std::size_t l = 1U; l < geom.layers_.size(); ++l) {
+    if (geom.layers_[l].variant_id != geom.layers_[0].variant_id) {
+      all_same_variant = false;
+      break;
+    }
+  }
+  if (!all_same_variant) {
+    geom.detector_model_ = "mixed";
+  } else if (geom.layers_.size() == 4U && geom.layers_[0].n_strips_x == 384U) {
+    geom.detector_model_ = "nankeda";
+  } else if (geom.layers_.size() == 3U && geom.layers_[0].n_strips_x == 256U) {
+    geom.detector_model_ = "shentie";
+  } else {
+    geom.detector_model_ = geom.layers_[0].variant_id;
+  }
   out = std::move(geom);
   return true;
 }
@@ -427,14 +635,15 @@ bool DetectorGeometry::LoadChannelMapFromLegacySiteDir(const std::string& site_d
     error_out = "neither channel_mapping/0.csv nor channel_mapping.csv exists in " + site_dir;
     return false;
   }
-  // Nankeda format: single channel_mapping.csv (0..383 -> strip), 6 chips per ADM
-  // (chips 0..2 -> idx 0, chips 3..5 -> idx 1).
+  // Single-file channel_mapping.csv importer supporting both 6-chip (<=384 ch/plane) and
+  // 8-chip (512 ch/plane, 0.8 mm x 512) ADMs.
   std::ifstream ifs(single_map);
   if (!ifs.is_open()) {
     error_out = "failed to open " + single_map;
     return false;
   }
-  std::vector<std::int16_t> idx_to_strip(384U, -1);
+  std::vector<std::int16_t> idx_to_strip(512U, -1);
+  std::uint32_t max_raw_idx = 0U;
   std::string line;
   while (std::getline(ifs, line)) {
     line = Trim(line);
@@ -448,19 +657,27 @@ bool DetectorGeometry::LoadChannelMapFromLegacySiteDir(const std::string& site_d
     std::int32_t raw_idx = -1;
     std::int32_t strip = -1;
     if (ParseInt(cols[0], raw_idx) && ParseInt(cols[1], strip) && raw_idx >= 0 &&
-        raw_idx < 384) {
+        raw_idx < 512) {
       idx_to_strip[static_cast<std::size_t>(raw_idx)] = static_cast<std::int16_t>(strip);
+      max_raw_idx = std::max<std::uint32_t>(max_raw_idx, static_cast<std::uint32_t>(raw_idx));
     }
   }
 
   const std::uint32_t adm_count = static_cast<std::uint32_t>(layers_.size());
-  const std::uint32_t chips_per_adm = 6U;
+  std::uint32_t max_strips_geom = 0U;
+  for (const auto& lg : layers_) {
+    max_strips_geom = std::max(max_strips_geom, std::max(lg.n_strips_x, lg.n_strips_y));
+  }
+  const std::uint32_t chips_per_plane = std::max<std::uint32_t>(
+      3U, (std::max(max_raw_idx + 1U, max_strips_geom) + kDefaultChannelsPerChip - 1U) /
+              kDefaultChannelsPerChip);
+  const std::uint32_t chips_per_adm = chips_per_plane * 2U;
   std::vector<ChannelMappingEntry> entries;
   entries.reserve(adm_count * chips_per_adm * kDefaultChannelsPerChip);
   for (std::uint32_t adm = 0U; adm < adm_count; ++adm) {
     const auto& fallback_lg = layers_[adm];
     for (std::uint32_t chip = 0U; chip < chips_per_adm; ++chip) {
-      const std::int16_t target_idx = static_cast<std::int16_t>(chip / 3U);
+      const std::int16_t target_idx = static_cast<std::int16_t>(chip / chips_per_plane);
       const PlaneGeom* target_pg = nullptr;
       for (const auto& candidate_lg : layers_) {
         if (candidate_lg.x_plane.link == static_cast<std::int16_t>(adm) &&
@@ -482,7 +699,7 @@ bool DetectorGeometry::LoadChannelMapFromLegacySiteDir(const std::string& site_d
       const std::int8_t layer_id =
           (target_pg != nullptr) ? target_pg->layer : fallback_lg.layer;
       for (std::uint32_t ch = 0U; ch < kDefaultChannelsPerChip; ++ch) {
-        const std::uint32_t local_idx = (chip % 3U) * 128U + ch;
+        const std::uint32_t local_idx = (chip % chips_per_plane) * 128U + ch;
         const std::int16_t strip =
             (local_idx < idx_to_strip.size()) ? idx_to_strip[local_idx] : -1;
         ChannelMappingEntry e;
@@ -579,15 +796,182 @@ void DetectorGeometry::LocalToWorld(std::int8_t layer,
   world_z_mm = rz + site_origin_mm_[2];
 }
 
+void DetectorGeometry::GlobalToLocalMm(std::int8_t layer,
+                                       double det_x_mm,
+                                       double det_y_mm,
+                                       double& local_x_mm,
+                                       double& local_y_mm) const noexcept {
+  const auto* lg = Layer(layer);
+  if (lg == nullptr) {
+    local_x_mm = det_x_mm;
+    local_y_mm = det_y_mm;
+    return;
+  }
+  const auto& r = lg->rotation_3x3;
+  const double dx = det_x_mm - lg->alignment_params[0] - r[2] * lg->z_mm;
+  const double dy = det_y_mm - lg->alignment_params[1] - r[5] * lg->z_mm;
+  const double det2 = r[0] * r[4] - r[1] * r[3];
+  if (std::fabs(det2) > 1e-12) {
+    local_x_mm = (r[4] * dx - r[1] * dy) / det2;
+    local_y_mm = (-r[3] * dx + r[0] * dy) / det2;
+  } else {
+    local_x_mm = r[0] * dx + r[3] * dy;
+    local_y_mm = r[1] * dx + r[4] * dy;
+  }
+}
+
+bool DetectorGeometry::WithinReadoutBox(std::int8_t layer,
+                                        double local_x_mm,
+                                        double local_y_mm) const noexcept {
+  const auto* lg = Layer(layer);
+  if (lg == nullptr) {
+    return true;
+  }
+  if (lg->has_zones) {
+    return lg->readout_box_mm.Contains(local_x_mm, local_y_mm);
+  }
+  const double hx = 0.5 * std::max(1.0, lg->size_x_mm);
+  const double hy = 0.5 * std::max(1.0, lg->size_y_mm);
+  return std::fabs(local_x_mm) <= hx && std::fabs(local_y_mm) <= hy;
+}
+
 bool DetectorGeometry::WithinFiducialHitRange(std::int8_t layer,
                                               double local_x_mm,
                                               double local_y_mm) const noexcept {
   const auto* lg = Layer(layer);
-  if (lg == nullptr || !lg->has_hitrange) {
+  if (lg == nullptr || (!lg->has_hitrange && !lg->has_zones)) {
     return true;
+  }
+  if (lg->has_zones) {
+    return lg->fiducial_box_mm.Contains(local_x_mm, local_y_mm);
   }
   return local_x_mm >= lg->hit_min_x_mm && local_x_mm <= lg->hit_max_x_mm &&
          local_y_mm >= lg->hit_min_y_mm && local_y_mm <= lg->hit_max_y_mm;
+}
+
+bool DetectorGeometry::WithinCalibCoreBox(std::int8_t layer,
+                                          double local_x_mm,
+                                          double local_y_mm) const noexcept {
+  const auto* lg = Layer(layer);
+  if (lg == nullptr || !lg->has_zones) {
+    return WithinFiducialHitRange(layer, local_x_mm, local_y_mm);
+  }
+  return lg->calib_core_box_mm.Contains(local_x_mm, local_y_mm);
+}
+
+double DetectorGeometry::InwardMarginToFiducialBoxMm(std::int8_t layer,
+                                                     double local_x_mm,
+                                                     double local_y_mm) const noexcept {
+  const auto* lg = Layer(layer);
+  if (lg == nullptr) {
+    return 100.0;
+  }
+  if (lg->has_zones) {
+    return lg->fiducial_box_mm.InwardMarginMm(local_x_mm, local_y_mm);
+  }
+  const Box2dMm box{lg->hit_min_x_mm, lg->hit_max_x_mm, lg->hit_min_y_mm, lg->hit_max_y_mm};
+  return box.InwardMarginMm(local_x_mm, local_y_mm);
+}
+
+DetectorGeometry DetectorGeometry::WithInternalAlignment(const DetectorAlignmentPayload& align,
+                                                         bool include_rotation) const {
+  DetectorGeometry out = *this;
+  if (align.geometry_epoch_id > 0U) {
+    out.geometry_epoch_id_ = align.geometry_epoch_id;
+  }
+  for (const auto& le : align.layers) {
+    if (le.layer < 0 || static_cast<std::size_t>(le.layer) >= out.layers_.size()) {
+      continue;
+    }
+    auto& lg = out.layers_[static_cast<std::size_t>(le.layer)];
+    const double phi = include_rotation ? le.dphi_rad : 0.0;
+    const double c = std::cos(phi);
+    const double s = std::sin(phi);
+    const auto r_old = lg.rotation_3x3;
+    const double tx_old = lg.alignment_params[0];
+    const double ty_old = lg.alignment_params[1];
+    const double tz_old = lg.alignment_params[2];
+
+    // Compose SE(3) group action: p_new = R_z(dphi) * (R_old * p_loc + t_old) + [dx, dy, dz]^T.
+    lg.rotation_3x3[0] = c * r_old[0] - s * r_old[3];
+    lg.rotation_3x3[1] = c * r_old[1] - s * r_old[4];
+    lg.rotation_3x3[2] = c * r_old[2] - s * r_old[5];
+    lg.rotation_3x3[3] = s * r_old[0] + c * r_old[3];
+    lg.rotation_3x3[4] = s * r_old[1] + c * r_old[4];
+    lg.rotation_3x3[5] = s * r_old[2] + c * r_old[5];
+    lg.rotation_3x3[6] = r_old[6];
+    lg.rotation_3x3[7] = r_old[7];
+    lg.rotation_3x3[8] = r_old[8];
+
+    lg.alignment_params[0] = c * tx_old - s * ty_old + le.dx_mm;
+    lg.alignment_params[1] = s * tx_old + c * ty_old + le.dy_mm;
+    lg.alignment_params[2] = tz_old + le.dz_mm;
+  }
+  return out;
+}
+
+DetectorGeometry DetectorGeometry::WithLayerTuning(const LayerTuningProfilePayload& profile) const {
+  DetectorGeometry out = *this;
+  for (const auto& te : profile.layers) {
+    if (te.layer < 0 || static_cast<std::size_t>(te.layer) >= out.layers_.size()) {
+      continue;
+    }
+    auto& lg = out.layers_[static_cast<std::size_t>(te.layer)];
+    if (!te.variant_id.empty()) {
+      lg.variant_id = te.variant_id;
+    }
+    if (te.drift_gap_mm > 0.0) {
+      lg.drift_gap_mm = te.drift_gap_mm;
+    }
+    if (te.mcs_sigma_mm >= 0.0) {
+      lg.mcs_sigma_mm = te.mcs_sigma_mm;
+    }
+    if (te.ref_mesh_hv_v > 0.0) {
+      lg.ref_mesh_hv_v = te.ref_mesh_hv_v;
+    }
+    if (te.mpv_charge_fc > 0.0) {
+      lg.mpv_charge_fc = te.mpv_charge_fc;
+    }
+    if (te.has_readout_box) {
+      lg.readout_box_mm = te.readout_box_mm;
+      lg.has_zones = true;
+    }
+    if (te.has_fiducial_box) {
+      lg.fiducial_box_mm = te.fiducial_box_mm;
+      lg.has_zones = true;
+      lg.has_hitrange = true;
+      lg.hit_min_x_mm = te.fiducial_box_mm.min_x_mm;
+      lg.hit_max_x_mm = te.fiducial_box_mm.max_x_mm;
+      lg.hit_min_y_mm = te.fiducial_box_mm.min_y_mm;
+      lg.hit_max_y_mm = te.fiducial_box_mm.max_y_mm;
+    }
+    if (te.has_calib_core_box) {
+      lg.calib_core_box_mm = te.calib_core_box_mm;
+      lg.has_zones = true;
+    }
+  }
+  return out;
+}
+
+double DetectorGeometry::PlaneMeasurementAngleRad(std::int8_t layer, char axis) const noexcept {
+  const auto* lg = Layer(layer);
+  if (lg == nullptr) {
+    return (axis == 'Y' || axis == 'y') ? (0.5 * kPi) : 0.0;
+  }
+  const auto& r = lg->rotation_3x3;
+  // For an X measurement (`lx` fixed, `ly` free), the unmeasured strip direction in detector XY is
+  // the 2nd column `(r[1], r[4])`, so the orthogonal measurement normal is `(r[4], -r[1])`
+  // (which equals `(cos phi, sin phi)` for proper R_z(phi)).
+  // For a Y measurement (`ly` fixed, `lx` free), the unmeasured strip direction is `(r[0], r[3])`,
+  // so the orthogonal measurement normal is `(-r[3], r[0])` (`(-sin phi, cos phi)`).
+  if (axis == 'Y' || axis == 'y') {
+    const double nx = -r[3];
+    const double ny = r[0];
+    return (nx == 0.0 && ny == 0.0) ? (0.5 * kPi) : std::atan2(ny, nx);
+  }
+  const double nx = r[4];
+  const double ny = -r[1];
+  return (nx == 0.0 && ny == 0.0) ? 0.0 : std::atan2(ny, nx);
 }
 
 }  // namespace muon::conditions

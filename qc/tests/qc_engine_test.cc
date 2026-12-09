@@ -1,0 +1,308 @@
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "muon/conditions/detector_geometry.hh"
+#include "muon/edm/batch_frame.hh"
+#include "muon/edm/canonical_tracks.hh"
+#include "muon/edm/flat_table.hh"
+#include "muon/edm/planar_edm.hh"
+#include "muon/qc/qc_engine.hh"
+
+namespace {
+
+using namespace muon::edm;
+using namespace muon::qc;
+
+int g_failures = 0;
+
+void Expect(bool cond, const std::string& msg) {
+  if (!cond) {
+    std::cerr << "FAIL: " << msg << "\n";
+    ++g_failures;
+  }
+}
+
+BatchSchema MakeTestSchema() {
+  RegisterBuiltinEdmColumns();
+  BatchSchema schema;
+  (void)schema.DeclareColumn("events", EventHeader::kTypeName);
+  (void)schema.DeclareColumn("clusters", Cluster1D::kTypeName);
+  (void)schema.DeclareColumn("spacepoints", SpacePoint::kTypeName);
+  (void)schema.DeclareColumn("tracks", Track::kTypeName);
+  return schema;
+}
+
+std::shared_ptr<muon::conditions::DetectorGeometry> MakeUniform3LayerGeom() {
+  auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
+  const std::string json = R"({
+    "schema_version": 1,
+    "detector_model": "test_3x400",
+    "layers": [
+      {"layer": 0, "variant_id": "mm_1p6_256", "z_mm": 0.0, "size_x_mm": 409.6, "size_y_mm": 409.6, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6, "n_strips_x": 256, "n_strips_y": 256},
+      {"layer": 1, "variant_id": "mm_1p6_256", "z_mm": 150.0, "size_x_mm": 409.6, "size_y_mm": 409.6, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6, "n_strips_x": 256, "n_strips_y": 256},
+      {"layer": 2, "variant_id": "mm_1p6_256", "z_mm": 300.0, "size_x_mm": 409.6, "size_y_mm": 409.6, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6, "n_strips_x": 256, "n_strips_y": 256}
+    ]
+  })";
+  std::string err;
+  Expect(muon::conditions::DetectorGeometry::LoadFromJson(json, *geom, err),
+         "load 3-layer geom: " + err);
+  return geom;
+}
+
+std::shared_ptr<muon::conditions::DetectorGeometry> MakeMixed4LayerGeom() {
+  auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
+  const std::string json = R"({
+    "schema_version": 1,
+    "detector_model": "mixed_150_400",
+    "layers": [
+      {"layer": 0, "variant_id": "mm_0p4_384", "z_mm": -70.0, "size_x_mm": 153.6, "size_y_mm": 153.6, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4, "n_strips_x": 384, "n_strips_y": 384},
+      {"layer": 1, "variant_id": "mm_0p4_384", "z_mm": 0.0,   "size_x_mm": 153.6, "size_y_mm": 153.6, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4, "n_strips_x": 384, "n_strips_y": 384},
+      {"layer": 2, "variant_id": "mm_0p4_384", "z_mm": 70.0,  "size_x_mm": 153.6, "size_y_mm": 153.6, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4, "n_strips_x": 384, "n_strips_y": 384},
+      {"layer": 3, "variant_id": "mm_1p6_256", "z_mm": -174.3,"size_x_mm": 409.6, "size_y_mm": 409.6, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6, "n_strips_x": 256, "n_strips_y": 256}
+    ]
+  })";
+  std::string err;
+  Expect(muon::conditions::DetectorGeometry::LoadFromJson(json, *geom, err),
+         "load mixed 4-layer geom: " + err);
+  return geom;
+}
+
+std::unique_ptr<BatchFrame> MakeSyntheticFrame(const BatchSchema& schema,
+                                               const muon::conditions::DetectorGeometry& geom,
+                                               std::size_t n_events,
+                                               int hv_off_layer,
+                                               int shifted_layer,
+                                               double shift_x_mm) {
+  auto frame = std::make_unique<BatchFrame>(schema);
+  auto& evs = frame->MutableColumn<EventHeader>(schema.FindSlot("events"));
+  auto& cls = frame->MutableColumn<Cluster1D>(schema.FindSlot("clusters"));
+  auto& sps = frame->MutableColumn<SpacePoint>(schema.FindSlot("spacepoints"));
+  auto& trs = frame->MutableColumn<Track>(schema.FindSlot("tracks"));
+
+  std::mt19937_64 rng(42ULL);
+  std::normal_distribution<double> g_noise(0.0, 0.50);
+  std::uniform_real_distribution<double> u_pos(-50.0, 50.0);
+  std::uniform_real_distribution<double> u_slope(-0.25, 0.25);
+
+  const std::size_t nl = geom.layer_count();
+  for (std::size_t i = 0U; i < n_events; ++i) {
+    const std::uint64_t ev_key = 1000ULL + i;
+    EventHeader eh{};
+    eh.event_key = ev_key;
+    eh.t0_ns = 1000000ULL * (i + 1U);
+    evs.push_back(eh);
+
+    const double x0 = u_pos(rng);
+    const double y0 = u_pos(rng);
+    const double kx = u_slope(rng);
+    const double ky = u_slope(rng);
+
+    std::size_t fired_layers = 0U;
+    for (std::size_t l = 0U; l < nl; ++l) {
+      if (static_cast<int>(l) == hv_off_layer) continue;
+      const auto& lg = geom.layers()[l];
+      const double tx = x0 + kx * lg.z_mm + g_noise(rng) +
+                        (static_cast<int>(l) == shifted_layer ? shift_x_mm : 0.0);
+      const double ty = y0 + ky * lg.z_mm + g_noise(rng);
+
+      Cluster1D cx{};
+      cx.event_key = ev_key;
+      cx.layer = static_cast<std::int8_t>(l);
+      cx.axis = 'X';
+      cx.pos_local_mm = static_cast<float>(tx);
+      cx.centroid_strip = static_cast<float>(128.0 + tx / std::max(0.1, lg.x_plane.width_mm));
+      cx.hit_count = 3U;
+      cx.total_charge_fc = 120.0f;
+      cls.push_back(cx);
+
+      Cluster1D cy{};
+      cy.event_key = ev_key;
+      cy.layer = static_cast<std::int8_t>(l);
+      cy.axis = 'Y';
+      cy.pos_local_mm = static_cast<float>(ty);
+      cy.centroid_strip = static_cast<float>(128.0 + ty / std::max(0.1, lg.y_plane.width_mm));
+      cy.hit_count = 3U;
+      cy.total_charge_fc = 115.0f;
+      cls.push_back(cy);
+
+      SpacePoint sp{};
+      sp.event_key = ev_key;
+      sp.layer = static_cast<std::int8_t>(l);
+      sp.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
+      sp.x_mm = tx;
+      sp.y_mm = ty;
+      sp.z_mm = lg.z_mm;
+      sp.cov_xx = 0.25f;
+      sp.cov_yy = 0.25f;
+      sp.charge_fc = 235.0f;
+      sps.push_back(sp);
+      ++fired_layers;
+    }
+
+    if (fired_layers >= nl) {
+      Track tr{};
+      tr.event_key = ev_key;
+      tr.t0_ns = eh.t0_ns;
+      tr.ref_z_mm = 0.0;
+      tr.x0_mm = x0;
+      tr.y0_mm = y0;
+      tr.kx = kx;
+      tr.ky = ky;
+      tr.cov_x0_x0 = 0.0;
+      tr.cov_y0_y0 = 0.0;
+      tr.cov_kx_kx = 0.0;
+      tr.cov_ky_ky = 0.0;
+      tr.rmse_x_mm = 0.45;
+      tr.rmse_y_mm = 0.45;
+      tr.chi2 = 1.4;
+      tr.ndf = 2U;
+      tr.n_layers_x = static_cast<std::uint16_t>(nl);
+      tr.n_layers_y = static_cast<std::uint16_t>(nl);
+      tr.theta_deg = std::atan(std::hypot(kx, ky)) * 180.0 / 3.14159265358979323846;
+      tr.phi_deg = std::atan2(ky, kx) * 180.0 / 3.14159265358979323846;
+      trs.push_back(tr);
+    }
+  }
+  frame->MarkSlotWritten(schema.FindSlot("events"));
+  frame->MarkSlotWritten(schema.FindSlot("clusters"));
+  frame->MarkSlotWritten(schema.FindSlot("spacepoints"));
+  frame->MarkSlotWritten(schema.FindSlot("tracks"));
+  return frame;
+}
+
+}  // namespace
+
+int main() {
+  RegisterBuiltinQcComponents();
+  const auto ids = QcComponentRegistry::Instance().ListIds();
+  Expect(ids.size() == 8U, "expected 8 built-in QC components, got " + std::to_string(ids.size()));
+
+  // Verify all 5 TOML profiles load cleanly.
+  for (const char* name :
+       {"open_sky_bench", "tunnel_quiet", "tunnel_excavating", "canary_fast", "mixed_testbench"}) {
+    QcProfile p{};
+    std::string err;
+    Expect(LoadQcProfile(name, p, err, MUON_QC_CONFIGS_DIR),
+           std::string("LoadQcProfile(") + name + "): " + err);
+    Expect(p.profile_id == name, std::string("profile_id mismatch for ") + name);
+  }
+
+  const auto schema = MakeTestSchema();
+  const auto geom3 = MakeUniform3LayerGeom();
+  muon::pipeline::ConditionsBundle conds{};
+  conds.geometry = geom3;
+
+  // Case 1: Healthy run -> SCIENCE_READY + 21 legacy JSON keys + histograms.
+  {
+    QcProfile prof{};
+    std::string err;
+    Expect(LoadQcProfile("tunnel_quiet", prof, err, MUON_QC_CONFIGS_DIR), err);
+    QcEngine eng;
+    Expect(eng.Configure(prof, conds, schema, err), err);
+    eng.SetRunMetadata("run_healthy", "/tmp/run_healthy", 2U, 7U);
+    auto fr = MakeSyntheticFrame(schema, *geom3, 300U, -1, -1, 0.0);
+    eng.Observe(*fr);
+    const auto rep = eng.BuildReport();
+    Expect(rep.usability_status == UsabilityStatus::kScienceReady,
+           std::string("healthy run expected SCIENCE_READY, got ") +
+               UsabilityStatusName(rep.usability_status));
+    Expect(rep.overall_pass, "healthy run overall_pass must be true");
+    Expect(rep.histograms_1d.size() >= 6U, "expected >=6 exported 1D histograms");
+    Expect(rep.histograms_2d.size() >= 2U, "expected >=2 exported 2D histograms");
+    Expect(rep.plane_efficiencies.size() == 6U, "expected 6 plane efficiency entries");
+    for (const auto& pe : rep.plane_efficiencies) {
+      Expect(pe.net_eff_2d > 0.90, "healthy layer net_eff_2d > 0.90");
+    }
+
+    const auto j = nlohmann::json::parse(QcReportToJsonString(rep, true));
+    for (const char* key : {"ok", "overall_pass", "usability_status", "run_dir", "manifest_run_id",
+                            "segments_checked", "events", "clusters", "tracks_total", "tracks_6p",
+                            "tracks_5p", "six_plane_fraction", "plane_clusters",
+                            "plane_min_max_ratio", "top_strip_occupancy", "rmse_p50_mm",
+                            "rmse_p90_mm", "rmse_p99_mm", "theta_p50_deg", "angular_tvd_vs_cos2",
+                            "checks", "findings", "tag_and_probe_efficiency", "pull_statistics",
+                            "histograms_1d", "histograms_2d"}) {
+      Expect(j.contains(key), std::string("JSON missing key: ") + key);
+    }
+  }
+
+  // Case 2: HV-off layer L0 -> REJECT_UNUSABLE.
+  {
+    QcProfile prof{};
+    std::string err;
+    Expect(LoadQcProfile("tunnel_quiet", prof, err, MUON_QC_CONFIGS_DIR), err);
+    QcEngine eng;
+    Expect(eng.Configure(prof, conds, schema, err), err);
+    auto fr = MakeSyntheticFrame(schema, *geom3, 300U, 0, -1, 0.0);
+    eng.Observe(*fr);
+    const auto rep = eng.BuildReport();
+    Expect(rep.usability_status == UsabilityStatus::kRejectUnusable,
+           std::string("HV-off expected REJECT_UNUSABLE, got ") +
+               UsabilityStatusName(rep.usability_status));
+    Expect(!rep.overall_pass, "HV-off overall_pass must be false");
+    Expect(!rep.plane_efficiencies.empty() && rep.plane_efficiencies[0].net_eff_2d < 0.05,
+           "HV-off L0 net_eff_2d must be near 0");
+  }
+
+  // Case 3: Mechanical shift (+0.8 mm on L1) -> RECALIBRATION_NEEDED.
+  {
+    QcProfile prof{};
+    std::string err;
+    Expect(LoadQcProfile("tunnel_quiet", prof, err, MUON_QC_CONFIGS_DIR), err);
+    QcEngine eng;
+    Expect(eng.Configure(prof, conds, schema, err), err);
+    auto fr = MakeSyntheticFrame(schema, *geom3, 300U, -1, 1, 0.80);
+    eng.Observe(*fr);
+    const auto rep = eng.BuildReport();
+    Expect(rep.usability_status == UsabilityStatus::kRecalibrationNeeded,
+           std::string("shifted L1 expected RECALIBRATION_NEEDED, got ") +
+               UsabilityStatusName(rep.usability_status));
+  }
+
+  // Case 4: Micro-run -> INCONCLUSIVE_LOW_STATS.
+  {
+    QcProfile prof{};
+    std::string err;
+    Expect(LoadQcProfile("open_sky_bench", prof, err, MUON_QC_CONFIGS_DIR), err);
+    QcEngine eng;
+    Expect(eng.Configure(prof, conds, schema, err), err);
+    auto fr = MakeSyntheticFrame(schema, *geom3, 15U, -1, -1, 0.0);
+    eng.Observe(*fr);
+    const auto rep = eng.BuildReport();
+    Expect(rep.usability_status == UsabilityStatus::kInconclusiveLowStats,
+           std::string("micro-run expected INCONCLUSIVE_LOW_STATS, got ") +
+               UsabilityStatusName(rep.usability_status));
+  }
+
+  // Case 5: Mixed-variant 4-layer stack (non-monotonic Z).
+  {
+    const auto geom4 = MakeMixed4LayerGeom();
+    muon::pipeline::ConditionsBundle conds4{};
+    conds4.geometry = geom4;
+    QcProfile prof{};
+    std::string err;
+    Expect(LoadQcProfile("mixed_testbench", prof, err, MUON_QC_CONFIGS_DIR), err);
+    QcEngine eng;
+    Expect(eng.Configure(prof, conds4, schema, err), err);
+    auto fr = MakeSyntheticFrame(schema, *geom4, 250U, -1, -1, 0.0);
+    eng.Observe(*fr);
+    const auto rep = eng.BuildReport();
+    Expect(rep.plane_efficiencies.size() == 8U, "4-layer stack expected 8 plane efficiency entries");
+    Expect(rep.layer_pulls.size() == 4U, "4-layer stack expected 4 layer pull summaries");
+    Expect(rep.plane_efficiencies[6].net_eff_2d > 0.90, "4-layer L3 Tag-and-Probe > 0.90");
+  }
+
+  if (g_failures > 0) {
+    std::cerr << g_failures << " test failure(s)\n";
+    return EXIT_FAILURE;
+  }
+  std::cout << "qc_engine_test PASSED\n";
+  return EXIT_SUCCESS;
+}

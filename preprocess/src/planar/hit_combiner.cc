@@ -64,8 +64,20 @@ bool HitCombiner::Process(BatchFrame& frame,
     if (x.event_key != y.event_key) return x.event_key < y.event_key;
     if (x.layer != y.layer) return x.layer < y.layer;
     if (x.axis != y.axis) return x.axis < y.axis;
-    return x.strip < y.strip;
+    if (x.strip != y.strip) return x.strip < y.strip;
+    // Prefer higher charge_fc / sn_ratio first so unique() keeps the stronger duplicate hit.
+    if (x.charge_fc != y.charge_fc) return x.charge_fc > y.charge_fc;
+    return x.sn_ratio > y.sn_ratio;
   });
+
+  // Deduplicate identical (event_key, layer, axis, strip) rows across overlapping direct/mux configs.
+  auto& rows = out.rows();
+  rows.erase(std::unique(rows.begin(), rows.end(),
+                         [](const StripHit& x, const StripHit& y) noexcept {
+                           return x.event_key == y.event_key && x.layer == y.layer &&
+                                  x.axis == y.axis && x.strip == y.strip;
+                         }),
+             rows.end());
   return true;
 }
 

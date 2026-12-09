@@ -33,6 +33,10 @@ struct ChannelMapMeta {
   std::uint32_t layer_count{0};
   std::uint32_t adm_count{0};
   std::uint32_t chips_per_adm{0};
+  // Optional per-ADM physical chip counts for mixed stations (e.g. [6, 8, 6] when mixing
+  // 0.4/1.0/1.6 mm 6-chip ADMs with 0.8 mm x 512 8-chip ADMs). When empty, all ADMs have
+  // `chips_per_adm` physical chips.
+  std::vector<std::uint32_t> chips_per_adm_list{};
   std::uint32_t channels_per_chip{kDefaultChannelsPerChip};
   std::uint32_t mapped_count{0};
   std::uint32_t unconnected_count{0};
@@ -87,6 +91,20 @@ class ChannelMap {
   [[nodiscard]] std::size_t total_count() const noexcept { return entries_.size(); }
   [[nodiscard]] std::uint32_t adm_count() const noexcept { return meta_.adm_count; }
   [[nodiscard]] std::uint32_t chips_per_adm() const noexcept { return meta_.chips_per_adm; }
+  [[nodiscard]] std::uint32_t ChipsOnAdm(std::uint8_t adm) const noexcept {
+    if (adm >= meta_.adm_count) {
+      return 0U;
+    }
+    if (!meta_.chips_per_adm_list.empty() && adm < meta_.chips_per_adm_list.size()) {
+      return meta_.chips_per_adm_list[adm];
+    }
+    return meta_.chips_per_adm;
+  }
+  [[nodiscard]] bool IsPhysicalChannel(std::uint8_t adm,
+                                       std::uint8_t chip,
+                                       std::uint8_t ch) const noexcept {
+    return adm < meta_.adm_count && chip < ChipsOnAdm(adm) && ch < meta_.channels_per_chip;
+  }
   [[nodiscard]] std::uint32_t channels_per_chip() const noexcept {
     return meta_.channels_per_chip;
   }
