@@ -46,6 +46,7 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
     tick_ns_ = 8.0;
   }
   max_retired_keys_ = std::max<std::size_t>(4096U, window_triggers_ * 8U);
+  geom_ = conds.geometry;
   expected_layers_ = conds.geometry
                          ? (conds.geometry->HasDutLayers() ? conds.geometry->TrackerLayerCount()
                                                            : conds.geometry->layer_count())
@@ -57,7 +58,7 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
   burst_min_saturated_planes_ = static_cast<std::size_t>(
       std::max<std::int64_t>(0, cfg.params.GetInt("burst_min_saturated_planes", 3)));
   burst_total_cluster_threshold_ = static_cast<std::size_t>(
-      std::max<std::int64_t>(0, cfg.params.GetInt("burst_total_cluster_threshold", 96)));
+      std::max<std::int64_t>(0, cfg.params.GetInt("burst_total_cluster_threshold", 192)));
   open_events_.clear();
   open_order_.clear();
   retired_set_.clear();
@@ -220,11 +221,15 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
       std::uint16_t plane_clusters[16][2]{};
       std::uint16_t plane_strips[16][2]{};
       float qsum = 0.0f;
+      bool has_ped_fallback = false;
 
       cl_tbl.begin_event();
       for (const auto& c : oe.clusters) {
         cl_tbl.push_back(c);
         qsum += c.total_charge_fc;
+        if ((c.calib_flags & kCalibFlagPedFallback) != 0U) {
+          has_ped_fallback = true;
+        }
         if (c.layer >= 0 && c.layer < 16) {
           const auto bit = static_cast<std::uint16_t>(1U << c.layer);
           eh.fired_layer_mask |= bit;
@@ -263,13 +268,21 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
         status |= kEventStatusPartialWindow;
       }
 
+      const bool has_dut = geom_ && geom_->HasDutLayers();
+      const std::size_t eff_cl_thr =
+          has_ped_fallback ? (burst_plane_cluster_threshold_ * 2U) : burst_plane_cluster_threshold_;
+      const std::size_t eff_st_thr =
+          has_ped_fallback ? (burst_plane_strip_threshold_ * 2U) : burst_plane_strip_threshold_;
       std::size_t saturated_planes = 0U;
+      std::size_t tracker_clusters = 0U;
       for (std::size_t l = 0U; l < 16U; ++l) {
+        if (has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l))) {
+          continue;
+        }
+        tracker_clusters += plane_clusters[l][0] + plane_clusters[l][1];
         for (std::size_t a = 0U; a < 2U; ++a) {
-          const bool cl_sat = burst_plane_cluster_threshold_ > 0U &&
-                              plane_clusters[l][a] >= burst_plane_cluster_threshold_;
-          const bool st_sat = burst_plane_strip_threshold_ > 0U &&
-                              plane_strips[l][a] >= burst_plane_strip_threshold_;
+          const bool cl_sat = eff_cl_thr > 0U && plane_clusters[l][a] >= eff_cl_thr;
+          const bool st_sat = eff_st_thr > 0U && plane_strips[l][a] >= eff_st_thr;
           if (cl_sat || st_sat) {
             ++saturated_planes;
           }
@@ -278,10 +291,13 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
       const bool is_burst =
           (burst_min_saturated_planes_ > 0U && saturated_planes >= burst_min_saturated_planes_) ||
           (burst_total_cluster_threshold_ > 0U &&
-           oe.clusters.size() >= burst_total_cluster_threshold_);
+           tracker_clusters >= burst_total_cluster_threshold_);
       if (is_burst) {
         status |= kEventStatusCoherentBurst;
         ++batch_burst_events;
+      }
+      if (has_ped_fallback) {
+        status |= kEventStatusPedFallback;
       }
 
       eh.event_status = status;

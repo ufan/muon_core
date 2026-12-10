@@ -28,6 +28,7 @@ enum EventStatusFlags : std::uint8_t {
   kEventStatusComplete = 0U,
   kEventStatusPartialWindow = 1U << 0U,
   kEventStatusCoherentBurst = 1U << 1U,
+  kEventStatusPedFallback = 1U << 2U,
 };
 
 // Canonical built event header (core:ADR-001).

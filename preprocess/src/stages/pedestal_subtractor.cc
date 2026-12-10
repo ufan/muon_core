@@ -51,7 +51,7 @@ bool PedestalSubtractor::Configure(const StageConfig& cfg,
   if (pol_override == "abs") polarity_ = SignalPolarity::kAbs;
 
   default_mean_ = static_cast<float>(cfg.params.GetDouble("default_pedestal", 16384.0));
-  default_sigma_ = static_cast<float>(cfg.params.GetDouble("default_sigma", 640.0));
+  default_sigma_ = static_cast<float>(cfg.params.GetDouble("default_sigma", 250.0));
   online_ema_alpha_ = std::clamp(cfg.params.GetDouble("online_ema_alpha", 0.0), 0.0, 0.25);
   online_ema_guard_sigma_ =
       std::max(1.0, cfg.params.GetDouble("online_ema_guard_sigma", 3.0));

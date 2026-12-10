@@ -242,8 +242,8 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
       }
     }
 
-    // If pairs exceed max_iterations_, shuffle deterministically before stable_sort by Z lever arm
-    // so equal-lever candidate pairs are sampled unbiasedly instead of favoring index-0 order.
+    // Prioritize longest Z lever arm, then highest combined anchor charge, so high-multiplicity
+    // events never drop genuine cosmic muon pairs when truncated to max_iterations_.
     if (pairs.size() > max_iterations_) {
       std::mt19937_64 rng(seed_ ^ slice[0].event_key);
       std::shuffle(pairs.begin(), pairs.end(), rng);
@@ -251,7 +251,12 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
     std::stable_sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) noexcept {
       const double dza = std::fabs(a.first->z_mm - a.second->z_mm);
       const double dzb = std::fabs(b.first->z_mm - b.second->z_mm);
-      return dza > dzb;
+      if (std::fabs(dza - dzb) > 1.0) {
+        return dza > dzb;
+      }
+      const float qa = a.first->charge_fc + a.second->charge_fc;
+      const float qb = b.first->charge_fc + b.second->charge_fc;
+      return qa > qb;
     });
     if (pairs.size() > max_iterations_) {
       pairs.resize(max_iterations_);

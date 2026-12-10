@@ -52,6 +52,7 @@ class TriggerEventBuilder final : public muon::pipeline::IStage {
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId events_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId ev_clusters_slot_{muon::edm::kInvalidSlotId};
+  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
   std::size_t window_triggers_{256U};
   std::size_t events_per_frame_{16U};
   std::size_t expected_layers_{3U};

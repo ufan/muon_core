@@ -165,6 +165,9 @@ void DetectorGeometry::ComputeDefaultZones(LayerGeom& lg) noexcept {
       lg.variant_id = "tpc_proto";
     } else if (std::fabs(px - 0.4) < 0.05 && lg.n_strips_x == 384U) {
       lg.variant_id = "0.4x384";
+      if (std::fabs(lg.mcs_sigma_mm - 0.15) < 1e-6) {
+        lg.mcs_sigma_mm = 0.05;
+      }
     } else if (std::fabs(px - 0.8) < 0.05 && lg.n_strips_x == 512U) {
       lg.variant_id = "0.8x512";
     } else if (std::fabs(px - 1.0) < 0.05 && lg.n_strips_x == 384U) {
@@ -304,7 +307,8 @@ bool DetectorGeometry::LoadFromJson(std::string_view json_text,
       lg.size_x_mm = static_cast<double>(lg.n_strips_x) * px;
       lg.size_y_mm = static_cast<double>(lg.n_strips_y) * py;
       lg.drift_gap_mm = lj.value("drift_gap_mm", 5.0);
-      lg.mcs_sigma_mm = lj.value("mcs_sigma_mm", 0.15);
+      const double default_mcs = (std::max(px, py) <= 0.6) ? 0.05 : 0.15;
+      lg.mcs_sigma_mm = lj.value("mcs_sigma_mm", default_mcs);
       lg.ref_mesh_hv_v = lj.value("ref_mesh_hv_v", 880.0);
       lg.mpv_charge_fc = lj.value("mpv_charge_fc", 45.0);
 

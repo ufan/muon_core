@@ -152,7 +152,8 @@ class Fx3RawStreamFramer final : public IRawStreamFramer {
         auto& unwrapper = (adm < muon::wire::fx3::kMaxAdms)
                               ? self.adm_unwrappers_[adm]
                               : self.ext_unwrappers_[adm];
-        const std::uint64_t unwrapped_ticks = unwrapper.Unwrap(meta.device_timestamp_ticks);
+        const std::uint64_t unwrapped_ticks =
+            unwrapper.UnwrapWithHostMono(meta.device_timestamp_ticks, obs_ns);
         if (!self.has_first_ticks_) {
           self.first_ticks_ = unwrapped_ticks;
           self.has_first_ticks_ = true;
@@ -165,6 +166,14 @@ class Fx3RawStreamFramer final : public IRawStreamFramer {
                         : 0ULL))
                 : (unwrapped_ticks * 8ULL);
         self.last_timestamp_ns_ = frame_ts_ns;
+      }
+
+      // Flush before buffering if host_mono_ns advanced by >= 1 s so low-rate multi-second
+      // batches never stamp frames across a 32-bit wrap boundary with frame 0's host_mono_ns.
+      if (self.current_.frame_count > 0U && obs_ns > 0U && self.current_.host_mono_ns > 0U &&
+          obs_ns > self.current_.host_mono_ns &&
+          (obs_ns - self.current_.host_mono_ns) >= 1'000'000'000ULL) {
+        self.FlushCurrent(out);
       }
 
       if (self.current_.frame_count == 0U) {

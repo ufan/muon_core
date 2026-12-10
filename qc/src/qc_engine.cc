@@ -66,7 +66,7 @@ UsabilityStatus ClassifyUsability(const QcProfile& profile,
   if (has_degraded) {
     return UsabilityStatus::kDegradedUsable;
   }
-  if (has_low_stats_only && report.tracks_total < profile.min_tracks_qc) {
+  if (has_low_stats_only) {
     return UsabilityStatus::kInconclusiveLowStats;
   }
   return UsabilityStatus::kScienceReady;

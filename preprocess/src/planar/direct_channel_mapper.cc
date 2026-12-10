@@ -39,6 +39,7 @@ StripHit MakeMappedStripHit(const CalibDigi& digi,
   h.ch = digi.ch;
   h.is_seed = (digi.flags & kCalibFlagSeed) != 0U;
   h.is_mux_resolved = is_mux_resolved;
+  h.calib_flags = digi.flags;
   return h;
 }
 

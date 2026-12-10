@@ -236,13 +236,13 @@ bool ClusterCentroidFitter::Process(BatchFrame& frame,
 
     const std::uint16_t n_s = std::max<std::uint16_t>(1U, c.strip_count);
     const double sn_eff = std::max(3.5, static_cast<double>(c.max_sn));
-    static constexpr std::array<double, 5> kAlphaCoarse{0.353, 0.316, 0.247, 0.425, 0.594};
-    static constexpr std::array<double, 5> kBeta{0.594, 0.688, 0.656, 0.844, 0.938};
+    static constexpr std::array<double, 5> kAlphaCoarse{0.335, 0.295, 0.240, 0.390, 0.540};
+    static constexpr std::array<double, 5> kBeta{0.580, 0.650, 0.620, 0.780, 0.860};
     const std::size_t idx = std::min<std::size_t>(n_s - 1U, 4U);
     double alpha_c = kAlphaCoarse[idx];
     double beta = kBeta[idx];
     if (n_s > 5U) {
-      alpha_c += 0.10 * static_cast<double>(n_s - 5U);
+      alpha_c += 0.07 * static_cast<double>(n_s - 5U);
     }
 
     const double n_core = std::max(2.0, std::round(1.5 + 2.2 * rho));
@@ -250,14 +250,15 @@ bool ClusterCentroidFitter::Process(BatchFrame& frame,
     if (n_s == 1U) {
       alpha_f = 1.0 / std::sqrt(12.0);
     } else if (static_cast<double>(n_s) <= n_core) {
-      alpha_f = 0.20;
+      alpha_f = 0.18;
     } else {
-      alpha_f = 0.20 + 0.10 * (static_cast<double>(n_s) - n_core);
+      alpha_f = 0.18 + 0.04 * (static_cast<double>(n_s) - n_core);
     }
     const double alpha = (1.0 - w_fine) * alpha_c + w_fine * alpha_f;
+    const double beta_eff = (1.0 - w_fine) * beta + w_fine * (0.45 * beta);
     const double sigma_mm =
-        sigma_scale * pitch_mm * std::hypot(alpha, beta / sn_eff);
-    c.pos_sigma_mm = static_cast<float>(std::clamp(sigma_mm, 0.16 * pitch_mm, 4.0 * pitch_mm));
+        sigma_scale * pitch_mm * std::hypot(alpha, beta_eff / sn_eff);
+    c.pos_sigma_mm = static_cast<float>(std::clamp(sigma_mm, 0.12 * pitch_mm, 4.0 * pitch_mm));
 
     out.push_back(c);
 

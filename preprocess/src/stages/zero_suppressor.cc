@@ -60,6 +60,9 @@ bool ZeroSuppressor::Configure(const StageConfig& cfg,
   }
   neighbor_radius_ = static_cast<int>(
       std::max<std::int64_t>(1, cfg.params.GetInt("neighbor_radius", 1)));
+  dense_chip_occupancy_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(16, cfg.params.GetInt("dense_chip_occupancy", 96)));
+  passthrough_sparse_fallback_ = cfg.params.GetBool("passthrough_sparse_fallback", true);
   hot_strip_occupancy_limit_ =
       std::max(0.0, cfg.params.GetDouble("hot_strip_occupancy_limit", 0.0));
   hot_strip_window_events_ = static_cast<std::size_t>(
@@ -90,6 +93,42 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
   auto& scratch = tls_scratch_.local();
   scratch.det_seeds.clear();
   scratch.elec_seeds.clear();
+  scratch.chip_keys.clear();
+  scratch.dense_chips.clear();
+
+  // Compute per-(event, chip) occupancy to distinguish dense un-zero-suppressed chips
+  // (occ >= dense_chip_occupancy_, e.g., 0x0F baselines or neg10sigma DUT) from hardware-sparse
+  // 0x0B chips (occ < dense_chip_occupancy_). On uncalibrated sparse 0x0B chips
+  // (kCalibFlagPedFallback), hardware ZS has already been applied by the FPGA, so gating on
+  // sn_ratio >= seed_sn against a synthetic default_sigma would destructively discard cosmic hits.
+  if (passthrough_sparse_fallback_) {
+    scratch.chip_keys.reserve(n_in);
+    for (const auto& d : in.rows()) {
+      const std::uint32_t eid =
+          (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
+      scratch.chip_keys.push_back(ChipOccKey{d.event_key, eid >> 10U});
+    }
+    std::sort(scratch.chip_keys.begin(), scratch.chip_keys.end());
+    std::size_t p = 0U;
+    while (p < scratch.chip_keys.size()) {
+      std::size_t q = p + 1U;
+      while (q < scratch.chip_keys.size() && scratch.chip_keys[q] == scratch.chip_keys[p]) {
+        ++q;
+      }
+      if ((q - p) >= dense_chip_occupancy_) {
+        scratch.dense_chips.push_back(scratch.chip_keys[p]);
+      }
+      p = q;
+    }
+  }
+
+  auto is_sparse_hw_zs_fallback = [&](const CalibDigi& d, std::uint32_t eid) noexcept -> bool {
+    if (!passthrough_sparse_fallback_ || (d.flags & kCalibFlagPedFallback) == 0U) {
+      return false;
+    }
+    const ChipOccKey ck{d.event_key, eid >> 10U};
+    return !std::binary_search(scratch.dense_chips.begin(), scratch.dense_chips.end(), ck);
+  };
 
   auto thresholds_for_layer = [&](int layer) noexcept -> LayerThresholds {
     if (layer >= 0 && static_cast<std::size_t>(layer) < layer_thresholds_.size()) {
@@ -117,7 +156,9 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
         }
         th = thresholds_for_layer(entry->layer);
       }
-      if (d.signal_adc >= th.min_signal_adc && d.sn_ratio >= th.seed_sn) {
+      const bool sparse_fb = is_sparse_hw_zs_fallback(d, eid);
+      const float eff_seed_sn = sparse_fb ? std::min(th.seed_sn, 2.5f) : th.seed_sn;
+      if (d.signal_adc >= th.min_signal_adc && d.sn_ratio >= eff_seed_sn) {
         scratch.event_seeds.emplace_back(d.event_key, eid);
       }
     }
@@ -192,19 +233,22 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
     if (is_quarantined(eid)) {
       continue;
     }
+    const bool sparse_fb = is_sparse_hw_zs_fallback(d, eid);
     if (cmap_) {
       const auto* entry = cmap_->LookupByElecId(eid);
       if (entry == nullptr || !entry->connected || entry->layer < 0 || entry->strip < 0) {
         continue;
       }
       const auto th = thresholds_for_layer(entry->layer);
-      if (d.signal_adc < th.min_signal_adc || d.sn_ratio < th.seed_sn) {
+      const float eff_seed_sn = sparse_fb ? std::min(th.seed_sn, 2.5f) : th.seed_sn;
+      if (d.signal_adc < th.min_signal_adc || d.sn_ratio < eff_seed_sn) {
         continue;
       }
       const std::uint32_t did = MakeDetId32(entry->layer, entry->axis, entry->strip);
       scratch.det_seeds.push_back(SeedKey{d.event_key, did});
     } else {
-      if (d.signal_adc < min_signal_adc_ || d.sn_ratio < seed_sn_) {
+      const float eff_seed_sn = sparse_fb ? std::min(seed_sn_, 2.5f) : seed_sn_;
+      if (d.signal_adc < min_signal_adc_ || d.sn_ratio < eff_seed_sn) {
         continue;
       }
       scratch.elec_seeds.push_back(SeedKey{d.event_key, eid});
@@ -254,11 +298,14 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       }
       th = thresholds_for_layer(entry->layer);
     }
-    if (d.sn_ratio < th.neighbor_sn) {
+    const bool sparse_fb = is_sparse_hw_zs_fallback(d, eid);
+    const float eff_seed_sn = sparse_fb ? std::min(th.seed_sn, 2.5f) : th.seed_sn;
+    const float eff_neighbor_sn = sparse_fb ? std::min(th.neighbor_sn, 1.5f) : th.neighbor_sn;
+    if (d.sn_ratio < eff_neighbor_sn) {
       continue;
     }
 
-    const bool is_seed = (d.sn_ratio >= th.seed_sn && d.signal_adc >= th.min_signal_adc);
+    const bool is_seed = (d.signal_adc >= th.min_signal_adc && d.sn_ratio >= eff_seed_sn);
     bool keep = is_seed;
     if (!keep) {
       if (cmap_ && entry != nullptr) {

@@ -29,7 +29,7 @@ StageDescriptor CommonModeFilter::Describe() const {
 }
 
 bool CommonModeFilter::Configure(const StageConfig& cfg,
-                                 const ConditionsBundle& /*conds*/,
+                                 const ConditionsBundle& conds,
                                  const BatchSchema& schema,
                                  std::string& error_out) {
   const auto desc = Describe();
@@ -38,6 +38,8 @@ bool CommonModeFilter::Configure(const StageConfig& cfg,
   if (in_slot_ == kInvalidSlotId || out_slot_ == kInvalidSlotId) {
     return false;
   }
+  cmap_ = conds.channel_map;
+  geom_ = conds.geometry;
 
   mode_ = cfg.params.GetString("mode", "dense_only");
   if (mode_ != "dense_only" && mode_ != "always" && mode_ != "off") {
@@ -127,14 +129,33 @@ bool CommonModeFilter::Process(BatchFrame& frame,
     }
 
     const std::size_t occ = end - pos;
+    const bool has_dut = geom_ && geom_->HasDutLayers();
+    bool is_dut_chip = false;
+    bool has_calibrated_ped = false;
     std::size_t high_sn_count = 0U;
     for (std::size_t k = pos; k < end; ++k) {
       const auto& d = rows[scratch.items[k].row_idx];
+      if ((d.flags & kCalibFlagPedFallback) == 0U) {
+        has_calibrated_ped = true;
+      }
+      if (has_dut && !is_dut_chip && cmap_) {
+        const std::uint32_t eid =
+            (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
+        if (const auto* entry = cmap_->LookupByElecId(eid);
+            entry != nullptr && entry->connected && entry->layer >= 0 &&
+            geom_->IsDutLayer(entry->layer)) {
+          is_dut_chip = true;
+        }
+      }
       if (d.signal_adc >= 20.0f && d.sn_ratio >= 3.0f) {
         ++high_sn_count;
       }
     }
-    if (high_sn_count >= coherent_channel_threshold_) {
+    // Gate coherent burst telemetry on calibrated pedestals (!kCalibFlagPedFallback) and
+    // non-DUT tracker layers so uncalibrated fallback or dense neg10sigma DUT chips do not
+    // trigger false burst alarms.
+    const bool allow_burst_metric = has_calibrated_ped && !is_dut_chip;
+    if (allow_burst_metric && high_sn_count >= coherent_channel_threshold_) {
       scratch.burst_events.push_back(ev_key);
     }
 
@@ -174,10 +195,12 @@ bool CommonModeFilter::Process(BatchFrame& frame,
         for (std::size_t k = pos; k < end; ++k) {
           scratch.chip_offsets[scratch.items[k].row_idx] = cm_val;
         }
-        cm_sq_sum += static_cast<double>(cm_val) * static_cast<double>(cm_val);
-        ++cm_count;
-        if (std::fabs(static_cast<double>(cm_val)) >= coherent_cm_threshold_adc_) {
-          scratch.burst_events.push_back(ev_key);
+        if (allow_burst_metric) {
+          cm_sq_sum += static_cast<double>(cm_val) * static_cast<double>(cm_val);
+          ++cm_count;
+          if (std::fabs(static_cast<double>(cm_val)) >= coherent_cm_threshold_adc_) {
+            scratch.burst_events.push_back(ev_key);
+          }
         }
       }
     }

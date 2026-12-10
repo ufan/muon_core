@@ -82,6 +82,7 @@ struct StripHit {
   std::uint8_t ch{0};
   bool is_seed{false};
   bool is_mux_resolved{false};
+  std::uint8_t calib_flags{kCalibFlagNone};
 
   static constexpr auto reflect() {
     return std::make_tuple(
@@ -101,7 +102,8 @@ struct StripHit {
         MakeField("chip", &StripHit::chip),
         MakeField("ch", &StripHit::ch),
         MakeField("is_seed", &StripHit::is_seed),
-        MakeField("is_mux_resolved", &StripHit::is_mux_resolved));
+        MakeField("is_mux_resolved", &StripHit::is_mux_resolved),
+        MakeField("calib_flags", &StripHit::calib_flags));
   }
 };
 
@@ -125,6 +127,7 @@ struct Cluster1D {
   std::uint16_t gap_count{0};
   std::int8_t layer{-1};
   char axis{'-'};
+  std::uint8_t calib_flags{kCalibFlagNone};
 
   static constexpr auto reflect() {
     return std::make_tuple(
@@ -143,7 +146,8 @@ struct Cluster1D {
         MakeField("strip_count", &Cluster1D::strip_count),
         MakeField("gap_count", &Cluster1D::gap_count),
         MakeField("layer", &Cluster1D::layer),
-        MakeField("axis", &Cluster1D::axis));
+        MakeField("axis", &Cluster1D::axis),
+        MakeField("calib_flags", &Cluster1D::calib_flags));
   }
 };
 

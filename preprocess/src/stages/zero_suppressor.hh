@@ -45,11 +45,25 @@ class ZeroSuppressor final : public muon::pipeline::IStage {
     }
   };
 
+  struct ChipOccKey {
+    std::uint64_t event_key{0};
+    std::uint32_t chip_prefix{0};
+    bool operator<(const ChipOccKey& o) const noexcept {
+      if (event_key != o.event_key) return event_key < o.event_key;
+      return chip_prefix < o.chip_prefix;
+    }
+    bool operator==(const ChipOccKey& o) const noexcept {
+      return event_key == o.event_key && chip_prefix == o.chip_prefix;
+    }
+  };
+
   struct ZsScratch {
     std::vector<SeedKey> det_seeds{};
     std::vector<SeedKey> elec_seeds{};
     std::vector<std::pair<std::uint64_t, std::uint32_t>> event_seeds{};
     std::vector<std::uint64_t> event_keys{};
+    std::vector<ChipOccKey> chip_keys{};
+    std::vector<ChipOccKey> dense_chips{};
     std::vector<float> hist_vals{};
   };
 
@@ -66,6 +80,8 @@ class ZeroSuppressor final : public muon::pipeline::IStage {
   float neighbor_sn_{3.0f};
   float min_signal_adc_{10.0f};
   int neighbor_radius_{1};
+  std::size_t dense_chip_occupancy_{96U};
+  bool passthrough_sparse_fallback_{true};
   double hot_strip_occupancy_limit_{0.0};
   std::size_t hot_strip_window_events_{1000U};
   std::size_t coherent_burst_seed_threshold_{48U};

@@ -348,6 +348,7 @@ bool StripClusterFinder::Process(BatchFrame& frame,
     double sum_ws = 0.0;
     std::int16_t seed_strip = order[sb].strip;
     bool has_seed = false;
+    std::uint8_t calib_flags = kCalibFlagNone;
     const std::uint64_t ticks = hits[order[sb].row_idx].unwrapped_ticks;
     const std::uint32_t trig_id = hits[order[sb].row_idx].trigger_id;
     int gaps = 0;
@@ -367,6 +368,7 @@ bool StripClusterFinder::Process(BatchFrame& frame,
       const std::uint32_t hidx = order[k].row_idx;
       rel_pool.push_back(hidx);
       const auto& h = hits[hidx];
+      calib_flags |= h.calib_flags;
       sum_q += frac * static_cast<double>(h.charge_fc);
       sum_adc += frac * static_cast<double>(h.signal_adc);
       if (h.sn_ratio * static_cast<float>(frac) > max_sn) {
@@ -401,6 +403,7 @@ bool StripClusterFinder::Process(BatchFrame& frame,
       c.gap_count = static_cast<std::uint16_t>(gaps);
       c.layer = order[sb].layer;
       c.axis = order[sb].axis;
+      c.calib_flags = calib_flags;
       out.push_back(c);
     } else {
       rel_pool.resize(rel_first);

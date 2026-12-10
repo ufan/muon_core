@@ -2,11 +2,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <tbb/enumerable_thread_specific.h>
 
+#include "muon/conditions/channel_map.hh"
+#include "muon/conditions/detector_geometry.hh"
 #include "muon/pipeline/stage.hh"
 
 namespace muon::preprocess {
@@ -48,6 +51,8 @@ class CommonModeFilter final : public muon::pipeline::IStage {
 
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId out_slot_{muon::edm::kInvalidSlotId};
+  std::shared_ptr<const muon::conditions::ChannelMap> cmap_{};
+  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
   std::string mode_{"dense_only"};
   std::size_t min_chip_occupancy_{96U};
   std::size_t min_channels_{32U};

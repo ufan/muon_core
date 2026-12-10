@@ -1353,5 +1353,92 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
     REQUIRE(tracks[0].t0_ns == 123456789ULL);
   }
 
+  // 4. ZeroSuppressor sparse vs dense occupancy gating & CommonModeFilter burst gating:
+  //    - Sparse fallback chip (occ < 96, kCalibFlagPedFallback) accepts 2.6-sigma hit without
+  //      destructive seed_sn=3.0 double-ZS, whereas dense chip (occ >= 96) enforces seed_sn=3.0.
+  //    - CommonModeFilter suppresses coherent_burst_count on uncalibrated fallback chips.
+  {
+    BatchSchema zs_schema;
+    std::string zerr;
+    REQUIRE(zs_schema.DeclareColumn("digis.gain", CalibDigi::kTypeName, "in", &zerr) !=
+            kInvalidSlotId);
+    REQUIRE(zs_schema.DeclareColumn("digis.zs", CalibDigi::kTypeName, "zs", &zerr) !=
+            kInvalidSlotId);
+    REQUIRE(zs_schema.DeclareColumn("digis.ped", CalibDigi::kTypeName, "ped", &zerr) !=
+            kInvalidSlotId);
+    REQUIRE(zs_schema.DeclareColumn("digis.cm", CalibDigi::kTypeName, "cm", &zerr) !=
+            kInvalidSlotId);
+
+    ConditionsBundle zcond{};
+    zcond.seed_sn = 3.0;
+    zcond.neighbor_sn = 2.0;
+    zcond.min_signal_adc = 20.0;
+
+    auto zs = StageRegistry::Instance().Create("ZeroSuppressor");
+    REQUIRE(zs != nullptr);
+    StageConfig zcfg{};
+    zcfg.id = "zs";
+    zcfg.type = "ZeroSuppressor";
+    REQUIRE(zs->Configure(zcfg, zcond, zs_schema, zerr));
+
+    BatchFrame zbf(zs_schema);
+    auto& zin = zbf.MutableColumn<CalibDigi>(zs_schema.FindSlot("digis.gain"));
+    // Chip 0 (sparse: 2 hits < 96) with kCalibFlagPedFallback and sn=2.6 -> MUST PASS
+    CalibDigi ds{};
+    ds.event_key = 1U;
+    ds.adm = 0;
+    ds.chip = 0;
+    ds.ch = 10;
+    ds.elec_id32 = MakeFx3ElecId(0, 0, 10);
+    ds.signal_adc = 650.0f;
+    ds.pedestal_sigma = 250.0f;
+    ds.sn_ratio = 2.6f;
+    ds.flags = kCalibFlagPedFallback;
+    zin.push_back(ds);
+    // Chip 1 (dense: 128 hits >= 96) with kCalibFlagPedFallback and sn=2.6 -> MUST BE SUPPRESSED
+    for (std::uint8_t ch = 0; ch < 128U; ++ch) {
+      CalibDigi dd{};
+      dd.event_key = 1U;
+      dd.adm = 0;
+      dd.chip = 1;
+      dd.ch = ch;
+      dd.elec_id32 = MakeFx3ElecId(0, 1, ch);
+      dd.signal_adc = (ch == 20U) ? 650.0f : 50.0f;
+      dd.pedestal_sigma = 250.0f;
+      dd.sn_ratio = dd.signal_adc / 250.0f;
+      dd.flags = kCalibFlagPedFallback;
+      zin.push_back(dd);
+    }
+    zbf.CommitSlotWritten(zs_schema.FindSlot("digis.gain"));
+    StageExecContext zctx{};
+    REQUIRE(zs->Process(zbf, zctx, zerr));
+    const auto& zout = zbf.ConstColumn<CalibDigi>(zs_schema.FindSlot("digis.zs"));
+    REQUIRE(zout.size() == 1U);
+    REQUIRE(zout[0].chip == 0U);
+    REQUIRE(zout[0].ch == 10U);
+
+    // CommonModeFilter: uncalibrated fallback chip with large CM shift must NOT increment
+    // coherent_burst_count telemetry.
+    auto& ped_in = zbf.MutableColumn<CalibDigi>(zs_schema.FindSlot("digis.ped"));
+    ped_in = zin;
+    zbf.CommitSlotWritten(zs_schema.FindSlot("digis.ped"));
+    auto cm = StageRegistry::Instance().Create("CommonModeFilter");
+    REQUIRE(cm != nullptr);
+    StageConfig cmcfg{};
+    cmcfg.id = "cm";
+    cmcfg.type = "CommonModeFilter";
+    REQUIRE(cm->Configure(cmcfg, zcond, zs_schema, zerr));
+    NodeMetrics cm_m("cm", "CommonModeFilter", MetricsMode::kBasic);
+    StageExecContext cm_ctx{};
+    cm_ctx.metrics = &cm_m;
+    REQUIRE(cm->Process(zbf, cm_ctx, zerr));
+    const auto cm_snap = cm_m.Snapshot();
+    bool saw_burst_gauge = false;
+    for (const auto& g : cm_snap.custom_gauges) {
+      if (g.name == "coherent_burst_count") saw_burst_gauge = true;
+    }
+    REQUIRE_FALSE(saw_burst_gauge);
+  }
+
   fs::remove_all(scratch);
 }

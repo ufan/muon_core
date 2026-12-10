@@ -601,6 +601,184 @@ int main() {
            "DUT HV-off must produce REJECT_UNUSABLE via dut_L3_eff_2d FAIL");
   }
 
+  // 7. Physics audit regressions:
+  //    (a) StripHealthQc excludes DUT layers (hot strip on DUT L3 must not fail tracker QC);
+  //    (b) CalibrationHealthQc observes EventDepot clusters (kCalibFlagPedFallback -> INFO when
+  //        unconfigured, FAIL -> RECALIBRATION_NEEDED on partial fallback);
+  //    (c) AngularExposureQc integrates tilted site_rotation_deg (90-deg vertical pose);
+  //    (d) TagAndProbeEfficiencyQc dead L1 is NOT masked by low tags on L0/L2, and
+  //        ClassifyUsability never promotes INCONCLUSIVE_LOW_STATS to SCIENCE_READY.
+  {
+    const std::string fullsys_json = R"json({
+      "schema_version": 1,
+      "detector_model": "mixed",
+      "layers": [
+        {"layer": 0, "role": "tracker", "variant_id": "0.4x384", "z_mm": -70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
+        {"layer": 1, "role": "tracker", "variant_id": "0.4x384", "z_mm":   0.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
+        {"layer": 2, "role": "tracker", "variant_id": "0.4x384", "z_mm":  70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
+        {"layer": 3, "role": "dut",     "variant_id": "1.6x256", "z_mm": -174.3, "n_strips_x": 256, "n_strips_y": 256, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6}
+      ]
+    })json";
+    auto g = std::make_shared<muon::conditions::DetectorGeometry>();
+    std::string err;
+    Expect(muon::conditions::DetectorGeometry::LoadFromJson(fullsys_json, *g, err), err);
+    muon::pipeline::ConditionsBundle cb{};
+    cb.geometry = g;
+
+    QcProfile p{};
+    p.enabled_components = {"strip_health_qc", "calibration_health_qc"};
+    p.min_events_qc = 50;
+    p.min_tracks_qc = 10;
+    QcEngine eng;
+    Expect(eng.Configure(p, cb, schema, err), err);
+
+    BatchFrame bf(schema);
+    auto& evs = bf.MutableColumn<EventHeader>(schema.FindSlot("events"));
+    auto& cls = bf.MutableColumn<Cluster1D>(schema.FindSlot("clusters"));
+    auto& trs = bf.MutableColumn<Track>(schema.FindSlot("tracks"));
+    for (std::size_t i = 0; i < 200; ++i) {
+      EventHeader eh{};
+      eh.event_key = i + 1U;
+      eh.t0_ns = (i + 1U) * 1000000ULL;
+      evs.push_back(eh);
+      // DUT L3 strip 10 fires in 50% of events (would fail if DUT not excluded).
+      if (i % 2U == 0U) {
+        Cluster1D cd{};
+        cd.event_key = eh.event_key;
+        cd.layer = 3;
+        cd.axis = 'X';
+        cd.centroid_strip = 10.0f;
+        cd.calib_flags = kCalibFlagPedFallback;
+        cls.push_back(cd);
+      }
+      // Tracker L0 strips spread uniformly (low occupancy) with 50% partial fallback.
+      Cluster1D ct{};
+      ct.event_key = eh.event_key;
+      ct.layer = 0;
+      ct.axis = 'X';
+      ct.centroid_strip = static_cast<float>(i % 100U);
+      ct.calib_flags = (i % 2U == 0U) ? kCalibFlagPedFallback : kCalibFlagNone;
+      cls.push_back(ct);
+      Track t{};
+      t.event_key = eh.event_key;
+      t.n_layers_x = 3;
+      t.n_layers_y = 3;
+      trs.push_back(t);
+    }
+    bf.MarkSlotWritten(schema.FindSlot("events"));
+    bf.MarkSlotWritten(schema.FindSlot("clusters"));
+    bf.MarkSlotWritten(schema.FindSlot("tracks"));
+    eng.Observe(bf);
+    const auto rep = eng.BuildReport();
+    Expect(rep.hot_strip_ok && rep.top_strip_occupancy < 0.05,
+           "StripHealthQc must exclude DUT layer 3 hot strips");
+    bool saw_cal_fail = false;
+    for (const auto& f : rep.findings) {
+      if (f.check_id == "pedestal_fallback_fraction" && f.severity == QcSeverity::kFail) {
+        saw_cal_fail = true;
+      }
+    }
+    Expect(saw_cal_fail, "CalibrationHealthQc must observe EventDepot clusters and flag partial fallback");
+    Expect(rep.usability_status == UsabilityStatus::kRecalibrationNeeded,
+           "Partial pedestal fallback must produce RECALIBRATION_NEEDED");
+
+    // (c) AngularExposureQc with 90-deg vertical rotation matches vertical tracks around 75..88 deg.
+    auto g_vert = std::make_shared<muon::conditions::DetectorGeometry>(
+        muon::conditions::DetectorGeometry::MakeDefaultShentie());
+    g_vert->set_site_rotation_deg({0.0, 90.0, 0.0});
+    muon::pipeline::ConditionsBundle cb_v{};
+    cb_v.geometry = g_vert;
+    QcProfile pv{};
+    pv.enabled_components = {"angular_exposure_qc"};
+    pv.min_events_qc = 50;
+    pv.min_tracks_qc = 50;
+    QcEngine eng_v;
+    Expect(eng_v.Configure(pv, cb_v, schema, err), err);
+    BatchFrame bfv(schema);
+    auto& ev_v = bfv.MutableColumn<EventHeader>(schema.FindSlot("events"));
+    auto& tr_v = bfv.MutableColumn<Track>(schema.FindSlot("tracks"));
+    // Sample vertical-mount tracks in [55..85 deg] zenith where cos^2(theta)*overlap peaks.
+    for (int i = 0; i < 300; ++i) {
+      EventHeader eh{};
+      eh.event_key = static_cast<std::uint64_t>(i + 1);
+      eh.t0_ns = eh.event_key * 1000000ULL;
+      ev_v.push_back(eh);
+      Track t{};
+      t.event_key = eh.event_key;
+      t.theta_deg = 55.0 + 30.0 * (static_cast<double>(i % 30) / 29.0);
+      t.phi_deg = 0.0;
+      t.n_layers_x = 3;
+      t.n_layers_y = 3;
+      tr_v.push_back(t);
+    }
+    bfv.MarkSlotWritten(schema.FindSlot("events"));
+    bfv.MarkSlotWritten(schema.FindSlot("tracks"));
+    eng_v.Observe(bfv);
+    const auto rep_v = eng_v.BuildReport();
+    Expect(rep_v.angular_tvd_vs_cos2 < 0.35,
+           "90-deg vertical AngularExposureQc must use tilted acceptance, got TVD=" +
+               std::to_string(rep_v.angular_tvd_vs_cos2));
+
+    // (d) Dead L1 (eff=0.10, tags=60) with low tags on L0/L2 (< min_tags_efficiency=30) MUST FAIL
+    //     and never be masked as INCONCLUSIVE_LOW_STATS or SCIENCE_READY.
+    QcProfile pt{};
+    pt.enabled_components = {"tag_and_probe_efficiency_qc"};
+    pt.min_events_qc = 50;
+    pt.min_tracks_qc = 10;
+    pt.min_tags_efficiency = 30;
+    muon::pipeline::ConditionsBundle cb_s{};
+    cb_s.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
+        muon::conditions::DetectorGeometry::MakeDefaultShentie());
+    QcEngine eng_t;
+    Expect(eng_t.Configure(pt, cb_s, schema, err), err);
+    BatchFrame bft(schema);
+    auto& ev_t = bft.MutableColumn<EventHeader>(schema.FindSlot("events"));
+    auto& sp_t = bft.MutableColumn<SpacePoint>(schema.FindSlot("spacepoints"));
+    auto& tr_t = bft.MutableColumn<Track>(schema.FindSlot("tracks"));
+    for (int i = 0; i < 80; ++i) {
+      EventHeader eh{};
+      eh.event_key = static_cast<std::uint64_t>(i + 1);
+      eh.t0_ns = eh.event_key * 1000000ULL;
+      ev_t.push_back(eh);
+      // L0 and L2 always hit; L1 only hits in 10% of events -> L1 has 80 tags (eff=0.10),
+      // while L0 and L2 only have 8 tags (< 30)!
+      for (int l : {0, 2}) {
+        SpacePoint sp{};
+        sp.event_key = eh.event_key;
+        sp.layer = static_cast<std::int8_t>(l);
+        sp.x_mm = 0.0;
+        sp.y_mm = 0.0;
+        sp.z_mm = cb_s.geometry->layers()[static_cast<std::size_t>(l)].z_mm;
+        sp.x_charge_fc = 45.0f;
+        sp.y_charge_fc = 45.0f;
+        sp_t.push_back(sp);
+      }
+      if (i < 8) {
+        SpacePoint sp{};
+        sp.event_key = eh.event_key;
+        sp.layer = 1;
+        sp.x_mm = 0.0;
+        sp.y_mm = 0.0;
+        sp.z_mm = cb_s.geometry->layers()[1].z_mm;
+        sp.x_charge_fc = 45.0f;
+        sp.y_charge_fc = 45.0f;
+        sp_t.push_back(sp);
+      }
+      Track t{};
+      t.event_key = eh.event_key;
+      t.n_layers_x = 3;
+      t.n_layers_y = 3;
+      tr_t.push_back(t);
+    }
+    bft.MarkSlotWritten(schema.FindSlot("events"));
+    bft.MarkSlotWritten(schema.FindSlot("spacepoints"));
+    bft.MarkSlotWritten(schema.FindSlot("tracks"));
+    eng_t.Observe(bft);
+    const auto rep_t = eng_t.BuildReport();
+    Expect(rep_t.usability_status == UsabilityStatus::kRejectUnusable,
+           "Dead L1 (eff=0.10) with low L0/L2 tags must produce REJECT_UNUSABLE");
+  }
+
   if (g_failures > 0) {
     std::cerr << g_failures << " test failure(s)\n";
     return EXIT_FAILURE;

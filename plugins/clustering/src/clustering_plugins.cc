@@ -212,6 +212,7 @@ class MathiesonPeakClusterFinder final : public IStage {
         float max_sn = 0.0f;
         std::int16_t seed_strip = order[pos].strip;
         bool has_seed = false;
+        std::uint8_t calib_flags = kCalibFlagNone;
         int gaps = 0;
         for (std::size_t k = pos; k < end; ++k) {
           if (k > pos) {
@@ -221,6 +222,7 @@ class MathiesonPeakClusterFinder final : public IStage {
           const std::uint32_t hidx = order[k].row_idx;
           rel_pool.push_back(hidx);
           const auto& h = hits[hidx];
+          calib_flags |= h.calib_flags;
           const double q = hit_q(k);
           q_tot += static_cast<double>(h.charge_fc);
           adc_tot += static_cast<double>(h.signal_adc);
@@ -255,6 +257,7 @@ class MathiesonPeakClusterFinder final : public IStage {
           c.gap_count = static_cast<std::uint16_t>(gaps);
           c.layer = order[pos].layer;
           c.axis = order[pos].axis;
+          c.calib_flags = calib_flags;
           out.push_back(c);
         } else {
           rel_pool.resize(rel_first);
@@ -309,6 +312,7 @@ class MathiesonPeakClusterFinder final : public IStage {
         float max_sn = 0.0f;
         std::int16_t seed_s = order[peaks[j]].strip;
         bool has_seed = false;
+        std::uint8_t calib_flags = kCalibFlagNone;
         std::int16_t min_s = 32767, max_s = -32768;
         std::uint32_t n_member = 0U;
 
@@ -319,6 +323,7 @@ class MathiesonPeakClusterFinder final : public IStage {
           rel_pool.push_back(hidx);
           ++n_member;
           const auto& h = hits[hidx];
+          calib_flags |= h.calib_flags;
           q_fc += r_ij * static_cast<double>(h.charge_fc);
           adc_sum += r_ij * static_cast<double>(h.signal_adc);
           if (h.sn_ratio * static_cast<float>(r_ij) > max_sn) {
@@ -347,6 +352,7 @@ class MathiesonPeakClusterFinder final : public IStage {
           c.gap_count = 0U;
           c.layer = order[pos].layer;
           c.axis = order[pos].axis;
+          c.calib_flags = calib_flags;
           out.push_back(c);
         } else {
           rel_pool.resize(rel_first);

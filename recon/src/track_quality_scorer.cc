@@ -245,8 +245,8 @@ TrackQualityFeatures ExtractTrackQualityFeatures(
 
       const double max_sn_2d =
           static_cast<double>(std::max(p->x_max_sn, p->y_max_sn));
-      if (qsum > 0.0 && qsum_norm < 0.35 && ns_sum <= 2U &&
-          (max_sn_2d <= 0.0 || max_sn_2d < 4.5)) {
+      if (qsum > 0.0 && qsum_norm < 0.22 && ns_sum <= 2U &&
+          (max_sn_2d <= 0.0 || max_sn_2d < 3.8)) {
         ++f.n_double_noise_2d;
       }
     }

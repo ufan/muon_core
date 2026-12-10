@@ -358,29 +358,46 @@ class CalibrationHealthQc final : public IQcComponent {
   }
 
   bool Configure(const QcProfile& /*profile*/,
-                 const ConditionsBundle& /*conds*/,
+                 const ConditionsBundle& conds,
                  const BatchSchema& schema,
                  std::string& /*error_out*/) override {
     digis_slot_ = schema.FindSlot("digis.zs");
     if (digis_slot_ == kInvalidSlotId) digis_slot_ = schema.FindSlot("digis.ped");
+    clusters_slot_ = schema.FindSlot("event.clusters");
+    if (clusters_slot_ == kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
+    has_pedestal_source_ = !conds.pedestal_csv_path.empty() ||
+                           (conds.conditions_store != nullptr && conds.conditions_store->IsOpen());
     total_digis_ = 0U;
     fallback_digis_ = 0U;
+    total_clusters_ = 0U;
+    fallback_clusters_ = 0U;
     return true;
   }
 
   void Observe(const BatchFrame& frame) override {
-    if (digis_slot_ == kInvalidSlotId || !frame.SlotWritten(digis_slot_)) return;
-    const auto& dg = frame.ConstColumn<CalibDigi>(digis_slot_);
-    for (const auto& d : dg.rows()) {
-      ++total_digis_;
-      if ((d.flags & kCalibFlagPedFallback) != 0U) ++fallback_digis_;
+    if (digis_slot_ != kInvalidSlotId && frame.SlotWritten(digis_slot_)) {
+      const auto& dg = frame.ConstColumn<CalibDigi>(digis_slot_);
+      for (const auto& d : dg.rows()) {
+        ++total_digis_;
+        if ((d.flags & kCalibFlagPedFallback) != 0U) ++fallback_digis_;
+      }
+      return;
+    }
+    if (clusters_slot_ != kInvalidSlotId && frame.SlotWritten(clusters_slot_)) {
+      const auto& cls = frame.ConstColumn<Cluster1D>(clusters_slot_);
+      for (const auto& c : cls.rows()) {
+        ++total_clusters_;
+        if ((c.calib_flags & kCalibFlagPedFallback) != 0U) ++fallback_clusters_;
+      }
     }
   }
 
   void Evaluate(const QcEvalContext& ctx, QcReport& report) const override {
-    if (total_digis_ == 0U) return;
-    const double fb_frac =
-        static_cast<double>(fallback_digis_) / static_cast<double>(total_digis_);
+    const bool from_digis = (total_digis_ > 0U);
+    const std::uint64_t total = from_digis ? total_digis_ : total_clusters_;
+    const std::uint64_t fallback = from_digis ? fallback_digis_ : fallback_clusters_;
+    if (total == 0U) return;
+    const double fb_frac = static_cast<double>(fallback) / static_cast<double>(total);
     QcCheckFinding f{};
     f.component_id = std::string(Id());
     f.check_id = "pedestal_fallback_fraction";
@@ -389,6 +406,9 @@ class CalibrationHealthQc final : public IQcComponent {
     if (fb_frac <= ctx.profile->max_ped_fallback_fraction) {
       f.severity = QcSeverity::kPass;
       f.message = "Pedestal calibration active across channels";
+    } else if (!from_digis && !has_pedestal_source_ && fb_frac > 0.99) {
+      f.severity = QcSeverity::kInfo;
+      f.message = "No pedestal calibration source configured; operating in hardware-ZS fallback mode";
     } else if (fb_frac <= 0.15) {
       f.severity = QcSeverity::kWarn;
       f.message = "Elevated pedestal fallback fraction";
@@ -401,8 +421,12 @@ class CalibrationHealthQc final : public IQcComponent {
 
  private:
   SlotId digis_slot_{kInvalidSlotId};
+  SlotId clusters_slot_{kInvalidSlotId};
+  bool has_pedestal_source_{false};
   std::uint64_t total_digis_{0U};
   std::uint64_t fallback_digis_{0U};
+  std::uint64_t total_clusters_{0U};
+  std::uint64_t fallback_clusters_{0U};
 };
 
 // ---------------------------------------------------------------------------
@@ -416,20 +440,23 @@ class StripHealthQc final : public IQcComponent {
   }
 
   bool Configure(const QcProfile& /*profile*/,
-                 const ConditionsBundle& /*conds*/,
+                 const ConditionsBundle& conds,
                  const BatchSchema& schema,
                  std::string& /*error_out*/) override {
     hits_slot_ = schema.FindSlot("hits");
     clusters_slot_ = schema.FindSlot("event.clusters");
     if (clusters_slot_ == kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
+    geom_ = conds.geometry;
     strip_counts_.clear();
     return true;
   }
 
   void Observe(const BatchFrame& frame) override {
+    const bool has_dut = geom_ && geom_->HasDutLayers();
     if (hits_slot_ != kInvalidSlotId && frame.SlotWritten(hits_slot_)) {
       const auto& hits = frame.ConstColumn<StripHit>(hits_slot_);
       for (const auto& h : hits.rows()) {
+        if (has_dut && geom_->IsDutLayer(h.layer)) continue;
         const std::uint64_t key =
             (static_cast<std::uint64_t>(static_cast<std::uint8_t>(h.layer)) << 24U) |
             (static_cast<std::uint64_t>(static_cast<std::uint8_t>(h.axis)) << 16U) |
@@ -441,6 +468,7 @@ class StripHealthQc final : public IQcComponent {
     if (clusters_slot_ != kInvalidSlotId && frame.SlotWritten(clusters_slot_)) {
       const auto& cls = frame.ConstColumn<Cluster1D>(clusters_slot_);
       for (const auto& c : cls.rows()) {
+        if (has_dut && geom_->IsDutLayer(c.layer)) continue;
         const int strip = std::max(0, static_cast<int>(std::lround(c.centroid_strip)));
         const std::uint64_t key =
             (static_cast<std::uint64_t>(static_cast<std::uint8_t>(c.layer)) << 24U) |
@@ -485,6 +513,7 @@ class StripHealthQc final : public IQcComponent {
  private:
   SlotId hits_slot_{kInvalidSlotId};
   SlotId clusters_slot_{kInvalidSlotId};
+  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
   std::unordered_map<std::uint64_t, std::uint64_t> strip_counts_{};
 };
 
@@ -848,6 +877,7 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
 
     double min_net_2d = 1.0;
     std::uint64_t min_tags = std::numeric_limits<std::uint64_t>::max();
+    std::size_t evaluated_layers = 0U;
 
     const bool has_dut = geom_ && geom_->HasDutLayers();
     for (std::size_t l = 0U; l < n_layers_; ++l) {
@@ -872,6 +902,7 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
                               : 0.0;
       if (!is_dut && acc.tags_2d >= ctx.profile->min_tags_efficiency) {
         min_net_2d = std::min(min_net_2d, net2);
+        ++evaluated_layers;
       }
 
       auto emit_axis = [&](char axis, std::uint64_t tags, std::uint64_t hits, std::uint64_t sb) {
@@ -908,18 +939,21 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
     f.check_id = "min_layer_efficiency_2d";
     f.observed_value = min_net_2d;
     f.threshold_expr = ">= " + std::to_string(ctx.profile->min_eff_2d_science);
-    if (min_tags < ctx.profile->min_tags_efficiency) {
-      f.severity = QcSeverity::kInconclusiveLowStats;
-      f.message = "Insufficient Tag-and-Probe tags to assess layer efficiency";
-    } else if (min_net_2d >= ctx.profile->min_eff_2d_science) {
-      f.severity = QcSeverity::kPass;
-      f.message = "All layers exceed science-grade 2D efficiency";
-    } else if (min_net_2d >= ctx.profile->min_eff_2d_degraded) {
-      f.severity = QcSeverity::kWarn;
-      f.message = "Layer 2D efficiency degraded (usable with caution)";
-    } else {
+    // Never let low tag counts on other layers mask a statistically significant dead/degraded layer
+    // (when one layer dies, tags on the remaining two layers drop sharply while the dead layer
+    // itself still has plenty of tags from the two healthy layers).
+    if (evaluated_layers > 0U && min_net_2d < ctx.profile->min_eff_2d_degraded) {
       f.severity = QcSeverity::kFail;
       f.message = "Dead or HV-off detector layer detected by Tag-and-Probe";
+    } else if (evaluated_layers > 0U && min_net_2d < ctx.profile->min_eff_2d_science) {
+      f.severity = QcSeverity::kWarn;
+      f.message = "Layer 2D efficiency degraded (usable with caution)";
+    } else if (min_tags < ctx.profile->min_tags_efficiency) {
+      f.severity = QcSeverity::kInconclusiveLowStats;
+      f.message = "Insufficient Tag-and-Probe tags to assess layer efficiency";
+    } else {
+      f.severity = QcSeverity::kPass;
+      f.message = "All layers exceed science-grade 2D efficiency";
     }
     report.findings.push_back(std::move(f));
   }
@@ -1599,22 +1633,71 @@ class AngularExposureQc final : public IQcComponent {
       obs_p[static_cast<std::size_t>(b)] += c;
       obs_tot += c;
     }
-    for (int b = 0; b < kBins; ++b) {
-      const double th_deg = (static_cast<double>(b) + 0.5) * 5.0;
-      const double th = th_deg * kPi / 180.0;
-      const double tan_th = std::tan(th);
-      double area_avg = 0.0;
-      constexpr int kPhiSteps = 16;
-      for (int p = 0; p < kPhiSteps; ++p) {
-        const double ph = (static_cast<double>(p) + 0.5) * (0.5 * kPi / kPhiSteps);
-        const double ox = std::max(0.0, wx - height_mm * std::fabs(tan_th * std::cos(ph)));
-        const double oy = std::max(0.0, wy - height_mm * std::fabs(tan_th * std::sin(ph)));
-        area_avg += ox * oy;
+    const std::array<double, 3> rot_deg =
+        geom_ ? geom_->site_rotation_deg() : std::array<double, 3>{{0.0, 0.0, 0.0}};
+    auto rotate_to_world = [&](double& x, double& y, double& z) noexcept {
+      const double to_rad = kPi / 180.0;
+      if (rot_deg[0] != 0.0) {
+        const double a = rot_deg[0] * to_rad;
+        const double c = std::cos(a);
+        const double s = std::sin(a);
+        const double ny = c * y - s * z;
+        const double nz = s * y + c * z;
+        y = ny;
+        z = nz;
       }
-      area_avg /= static_cast<double>(kPhiSteps);
-      const double w = std::pow(std::cos(th), 2.0) * std::sin(th) * area_avg;
-      exp_p[static_cast<std::size_t>(b)] = w;
-      exp_tot += w;
+      if (rot_deg[1] != 0.0) {
+        const double a = rot_deg[1] * to_rad;
+        const double c = std::cos(a);
+        const double s = std::sin(a);
+        const double nx = c * x + s * z;
+        const double nz = -s * x + c * z;
+        x = nx;
+        z = nz;
+      }
+      if (rot_deg[2] != 0.0) {
+        const double a = rot_deg[2] * to_rad;
+        const double c = std::cos(a);
+        const double s = std::sin(a);
+        const double nx = c * x - s * y;
+        const double ny = s * x + c * y;
+        x = nx;
+        y = ny;
+      }
+    };
+
+    // Integrate over detector-local (theta_loc, phi_loc) and project into world zenith bins
+    // using geom_->site_rotation_deg() so tilted (e.g. 35 deg) and vertical (90 deg) stations
+    // are compared against their exact rotated cos^2(theta_world) acceptance.
+    constexpr int kThSteps = 45;
+    constexpr int kPhiSteps = 36;
+    const double dth = (0.5 * kPi) / static_cast<double>(kThSteps);
+    const double dph = (2.0 * kPi) / static_cast<double>(kPhiSteps);
+    for (int t = 0; t < kThSteps; ++t) {
+      const double th_loc = (static_cast<double>(t) + 0.5) * dth;
+      const double sin_th = std::sin(th_loc);
+      const double cos_th = std::cos(th_loc);
+      const double tan_th = sin_th / std::max(1e-9, cos_th);
+      for (int p = 0; p < kPhiSteps; ++p) {
+        const double ph_loc = (static_cast<double>(p) + 0.5) * dph;
+        const double cos_ph = std::cos(ph_loc);
+        const double sin_ph = std::sin(ph_loc);
+        const double ox = std::max(0.0, wx - height_mm * std::fabs(tan_th * cos_ph));
+        const double oy = std::max(0.0, wy - height_mm * std::fabs(tan_th * sin_ph));
+        const double area = ox * oy;
+        if (area <= 0.0) continue;
+
+        double ux = sin_th * cos_ph;
+        double uy = sin_th * sin_ph;
+        double uz = cos_th;
+        rotate_to_world(ux, uy, uz);
+        const double cos_th_world = std::clamp(std::fabs(uz), 0.0, 1.0);
+        const double th_world_deg = std::acos(cos_th_world) * (180.0 / kPi);
+        const int b = std::clamp(static_cast<int>(th_world_deg / 5.0), 0, kBins - 1);
+        const double w = (cos_th_world * cos_th_world) * (area * cos_th) * sin_th * dth * dph;
+        exp_p[static_cast<std::size_t>(b)] += w;
+        exp_tot += w;
+      }
     }
 
     double tvd = 0.0;
