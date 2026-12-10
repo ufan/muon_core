@@ -52,6 +52,7 @@ class SiteFrameTransformer final : public muon::pipeline::IStage {
   muon::conditions::CachedIovResolver<SitePose6Dof> pose_iov_resolver_{};
   std::string extrinsics_subsystem_{"station_extrinsics"};
   std::string extrinsics_tag_{"default"};
+  bool transform_spacepoints_{true};
 };
 
 void RegisterSiteFrameTransformerStage();

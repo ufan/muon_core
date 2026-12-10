@@ -74,6 +74,7 @@ bool SiteFrameTransformer::Configure(const StageConfig& cfg,
   geom_ = conds.geometry;
   extrinsics_subsystem_ = cfg.params.GetString("extrinsics_subsystem", "station_extrinsics");
   extrinsics_tag_ = cfg.params.GetString("extrinsics_tag", "default");
+  transform_spacepoints_ = cfg.params.GetBool("transform_spacepoints", true);
   pose_iov_resolver_.Reset();
   if (conds.conditions_store != nullptr && conds.conditions_store->IsOpen()) {
     pose_iov_resolver_.Configure(
@@ -115,7 +116,7 @@ bool SiteFrameTransformer::ResolveSitePoseAt(std::uint64_t t0_ns,
 bool SiteFrameTransformer::Process(BatchFrame& frame,
                                    StageExecContext& /*ctx*/,
                                    std::string& error_out) {
-  if (sp_in_slot_ != kInvalidSlotId && sp_out_slot_ != kInvalidSlotId &&
+  if (transform_spacepoints_ && sp_in_slot_ != kInvalidSlotId && sp_out_slot_ != kInvalidSlotId &&
       frame.SlotWritten(sp_in_slot_)) {
     const auto& sp_in = frame.ConstColumn<SpacePoint>(sp_in_slot_);
     auto& sp_out = frame.MutableColumn<SpacePoint>(sp_out_slot_);
