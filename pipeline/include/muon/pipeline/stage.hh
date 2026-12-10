@@ -107,6 +107,7 @@ struct ConditionsBundle {
   std::string layer_tuning_json_path{};
   std::string geometry_json_path{};
   std::string run_id{"offline-run"};
+  std::vector<std::int8_t> dut_layers{};
 
   SignalPolarity signal_polarity{SignalPolarity::kNegative};
   double seed_sn{5.0};

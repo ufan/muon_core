@@ -46,7 +46,8 @@ UsabilityStatus ClassifyUsability(const QcProfile& profile,
       }
     } else if (f.severity == QcSeverity::kWarn) {
       if (f.component_id == "alignment_residual_qc" ||
-          f.check_id == "pull_mean" || f.check_id == "align_residual_mean") {
+          f.check_id == "pull_mean" || f.check_id == "align_residual_mean" ||
+          f.check_id.find("align_res_mean") != std::string::npos) {
         has_recalib = true;
       } else {
         has_degraded = true;

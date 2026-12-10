@@ -280,3 +280,87 @@ TEST_CASE("LayerTuningProfile JSON + IOV publish + ApplyLayerTuningToGeometry", 
   REQUIRE(epoch_id >= 1U);
   std::filesystem::remove_all(tmp_dir);
 }
+
+TEST_CASE("Reference-telescope + DUT 4-DOF pose alignment (pins trackers, solves DUT dx/dy/dz/dphi)",
+          "[dut][align]") {
+  const std::string fullsys_json = R"json({
+    "schema_version": 1,
+    "detector_model": "mixed",
+    "layers": [
+      {"layer": 0, "role": "tracker", "variant_id": "0.4x384", "z_mm": -70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
+      {"layer": 1, "role": "tracker", "variant_id": "0.4x384", "z_mm":   0.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
+      {"layer": 2, "role": "tracker", "variant_id": "0.4x384", "z_mm":  70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
+      {"layer": 3, "role": "dut",     "variant_id": "1.6x256", "z_mm": -174.3, "n_strips_x": 256, "n_strips_y": 256, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6}
+    ]
+  })json";
+  DetectorGeometry geom;
+  std::string err;
+  REQUIRE(DetectorGeometry::LoadFromJson(fullsys_json, geom, err));
+  REQUIRE(geom.HasDutLayers());
+  REQUIRE(geom.IsDutLayer(3));
+  REQUIRE(geom.TrackerLayerCount() == 3U);
+
+  Box2dMm illum{};
+  REQUIRE(geom.ComputeTrackerIlluminatedBox(3, illum));
+  REQUIRE(illum.min_x_mm >= geom.Layer(3)->fiducial_box_mm.min_x_mm);
+  REQUIRE(illum.max_x_mm <= geom.Layer(3)->fiducial_box_mm.max_x_mm);
+
+  // Inject known DUT pose shift: dx=+3.2 mm, dy=-4.1 mm, dz=+14.0 mm, dphi=+0.009 rad.
+  const double true_dx = 3.2;
+  const double true_dy = -4.1;
+  const double true_dz = 14.0;
+  const double true_dphi = 0.009;
+  const double c = std::cos(-true_dphi);
+  const double s = std::sin(-true_dphi);
+
+  std::vector<muon::recon::AlignmentTrackSample> samples;
+  samples.reserve(400U);
+  for (int i = 0; i < 400; ++i) {
+    const double x0 = -35.0 + 70.0 * static_cast<double>(i % 20) / 19.0;
+    const double y0 = -35.0 + 70.0 * static_cast<double>((i / 20) % 20) / 19.0;
+    const double kx = -0.30 + 0.60 * static_cast<double>((i * 7) % 23) / 22.0;
+    const double ky = -0.30 + 0.60 * static_cast<double>((i * 11) % 29) / 28.0;
+
+    muon::recon::AlignmentTrackSample smp{};
+    smp.layers = {0, 1, 2, 3};
+    smp.z_mm = {-70.0, 0.0, 70.0, -174.3};
+    smp.sigma_x_mm = {0.12, 0.12, 0.12, 0.55};
+    smp.sigma_y_mm = {0.12, 0.12, 0.12, 0.55};
+    for (int l = 0; l < 3; ++l) {
+      const double z = smp.z_mm[static_cast<std::size_t>(l)];
+      smp.x_mm.push_back(x0 + kx * z);
+      smp.y_mm.push_back(y0 + ky * z);
+    }
+    const double z_true = -174.3 + true_dz;
+    const double xt = x0 + kx * z_true;
+    const double yt = y0 + ky * z_true;
+    // Invert aligner forward transform: x_corr = R(dphi)*x_raw + [dx, dy] = [xt, yt]
+    const double x_raw = c * (xt - true_dx) - s * (yt - true_dy);
+    const double y_raw = s * (xt - true_dx) + c * (yt - true_dy);
+    smp.x_mm.push_back(x_raw);
+    smp.y_mm.push_back(y_raw);
+    samples.push_back(std::move(smp));
+  }
+
+  muon::recon::CosmicAlignmentOptions aopts{};
+  aopts.layer_count = 4U;
+  aopts.max_iterations = 15U;
+  aopts.detector_model = "mixed";
+  aopts.geometry = &geom;
+  const auto sol = muon::recon::SolveCosmicLayerAlignment(samples, aopts);
+  REQUIRE(sol.ok);
+  REQUIRE(sol.payload.converged);
+  REQUIRE(sol.payload.shadow_canary_passed);
+  REQUIRE(sol.payload.pinned_translation_layers.size() == 3U);
+  REQUIRE(sol.payload.pinned_rotation_layers.size() == 3U);
+  for (int l = 0; l < 3; ++l) {
+    REQUIRE(sol.payload.layers[static_cast<std::size_t>(l)].dx_mm == Approx(0.0).margin(1e-9));
+    REQUIRE(sol.payload.layers[static_cast<std::size_t>(l)].dy_mm == Approx(0.0).margin(1e-9));
+    REQUIRE(sol.payload.layers[static_cast<std::size_t>(l)].dphi_rad == Approx(0.0).margin(1e-9));
+  }
+  const auto& dut_sol = sol.payload.layers[3];
+  REQUIRE(dut_sol.dx_mm == Approx(true_dx).margin(0.05));
+  REQUIRE(dut_sol.dy_mm == Approx(true_dy).margin(0.05));
+  REQUIRE(dut_sol.dz_mm == Approx(true_dz).margin(0.20));
+  REQUIRE(dut_sol.dphi_rad == Approx(true_dphi).margin(0.0005));
+}

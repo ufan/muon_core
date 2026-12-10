@@ -970,6 +970,7 @@ int main(int argc, char** argv) {
   std::string align_detector;
   std::string align_conditions_db;
   std::string align_contracts_dir;
+  std::string align_dut_layers;
   std::string align_trigger_reason{"manual_calibration"};
   std::string align_iov_tag{muon::conditions::kDetectorAlignmentDefaultTag};
   std::int64_t align_valid_from{0};
@@ -986,6 +987,8 @@ int main(int argc, char** argv) {
   cmd_align->add_option("--site-config", align_site_config, "Site config directory");
   cmd_align->add_option("--detector", align_detector, "Detector preset (shentie|nankeda)");
   cmd_align->add_option("--conditions-db", align_conditions_db, "Conditions SQLite store dir");
+  cmd_align->add_option("--dut-layers", align_dut_layers,
+                        "Comma-separated DUT layer indices (pins all tracker layers)");
   cmd_align->add_option("--contracts-dir", align_contracts_dir, "Contracts JSON schema dir");
   cmd_align->add_option("--trigger-reason", align_trigger_reason,
                         "Alignment trigger reason (manual_calibration|pose_shift_settled|post_shock_settled|periodic_qc_drift)");
@@ -1004,6 +1007,7 @@ int main(int argc, char** argv) {
   std::string tune_detector;
   std::string tune_conditions_db;
   std::string tune_contracts_dir;
+  std::string tune_dut_layers;
   std::string tune_profile_id{"tuned-profile"};
   std::string tune_scorer_mode{"analytic_baseline"};
   std::string tune_iov_tag{muon::conditions::kLayerTuningDefaultTag};
@@ -1023,6 +1027,8 @@ int main(int argc, char** argv) {
   cmd_tune->add_option("--site-config", tune_site_config, "Site config directory");
   cmd_tune->add_option("--detector", tune_detector, "Detector preset");
   cmd_tune->add_option("--conditions-db", tune_conditions_db, "Conditions SQLite store dir");
+  cmd_tune->add_option("--dut-layers", tune_dut_layers,
+                       "Comma-separated DUT layer indices (protects DUT from T1 trimming)");
   cmd_tune->add_option("--contracts-dir", tune_contracts_dir, "Contracts JSON schema dir");
   cmd_tune->add_option("--profile-id", tune_profile_id, "Profile identifier");
   cmd_tune->add_option("--scorer-mode", tune_scorer_mode,
@@ -1081,7 +1087,21 @@ int main(int argc, char** argv) {
     aopts.config_path = align_config;
     aopts.site_config_dir = align_site_config;
     aopts.detector_model = align_detector;
+    auto parse_dut_csv = [](const std::string& csv) {
+      std::vector<std::int8_t> out;
+      std::stringstream ss(csv);
+      std::string tok;
+      while (std::getline(ss, tok, ',')) {
+        try {
+          const int v = std::stoi(tok);
+          if (v >= 0 && v < 16) out.push_back(static_cast<std::int8_t>(v));
+        } catch (...) {
+        }
+      }
+      return out;
+    };
     aopts.conditions_db_dir = align_conditions_db;
+    aopts.dut_layers = parse_dut_csv(align_dut_layers);
     aopts.contracts_dir = ResolveContractsDir(align_contracts_dir);
     aopts.trigger_reason = align_trigger_reason;
     aopts.iov_tag = align_iov_tag;
@@ -1118,6 +1138,17 @@ int main(int argc, char** argv) {
     topts.config_path = tune_config;
     topts.site_config_dir = tune_site_config;
     topts.detector_model = tune_detector;
+    {
+      std::stringstream ss(tune_dut_layers);
+      std::string tok;
+      while (std::getline(ss, tok, ',')) {
+        try {
+          const int v = std::stoi(tok);
+          if (v >= 0 && v < 16) topts.dut_layers.push_back(static_cast<std::int8_t>(v));
+        } catch (...) {
+        }
+      }
+    }
     topts.conditions_db_dir = tune_conditions_db;
     topts.contracts_dir = ResolveContractsDir(tune_contracts_dir);
     topts.profile_id = tune_profile_id;

@@ -42,6 +42,7 @@ class RansacWeightedTrackFitter final : public muon::pipeline::IStage {
   double max_rmse_mm_{10.0};
   double fiducial_half_width_mm_{215.0};
   bool allow_single_missing_plane_{true};
+  bool exclude_dut_layers_{true};
   std::uint64_t seed_{0x9E3779B97F4A7C15ULL};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
   struct PrecomputedPt {

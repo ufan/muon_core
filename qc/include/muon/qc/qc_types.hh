@@ -98,6 +98,44 @@ struct LayerPullSummary {
   double rot_shear_x_per_m{0.0};
 };
 
+struct DutCalibrationSummary {
+  std::int32_t layer{0};
+  std::string variant_id{};
+  std::uint64_t fiducial_tracks{0U};
+  std::uint64_t matched_2d{0U};
+  std::uint64_t sideband_2d{0U};
+  double raw_eff_2d{0.0};
+  double acc_prob_2d{0.0};
+  double eff_2d{0.0};
+  double eff_2d_err{0.0};
+  std::uint64_t matched_x{0U};
+  std::uint64_t sideband_x{0U};
+  double eff_x{0.0};
+  double eff_x_err{0.0};
+  std::uint64_t matched_y{0U};
+  std::uint64_t sideband_y{0U};
+  double eff_y{0.0};
+  double eff_y_err{0.0};
+  double res_mean_x_mm{0.0};
+  double res_mean_y_mm{0.0};
+  double sigma_res_x_mm{0.0};
+  double sigma_res_y_mm{0.0};
+  double sigma_tele_x_mm{0.0};
+  double sigma_tele_y_mm{0.0};
+  double sigma_dut_x_mm{0.0};
+  double sigma_dut_y_mm{0.0};
+  double mean_cluster_width_x{0.0};
+  double mean_cluster_width_y{0.0};
+  double mpv_charge_x_fc{0.0};
+  double mpv_charge_y_fc{0.0};
+  double uniformity_2d_cv{0.0};
+  double uniformity_2d_min_cell_eff{0.0};
+  std::uint32_t dead_strips_x{0U};
+  std::uint32_t dead_strips_y{0U};
+  std::uint32_t hot_strips_x{0U};
+  std::uint32_t hot_strips_y{0U};
+};
+
 struct QcProfile {
   std::string profile_id{"open_sky_bench"};
   std::string description{"Default open-sky / lab bench QC profile"};
@@ -137,6 +175,13 @@ struct QcProfile {
   bool enable_angular_tvd_check{true};
   double max_angular_tvd_vs_cos2{0.18};
   double reject_angular_tvd_vs_cos2{0.40};
+
+  // Reference-telescope + DUT calibration bench bounds (active when geometry has DUT layers):
+  bool enable_dut_calibration_qc{true};
+  double dut_match_radius_mm{0.0};  // 0 = auto from pitch/geometry
+  double dut_min_eff_2d{0.80};
+  double dut_degraded_eff_2d{0.50};
+  double dut_max_abs_res_mean_mm{0.50};
 
   // Optional explicit list of enabled component IDs (empty = all registered built-ins).
   std::vector<std::string> enabled_components{};
@@ -178,6 +223,7 @@ struct QcReport {
 
   std::vector<PlaneEfficiencySummary> plane_efficiencies{};
   std::vector<LayerPullSummary> layer_pulls{};
+  std::vector<DutCalibrationSummary> dut_calibrations{};
   std::vector<QcCheckFinding> findings{};
   std::vector<muon::pipeline::ExportedHist1D> histograms_1d{};
   std::vector<muon::pipeline::ExportedHist2D> histograms_2d{};

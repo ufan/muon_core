@@ -36,11 +36,14 @@ void TransformPoint2D(double x_raw,
 SampleLineFit FitSampleTrack(const AlignmentTrackSample& s,
                              const std::vector<double>& dx,
                              const std::vector<double>& dy,
+                             const std::vector<double>& dz,
                              const std::vector<double>& dphi,
-                             std::size_t n_layers) noexcept {
+                             std::size_t n_layers,
+                             const std::vector<bool>* is_dut = nullptr) noexcept {
   SampleLineFit out{};
   const std::size_t m = s.layers.size();
-  if (m < 3U || s.x_mm.size() != m || s.y_mm.size() != m || s.z_mm.size() != m) {
+  const std::size_t min_fit_layers = (is_dut != nullptr) ? 2U : 3U;
+  if (m < min_fit_layers || s.x_mm.size() != m || s.y_mm.size() != m || s.z_mm.size() != m) {
     return out;
   }
 
@@ -50,6 +53,7 @@ SampleLineFit FitSampleTrack(const AlignmentTrackSample& s,
   for (std::size_t k = 0U; k < m; ++k) {
     const int l = s.layers[k];
     if (l < 0 || static_cast<std::size_t>(l) >= n_layers) continue;
+    if (is_dut != nullptr && (*is_dut)[static_cast<std::size_t>(l)]) continue;
     double xc = 0.0, yc = 0.0;
     TransformPoint2D(s.x_mm[k], s.y_mm[k], dx[static_cast<std::size_t>(l)],
                      dy[static_cast<std::size_t>(l)], dphi[static_cast<std::size_t>(l)], xc, yc);
@@ -68,7 +72,7 @@ SampleLineFit FitSampleTrack(const AlignmentTrackSample& s,
     swvy += wy * yc;
     ++valid;
   }
-  if (valid < 3U || swx <= 1e-12 || swy <= 1e-12) {
+  if (valid < min_fit_layers || swx <= 1e-12 || swy <= 1e-12) {
     return out;
   }
 
@@ -81,6 +85,7 @@ SampleLineFit FitSampleTrack(const AlignmentTrackSample& s,
   for (std::size_t k = 0U; k < m; ++k) {
     const int l = s.layers[k];
     if (l < 0 || static_cast<std::size_t>(l) >= n_layers) continue;
+    if (is_dut != nullptr && (*is_dut)[static_cast<std::size_t>(l)]) continue;
     double xc = 0.0, yc = 0.0;
     TransformPoint2D(s.x_mm[k], s.y_mm[k], dx[static_cast<std::size_t>(l)],
                      dy[static_cast<std::size_t>(l)], dphi[static_cast<std::size_t>(l)], xc, yc);
@@ -107,17 +112,24 @@ SampleLineFit FitSampleTrack(const AlignmentTrackSample& s,
   out.y0 = myc - out.ky * mzy;
 
   double rss = 0.0;
+  std::size_t eval_cnt = 0U;
   for (std::size_t k = 0U; k < m; ++k) {
     const int l = s.layers[k];
     if (l < 0 || static_cast<std::size_t>(l) >= n_layers) continue;
+    if (is_dut != nullptr && !(*is_dut)[static_cast<std::size_t>(l)]) continue;
     double xc = 0.0, yc = 0.0;
     TransformPoint2D(s.x_mm[k], s.y_mm[k], dx[static_cast<std::size_t>(l)],
                      dy[static_cast<std::size_t>(l)], dphi[static_cast<std::size_t>(l)], xc, yc);
-    const double rx = xc - (out.x0 + out.kx * s.z_mm[k]);
-    const double ry = yc - (out.y0 + out.ky * s.z_mm[k]);
+    const double zc = s.z_mm[k] + dz[static_cast<std::size_t>(l)];
+    const double rx = xc - (out.x0 + out.kx * zc);
+    const double ry = yc - (out.y0 + out.ky * zc);
     rss += rx * rx + ry * ry;
+    ++eval_cnt;
   }
-  out.rms_tot = std::sqrt(rss / static_cast<double>(2U * valid));
+  if (eval_cnt == 0U) {
+    return out;
+  }
+  out.rms_tot = std::sqrt(rss / static_cast<double>(2U * eval_cnt));
   out.ok = std::isfinite(out.rms_tot);
   return out;
 }
@@ -203,8 +215,16 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
     return sol;
   }
 
-  // Filter samples to each layer's undistorted calib_core_box_mm when geometry is provided,
-  // avoiding drift-frame E-field inward pull at chamber edges.
+  const bool dut_mode = (opts.geometry != nullptr && opts.geometry->HasDutLayers());
+  std::vector<bool> is_dut(n_layers, false);
+  if (dut_mode) {
+    for (std::size_t l = 0U; l < n_layers; ++l) {
+      is_dut[l] = opts.geometry->IsDutLayer(static_cast<std::int8_t>(l));
+    }
+  }
+
+  // Filter samples to each tracker layer's undistorted calib_core_box_mm (and DUT fiducial_box_mm)
+  // when geometry is provided, avoiding drift-frame E-field inward pull at chamber edges.
   std::vector<const AlignmentTrackSample*> active_samples;
   active_samples.reserve(samples.size());
   std::vector<double> z_sum_init(n_layers, 0.0);
@@ -218,7 +238,10 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
         double lx = s.x_mm[k];
         double ly = s.y_mm[k];
         opts.geometry->GlobalToLocalMm(static_cast<std::int8_t>(l), s.x_mm[k], s.y_mm[k], lx, ly);
-        if (!opts.geometry->WithinCalibCoreBox(static_cast<std::int8_t>(l), lx, ly)) {
+        const bool ok_box = is_dut[static_cast<std::size_t>(l)]
+                                ? opts.geometry->WithinFiducialHitRange(static_cast<std::int8_t>(l), lx, ly)
+                                : opts.geometry->WithinCalibCoreBox(static_cast<std::int8_t>(l), lx, ly);
+        if (!ok_box) {
           in_core = false;
           break;
         }
@@ -254,38 +277,61 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
   }
   std::size_t pin_a = 0U;
   std::size_t pin_b = n_layers - 1U;
-  if (have_all_z) {
-    std::size_t idx_max = 0U;
-    std::size_t idx_min = 0U;
-    for (std::size_t l = 1U; l < n_layers; ++l) {
-      if (layer_z_est[l] > layer_z_est[idx_max]) idx_max = l;
-      if (layer_z_est[l] < layer_z_est[idx_min]) idx_min = l;
-    }
-    if (idx_max != idx_min) {
-      pin_a = idx_max;
-      pin_b = idx_min;
-    }
-  }
-  pay.pinned_translation_layers = {static_cast<std::int32_t>(pin_a),
-                                   static_cast<std::int32_t>(pin_b)};
-  pay.pinned_rotation_layers = {static_cast<std::int32_t>(pin_a)};
-
-  // Map active parameters cleanly:
-  //   free layers (l != pin_a && l != pin_b): 3 params [dx_l, dy_l, dphi_l]
-  //   pin_b:                                  1 param  [dphi_{pin_b}]
-  //   pin_a:                                  0 params (fully pinned gauge reference)
   std::vector<int> param_base(n_layers, -1);
   int next_p = 0;
-  for (std::size_t l = 0U; l < n_layers; ++l) {
-    if (l == pin_a || l == pin_b) continue;
-    param_base[l] = next_p;
-    next_p += 3;
+  int pin_b_rot_idx = -1;
+  if (dut_mode) {
+    // DUT Pose Alignment mode: pin ALL tracker layers in translation & rotation so DUT layer(s)
+    // solve 4-DOF [dx_l, dy_l, dz_l, dphi_l] strictly from unbiased extrapolated reference tracks.
+    pay.pinned_translation_layers.clear();
+    pay.pinned_rotation_layers.clear();
+    for (std::size_t l = 0U; l < n_layers; ++l) {
+      if (is_dut[l]) {
+        param_base[l] = next_p;
+        next_p += 4;
+      } else {
+        pay.pinned_translation_layers.push_back(static_cast<std::int32_t>(l));
+        pay.pinned_rotation_layers.push_back(static_cast<std::int32_t>(l));
+      }
+    }
+  } else {
+    if (have_all_z) {
+      std::size_t idx_max = 0U;
+      std::size_t idx_min = 0U;
+      for (std::size_t l = 1U; l < n_layers; ++l) {
+        if (layer_z_est[l] > layer_z_est[idx_max]) idx_max = l;
+        if (layer_z_est[l] < layer_z_est[idx_min]) idx_min = l;
+      }
+      if (idx_max != idx_min) {
+        pin_a = idx_max;
+        pin_b = idx_min;
+      }
+    }
+    pay.pinned_translation_layers = {static_cast<std::int32_t>(pin_a),
+                                     static_cast<std::int32_t>(pin_b)};
+    pay.pinned_rotation_layers = {static_cast<std::int32_t>(pin_a)};
+
+    // Map active parameters cleanly:
+    //   free layers (l != pin_a && l != pin_b): 3 params [dx_l, dy_l, dphi_l]
+    //   pin_b:                                  1 param  [dphi_{pin_b}]
+    //   pin_a:                                  0 params (fully pinned gauge reference)
+    for (std::size_t l = 0U; l < n_layers; ++l) {
+      if (l == pin_a || l == pin_b) continue;
+      param_base[l] = next_p;
+      next_p += 3;
+    }
+    pin_b_rot_idx = next_p;
+    next_p += 1;
   }
-  const int pin_b_rot_idx = next_p;
-  const int n_params = next_p + 1;
+  const int n_params = next_p;
+  if (n_params <= 0) {
+    (void)EvaluateAlignmentShadowCanary(sol, canary_cfg);
+    return sol;
+  }
 
   std::vector<double> dx(n_layers, 0.0);
   std::vector<double> dy(n_layers, 0.0);
+  std::vector<double> dz(n_layers, 0.0);
   std::vector<double> dphi(n_layers, 0.0);
   std::vector<double> layer_z_mean(n_layers, 0.0);
   std::vector<std::size_t> layer_z_cnt(n_layers, 0U);
@@ -308,7 +354,7 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
 
     for (const auto* sp : active_samples) {
       const auto& s = *sp;
-      const auto f = FitSampleTrack(s, dx, dy, dphi, n_layers);
+      const auto f = FitSampleTrack(s, dx, dy, dz, dphi, n_layers, dut_mode ? &is_dut : nullptr);
       if (!f.ok || f.rms_tot > cut_mm) continue;
       sq_sum += f.rms_tot * f.rms_tot;
       ++used;
@@ -318,8 +364,9 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
         const auto lu = static_cast<std::size_t>(l);
         double xc = 0.0, yc = 0.0;
         TransformPoint2D(s.x_mm[k], s.y_mm[k], dx[lu], dy[lu], dphi[lu], xc, yc);
-        const double px = f.x0 + f.kx * s.z_mm[k];
-        const double py = f.y0 + f.ky * s.z_mm[k];
+        const double zc = s.z_mm[k] + dz[lu];
+        const double px = f.x0 + f.kx * zc;
+        const double py = f.y0 + f.ky * zc;
         const double rx = xc - px;
         const double ry = yc - py;
         mean_rx_out[lu] += rx;
@@ -381,7 +428,7 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
 
     for (const auto* sp : active_samples) {
       const auto& s = *sp;
-      const auto fit = FitSampleTrack(s, dx, dy, dphi, n_layers);
+      const auto fit = FitSampleTrack(s, dx, dy, dz, dphi, n_layers, dut_mode ? &is_dut : nullptr);
       if (!fit.ok || fit.rms_tot > cut_it) {
         continue;
       }
@@ -396,9 +443,10 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
         const int l = s.layers[k];
         if (l < 0 || static_cast<std::size_t>(l) >= n_layers) continue;
         const auto lu = static_cast<std::size_t>(l);
+        if (dut_mode && !is_dut[lu]) continue;
         const double x_raw = s.x_mm[k];
         const double y_raw = s.y_mm[k];
-        const double z = s.z_mm[k];
+        const double z = s.z_mm[k] + dz[lu];
         const double c = std::cos(dphi[lu]);
         const double sn = std::sin(dphi[lu]);
         const double xc = c * x_raw - sn * y_raw + dx[lu];
@@ -440,25 +488,40 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
           const int base = param_base[lu];
           L(row_x, base + 0) = 1.0;
           L(row_y, base + 1) = 1.0;
-          L(row_x, base + 2) = dxc_dphi;
-          L(row_y, base + 2) = dyc_dphi;
-        } else if (lu == pin_b) {
+          if (dut_mode) {
+            // 4-DOF DUT parameters: [dx, dy, dz, dphi]
+            // d(xc - (x0 + kx*(z+dz)))/d(dz) = -kx, d(yc - (y0 + ky*(z+dz)))/d(dz) = -ky
+            L(row_x, base + 2) = -fit.kx;
+            L(row_y, base + 2) = -fit.ky;
+            L(row_x, base + 3) = dxc_dphi;
+            L(row_y, base + 3) = dyc_dphi;
+          } else {
+            L(row_x, base + 2) = dxc_dphi;
+            L(row_y, base + 2) = dyc_dphi;
+          }
+        } else if (pin_b_rot_idx >= 0 && lu == pin_b) {
           L(row_x, pin_b_rot_idx) = dxc_dphi;
           L(row_y, pin_b_rot_idx) = dyc_dphi;
         }
       }
 
-      const Eigen::MatrixXd WG = W.asDiagonal() * G;
       const Eigen::MatrixXd WL = W.asDiagonal() * L;
-      const Eigen::Matrix4d C_tt = G.transpose() * WG + 1e-12 * Eigen::Matrix4d::Identity();
       const Eigen::MatrixXd C_aa = L.transpose() * WL;
-      const Eigen::MatrixXd C_at = L.transpose() * WG;
-      const Eigen::Vector4d b_t = G.transpose() * (W.asDiagonal() * r0);
       const Eigen::VectorXd b_a = L.transpose() * (W.asDiagonal() * r0);
+      if (dut_mode) {
+        // Tracker layers are pinned; DUT alignment minimizes unbiased extrapolated residuals.
+        A_acc.noalias() += C_aa;
+        b_acc.noalias() += b_a;
+      } else {
+        const Eigen::MatrixXd WG = W.asDiagonal() * G;
+        const Eigen::Matrix4d C_tt = G.transpose() * WG + 1e-12 * Eigen::Matrix4d::Identity();
+        const Eigen::MatrixXd C_at = L.transpose() * WG;
+        const Eigen::Vector4d b_t = G.transpose() * (W.asDiagonal() * r0);
 
-      const Eigen::Matrix4d C_tt_inv = C_tt.inverse();
-      A_acc.noalias() += C_aa - C_at * C_tt_inv * C_at.transpose();
-      b_acc.noalias() += b_a - C_at * C_tt_inv * b_t;
+        const Eigen::Matrix4d C_tt_inv = C_tt.inverse();
+        A_acc.noalias() += C_aa - C_at * C_tt_inv * C_at.transpose();
+        b_acc.noalias() += b_a - C_at * C_tt_inv * b_t;
+      }
       ++used_it;
     }
 
@@ -472,9 +535,16 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
       const int base = param_base[l];
       A_reg(base + 0, base + 0) += 1e-6;
       A_reg(base + 1, base + 1) += 1e-6;
-      A_reg(base + 2, base + 2) += 1e-3;
+      if (dut_mode) {
+        A_reg(base + 2, base + 2) += 1e-6;
+        A_reg(base + 3, base + 3) += 1e-3;
+      } else {
+        A_reg(base + 2, base + 2) += 1e-3;
+      }
     }
-    A_reg(pin_b_rot_idx, pin_b_rot_idx) += 1e-3;
+    if (pin_b_rot_idx >= 0) {
+      A_reg(pin_b_rot_idx, pin_b_rot_idx) += 1e-3;
+    }
     last_A_reg = A_reg;
 
     const Eigen::VectorXd step = A_reg.ldlt().solve(b_acc);
@@ -489,12 +559,23 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
       const int base = param_base[l];
       dx[l] += step(base + 0);
       dy[l] += step(base + 1);
-      dphi[l] += step(base + 2);
-      max_shift_step = std::max(max_shift_step, std::hypot(step(base + 0), step(base + 1)));
-      max_rot_step = std::max(max_rot_step, std::fabs(step(base + 2)));
+      if (dut_mode) {
+        dz[l] += step(base + 2);
+        dphi[l] += step(base + 3);
+        max_shift_step =
+            std::max({max_shift_step, std::hypot(step(base + 0), step(base + 1)),
+                      std::fabs(step(base + 2))});
+        max_rot_step = std::max(max_rot_step, std::fabs(step(base + 3)));
+      } else {
+        dphi[l] += step(base + 2);
+        max_shift_step = std::max(max_shift_step, std::hypot(step(base + 0), step(base + 1)));
+        max_rot_step = std::max(max_rot_step, std::fabs(step(base + 2)));
+      }
     }
-    dphi[pin_b] += step(pin_b_rot_idx);
-    max_rot_step = std::max(max_rot_step, std::fabs(step(pin_b_rot_idx)));
+    if (pin_b_rot_idx >= 0) {
+      dphi[pin_b] += step(pin_b_rot_idx);
+      max_rot_step = std::max(max_rot_step, std::fabs(step(pin_b_rot_idx)));
+    }
 
     ++pay.iterations_run;
     pay.tracks_used = used_it;
@@ -513,6 +594,8 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
     std::swap(dx, zero_v);
     std::vector<double> zero_y(n_layers, 0.0);
     std::swap(dy, zero_y);
+    std::vector<double> zero_z(n_layers, 0.0);
+    std::swap(dz, zero_z);
     std::vector<double> zero_p(n_layers, 0.0);
     std::swap(dphi, zero_p);
     double b_rms_matched = 0.0;
@@ -529,6 +612,7 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
     }
     std::swap(dx, zero_v);
     std::swap(dy, zero_y);
+    std::swap(dz, zero_z);
     std::swap(dphi, zero_p);
   }
 
@@ -566,22 +650,25 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
       const int base = param_base[l];
       pay.layers[l].sigma_dx_mm = std::sqrt(std::max(0.0, cov(base + 0, base + 0)));
       pay.layers[l].sigma_dy_mm = std::sqrt(std::max(0.0, cov(base + 1, base + 1)));
-      pay.layers[l].sigma_dphi_rad = std::sqrt(std::max(0.0, cov(base + 2, base + 2)));
+      const int rot_off = dut_mode ? 3 : 2;
+      pay.layers[l].sigma_dphi_rad = std::sqrt(std::max(0.0, cov(base + rot_off, base + rot_off)));
     }
-    pay.layers[pin_b].sigma_dphi_rad =
-        std::sqrt(std::max(0.0, cov(pin_b_rot_idx, pin_b_rot_idx)));
+    if (pin_b_rot_idx >= 0) {
+      pay.layers[pin_b].sigma_dphi_rad =
+          std::sqrt(std::max(0.0, cov(pin_b_rot_idx, pin_b_rot_idx)));
+    }
   }
 
   for (std::size_t l = 0U; l < n_layers; ++l) {
     pay.layers[l].dx_mm = dx[l];
     pay.layers[l].dy_mm = dy[l];
-    pay.layers[l].dz_mm = 0.0;
+    pay.layers[l].dz_mm = dz[l];
     pay.layers[l].dphi_rad = dphi[l];
     pay.layers[l].mean_res_x_after_mm = mean_rx_after[l];
     pay.layers[l].mean_res_y_after_mm = mean_ry_after[l];
   }
 
-  if (layer_z_cnt[pin_a] > 0U && layer_z_cnt[pin_b] > 0U) {
+  if (!dut_mode && layer_z_cnt[pin_a] > 0U && layer_z_cnt[pin_b] > 0U) {
     const double z0 = layer_z_mean[pin_a] / static_cast<double>(layer_z_cnt[pin_a]);
     const double zn = layer_z_mean[pin_b] / static_cast<double>(layer_z_cnt[pin_b]);
     const double dz_m = std::fabs(z0 - zn) * 1.0e-3;

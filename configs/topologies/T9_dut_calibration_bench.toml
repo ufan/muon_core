@@ -1,0 +1,99 @@
+# T9: Reference-Telescope + Single-Layer DUT Calibration Bench Topology (150fullsys)
+# Reference tracks are fitted strictly on `tracker` layers (layers 0..2, 0.4x384 mm) while
+# `dut` layer(s) (layer 3, 1.6x256 mm at z=-174.3 mm) are excluded from track fitting so
+# DUT HV-off, low gain, noise, or initial misalignment never drops or biases reference tracks.
+
+[pipeline]
+name = "T9_dut_calibration_bench"
+workers = 0
+readout_depot_capacity = 16
+event_depot_capacity = 16
+max_inflight = 8
+metrics = "basic"
+
+[conditions]
+detector_model = "mixed"
+site_config_dir = "legacy/config/150test/fullsys"
+dut_layers = [3]
+signal_polarity = "negative"
+seed_sn = 3.0
+neighbor_sn = 2.0
+min_signal_adc = 20.0
+max_track_rmse_mm = 3.0
+
+[[sources]]
+id = "primary"
+kind = "raw_dat"
+batch_frames = 64
+
+[[stages]]
+id = "fx3_framer"
+type = "Fx3PacketFramer"
+from = ["primary"]
+
+[[stages]]
+id = "decoder"
+type = "Adas1128Decoder"
+from = ["fx3_framer"]
+
+[[stages]]
+id = "ped_sub"
+type = "PedestalSubtractor"
+from = ["decoder"]
+
+[[stages]]
+id = "cm_filter"
+type = "CommonModeFilter"
+from = ["ped_sub"]
+
+[[stages]]
+id = "gain_norm"
+type = "GasGainNormalizer"
+from = ["cm_filter"]
+
+[[stages]]
+id = "zero_suppress"
+type = "ZeroSuppressor"
+from = ["gain_norm"]
+
+[[stages]]
+id = "direct_mapper"
+type = "DirectChannelMapper"
+from = ["zero_suppress"]
+
+[[stages]]
+id = "strip_cluster"
+type = "StripClusterFinder"
+from = ["direct_mapper"]
+
+[[stages]]
+id = "centroid_fitter"
+type = "ClusterCentroidFitter"
+from = ["strip_cluster"]
+
+[[stages]]
+id = "event_builder"
+type = "TriggerEventBuilder"
+from = ["centroid_fitter"]
+params = { window_triggers = 256, events_per_frame = 16 }
+
+[[stages]]
+id = "spacepoint_builder"
+type = "PlanarSpacePointBuilder"
+from = ["event_builder"]
+
+[[stages]]
+id = "track_fitter"
+type = "RansacWeightedTrackFitter"
+from = ["spacepoint_builder"]
+params = { min_layers = 3, exclude_dut_layers = true, allow_single_missing_plane = true }
+
+[[stages]]
+id = "site_transform"
+type = "SiteFrameTransformer"
+from = ["track_fitter"]
+
+[[outputs]]
+id = "default"
+kind = "jsonl"
+from = "site_transform"

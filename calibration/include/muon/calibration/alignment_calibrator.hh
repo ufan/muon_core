@@ -22,6 +22,7 @@ struct AlignmentCalibrationOptions {
   std::string detector_model{};
   std::string conditions_db_dir{};
   std::string contracts_dir{};
+  std::vector<std::int8_t> dut_layers{};
   std::string trigger_reason{"manual_calibration"};
   std::string iov_tag{muon::conditions::kDetectorAlignmentDefaultTag};
   std::int64_t valid_from_utc_ns{0};

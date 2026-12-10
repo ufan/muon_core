@@ -551,18 +551,36 @@ class PlaneClusterQc final : public IQcComponent {
     std::vector<double> occ_bins;
     occ_bins.reserve(n_layers_ * 2U);
 
+    const bool has_dut = geom_ && geom_->HasDutLayers();
+    double min_area_cm2 = std::numeric_limits<double>::max();
+    if (ctx.profile->area_normalize_plane_balance && geom_ && geom_->layer_count() > 0U) {
+      for (const auto& lg : geom_->layers()) {
+        if (has_dut && lg.role == muon::conditions::LayerRole::kDut) continue;
+        const double a = (lg.size_x_mm * lg.size_y_mm) / 100.0;
+        if (a > 1.0) min_area_cm2 = std::min(min_area_cm2, a);
+      }
+    }
+
     for (std::size_t l = 0U; l < n_layers_; ++l) {
+      const bool is_dut = has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l));
       double area_scale = 1.0;
       if (ctx.profile->area_normalize_plane_balance && geom_ && l < geom_->layer_count()) {
         const auto& lg = geom_->layers()[l];
         const double area_cm2 = (lg.size_x_mm * lg.size_y_mm) / 100.0;
-        if (area_cm2 > 1.0) area_scale = area_cm2;
+        // Effective illuminated overlap area: a larger chamber shadowed by a smaller trigger
+        // telescope receives triggered muons over the smaller overlap aperture, not its full area.
+        const double eff_area =
+            (min_area_cm2 < std::numeric_limits<double>::max())
+                ? std::min(area_cm2, min_area_cm2)
+                : area_cm2;
+        if (eff_area > 1.0) area_scale = eff_area;
       }
       for (char ax : {'X', 'Y'}) {
         const std::string k = "L" + std::to_string(l) + ax;
         const auto it = plane_counts_.find(k);
         const std::uint64_t cnt = (it != plane_counts_.end()) ? it->second : 0U;
         occ_bins.push_back(static_cast<double>(cnt));
+        if (is_dut) continue;
         const double norm = static_cast<double>(cnt) / area_scale;
         min_rate = std::min(min_rate, norm);
         max_rate = std::max(max_rate, norm);
@@ -691,12 +709,16 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
       const std::vector<const Cluster1D*>* ev_cls =
           (cl_it != cl_by_ev.end()) ? &cl_it->second : nullptr;
 
+      const bool has_dut = geom_ && geom_->HasDutLayers();
       for (std::size_t probe = 0U; probe < n_layers_; ++probe) {
         std::vector<const SpacePoint*> tag_pts;
         tag_pts.reserve(n_layers_ - 1U);
         bool clean_tag = true;
         for (std::size_t l = 0U; l < n_layers_; ++l) {
           if (l == probe) continue;
+          // When DUT layers exist, tag strictly on tracker layers so DUT HV-off/misalignment
+          // never suppresses tracker Tag-and-Probe tags.
+          if (has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
           const SpacePoint* tag = SelectCleanTagPoint(by_l[l], geom_.get(), l);
           if (tag == nullptr) {
             clean_tag = false;
@@ -746,7 +768,9 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
         if (!tag_collinear) continue;
 
         const double z_probe =
-            (geom_ && probe < geom_->layer_count()) ? geom_->layers()[probe].z_mm : 0.0;
+            (geom_ && probe < geom_->layer_count())
+                ? (geom_->layers()[probe].z_mm + geom_->layers()[probe].alignment_params[2])
+                : 0.0;
         const double pred_x = x_bar + kx * (z_probe - z_bar);
         const double pred_y = y_bar + ky * (z_probe - z_bar);
 
@@ -825,9 +849,13 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
     double min_net_2d = 1.0;
     std::uint64_t min_tags = std::numeric_limits<std::uint64_t>::max();
 
+    const bool has_dut = geom_ && geom_->HasDutLayers();
     for (std::size_t l = 0U; l < n_layers_; ++l) {
+      const bool is_dut = has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l));
       const auto& acc = stats_[l];
-      min_tags = std::min(min_tags, acc.tags_2d);
+      if (!is_dut) {
+        min_tags = std::min(min_tags, acc.tags_2d);
+      }
       const double raw2 = (acc.tags_2d > 0U)
                               ? static_cast<double>(acc.hits_2d) / static_cast<double>(acc.tags_2d)
                               : 0.0;
@@ -842,7 +870,7 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
                               ? std::sqrt(std::max(0.0, raw2 * (1.0 - raw2)) /
                                           static_cast<double>(acc.tags_2d))
                               : 0.0;
-      if (acc.tags_2d >= ctx.profile->min_tags_efficiency) {
+      if (!is_dut && acc.tags_2d >= ctx.profile->min_tags_efficiency) {
         min_net_2d = std::min(min_net_2d, net2);
       }
 
@@ -942,6 +970,8 @@ class TrackingStatisticalQc final : public IQcComponent {
     sp_slot_ = schema.FindSlot("spacepoints");
     geom_ = conds.geometry;
     n_layers_ = (geom_ && geom_->layer_count() > 0U) ? geom_->layer_count() : 3U;
+    has_dut_ = (geom_ && geom_->HasDutLayers());
+    n_ref_layers_ = has_dut_ ? geom_->TrackerLayerCount() : n_layers_;
     tracks_full_ = 0U;
     tracks_missing_ = 0U;
     rmse_fine_h_.reset();
@@ -979,7 +1009,7 @@ class TrackingStatisticalQc final : public IQcComponent {
     if (sp_tbl != nullptr && !sp_tbl->empty()) {
       for (const auto& tr : tr_tbl.rows()) {
         if (tr.frame_id == kTrackFrameDetector &&
-            tr.n_layers_x >= n_layers_ && tr.n_layers_y >= n_layers_) {
+            tr.n_layers_x >= n_ref_layers_ && tr.n_layers_y >= n_ref_layers_) {
           need_sp_index = true;
           break;
         }
@@ -1000,7 +1030,7 @@ class TrackingStatisticalQc final : public IQcComponent {
     }
 
     for (const auto& tr : tr_tbl.rows()) {
-      const bool is_full = (tr.n_layers_x >= n_layers_ && tr.n_layers_y >= n_layers_);
+      const bool is_full = (tr.n_layers_x >= n_ref_layers_ && tr.n_layers_y >= n_ref_layers_);
       if (is_full) {
         ++tracks_full_;
       } else {
@@ -1045,6 +1075,7 @@ class TrackingStatisticalQc final : public IQcComponent {
         }
         bool all_found = true;
         for (std::size_t l = 0U; l < n_layers_; ++l) {
+          if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
           if (best_sp_scratch_[l] == nullptr) {
             all_found = false;
             break;
@@ -1052,6 +1083,7 @@ class TrackingStatisticalQc final : public IQcComponent {
         }
         if (!all_found) continue;
         for (std::size_t l = 0U; l < n_layers_; ++l) {
+          if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
           const SpacePoint* sp = best_sp_scratch_[l];
           const double dz = sp->z_mm - tr.ref_z_mm;
           const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
@@ -1169,6 +1201,7 @@ class TrackingStatisticalQc final : public IQcComponent {
     double worst_pull_sigma = 1.0;
     std::uint64_t min_pull_n = std::numeric_limits<std::uint64_t>::max();
     for (std::size_t l = 0U; l < n_layers_; ++l) {
+      if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
       auto& lp = report.layer_pulls[l];
       lp.entries_x = pulls_x_[l].size();
       lp.entries_y = pulls_y_[l].size();
@@ -1234,6 +1267,8 @@ class TrackingStatisticalQc final : public IQcComponent {
   SlotId sp_slot_{kInvalidSlotId};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
   std::size_t n_layers_{3U};
+  std::size_t n_ref_layers_{3U};
+  bool has_dut_{false};
   std::uint64_t tracks_full_{0U};
   std::uint64_t tracks_missing_{0U};
   bh::histogram<std::tuple<bh::axis::regular<double>>> rmse_fine_h_;
@@ -1272,6 +1307,8 @@ class AlignmentResidualQc final : public IQcComponent {
     sp_slot_ = schema.FindSlot("spacepoints");
     geom_ = conds.geometry;
     n_layers_ = (geom_ && geom_->layer_count() > 0U) ? geom_->layer_count() : 3U;
+    has_dut_ = (geom_ && geom_->HasDutLayers());
+    n_ref_layers_ = has_dut_ ? geom_->TrackerLayerCount() : n_layers_;
     profiles_.clear();
     profiles_.reserve(n_layers_);
     for (std::size_t l = 0U; l < n_layers_; ++l) {
@@ -1304,7 +1341,7 @@ class AlignmentResidualQc final : public IQcComponent {
     bool has_full_det_track = false;
     for (const auto& tr : tr_tbl.rows()) {
       if (tr.frame_id == kTrackFrameDetector &&
-          tr.n_layers_x >= n_layers_ && tr.n_layers_y >= n_layers_) {
+          tr.n_layers_x >= n_ref_layers_ && tr.n_layers_y >= n_ref_layers_) {
         has_full_det_track = true;
         break;
       }
@@ -1324,7 +1361,7 @@ class AlignmentResidualQc final : public IQcComponent {
 
     for (const auto& tr : tr_tbl.rows()) {
       if (tr.frame_id != kTrackFrameDetector) continue;
-      if (tr.n_layers_x < n_layers_ || tr.n_layers_y < n_layers_) continue;
+      if (tr.n_layers_x < n_ref_layers_ || tr.n_layers_y < n_ref_layers_) continue;
       const auto it = sp_by_ev.find(tr.event_key);
       if (it == sp_by_ev.end()) continue;
       std::vector<const SpacePoint*> best_sp(n_layers_, nullptr);
@@ -1342,6 +1379,7 @@ class AlignmentResidualQc final : public IQcComponent {
       }
       bool all_found = true;
       for (std::size_t l = 0U; l < n_layers_; ++l) {
+        if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
         if (best_sp[l] == nullptr) {
           all_found = false;
           break;
@@ -1349,6 +1387,7 @@ class AlignmentResidualQc final : public IQcComponent {
       }
       if (!all_found) continue;
       for (std::size_t l = 0U; l < n_layers_; ++l) {
+        if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
         const SpacePoint* sp = best_sp[l];
         const double dz = sp->z_mm - tr.ref_z_mm;
         const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
@@ -1374,6 +1413,7 @@ class AlignmentResidualQc final : public IQcComponent {
     double max_abs_res = 0.0;
     std::uint64_t min_cnt = std::numeric_limits<std::uint64_t>::max();
     for (std::size_t l = 0U; l < n_layers_; ++l) {
+      if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
       const auto& lp = profiles_[l];
       const std::uint64_t n = static_cast<std::uint64_t>(lp.res_x_mean.count());
       min_cnt = std::min(min_cnt, n);
@@ -1439,6 +1479,8 @@ class AlignmentResidualQc final : public IQcComponent {
   SlotId sp_slot_{kInvalidSlotId};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
   std::size_t n_layers_{3U};
+  std::size_t n_ref_layers_{3U};
+  bool has_dut_{false};
   std::vector<LayerProf> profiles_{};
 };
 
@@ -1491,7 +1533,8 @@ class AngularExposureQc final : public IQcComponent {
     if (tracks_slot_ == kInvalidSlotId || !frame.SlotWritten(tracks_slot_)) return;
     const auto& tr_tbl = frame.ConstColumn<Track>(tracks_slot_);
     for (const auto& tr : tr_tbl.rows()) {
-      const double th = tr.theta_deg;
+      // Fold undirected cosmic-ray zenith > 90 deg (e.g. 90-deg vertical pose) into [0, 90] deg.
+      const double th = (tr.theta_deg > 90.0) ? (180.0 - tr.theta_deg) : tr.theta_deg;
       const double ph = tr.phi_deg;
       theta_h_(th);
       phi_h_(ph);
@@ -1514,19 +1557,21 @@ class AngularExposureQc final : public IQcComponent {
     double wy = 400.0;
     double height_mm = 300.0;
     if (geom_ && geom_->layer_count() >= 2U) {
-      double z_min = geom_->layers()[0].z_mm;
-      double z_max = geom_->layers()[0].z_mm;
-      double min_sx = geom_->layers()[0].size_x_mm;
-      double min_sy = geom_->layers()[0].size_y_mm;
+      const bool has_dut = geom_->HasDutLayers();
+      double z_min = std::numeric_limits<double>::max();
+      double z_max = std::numeric_limits<double>::lowest();
+      double min_sx = std::numeric_limits<double>::max();
+      double min_sy = std::numeric_limits<double>::max();
       for (const auto& lg : geom_->layers()) {
+        if (has_dut && lg.role == muon::conditions::LayerRole::kDut) continue;
         z_min = std::min(z_min, lg.z_mm);
         z_max = std::max(z_max, lg.z_mm);
         min_sx = std::min(min_sx, lg.size_x_mm);
         min_sy = std::min(min_sy, lg.size_y_mm);
       }
-      if (z_max - z_min > 1.0) height_mm = z_max - z_min;
-      if (min_sx > 1.0) wx = min_sx;
-      if (min_sy > 1.0) wy = min_sy;
+      if (z_max > z_min && z_max - z_min > 1.0) height_mm = z_max - z_min;
+      if (min_sx < std::numeric_limits<double>::max() && min_sx > 1.0) wx = min_sx;
+      if (min_sy < std::numeric_limits<double>::max() && min_sy > 1.0) wy = min_sy;
     }
 
     constexpr int kBins = 18;  // 0..90 deg in 5 deg bins for TVD stability
@@ -1617,6 +1662,491 @@ class AngularExposureQc final : public IQcComponent {
   std::uint64_t entries_{0U};
 };
 
+// ---------------------------------------------------------------------------
+// 9. DutCalibrationQc (Unbiased Reference-Telescope + DUT Characterization)
+// ---------------------------------------------------------------------------
+class DutCalibrationQc final : public IQcComponent {
+ public:
+  std::string_view Id() const noexcept override { return "dut_calibration_qc"; }
+  std::string_view Description() const noexcept override {
+    return "Unbiased reference-telescope DUT characterization: sideband-subtracted 2D/1D efficiency, deconvolved intrinsic spatial resolution, Landau MPV, 2D uniformity & dead/hot strips";
+  }
+
+  bool Configure(const QcProfile& profile,
+                 const ConditionsBundle& conds,
+                 const BatchSchema& schema,
+                 std::string& /*error_out*/) override {
+    tracks_slot_ = schema.FindSlot("tracks");
+    if (tracks_slot_ == kInvalidSlotId) tracks_slot_ = schema.FindSlot("tracks.world");
+    sp_slot_ = schema.FindSlot("spacepoints");
+    clusters_slot_ = schema.FindSlot("event.clusters");
+    if (clusters_slot_ == kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
+    geom_ = conds.geometry;
+    dut_match_radius_override_mm_ = profile.dut_match_radius_mm;
+    duts_.clear();
+
+    if (!geom_ || !geom_->HasDutLayers()) {
+      return true;
+    }
+    n_tracker_layers_ = geom_->TrackerLayerCount();
+    const auto dut_indices = geom_->DutLayerIndices();
+    duts_.reserve(dut_indices.size());
+    for (std::int8_t dl : dut_indices) {
+      const auto* lg = geom_->Layer(dl);
+      if (lg == nullptr) continue;
+      DutAccum da{};
+      da.layer = dl;
+      da.variant_id = lg->variant_id;
+      da.z_mm = lg->z_mm + lg->alignment_params[2];
+      da.n_strips_x = std::max<std::uint32_t>(1U, lg->n_strips_x);
+      da.n_strips_y = std::max<std::uint32_t>(1U, lg->n_strips_y);
+      if (!geom_->ComputeTrackerIlluminatedBox(dl, da.illum_box)) {
+        da.illum_box = lg->fiducial_box_mm;
+      }
+      da.expected_strip_x.assign(da.n_strips_x, 0U);
+      da.hit_strip_x.assign(da.n_strips_x, 0U);
+      da.total_strip_x.assign(da.n_strips_x, 0U);
+      da.expected_strip_y.assign(da.n_strips_y, 0U);
+      da.hit_strip_y.assign(da.n_strips_y, 0U);
+      da.total_strip_y.assign(da.n_strips_y, 0U);
+      da.res_x.Reset(kPullWindowCap);
+      da.res_y.Reset(kPullWindowCap);
+      duts_.push_back(std::move(da));
+    }
+    return true;
+  }
+
+  void Observe(const BatchFrame& frame) override {
+    if (duts_.empty()) return;
+    const FlatTable<Cluster1D>* cl_tbl =
+        (clusters_slot_ != kInvalidSlotId && frame.SlotWritten(clusters_slot_))
+            ? &frame.ConstColumn<Cluster1D>(clusters_slot_)
+            : nullptr;
+
+    // Track per-strip total cluster counts on DUT layers for hot-strip detection.
+    if (cl_tbl != nullptr) {
+      for (const auto& c : cl_tbl->rows()) {
+        for (auto& da : duts_) {
+          if (c.layer != da.layer) continue;
+          const int s = static_cast<int>(std::lround(c.centroid_strip));
+          if (c.axis == 'X' && s >= 0 && static_cast<std::uint32_t>(s) < da.n_strips_x) {
+            ++da.total_strip_x[static_cast<std::size_t>(s)];
+          } else if (c.axis == 'Y' && s >= 0 && static_cast<std::uint32_t>(s) < da.n_strips_y) {
+            ++da.total_strip_y[static_cast<std::size_t>(s)];
+          }
+        }
+      }
+    }
+
+    if (tracks_slot_ == kInvalidSlotId || !frame.SlotWritten(tracks_slot_)) return;
+    const auto& tr_tbl = frame.ConstColumn<Track>(tracks_slot_);
+    if (tr_tbl.empty()) return;
+
+    const FlatTable<SpacePoint>* sp_tbl =
+        (sp_slot_ != kInvalidSlotId && frame.SlotWritten(sp_slot_))
+            ? &frame.ConstColumn<SpacePoint>(sp_slot_)
+            : nullptr;
+
+    std::unordered_map<std::uint64_t, std::vector<const SpacePoint*>> dut_sp_by_ev;
+    if (sp_tbl != nullptr) {
+      for (const auto& sp : sp_tbl->rows()) {
+        if (sp.subdet_kind != static_cast<std::uint8_t>(SubdetKind::kPlanarStrip)) continue;
+        if ((sp.quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY |
+                                 kSpacePoint1DProjected)) != 0U) {
+          continue;
+        }
+        if (geom_->IsDutLayer(sp.layer)) {
+          dut_sp_by_ev[sp.event_key].push_back(&sp);
+          for (auto& da : duts_) {
+            if (da.layer == sp.layer) {
+              da.z_mm = sp.z_mm;
+            }
+          }
+        }
+      }
+    }
+
+    std::unordered_map<std::uint64_t, std::vector<const Cluster1D*>> dut_cl_by_ev;
+    if (cl_tbl != nullptr) {
+      for (const auto& c : cl_tbl->rows()) {
+        if (geom_->IsDutLayer(c.layer)) {
+          dut_cl_by_ev[c.event_key].push_back(&c);
+        }
+      }
+    }
+
+    for (const auto& tr : tr_tbl.rows()) {
+      if (tr.frame_id != kTrackFrameDetector) continue;
+      if (tr.quality_flags != 0U) continue;
+      if (tr.n_layers_x < n_tracker_layers_ || tr.n_layers_y < n_tracker_layers_) continue;
+
+      const double sec_theta = std::sqrt(1.0 + tr.kx * tr.kx + tr.ky * tr.ky);
+      const auto sp_it = dut_sp_by_ev.find(tr.event_key);
+      const auto cl_it = dut_cl_by_ev.find(tr.event_key);
+
+      for (auto& da : duts_) {
+        const double dz = da.z_mm - tr.ref_z_mm;
+        const double pred_x = tr.x0_mm + tr.kx * dz;
+        const double pred_y = tr.y0_mm + tr.ky * dz;
+        double lx_pred = pred_x;
+        double ly_pred = pred_y;
+        geom_->GlobalToLocalMm(da.layer, pred_x, pred_y, lx_pred, ly_pred);
+
+        // Require extrapolated impact strictly inside intersection of tracker-projected
+        // illumination cone and DUT fiducial_box_mm.
+        if (!da.illum_box.Contains(lx_pred, ly_pred) ||
+            !geom_->WithinFiducialHitRange(da.layer, lx_pred, ly_pred)) {
+          continue;
+        }
+
+        ++da.fiducial_tracks;
+
+        // 2D uniformity bin index
+        const double span_x = std::max(1.0, da.illum_box.max_x_mm - da.illum_box.min_x_mm);
+        const double span_y = std::max(1.0, da.illum_box.max_y_mm - da.illum_box.min_y_mm);
+        const int bx = std::clamp(
+            static_cast<int>(std::floor((lx_pred - da.illum_box.min_x_mm) / span_x * kGridN)),
+            0, kGridN - 1);
+        const int by = std::clamp(
+            static_cast<int>(std::floor((ly_pred - da.illum_box.min_y_mm) / span_y * kGridN)),
+            0, kGridN - 1);
+        const std::size_t cell_idx = static_cast<std::size_t>(by * kGridN + bx);
+        ++da.grid_expected[cell_idx];
+
+        // Predicted strip indices for dead-strip map
+        const auto* px_plane = geom_->Plane(da.layer, 'X');
+        const auto* py_plane = geom_->Plane(da.layer, 'Y');
+        int pred_sx = -1;
+        int pred_sy = -1;
+        if (px_plane != nullptr && px_plane->width_mm > 0.0) {
+          const double signed_x = px_plane->is_pos ? lx_pred : -lx_pred;
+          pred_sx = static_cast<int>(std::lround((signed_x - px_plane->offset_mm) / px_plane->width_mm));
+          if (pred_sx >= 0 && static_cast<std::uint32_t>(pred_sx) < da.n_strips_x) {
+            ++da.expected_strip_x[static_cast<std::size_t>(pred_sx)];
+          }
+        }
+        if (py_plane != nullptr && py_plane->width_mm > 0.0) {
+          const double signed_y = py_plane->is_pos ? ly_pred : -ly_pred;
+          pred_sy = static_cast<int>(std::lround((signed_y - py_plane->offset_mm) / py_plane->width_mm));
+          if (pred_sy >= 0 && static_cast<std::uint32_t>(pred_sy) < da.n_strips_y) {
+            ++da.expected_strip_y[static_cast<std::size_t>(pred_sy)];
+          }
+        }
+
+        const double match_r =
+            (dut_match_radius_override_mm_ > 0.0)
+                ? dut_match_radius_override_mm_
+                : TagProbeMatchRadiusMm(geom_.get(), static_cast<std::size_t>(da.layer));
+        const double sb_in = 2.0 * match_r;
+        const double sb_out = 4.0 * match_r;
+
+        // 2D SpacePoint matching + unbiased residual & telescope extrapolation covariance
+        const SpacePoint* best_sp = nullptr;
+        double best_dr = match_r + 1.0;
+        bool sb_2d = false;
+        if (sp_it != dut_sp_by_ev.end()) {
+          for (const SpacePoint* sp : sp_it->second) {
+            if (sp->layer != da.layer) continue;
+            const double dz_sp = sp->z_mm - tr.ref_z_mm;
+            const double px_sp = tr.x0_mm + tr.kx * dz_sp;
+            const double py_sp = tr.y0_mm + tr.ky * dz_sp;
+            const double dr = std::hypot(sp->x_mm - px_sp, sp->y_mm - py_sp);
+            if (dr <= match_r && dr < best_dr) {
+              best_dr = dr;
+              best_sp = sp;
+            }
+            if (dr >= sb_in && dr <= sb_out) {
+              sb_2d = true;
+            }
+          }
+        }
+        if (best_sp != nullptr) {
+          ++da.matched_2d;
+          ++da.grid_matched[cell_idx];
+          const double dz_sp = best_sp->z_mm - tr.ref_z_mm;
+          const double rx = best_sp->x_mm - (tr.x0_mm + tr.kx * dz_sp);
+          const double ry = best_sp->y_mm - (tr.y0_mm + tr.ky * dz_sp);
+          da.res_x.Push(rx);
+          da.res_y.Push(ry);
+          const double var_tele_x =
+              std::max(0.0, tr.cov_x0_x0 + 2.0 * dz_sp * tr.cov_x0_kx + dz_sp * dz_sp * tr.cov_kx_kx);
+          const double var_tele_y =
+              std::max(0.0, tr.cov_y0_y0 + 2.0 * dz_sp * tr.cov_y0_ky + dz_sp * dz_sp * tr.cov_ky_ky);
+          da.sum_var_tele_x += var_tele_x;
+          da.sum_var_tele_y += var_tele_y;
+          ++da.n_var_tele;
+        }
+        if (sb_2d) {
+          ++da.sideband_2d;
+        }
+
+        // 1D X/Y cluster matching, multiplicity, and normal-incidence Landau charge
+        const Cluster1D* best_cx = nullptr;
+        const Cluster1D* best_cy = nullptr;
+        double best_dx = match_r + 1.0;
+        double best_dy = match_r + 1.0;
+        bool sb_x = false;
+        bool sb_y = false;
+        if (cl_it != dut_cl_by_ev.end()) {
+          for (const Cluster1D* c : cl_it->second) {
+            if (c->layer != da.layer) continue;
+            if (c->axis == 'X') {
+              const double d = std::fabs(static_cast<double>(c->pos_local_mm) - lx_pred);
+              if (d <= match_r && d < best_dx) {
+                best_dx = d;
+                best_cx = c;
+              }
+              if (d >= sb_in && d <= sb_out) sb_x = true;
+            } else if (c->axis == 'Y') {
+              const double d = std::fabs(static_cast<double>(c->pos_local_mm) - ly_pred);
+              if (d <= match_r && d < best_dy) {
+                best_dy = d;
+                best_cy = c;
+              }
+              if (d >= sb_in && d <= sb_out) sb_y = true;
+            }
+          }
+        }
+        if (best_cx != nullptr) {
+          ++da.matched_x;
+          da.sum_width_x += static_cast<double>(best_cx->strip_count);
+          if (best_cx->total_charge_fc > 2.0f && da.charges_x.size() < 20000U) {
+            da.charges_x.push_back(static_cast<double>(best_cx->total_charge_fc) / sec_theta);
+          }
+          if (pred_sx >= 0 && static_cast<std::uint32_t>(pred_sx) < da.n_strips_x) {
+            ++da.hit_strip_x[static_cast<std::size_t>(pred_sx)];
+          }
+        }
+        if (sb_x) ++da.sideband_x;
+        if (best_cy != nullptr) {
+          ++da.matched_y;
+          da.sum_width_y += static_cast<double>(best_cy->strip_count);
+          if (best_cy->total_charge_fc > 2.0f && da.charges_y.size() < 20000U) {
+            da.charges_y.push_back(static_cast<double>(best_cy->total_charge_fc) / sec_theta);
+          }
+          if (pred_sy >= 0 && static_cast<std::uint32_t>(pred_sy) < da.n_strips_y) {
+            ++da.hit_strip_y[static_cast<std::size_t>(pred_sy)];
+          }
+        }
+        if (sb_y) ++da.sideband_y;
+      }
+    }
+  }
+
+  void Evaluate(const QcEvalContext& ctx, QcReport& report) const override {
+    if (duts_.empty() || !ctx.profile->enable_dut_calibration_qc) return;
+
+    constexpr double kAreaRatio2D = 1.0 / (4.0 * 4.0 - 2.0 * 2.0);  // 1/12
+    constexpr double kLenRatio1D = 0.5;
+    std::vector<double> scratch;
+
+    for (const auto& da : duts_) {
+      DutCalibrationSummary s{};
+      s.layer = static_cast<std::int32_t>(da.layer);
+      s.variant_id = da.variant_id;
+      s.fiducial_tracks = da.fiducial_tracks;
+      s.matched_2d = da.matched_2d;
+      s.sideband_2d = da.sideband_2d;
+      s.matched_x = da.matched_x;
+      s.sideband_x = da.sideband_x;
+      s.matched_y = da.matched_y;
+      s.sideband_y = da.sideband_y;
+
+      if (da.fiducial_tracks > 0U) {
+        const double nf = static_cast<double>(da.fiducial_tracks);
+        s.raw_eff_2d = static_cast<double>(da.matched_2d) / nf;
+        s.acc_prob_2d = std::clamp(kAreaRatio2D * static_cast<double>(da.sideband_2d) / nf, 0.0, 0.99);
+        s.eff_2d = std::clamp((s.raw_eff_2d - s.acc_prob_2d) / std::max(1e-6, 1.0 - s.acc_prob_2d), 0.0, 1.0);
+        s.eff_2d_err = std::sqrt(std::max(0.0, s.raw_eff_2d * (1.0 - s.raw_eff_2d)) / nf);
+
+        const double raw_x = static_cast<double>(da.matched_x) / nf;
+        const double acc_x = std::clamp(kLenRatio1D * static_cast<double>(da.sideband_x) / nf, 0.0, 0.99);
+        s.eff_x = std::clamp((raw_x - acc_x) / std::max(1e-6, 1.0 - acc_x), 0.0, 1.0);
+        s.eff_x_err = std::sqrt(std::max(0.0, raw_x * (1.0 - raw_x)) / nf);
+
+        const double raw_y = static_cast<double>(da.matched_y) / nf;
+        const double acc_y = std::clamp(kLenRatio1D * static_cast<double>(da.sideband_y) / nf, 0.0, 0.99);
+        s.eff_y = std::clamp((raw_y - acc_y) / std::max(1e-6, 1.0 - acc_y), 0.0, 1.0);
+        s.eff_y_err = std::sqrt(std::max(0.0, raw_y * (1.0 - raw_y)) / nf);
+      }
+
+      if (!da.res_x.empty()) {
+        da.res_x.EvaluateCached(scratch);
+        s.res_mean_x_mm = da.res_x.cached_median;
+        s.sigma_res_x_mm = da.res_x.cached_mad_sigma;
+      }
+      if (!da.res_y.empty()) {
+        da.res_y.EvaluateCached(scratch);
+        s.res_mean_y_mm = da.res_y.cached_median;
+        s.sigma_res_y_mm = da.res_y.cached_mad_sigma;
+      }
+      if (da.n_var_tele > 0U) {
+        const double mean_vx = da.sum_var_tele_x / static_cast<double>(da.n_var_tele);
+        const double mean_vy = da.sum_var_tele_y / static_cast<double>(da.n_var_tele);
+        s.sigma_tele_x_mm = std::sqrt(std::max(0.0, mean_vx));
+        s.sigma_tele_y_mm = std::sqrt(std::max(0.0, mean_vy));
+        s.sigma_dut_x_mm = std::sqrt(std::max(0.0, s.sigma_res_x_mm * s.sigma_res_x_mm - mean_vx));
+        s.sigma_dut_y_mm = std::sqrt(std::max(0.0, s.sigma_res_y_mm * s.sigma_res_y_mm - mean_vy));
+      }
+
+      if (da.matched_x > 0U) {
+        s.mean_cluster_width_x = da.sum_width_x / static_cast<double>(da.matched_x);
+      }
+      if (da.matched_y > 0U) {
+        s.mean_cluster_width_y = da.sum_width_y / static_cast<double>(da.matched_y);
+      }
+      if (da.charges_x.size() >= 10U) {
+        scratch = da.charges_x;
+        s.mpv_charge_x_fc = ComputeMedianInPlace(scratch) / 1.18;
+      }
+      if (da.charges_y.size() >= 10U) {
+        scratch = da.charges_y;
+        s.mpv_charge_y_fc = ComputeMedianInPlace(scratch) / 1.18;
+      }
+
+      // 2D spatial uniformity across illuminated cells with >= 10 expected tracks
+      std::vector<double> cell_effs;
+      ExportedHist2D eff_map{};
+      eff_map.id = "dut_L" + std::to_string(s.layer) + "_eff_2d";
+      eff_map.x_axis = {"DUT Local X", "mm", static_cast<std::uint32_t>(kGridN),
+                        da.illum_box.min_x_mm, da.illum_box.max_x_mm, false, false};
+      eff_map.y_axis = {"DUT Local Y", "mm", static_cast<std::uint32_t>(kGridN),
+                        da.illum_box.min_y_mm, da.illum_box.max_y_mm, false, false};
+      eff_map.counts.assign(static_cast<std::size_t>(kGridN * kGridN), 0.0);
+      eff_map.entries = da.fiducial_tracks;
+      for (std::size_t i = 0U; i < static_cast<std::size_t>(kGridN * kGridN); ++i) {
+        if (da.grid_expected[i] > 0U) {
+          const double e = static_cast<double>(da.grid_matched[i]) /
+                           static_cast<double>(da.grid_expected[i]);
+          eff_map.counts[i] = e;
+          if (da.grid_expected[i] >= 10U) {
+            cell_effs.push_back(e);
+          }
+        }
+      }
+      report.histograms_2d.push_back(std::move(eff_map));
+      if (!cell_effs.empty()) {
+        double sum_e = 0.0;
+        double min_e = 1.0;
+        for (double e : cell_effs) {
+          sum_e += e;
+          min_e = std::min(min_e, e);
+        }
+        const double mean_e = sum_e / static_cast<double>(cell_effs.size());
+        double var_e = 0.0;
+        for (double e : cell_effs) {
+          var_e += (e - mean_e) * (e - mean_e);
+        }
+        var_e /= static_cast<double>(cell_effs.size());
+        s.uniformity_2d_min_cell_eff = min_e;
+        s.uniformity_2d_cv = (mean_e > 1e-6) ? (std::sqrt(var_e) / mean_e) : 0.0;
+      }
+
+      // Dead & hot strips on DUT
+      const double ev_denom = static_cast<double>(std::max<std::uint64_t>(1U, ctx.total_events));
+      for (std::uint32_t st = 0U; st < da.n_strips_x; ++st) {
+        if (da.expected_strip_x[st] >= 20U && da.hit_strip_x[st] == 0U) ++s.dead_strips_x;
+        if (ctx.total_events >= ctx.profile->min_events_qc &&
+            static_cast<double>(da.total_strip_x[st]) / ev_denom >
+                ctx.profile->max_top_strip_occupancy) {
+          ++s.hot_strips_x;
+        }
+      }
+      for (std::uint32_t st = 0U; st < da.n_strips_y; ++st) {
+        if (da.expected_strip_y[st] >= 20U && da.hit_strip_y[st] == 0U) ++s.dead_strips_y;
+        if (ctx.total_events >= ctx.profile->min_events_qc &&
+            static_cast<double>(da.total_strip_y[st]) / ev_denom >
+                ctx.profile->max_top_strip_occupancy) {
+          ++s.hot_strips_y;
+        }
+      }
+
+      // Emit DUT QC findings
+      {
+        QcCheckFinding f{};
+        f.component_id = std::string(Id());
+        f.check_id = "dut_L" + std::to_string(s.layer) + "_eff_2d";
+        f.observed_value = s.eff_2d;
+        f.threshold_expr = ">= " + std::to_string(ctx.profile->dut_min_eff_2d);
+        if (s.fiducial_tracks < ctx.profile->min_tags_efficiency) {
+          f.severity = QcSeverity::kInconclusiveLowStats;
+          f.message = "Insufficient fiducial reference tracks to evaluate DUT 2D efficiency";
+        } else if (s.eff_2d >= ctx.profile->dut_min_eff_2d) {
+          f.severity = QcSeverity::kPass;
+          f.message = "DUT 2D efficiency meets specification";
+        } else if (s.eff_2d >= ctx.profile->dut_degraded_eff_2d) {
+          f.severity = QcSeverity::kWarn;
+          f.message = "DUT 2D efficiency below nominal target (low gain or partial HV)";
+        } else {
+          f.severity = QcSeverity::kFail;
+          f.message = "DUT 2D efficiency critically low (HV off, disconnected, or misaligned)";
+        }
+        report.findings.push_back(std::move(f));
+      }
+      if (da.matched_2d >= ctx.profile->min_tags_efficiency) {
+        const double max_bias =
+            std::max(std::fabs(s.res_mean_x_mm), std::fabs(s.res_mean_y_mm));
+        QcCheckFinding f{};
+        f.component_id = std::string(Id());
+        f.check_id = "dut_L" + std::to_string(s.layer) + "_align_res_mean";
+        f.observed_value = max_bias;
+        f.threshold_expr = "<= " + std::to_string(ctx.profile->dut_max_abs_res_mean_mm) + " mm";
+        f.severity = (max_bias <= ctx.profile->dut_max_abs_res_mean_mm) ? QcSeverity::kPass
+                                                                        : QcSeverity::kWarn;
+        f.message = (f.severity == QcSeverity::kPass)
+                        ? "DUT extrapolated residual bias within alignment tolerance"
+                        : "DUT extrapolated residual offset detected (DUT pose alignment recommended)";
+        report.findings.push_back(std::move(f));
+      }
+
+      report.dut_calibrations.push_back(std::move(s));
+    }
+  }
+
+ private:
+  static constexpr int kGridN = 8;
+  struct DutAccum {
+    std::int8_t layer{-1};
+    std::string variant_id{};
+    double z_mm{0.0};
+    std::uint32_t n_strips_x{256U};
+    std::uint32_t n_strips_y{256U};
+    muon::conditions::Box2dMm illum_box{};
+    std::uint64_t fiducial_tracks{0U};
+    std::uint64_t matched_2d{0U};
+    std::uint64_t sideband_2d{0U};
+    std::uint64_t matched_x{0U};
+    std::uint64_t sideband_x{0U};
+    std::uint64_t matched_y{0U};
+    std::uint64_t sideband_y{0U};
+    double sum_width_x{0.0};
+    double sum_width_y{0.0};
+    double sum_var_tele_x{0.0};
+    double sum_var_tele_y{0.0};
+    std::uint64_t n_var_tele{0U};
+    PullRingBuffer res_x{};
+    PullRingBuffer res_y{};
+    std::vector<double> charges_x{};
+    std::vector<double> charges_y{};
+    std::array<std::uint64_t, kGridN * kGridN> grid_expected{};
+    std::array<std::uint64_t, kGridN * kGridN> grid_matched{};
+    std::vector<std::uint64_t> expected_strip_x{};
+    std::vector<std::uint64_t> hit_strip_x{};
+    std::vector<std::uint64_t> total_strip_x{};
+    std::vector<std::uint64_t> expected_strip_y{};
+    std::vector<std::uint64_t> hit_strip_y{};
+    std::vector<std::uint64_t> total_strip_y{};
+  };
+
+  SlotId tracks_slot_{kInvalidSlotId};
+  SlotId sp_slot_{kInvalidSlotId};
+  SlotId clusters_slot_{kInvalidSlotId};
+  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::size_t n_tracker_layers_{3U};
+  double dut_match_radius_override_mm_{0.0};
+  std::vector<DutAccum> duts_{};
+};
+
 }  // namespace
 
 void RegisterBuiltinQcComponents() {
@@ -1633,6 +2163,7 @@ void RegisterBuiltinQcComponents() {
                  [] { return std::make_unique<TrackingStatisticalQc>(); });
     reg.Register("alignment_residual_qc", [] { return std::make_unique<AlignmentResidualQc>(); });
     reg.Register("angular_exposure_qc", [] { return std::make_unique<AngularExposureQc>(); });
+    reg.Register("dut_calibration_qc", [] { return std::make_unique<DutCalibrationQc>(); });
   });
 }
 

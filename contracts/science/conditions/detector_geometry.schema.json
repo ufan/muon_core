@@ -32,6 +32,7 @@
         "required": ["layer", "z_mm"],
         "properties": {
           "layer": { "type": "integer", "minimum": 0, "maximum": 15 },
+          "role": { "type": "string", "enum": ["tracker", "dut"], "default": "tracker" },
           "variant_id": { "type": "string" },
           "subdet_kind": { "type": "string", "enum": ["planar_strip", "tpc_pad", "pixel"], "default": "planar_strip" },
           "z_mm": { "type": "number" },

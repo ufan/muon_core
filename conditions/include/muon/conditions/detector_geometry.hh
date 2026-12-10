@@ -50,8 +50,30 @@ struct Box2dMm {
   }
 };
 
+enum class LayerRole : std::uint8_t {
+  kTracker = 0,
+  kDut = 1,
+};
+
+[[nodiscard]] inline const char* ToString(LayerRole role) noexcept {
+  return (role == LayerRole::kDut) ? "dut" : "tracker";
+}
+
+[[nodiscard]] inline bool ParseLayerRole(std::string_view text, LayerRole& out) noexcept {
+  if (text == "tracker") {
+    out = LayerRole::kTracker;
+    return true;
+  }
+  if (text == "dut") {
+    out = LayerRole::kDut;
+    return true;
+  }
+  return false;
+}
+
 struct LayerGeom {
   std::int8_t layer{-1};
+  LayerRole role{LayerRole::kTracker};
   std::string variant_id{};
   // 0 = planar strip (SubdetKind::kPlanarStrip), 1 = TPC pad (kTpcPad), 2 = pixel (kPixel).
   std::uint8_t subdet_kind{0U};
@@ -121,6 +143,23 @@ class DetectorGeometry {
   [[nodiscard]] const LayerGeom* Layer(std::int8_t layer) const noexcept;
   [[nodiscard]] const PlaneGeom* Plane(std::int8_t layer, char axis) const noexcept;
   [[nodiscard]] const std::vector<LayerGeom>& layers() const noexcept { return layers_; }
+
+  [[nodiscard]] bool IsDutLayer(std::int8_t layer) const noexcept;
+  [[nodiscard]] bool IsTrackerLayer(std::int8_t layer) const noexcept;
+  [[nodiscard]] bool HasDutLayers() const noexcept;
+  [[nodiscard]] std::size_t TrackerLayerCount() const noexcept;
+  [[nodiscard]] std::vector<std::int8_t> TrackerLayerIndices() const;
+  [[nodiscard]] std::vector<std::int8_t> DutLayerIndices() const;
+
+  // Returns a copy of this DetectorGeometry with the specified layer indices assigned role="dut"
+  // and all remaining layers assigned role="tracker" (no-op copy if dut_layers is empty).
+  [[nodiscard]] DetectorGeometry WithLayerRoles(const std::vector<std::int8_t>& dut_layers) const;
+
+  // Computes the geometric bounding box on `target_layer` (in local mm) illuminated by rays
+  // traversing the fiducial_box_mm of the extremal tracker layers, intersected with `target_layer`
+  // fiducial_box_mm. Returns false if fewer than 2 distinct-Z tracker layers exist.
+  [[nodiscard]] bool ComputeTrackerIlluminatedBox(std::int8_t target_layer,
+                                                  Box2dMm& out_box) const noexcept;
 
   [[nodiscard]] double StripToLocalMm(std::int8_t layer,
                                       char axis,

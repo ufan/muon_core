@@ -215,6 +215,20 @@ std::shared_ptr<muon::pipeline::IDataSink> MakeSinkForPath(
   return std::make_shared<muon::io::JsonlSummarySink>(out_path, false, keep_cols);
 }
 
+std::vector<std::int8_t> ParseDutLayersCsv(const std::string& csv) {
+  std::vector<std::int8_t> out;
+  for (const auto& tok : SplitComma(csv)) {
+    try {
+      const int v = std::stoi(tok);
+      if (v >= 0 && v < 16) {
+        out.push_back(static_cast<std::int8_t>(v));
+      }
+    } catch (...) {
+    }
+  }
+  return out;
+}
+
 int HandleRun(const std::string& config_path,
               const std::string& input_path,
               const std::string& input_aux_path,
@@ -228,6 +242,7 @@ int HandleRun(const std::string& config_path,
               const std::string& metrics_mode_str,
               const std::string& site_config_dir,
               const std::string& detector_model,
+              const std::string& dut_layers_csv,
               std::uint32_t workers,
               const std::vector<std::string>& cli_taps) {
   std::string err;
@@ -282,7 +297,8 @@ int HandleRun(const std::string& config_path,
     }
     opts.override_metrics = m;
   }
-  if (!site_config_dir.empty() || !detector_model.empty()) {
+  const auto parsed_dut = ParseDutLayersCsv(dut_layers_csv);
+  if (!site_config_dir.empty() || !detector_model.empty() || !parsed_dut.empty()) {
     auto cb = cfg.conditions;
     if (!site_config_dir.empty()) {
       cb.site_config_dir = site_config_dir;
@@ -296,6 +312,10 @@ int HandleRun(const std::string& config_path,
         cb.geometry.reset();
         cb.channel_map.reset();
       }
+    }
+    if (!parsed_dut.empty()) {
+      cb.dut_layers = parsed_dut;
+      cb.geometry.reset();
     }
     opts.override_conditions = cb;
   }
@@ -689,7 +709,8 @@ bool CompileSingleFilePipeline(const std::string& config_path,
                                const std::string& until_stage,
                                std::unique_ptr<muon::pipeline::CompiledPipeline>& pipe_out,
                                std::string& err_out,
-                               bool for_alignment = false) {
+                               bool for_alignment = false,
+                               const std::vector<std::int8_t>& dut_layers = {}) {
   muon::pipeline::PipelineConfig cfg;
   if (!muon::pipeline::LoadPipelineConfigFromToml(config_path, cfg, err_out)) {
     return false;
@@ -726,7 +747,8 @@ bool CompileSingleFilePipeline(const std::string& config_path,
 
   muon::pipeline::CompileOptions opts;
   opts.until_stage = until_stage;
-  if (!site_config_dir.empty() || !detector_model.empty() || !conditions_db_dir.empty()) {
+  if (!site_config_dir.empty() || !detector_model.empty() || !conditions_db_dir.empty() ||
+      !dut_layers.empty()) {
     auto cb = cfg.conditions;
     if (!site_config_dir.empty()) {
       cb.site_config_dir = site_config_dir;
@@ -744,6 +766,10 @@ bool CompileSingleFilePipeline(const std::string& config_path,
     if (!conditions_db_dir.empty()) {
       cb.conditions_db_path = conditions_db_dir;
       cb.conditions_store.reset();
+    }
+    if (!dut_layers.empty()) {
+      cb.dut_layers = dut_layers;
+      cb.geometry.reset();
     }
     opts.override_conditions = cb;
   }
@@ -763,8 +789,13 @@ bool CompileSingleFilePipeline(const std::string& config_path,
 class MemoryAlignCollector final : public muon::pipeline::IDataSink {
  public:
   MemoryAlignCollector(std::vector<muon::recon::AlignmentTrackSample>& out,
-                       std::size_t layer_count)
-      : out_(out), layer_count_(std::max<std::size_t>(3U, layer_count)) {}
+                       std::size_t layer_count,
+                       std::shared_ptr<const muon::conditions::DetectorGeometry> geom = {})
+      : out_(out),
+        layer_count_(std::max<std::size_t>(3U, layer_count)),
+        geom_(std::move(geom)),
+        ref_layer_count_(
+            (geom_ && geom_->HasDutLayers()) ? geom_->TrackerLayerCount() : layer_count_) {}
   [[nodiscard]] std::string_view Name() const noexcept override { return "MemoryAlignCollector"; }
   [[nodiscard]] bool Open(const muon::edm::BatchSchema& schema, std::string& err) override {
     sp_slot_ = schema.FindSlot("spacepoints");
@@ -787,7 +818,7 @@ class MemoryAlignCollector final : public muon::pipeline::IDataSink {
     std::map<std::uint64_t, const Track*> tr_by_ev;
     if (tracks != nullptr) {
       for (const auto& t : tracks->rows()) {
-        if (t.n_layers_x >= layer_count_ && t.n_layers_y >= layer_count_) {
+        if (t.n_layers_x >= ref_layer_count_ && t.n_layers_y >= ref_layer_count_) {
           tr_by_ev[t.event_key] = &t;
         }
       }
@@ -864,6 +895,8 @@ class MemoryAlignCollector final : public muon::pipeline::IDataSink {
  private:
   std::vector<muon::recon::AlignmentTrackSample>& out_;
   std::size_t layer_count_{3U};
+  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::size_t ref_layer_count_{3U};
   muon::edm::SlotId sp_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId tr_slot_{muon::edm::kInvalidSlotId};
 };
@@ -874,6 +907,7 @@ int HandleAlign(const std::string& input_path,
                 const std::string& site_config_dir,
                 const std::string& detector_model,
                 const std::string& conditions_db_dir,
+                const std::string& dut_layers_csv,
                 bool publish_conditions,
                 bool force_publish,
                 const std::string& trigger_reason,
@@ -885,6 +919,7 @@ int HandleAlign(const std::string& input_path,
     std::cerr << "align error: no .mcap/.dat files found at '" << input_path << "'\n";
     return 1;
   }
+  const auto dut_layers = ParseDutLayersCsv(dut_layers_csv);
 
   std::vector<muon::recon::AlignmentTrackSample> samples;
   std::size_t detected_layers = 3U;
@@ -893,10 +928,10 @@ int HandleAlign(const std::string& input_path,
   std::string err;
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
-    // Note: when solving fresh alignment from base survey geometry, do not overlay an existing
-    // conditions_db alignment unless explicitly desired; pass empty conditions_db during sample collection.
-    if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, "", "track_fitter",
-                                   pipe, err, /*for_alignment=*/true)) {
+    // Use conditions_db_dir for pedestals while forcing alignment_mode="base_survey_only"
+    // inside CompileSingleFilePipeline(..., for_alignment=true).
+    if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, conditions_db_dir,
+                                   "track_fitter", pipe, err, /*for_alignment=*/true, dut_layers)) {
       std::cerr << "align compile error (" << f << "): " << err << "\n";
       return 1;
     }
@@ -906,7 +941,7 @@ int HandleAlign(const std::string& input_path,
           std::max<std::size_t>(3U, pipe->resolved_conditions().geometry->layer_count());
       resolved_model = pipe->resolved_conditions().geometry->detector_model();
     }
-    auto sink = std::make_shared<MemoryAlignCollector>(samples, detected_layers);
+    auto sink = std::make_shared<MemoryAlignCollector>(samples, detected_layers, resolved_geom);
     if (!pipe->AttachSink("default", sink, err) || !pipe->Run(err)) {
       std::cerr << "align run error (" << f << "): " << err << "\n";
       return 1;
@@ -1373,6 +1408,7 @@ int HandleQc(const std::string& run_dir,
              const std::string& site_config_dir,
              const std::string& detector_model,
              const std::string& conditions_db_dir,
+             const std::string& dut_layers_csv,
              const std::string& qc_profile_name,
              bool include_histograms,
              bool list_components,
@@ -1403,12 +1439,13 @@ int HandleQc(const std::string& run_dir,
     return 1;
   }
 
+  const auto dut_layers = ParseDutLayersCsv(dut_layers_csv);
   auto engine = std::make_shared<muon::qc::QcEngine>();
   bool engine_configured = false;
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
     if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, conditions_db_dir,
-                                   "", pipe, err)) {
+                                   "", pipe, err, /*for_alignment=*/false, dut_layers)) {
       std::cerr << "qc compile error (" << f << "): " << err << "\n";
       return 1;
     }
@@ -1497,6 +1534,7 @@ int main(int argc, char** argv) {
   std::string run_metrics_mode;
   std::string run_site_config;
   std::string run_detector_model;
+  std::string run_dut_layers;
   std::uint32_t run_workers = 0U;
   std::vector<std::string> run_taps;
   cmd_run->add_option("--config", run_config, "Pipeline TOML recipe")
@@ -1522,6 +1560,8 @@ int main(int argc, char** argv) {
       ->envname("MUON_PIPE_SITE_CONFIG");
   cmd_run->add_option("--detector", run_detector_model, "Detector preset (shentie|nankeda)")
       ->envname("MUON_PIPE_DETECTOR");
+  cmd_run->add_option("--dut-layers", run_dut_layers,
+                      "Comma-separated DUT layer indices excluded from reference tracking (e.g. 3)");
   cmd_run->add_option("--workers,-j", run_workers, "TBB worker threads (0=auto)")
       ->envname("MUON_PIPE_WORKERS");
   cmd_run->add_option("--tap", run_taps, "Intermediate tap spec `stage[:rate_hz[:out.jsonl]]`");
@@ -1567,6 +1607,7 @@ int main(int argc, char** argv) {
   std::string align_site;
   std::string align_detector;
   std::string align_cond_db;
+  std::string align_dut_layers;
   std::string align_trigger_reason = "manual_calibration";
   bool align_publish = false;
   bool align_force_publish = false;
@@ -1578,6 +1619,8 @@ int main(int argc, char** argv) {
   cmd_align->add_option("--site-config", align_site, "Override detector config directory");
   cmd_align->add_option("--detector", align_detector, "Detector preset (shentie|nankeda)");
   cmd_align->add_option("--conditions-db", align_cond_db, "Conditions store directory for IOV publication");
+  cmd_align->add_option("--dut-layers", align_dut_layers,
+                        "Comma-separated DUT layer indices (pins all tracker layers to solve DUT pose)");
   cmd_align->add_flag("--publish-conditions", align_publish,
                       "Publish Shadow-Canary-qualified detector_alignment IOV to --conditions-db");
   cmd_align->add_flag("--force-publish", align_force_publish,
@@ -1612,6 +1655,7 @@ int main(int argc, char** argv) {
   std::string qc_site;
   std::string qc_detector;
   std::string qc_cond_db;
+  std::string qc_dut_layers;
   std::string qc_profile = "open_sky_bench";
   bool qc_include_hist = false;
   bool qc_list_components = false;
@@ -1622,8 +1666,10 @@ int main(int argc, char** argv) {
   cmd_qc->add_option("--site-config", qc_site, "Override detector config directory");
   cmd_qc->add_option("--detector", qc_detector, "Detector preset (shentie|nankeda)");
   cmd_qc->add_option("--conditions-db", qc_cond_db, "Conditions store directory");
+  cmd_qc->add_option("--dut-layers", qc_dut_layers,
+                     "Comma-separated DUT layer indices for DutCalibrationQc (e.g. 3)");
   cmd_qc->add_option("--profile", qc_profile,
-                     "QC profile preset or TOML path (open_sky_bench|tunnel_quiet|tunnel_excavating|canary_fast|mixed_testbench)");
+                     "QC profile preset or TOML path (open_sky_bench|tunnel_quiet|tunnel_excavating|canary_fast|mixed_testbench|dut_calibration_bench)");
   cmd_qc->add_flag("--include-histograms", qc_include_hist,
                    "Include exported 1D/2D Boost.Histogram arrays in JSON output");
   cmd_qc->add_flag("--list-qc-components", qc_list_components,
@@ -1636,6 +1682,7 @@ int main(int argc, char** argv) {
   std::string tune_input;
   std::string tune_neg_input;
   std::string tune_output;
+  std::string tune_dut_layers;
   std::size_t tune_max_segs = 0U;
   muon::calib::LayerTuningOptions tune_opts{};
   cmd_tune->add_option("-i,--input", tune_input, "Cosmic commissioning file or dir")->required();
@@ -1646,6 +1693,8 @@ int main(int argc, char** argv) {
   cmd_tune->add_option("--site-config", tune_opts.site_config_dir, "Site config directory");
   cmd_tune->add_option("--detector", tune_opts.detector_model, "Detector preset");
   cmd_tune->add_option("--conditions-db", tune_opts.conditions_db_dir, "Conditions store directory");
+  cmd_tune->add_option("--dut-layers", tune_dut_layers,
+                       "Comma-separated DUT layer indices (protects DUT from T1 aperture trimming)");
   cmd_tune->add_option("--profile-id", tune_opts.profile_id, "Profile identifier");
   cmd_tune->add_option("--scorer-mode", tune_opts.scorer_mode,
                        "Recommended scorer mode (analytic_baseline|gbdt_phys|mlp_phys|svd_qda)");
@@ -1660,7 +1709,7 @@ int main(int argc, char** argv) {
   if (*cmd_run) {
     return HandleRun(run_config, run_input, run_input_aux, run_output, run_output_dir, run_until,
                      run_from, run_keep, run_plugins, run_metrics_out, run_metrics_mode,
-                     run_site_config, run_detector_model, run_workers, run_taps);
+                     run_site_config, run_detector_model, run_dut_layers, run_workers, run_taps);
   }
   if (*cmd_cal) {
     return HandleCalibrate(cal_input, cal_output, cal_site_dir);
@@ -1687,8 +1736,8 @@ int main(int argc, char** argv) {
   }
   if (*cmd_align) {
     return HandleAlign(align_input, align_config, align_output, align_site, align_detector,
-                       align_cond_db, align_publish, align_force_publish, align_trigger_reason,
-                       align_iters, align_max_segs);
+                       align_cond_db, align_dut_layers, align_publish, align_force_publish,
+                       align_trigger_reason, align_iters, align_max_segs);
   }
   if (*cmd_export) {
     return HandleExport(export_input, export_config, export_output, export_fmt, export_site,
@@ -1696,11 +1745,12 @@ int main(int argc, char** argv) {
   }
   if (*cmd_qc) {
     return HandleQc(qc_run_dir, qc_config, qc_output, qc_site, qc_detector, qc_cond_db,
-                    qc_profile, qc_include_hist, qc_list_components, qc_max_segs);
+                    qc_dut_layers, qc_profile, qc_include_hist, qc_list_components, qc_max_segs);
   }
   if (*cmd_tune) {
     tune_opts.config_path = ResolveDefaultTopologyConfig(tune_opts.config_path);
     tune_opts.input_files = CollectInputFiles(tune_input, tune_max_segs);
+    tune_opts.dut_layers = ParseDutLayersCsv(tune_dut_layers);
     if (!tune_neg_input.empty()) {
       tune_opts.negative_control_files = CollectInputFiles(tune_neg_input, tune_max_segs);
     }

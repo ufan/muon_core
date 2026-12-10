@@ -78,7 +78,9 @@ class AlignSampleCollectorSink final : public IDataSink {
       }
       bool complete = true;
       for (std::size_t l = 0U; l < n_layers; ++l) {
-        if (chosen[l] == nullptr || best_d2[l] > 64.0) {
+        const bool is_dut = geom_ && geom_->IsDutLayer(static_cast<std::int8_t>(l));
+        const double max_d2 = is_dut ? 900.0 : 64.0;
+        if (chosen[l] == nullptr || best_d2[l] > max_d2) {
           complete = false;
           break;
         }
@@ -183,6 +185,9 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     }
     if (!opts.conditions_db_dir.empty()) {
       cfg.conditions.conditions_db_path = opts.conditions_db_dir;
+    }
+    if (!opts.dut_layers.empty()) {
+      cfg.conditions.dut_layers = opts.dut_layers;
     }
 
     CompileOptions copts{};

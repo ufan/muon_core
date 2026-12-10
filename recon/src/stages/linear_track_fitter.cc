@@ -9,6 +9,7 @@
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
+#include "muon/edm/ids.hh"
 #include "muon/pipeline/node_metrics.hh"
 #include "muon/pipeline/stage_registry.hh"
 #include "stages/track_fit_math.hh"
@@ -47,6 +48,7 @@ bool LinearTrackFitter::Configure(const StageConfig& cfg,
   max_combinations_ = static_cast<std::size_t>(
       std::max<std::int64_t>(64, cfg.params.GetInt("max_combinations", 16384)));
   allow_single_missing_plane_ = cfg.params.GetBool("allow_single_missing_plane", true);
+  exclude_dut_layers_ = cfg.params.GetBool("exclude_dut_layers", true);
   max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.max_track_rmse_mm);
   double default_fid = 215.0;
   if (conds.geometry && conds.geometry->layer_count() > 0U) {
@@ -112,7 +114,12 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
 
     // Group SpacePoints by layer sorted by layer Z descending.
     std::map<std::int8_t, std::vector<const SpacePoint*>> per_layer;
+    const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
     for (const auto& sp : slice) {
+      if (filter_dut && sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
+          geom_->IsDutLayer(sp.layer)) {
+        continue;
+      }
       per_layer[sp.layer].push_back(&sp);
     }
     if (per_layer.size() < min_layers_) {

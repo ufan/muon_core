@@ -46,6 +46,19 @@ QcProfile MakePreset(std::string_view name) {
     p.min_plane_balance_ratio = 0.45;
     p.reject_plane_balance_ratio = 0.20;
     p.enable_angular_tvd_check = false;
+  } else if (name == "dut_calibration_bench") {
+    p.description = "Reference-telescope + DUT single-layer calibration bench QC profile";
+    p.min_events_qc = 150U;
+    p.min_tracks_qc = 60U;
+    p.min_tags_efficiency = 20U;
+    p.area_normalize_plane_balance = true;
+    p.min_plane_balance_ratio = 0.50;
+    p.reject_plane_balance_ratio = 0.25;
+    p.enable_angular_tvd_check = false;
+    p.enable_dut_calibration_qc = true;
+    p.dut_min_eff_2d = 0.80;
+    p.dut_degraded_eff_2d = 0.50;
+    p.dut_max_abs_res_mean_mm = 0.50;
   } else {
     p.profile_id = "open_sky_bench";
     p.description = "Default open-sky / lab bench QC profile";
@@ -98,10 +111,15 @@ void ApplyTomlTable(const toml::table& tbl, QcProfile& out) {
     read_bool(t, "enable_angular_tvd_check", out.enable_angular_tvd_check);
     read_dbl(t, "max_angular_tvd_vs_cos2", out.max_angular_tvd_vs_cos2);
     read_dbl(t, "reject_angular_tvd_vs_cos2", out.reject_angular_tvd_vs_cos2);
+    read_bool(t, "enable_dut_calibration_qc", out.enable_dut_calibration_qc);
+    read_dbl(t, "dut_match_radius_mm", out.dut_match_radius_mm);
+    read_dbl(t, "dut_min_eff_2d", out.dut_min_eff_2d);
+    read_dbl(t, "dut_degraded_eff_2d", out.dut_degraded_eff_2d);
+    read_dbl(t, "dut_max_abs_res_mean_mm", out.dut_max_abs_res_mean_mm);
   };
 
   apply_section(tbl);
-  for (const char* sec : {"profile", "thresholds", "stats", "efficiency", "alignment", "angular"}) {
+  for (const char* sec : {"profile", "thresholds", "stats", "efficiency", "alignment", "angular", "dut"}) {
     if (const auto* sub = tbl[sec].as_table()) {
       if (const auto* s = (*sub)["profile_id"].as_string()) out.profile_id = s->get();
       if (const auto* s = (*sub)["description"].as_string()) out.description = s->get();
@@ -178,7 +196,7 @@ bool LoadQcProfile(std::string_view name_or_path,
 
   if (name_or_path == "open_sky_bench" || name_or_path == "tunnel_quiet" ||
       name_or_path == "tunnel_excavating" || name_or_path == "canary_fast" ||
-      name_or_path == "mixed_testbench") {
+      name_or_path == "mixed_testbench" || name_or_path == "dut_calibration_bench") {
     out = MakePreset(name_or_path);
     return true;
   }
@@ -275,6 +293,50 @@ std::string QcReportToJsonString(const QcReport& report, bool include_histograms
       {"pull_statistics", std::move(pull_arr)},
       {"findings", std::move(findings_arr)},
   };
+
+  if (!report.dut_calibrations.empty()) {
+    nlohmann::json dut_arr = nlohmann::json::array();
+    for (const auto& dc : report.dut_calibrations) {
+      dut_arr.push_back({
+          {"layer", dc.layer},
+          {"variant_id", dc.variant_id},
+          {"fiducial_tracks", dc.fiducial_tracks},
+          {"matched_2d", dc.matched_2d},
+          {"sideband_2d", dc.sideband_2d},
+          {"raw_eff_2d", dc.raw_eff_2d},
+          {"acc_prob_2d", dc.acc_prob_2d},
+          {"eff_2d", dc.eff_2d},
+          {"eff_2d_err", dc.eff_2d_err},
+          {"matched_x", dc.matched_x},
+          {"sideband_x", dc.sideband_x},
+          {"eff_x", dc.eff_x},
+          {"eff_x_err", dc.eff_x_err},
+          {"matched_y", dc.matched_y},
+          {"sideband_y", dc.sideband_y},
+          {"eff_y", dc.eff_y},
+          {"eff_y_err", dc.eff_y_err},
+          {"res_mean_x_mm", dc.res_mean_x_mm},
+          {"res_mean_y_mm", dc.res_mean_y_mm},
+          {"sigma_res_x_mm", dc.sigma_res_x_mm},
+          {"sigma_res_y_mm", dc.sigma_res_y_mm},
+          {"sigma_tele_x_mm", dc.sigma_tele_x_mm},
+          {"sigma_tele_y_mm", dc.sigma_tele_y_mm},
+          {"sigma_dut_x_mm", dc.sigma_dut_x_mm},
+          {"sigma_dut_y_mm", dc.sigma_dut_y_mm},
+          {"mean_cluster_width_x", dc.mean_cluster_width_x},
+          {"mean_cluster_width_y", dc.mean_cluster_width_y},
+          {"mpv_charge_x_fc", dc.mpv_charge_x_fc},
+          {"mpv_charge_y_fc", dc.mpv_charge_y_fc},
+          {"uniformity_2d_cv", dc.uniformity_2d_cv},
+          {"uniformity_2d_min_cell_eff", dc.uniformity_2d_min_cell_eff},
+          {"dead_strips_x", dc.dead_strips_x},
+          {"dead_strips_y", dc.dead_strips_y},
+          {"hot_strips_x", dc.hot_strips_x},
+          {"hot_strips_y", dc.hot_strips_y},
+      });
+    }
+    j["dut_calibrations"] = std::move(dut_arr);
+  }
 
   if (include_histograms) {
     nlohmann::json h1_arr = nlohmann::json::array();

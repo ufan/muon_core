@@ -182,7 +182,7 @@ std::unique_ptr<BatchFrame> MakeSyntheticFrame(const BatchSchema& schema,
 int main() {
   RegisterBuiltinQcComponents();
   const auto ids = QcComponentRegistry::Instance().ListIds();
-  Expect(ids.size() == 8U, "expected 8 built-in QC components, got " + std::to_string(ids.size()));
+  Expect(ids.size() == 9U, "expected 9 built-in QC components, got " + std::to_string(ids.size()));
 
   // Verify all 5 TOML profiles load cleanly.
   for (const char* name :
@@ -402,6 +402,203 @@ int main() {
                rep.layer_pulls[2].entries_x == 10000U &&
                rep.layer_pulls[2].entries_y == 10000U,
            "all non-degenerate (layer, axis) rings must independently cap at 10000");
+  }
+
+  // Case 8: Reference-Telescope + DUT Calibration (150fullsys: 3x 0.4x384 tracker + 1x 1.6x256 DUT)
+  // Verifies: (a) DutCalibrationQc sideband-subtracted 2D/1D efficiency, deconvolved intrinsic
+  // spatial resolution sigma_dut = sqrt(max(0, sigma_res^2 - H C_tele H^T)), Landau MPV;
+  // (b) DUT HV-off negative control (0.000 DUT eff, tracker plane balance still PASS);
+  // (c) 90-deg vertical pose zenith folding in AngularExposureQc.
+  {
+    const std::string fullsys_json = R"json({
+      "schema_version": 1,
+      "detector_model": "mixed",
+      "layers": [
+        {"layer": 0, "role": "tracker", "variant_id": "0.4x384", "z_mm": -70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
+        {"layer": 1, "role": "tracker", "variant_id": "0.4x384", "z_mm":   0.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
+        {"layer": 2, "role": "tracker", "variant_id": "0.4x384", "z_mm":  70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
+        {"layer": 3, "role": "dut",     "variant_id": "1.6x256", "z_mm": -174.3, "n_strips_x": 256, "n_strips_y": 256, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6}
+      ]
+    })json";
+    auto fullsys_geom = std::make_shared<muon::conditions::DetectorGeometry>();
+    std::string err;
+    Expect(muon::conditions::DetectorGeometry::LoadFromJson(fullsys_json, *fullsys_geom, err),
+           "fullsys JSON load failed: " + err);
+    Expect(fullsys_geom->HasDutLayers() && fullsys_geom->IsDutLayer(3) &&
+               fullsys_geom->TrackerLayerCount() == 3U,
+           "fullsys geometry role helpers mismatch");
+
+    muon::pipeline::ConditionsBundle fullsys_conds{};
+    fullsys_conds.geometry = fullsys_geom;
+    QcProfile dut_prof{};
+    Expect(LoadQcProfile("dut_calibration_bench", dut_prof, err, MUON_QC_CONFIGS_DIR), err);
+
+    auto make_dut_frame = [&](bool dut_hv_on) {
+      auto frame = std::make_unique<BatchFrame>(schema);
+      auto& evs = frame->MutableColumn<EventHeader>(schema.FindSlot("events"));
+      auto& cls = frame->MutableColumn<Cluster1D>(schema.FindSlot("clusters"));
+      auto& sps = frame->MutableColumn<SpacePoint>(schema.FindSlot("spacepoints"));
+      auto& trs = frame->MutableColumn<Track>(schema.FindSlot("tracks"));
+
+      std::mt19937_64 rng(20261210ULL + (dut_hv_on ? 1ULL : 2ULL));
+      std::uniform_real_distribution<double> u_pos(-40.0, 40.0);
+      std::uniform_real_distribution<double> u_k(-0.20, 0.20);
+      std::normal_distribution<double> g_tele(0.0, 0.12);
+      std::normal_distribution<double> g_dut(0.0, 0.60);
+
+      for (std::size_t i = 0U; i < 400U; ++i) {
+        EventHeader eh{};
+        eh.event_key = i + 1U;
+        eh.t0_ns = (i + 1U) * 1000000ULL;
+        evs.push_back(eh);
+
+        const double x0 = u_pos(rng);
+        const double y0 = u_pos(rng);
+        const double kx = u_k(rng);
+        const double ky = u_k(rng);
+        // Tracker layers 0..2
+        for (int l = 0; l < 3; ++l) {
+          const double z = fullsys_geom->layers()[static_cast<std::size_t>(l)].z_mm;
+          const double mx = x0 + kx * z + g_tele(rng);
+          const double my = y0 + ky * z + g_tele(rng);
+          Cluster1D cx{};
+          cx.event_key = eh.event_key;
+          cx.layer = static_cast<std::int8_t>(l);
+          cx.axis = 'X';
+          cx.pos_local_mm = static_cast<float>(mx);
+          cx.strip_count = 3U;
+          cx.hit_count = 3U;
+          cx.total_charge_fc = 55.0f;
+          cls.push_back(cx);
+          Cluster1D cy = cx;
+          cy.axis = 'Y';
+          cy.pos_local_mm = static_cast<float>(my);
+          cls.push_back(cy);
+
+          SpacePoint sp{};
+          sp.event_key = eh.event_key;
+          sp.layer = static_cast<std::int8_t>(l);
+          sp.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
+          sp.x_mm = mx;
+          sp.y_mm = my;
+          sp.z_mm = z;
+          sp.cov_xx = 0.02f;
+          sp.cov_yy = 0.02f;
+          sp.x_charge_fc = 55.0f;
+          sp.y_charge_fc = 55.0f;
+          sps.push_back(sp);
+        }
+
+        // Reference track fitted strictly on tracker layers (n_layers_x = 3, n_layers_y = 3)
+        Track tr{};
+        tr.event_key = eh.event_key;
+        tr.frame_id = kTrackFrameDetector;
+        tr.x0_mm = x0;
+        tr.y0_mm = y0;
+        tr.kx = kx;
+        tr.ky = ky;
+        tr.ref_z_mm = 0.0;
+        // Realistic telescope extrapolation covariance: sigma_tele(z=-174.3) ~ 0.30 mm
+        tr.cov_x0_x0 = 0.01;
+        tr.cov_kx_kx = 2.6e-6;
+        tr.cov_x0_kx = 0.0;
+        tr.cov_y0_y0 = 0.01;
+        tr.cov_ky_ky = 2.6e-6;
+        tr.cov_y0_ky = 0.0;
+        tr.n_layers_x = 3U;
+        tr.n_layers_y = 3U;
+        tr.ndf = 2U;
+        tr.chi2 = 1.4;
+        tr.rmse_x_mm = 0.12;
+        tr.rmse_y_mm = 0.12;
+        tr.quality_flags = 0U;
+        tr.theta_deg = (i & 1U) ? 95.0 : 85.0;  // also tests 90-deg vertical folding
+        trs.push_back(tr);
+
+        if (dut_hv_on) {
+          const double z_dut = -174.3;
+          // True extrapolated residual = DUT intrinsic (0.60 mm) + telescope error (0.30 mm)
+          std::normal_distribution<double> g_ext(0.0, 0.30);
+          const double dx = x0 + kx * z_dut + g_dut(rng) + g_ext(rng);
+          const double dy = y0 + ky * z_dut + g_dut(rng) + g_ext(rng);
+          Cluster1D cx{};
+          cx.event_key = eh.event_key;
+          cx.layer = 3;
+          cx.axis = 'X';
+          cx.pos_local_mm = static_cast<float>(dx);
+          cx.strip_count = 2U;
+          cx.hit_count = 2U;
+          cx.total_charge_fc = 52.0f;
+          cls.push_back(cx);
+          Cluster1D cy = cx;
+          cy.axis = 'Y';
+          cy.pos_local_mm = static_cast<float>(dy);
+          cls.push_back(cy);
+
+          SpacePoint sp{};
+          sp.event_key = eh.event_key;
+          sp.layer = 3;
+          sp.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
+          sp.x_mm = dx;
+          sp.y_mm = dy;
+          sp.z_mm = z_dut;
+          sp.cov_xx = 0.36f;
+          sp.cov_yy = 0.36f;
+          sp.x_charge_fc = 52.0f;
+          sp.y_charge_fc = 52.0f;
+          sps.push_back(sp);
+        }
+      }
+      frame->MarkSlotWritten(schema.FindSlot("events"));
+      frame->MarkSlotWritten(schema.FindSlot("clusters"));
+      frame->MarkSlotWritten(schema.FindSlot("spacepoints"));
+      frame->MarkSlotWritten(schema.FindSlot("tracks"));
+      return frame;
+    };
+
+    // (a) DUT HV-ON: high eff, deconvolved sigma_dut ~ 0.60 mm < sigma_res, JSON has dut_calibrations
+    QcEngine eng_on;
+    Expect(eng_on.Configure(dut_prof, fullsys_conds, schema, err), err);
+    auto f_on = make_dut_frame(true);
+    eng_on.Observe(*f_on);
+    const auto rep_on = eng_on.BuildReport();
+    Expect(rep_on.plane_balance_ok && rep_on.plane_min_max_ratio > 0.90,
+           "fullsys tracker plane balance must not divide DUT by 7.11x");
+    Expect(rep_on.dut_calibrations.size() == 1U, "expected 1 DutCalibrationSummary");
+    if (!rep_on.dut_calibrations.empty()) {
+      const auto& dc = rep_on.dut_calibrations[0];
+      Expect(dc.layer == 3 && dc.fiducial_tracks >= 300U, "DUT L3 fiducial_tracks expected >= 300");
+      Expect(dc.eff_2d > 0.95 && dc.eff_x > 0.95 && dc.eff_y > 0.95,
+             "DUT HV-on efficiency expected > 0.95");
+      Expect(dc.sigma_tele_x_mm > 0.25 && dc.sigma_tele_x_mm < 0.35,
+             "DUT telescope extrapolation sigma expected ~0.30 mm");
+      Expect(dc.sigma_dut_x_mm < dc.sigma_res_x_mm && dc.sigma_dut_x_mm > 0.45 &&
+                 dc.sigma_dut_x_mm < 0.78,
+             "DUT deconvolved sigma_dut_x expected ~0.60 mm, got " +
+                 std::to_string(dc.sigma_dut_x_mm));
+      Expect(dc.mpv_charge_x_fc > 35.0 && dc.mpv_charge_x_fc < 55.0,
+             "DUT Landau MPV expected ~44 fC");
+    }
+    // Check 90-deg zenith folding in AngularExposureQc: all 400 tracks (85 & 95 deg) fold to 85 deg!
+    Expect(rep_on.theta_p50_deg >= 82.0 && rep_on.theta_p50_deg <= 88.0,
+           "90-deg vertical zenith folding expected theta_p50 ~85 deg, got " +
+               std::to_string(rep_on.theta_p50_deg));
+    const std::string json_on = QcReportToJsonString(rep_on);
+    Expect(json_on.find("\"dut_calibrations\"") != std::string::npos,
+           "QcReport JSON must include dut_calibrations array");
+
+    // (b) DUT HV-OFF negative control: eff_2d == 0.000, tracker plane balance still PASS, DUT FAIL
+    QcEngine eng_off;
+    Expect(eng_off.Configure(dut_prof, fullsys_conds, schema, err), err);
+    auto f_off = make_dut_frame(false);
+    eng_off.Observe(*f_off);
+    const auto rep_off = eng_off.BuildReport();
+    Expect(rep_off.plane_balance_ok && rep_off.plane_min_max_ratio > 0.90,
+           "DUT HV-off must not fail tracker plane_balance_ratio");
+    Expect(rep_off.dut_calibrations.size() == 1U && rep_off.dut_calibrations[0].eff_2d == 0.0,
+           "DUT HV-off eff_2d must be exactly 0.000");
+    Expect(rep_off.usability_status == UsabilityStatus::kRejectUnusable,
+           "DUT HV-off must produce REJECT_UNUSABLE via dut_L3_eff_2d FAIL");
   }
 
   if (g_failures > 0) {

@@ -155,11 +155,14 @@ class TuningCollectorSink final : public IDataSink {
         for (const SpacePoint* p : sps) {
           by_l[static_cast<std::size_t>(p->layer)].push_back(p);
         }
+        const bool has_dut = geom_ && geom_->HasDutLayers();
         for (std::size_t probe = 0U; probe < nl; ++probe) {
           std::vector<const SpacePoint*> tag_pts;
           bool clean = true;
           for (std::size_t l = 0U; l < nl; ++l) {
             if (l == probe) continue;
+            // When DUT layers exist, tag strictly on tracker layers (never require DUT to tag tracker).
+            if (has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
             const SpacePoint* tag = SelectCleanTagPoint(by_l[l], geom_.get(), l);
             if (tag == nullptr) {
               clean = false;
@@ -211,24 +214,29 @@ class TuningCollectorSink final : public IDataSink {
       if (tr.quality_flags != 0U) continue;
       if (tr.frame_id != kTrackFrameDetector) continue;
       const auto it = by_ev.find(tr.event_key);
-      if (it == by_ev.end() || it->second.size() < nl) continue;
+      const bool has_dut = geom_ && geom_->HasDutLayers();
+      const std::size_t min_pts = has_dut ? geom_->TrackerLayerCount() : nl;
+      if (it == by_ev.end() || it->second.size() < min_pts) continue;
 
       // Strictly select the single closest 2D SpacePoint inlier per layer (matching track fitter).
       std::vector<const SpacePoint*> chosen(nl, nullptr);
       std::vector<double> best_d2(nl, 25.0);
       for (const SpacePoint* sp : it->second) {
         const auto l = static_cast<std::size_t>(sp->layer);
+        const bool is_dut = has_dut && geom_->IsDutLayer(sp->layer);
         const double dz = sp->z_mm - tr.ref_z_mm;
         const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
         const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);
         const double d2 = rx * rx + ry * ry;
-        if (d2 < best_d2[l]) {
+        const double lim_d2 = is_dut ? 225.0 : 25.0;
+        if (d2 < std::min(best_d2[l], lim_d2)) {
           best_d2[l] = d2;
           chosen[l] = sp;
         }
       }
       bool complete = true;
       for (std::size_t l = 0U; l < nl; ++l) {
+        if (has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
         if (chosen[l] == nullptr) {
           complete = false;
           break;
@@ -239,6 +247,8 @@ class TuningCollectorSink final : public IDataSink {
 
       for (std::size_t l = 0U; l < nl; ++l) {
         const SpacePoint* sp = chosen[l];
+        if (sp == nullptr) continue;
+        const bool is_dut = has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l));
         const double dz = sp->z_mm - tr.ref_z_mm;
         const double px = tr.x0_mm + tr.kx * dz;
         const double py = tr.y0_mm + tr.ky * dz;
@@ -256,8 +266,9 @@ class TuningCollectorSink final : public IDataSink {
         layer_y_min[l] = std::min(layer_y_min[l], ly);
         layer_y_max[l] = std::max(layer_y_max[l], ly);
 
-        // T2 & T3 inside calib_core_box_mm
-        const bool in_core = !geom_ || geom_->WithinCalibCoreBox(sp->layer, lx, ly);
+        // T2 & T3 inside calib_core_box_mm (or fiducial_box_mm for DUT shadowed by smaller tracker)
+        const bool in_core = !geom_ || (is_dut ? geom_->WithinFiducialHitRange(sp->layer, lx, ly)
+                                               : geom_->WithinCalibCoreBox(sp->layer, lx, ly));
         if (!in_core) continue;
 
         const double sec_t = std::sqrt(1.0 + tr.kx * tr.kx + tr.ky * tr.ky);
@@ -268,7 +279,9 @@ class TuningCollectorSink final : public IDataSink {
               sec_t);
         }
 
-        // Exact algebraic studentized residual pull: r / sqrt(sigma_eff^2 - h C_tau h^T)
+        // Exact algebraic studentized residual pull:
+        //   tracker layer (in fit):  r / sqrt(sigma_eff^2 - h C_tau h^T)
+        //   DUT layer (out of fit):  r / sqrt(sigma_eff^2 + h C_tau h^T)
         double drift_c = 0.58;
         double s_mcs = 0.15;
         if (geom_) {
@@ -294,8 +307,8 @@ class TuningCollectorSink final : public IDataSink {
             static_cast<double>(sp->cov_yy) + s_mcs * s_mcs +
             tr.ky * tr.ky * (static_cast<double>(sp->cov_zz) + drift_c * drift_c) -
             2.0 * tr.ky * static_cast<double>(sp->cov_yz);
-        const double denom_x = var_mx - var_fit_x;
-        const double denom_y = var_my - var_fit_y;
+        const double denom_x = is_dut ? (var_mx + var_fit_x) : (var_mx - var_fit_x);
+        const double denom_y = is_dut ? (var_my + var_fit_y) : (var_my - var_fit_y);
         if (denom_x > 1e-3 && layer_pulls_x[l].size() < 20000U) {
           layer_pulls_x[l].push_back(rx / std::sqrt(denom_x));
         }
@@ -370,6 +383,7 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
       if (opts.site_config_dir.empty()) cfg.conditions.site_config_dir.clear();
     }
     if (!opts.conditions_db_dir.empty()) cfg.conditions.conditions_db_path = opts.conditions_db_dir;
+    if (!opts.dut_layers.empty()) cfg.conditions.dut_layers = opts.dut_layers;
 
     CompileOptions copts{};
     copts.until_stage = "track_fitter";
@@ -412,14 +426,40 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
   for (std::size_t l = 0U; l < rep.payload.layers.size(); ++l) {
     auto& e = rep.payload.layers[l];
     double old_scale = 1.0;
+    double old_mcs = e.mcs_sigma_mm;
+    double old_drift = (e.drift_broadening_mm_per_slope > 0.0)
+                           ? e.drift_broadening_mm_per_slope
+                           : (0.116 * std::max(1.0, e.drift_gap_mm));
     if (active_tuning) {
       if (const auto* prev = active_tuning->FindLayer(e.layer)) {
         if (prev->pos_sigma_scale > 0.0) old_scale = prev->pos_sigma_scale;
+        if (prev->mcs_sigma_mm >= 0.0) old_mcs = prev->mcs_sigma_mm;
+        if (prev->drift_broadening_mm_per_slope > 0.0) {
+          old_drift = prev->drift_broadening_mm_per_slope;
+        }
       }
     }
     // T1: empirical readout & fiducial bounds (preserving physical active readout envelope unless
     // >= 4 strips of outer edge are genuinely dead).
-    if (collector->full_tracks_seen >= 30U && collector->layer_x_max[l] > collector->layer_x_min[l] &&
+    // Mixed-aperture guard: NEVER trim un-illuminated outer strips on a DUT layer or on any layer
+    // shadowed by a smaller-aperture reference telescope!
+    bool aperture_shadowed = geom->IsDutLayer(e.layer);
+    if (!aperture_shadowed && geom->layer_count() >= 2U) {
+      const auto* lg = geom->Layer(e.layer);
+      if (lg != nullptr) {
+        double min_sx = lg->size_x_mm;
+        double min_sy = lg->size_y_mm;
+        for (const auto& other : geom->layers()) {
+          min_sx = std::min(min_sx, other.size_x_mm);
+          min_sy = std::min(min_sy, other.size_y_mm);
+        }
+        if (lg->size_x_mm > min_sx * 1.15 || lg->size_y_mm > min_sy * 1.15) {
+          aperture_shadowed = true;
+        }
+      }
+    }
+    if (!aperture_shadowed && collector->full_tracks_seen >= 30U &&
+        collector->layer_x_max[l] > collector->layer_x_min[l] &&
         collector->layer_y_max[l] > collector->layer_y_min[l]) {
       const double pad = 0.5 * e.pitch_mm;
       const double dead_margin = 4.0 * e.pitch_mm;
@@ -479,7 +519,9 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
     }
     if (collector->layer_pulls_x[l].size() >= 20U && collector->layer_pulls_y[l].size() >= 20U) {
       const double avg_mad = 0.5 * (e.loo_pull_mad_x + e.loo_pull_mad_y);
-      e.pos_sigma_scale = std::clamp(old_scale * avg_mad, 0.5, 2.5);
+      e.pos_sigma_scale = std::clamp(old_scale * avg_mad, 0.25, 3.0);
+      e.mcs_sigma_mm = std::clamp(old_mcs * avg_mad, 0.02, 0.60);
+      e.drift_broadening_mm_per_slope = std::clamp(old_drift * avg_mad, 0.05, 1.80);
     }
   }
 
@@ -506,6 +548,7 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
         if (opts.site_config_dir.empty()) ncfg.conditions.site_config_dir.clear();
       }
       if (!opts.conditions_db_dir.empty()) ncfg.conditions.conditions_db_path = opts.conditions_db_dir;
+      if (!opts.dut_layers.empty()) ncfg.conditions.dut_layers = opts.dut_layers;
       ncfg.conditions.layer_tuning = tuned_ptr;
       CompileOptions copts{};
       copts.until_stage = "track_fitter";

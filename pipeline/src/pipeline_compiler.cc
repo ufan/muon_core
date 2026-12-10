@@ -195,6 +195,11 @@ bool ResolveConditions(const PipelineConfig& cfg,
     }
   }
 
+  if (out.geometry && !out.dut_layers.empty()) {
+    out.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
+        out.geometry->WithLayerRoles(out.dut_layers));
+  }
+
   if (!out.channel_map && !out.channel_map_dir.empty() && fs::exists(out.channel_map_dir)) {
     auto cmap = std::make_shared<muon::conditions::ChannelMap>();
     if (!muon::conditions::ChannelMap::LoadFromDirectory(out.channel_map_dir, nullptr, *cmap,
@@ -1680,6 +1685,16 @@ bool LoadPipelineConfigFromTomlString(std::string_view toml_text,
       if (auto v = (*cond)["geometry_json"].value<std::string>()) c.geometry_json_path = *v;
       if (auto v = (*cond)["layer_tuning_json"].value<std::string>()) c.layer_tuning_json_path = *v;
       if (auto v = (*cond)["run_id"].value<std::string>()) c.run_id = *v;
+      if (const auto* dl = (*cond)["dut_layers"].as_array()) {
+        c.dut_layers.clear();
+        for (const auto& elem : *dl) {
+          if (auto iv = elem.value<std::int64_t>()) {
+            if (*iv >= 0 && *iv < 16) {
+              c.dut_layers.push_back(static_cast<std::int8_t>(*iv));
+            }
+          }
+        }
+      }
       if (auto v = (*cond)["signal_polarity"].value<std::string>()) {
         if (!ParseSignalPolarity(*v, c.signal_polarity)) {
           error_out = "Unknown conditions.signal_polarity '" + *v + "'";

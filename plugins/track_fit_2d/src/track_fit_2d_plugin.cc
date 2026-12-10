@@ -73,6 +73,7 @@ class Decoupled2dLinearTrackFitter final : public IStage {
     max_combinations_ = static_cast<std::size_t>(
         std::max<std::int64_t>(64, cfg.params.GetInt("max_combinations", 16384)));
     allow_single_missing_plane_ = cfg.params.GetBool("allow_single_missing_plane", true);
+    exclude_dut_layers_ = cfg.params.GetBool("exclude_dut_layers", true);
     max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.max_track_rmse_mm);
     fiducial_half_width_mm_ =
         cfg.params.GetDouble("fiducial_half_width_mm", DefaultFiducialHalfWidth(conds));
@@ -126,7 +127,12 @@ class Decoupled2dLinearTrackFitter final : public IStage {
       if (slice.empty()) continue;
 
       std::map<std::int8_t, std::vector<const SpacePoint*>> per_layer;
+      const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
       for (const auto& sp : slice) {
+        if (filter_dut && sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
+            geom_->IsDutLayer(sp.layer)) {
+          continue;
+        }
         per_layer[sp.layer].push_back(&sp);
       }
       if (per_layer.size() < min_layers_) continue;
@@ -349,6 +355,7 @@ class Decoupled2dLinearTrackFitter final : public IStage {
   double scorer_threshold_{0.0};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
   std::unique_ptr<ITrackQualityScorer> scorer_{};
+  bool exclude_dut_layers_{true};
 };
 
 // Standalone 2D decoupled RANSAC + WLS track fitter plugin stage.
@@ -385,6 +392,7 @@ class Decoupled2dRansacTrackFitter final : public IStage {
     fiducial_half_width_mm_ =
         cfg.params.GetDouble("fiducial_half_width_mm", DefaultFiducialHalfWidth(conds));
     allow_single_missing_plane_ = cfg.params.GetBool("allow_single_missing_plane", true);
+    exclude_dut_layers_ = cfg.params.GetBool("exclude_dut_layers", true);
     seed_ = static_cast<std::uint64_t>(cfg.params.GetInt("seed", 12345));
     geom_ = conds.geometry;
     std::string def_sc = "analytic_baseline";
@@ -450,7 +458,12 @@ class Decoupled2dRansacTrackFitter final : public IStage {
 
       anchors.clear();
       all_pts.clear();
+      const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
       for (const auto& sp : slice) {
+        if (filter_dut && sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
+            geom_->IsDutLayer(sp.layer)) {
+          continue;
+        }
         all_pts.push_back(&sp);
         if ((sp.quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY)) == 0U &&
             sp.cov_xx < 1e4f && sp.cov_yy < 1e4f) {
@@ -588,6 +601,7 @@ class Decoupled2dRansacTrackFitter final : public IStage {
   double scorer_threshold_{0.0};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
   std::unique_ptr<ITrackQualityScorer> scorer_{};
+  bool exclude_dut_layers_{true};
 };
 
 void RegisterPlugin(StageRegistry& registry) {

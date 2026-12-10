@@ -23,6 +23,7 @@ struct LayerTuningOptions {
   std::string detector_model{};
   std::string conditions_db_dir{};
   std::string contracts_dir{};
+  std::vector<std::int8_t> dut_layers{};
   std::string profile_id{"tuned-profile"};
   std::string scorer_mode{"analytic_baseline"};
   std::string iov_tag{muon::conditions::kLayerTuningDefaultTag};

@@ -46,7 +46,10 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
     tick_ns_ = 8.0;
   }
   max_retired_keys_ = std::max<std::size_t>(4096U, window_triggers_ * 8U);
-  expected_layers_ = conds.geometry ? conds.geometry->layer_count() : 3U;
+  expected_layers_ = conds.geometry
+                         ? (conds.geometry->HasDutLayers() ? conds.geometry->TrackerLayerCount()
+                                                           : conds.geometry->layer_count())
+                         : 3U;
   burst_plane_cluster_threshold_ = static_cast<std::size_t>(
       std::max<std::int64_t>(0, cfg.params.GetInt("burst_plane_cluster_threshold", 20)));
   burst_plane_strip_threshold_ = static_cast<std::size_t>(

@@ -62,6 +62,7 @@ bool RansacWeightedTrackFitter::Configure(const StageConfig& cfg,
   geom_ = conds.geometry;
   fiducial_half_width_mm_ = cfg.params.GetDouble("fiducial_half_width_mm", default_fid);
   allow_single_missing_plane_ = cfg.params.GetBool("allow_single_missing_plane", true);
+  exclude_dut_layers_ = cfg.params.GetBool("exclude_dut_layers", true);
   seed_ = static_cast<std::uint64_t>(cfg.params.GetInt("seed", 12345));
 
   std::string default_scorer = "analytic_baseline";
@@ -146,7 +147,12 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
     anchors.reserve(slice.size);
     bool all_fast_planar = true;
 
+    const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
     for (const auto& sp : slice) {
+      if (filter_dut && sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
+          geom_->IsDutLayer(sp.layer)) {
+        continue;
+      }
       const bool single_x = (sp.quality_flags & kSpacePointSingleAxisX) != 0U;
       const bool single_y = (sp.quality_flags & kSpacePointSingleAxisY) != 0U;
       const bool proj_1d = (sp.quality_flags & kSpacePoint1DProjected) != 0U;

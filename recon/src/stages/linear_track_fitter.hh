@@ -32,6 +32,7 @@ class LinearTrackFitter final : public muon::pipeline::IStage {
   std::size_t max_candidates_per_layer_{16U};
   std::size_t max_combinations_{4096U};
   bool allow_single_missing_plane_{true};
+  bool exclude_dut_layers_{true};
   double max_rmse_mm_{10.0};
   double fiducial_half_width_mm_{215.0};
   double scorer_threshold_{0.0};

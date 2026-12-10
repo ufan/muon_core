@@ -265,6 +265,12 @@ bool DetectorGeometry::LoadFromJson(std::string_view json_text,
     for (const auto& lj : j["layers"]) {
       LayerGeom lg{};
       lg.layer = static_cast<std::int8_t>(lj.at("layer").get<int>());
+      const std::string role_str = lj.value("role", std::string("tracker"));
+      if (!ParseLayerRole(role_str, lg.role)) {
+        error_out = "detector_geometry JSON invalid layer role '" + role_str +
+                    "' (expected 'tracker' or 'dut')";
+        return false;
+      }
       lg.variant_id = lj.value("variant_id", std::string{});
       const std::string sk = lj.value("subdet_kind", std::string("planar_strip"));
       lg.subdet_kind = (sk == "tpc_pad") ? 1U : ((sk == "pixel") ? 2U : 0U);
@@ -733,6 +739,137 @@ const LayerGeom* DetectorGeometry::Layer(std::int8_t layer) const noexcept {
     return nullptr;
   }
   return &layers_[static_cast<std::size_t>(layer)];
+}
+
+bool DetectorGeometry::IsDutLayer(std::int8_t layer) const noexcept {
+  const auto* lg = Layer(layer);
+  return lg != nullptr && lg->role == LayerRole::kDut;
+}
+
+bool DetectorGeometry::IsTrackerLayer(std::int8_t layer) const noexcept {
+  const auto* lg = Layer(layer);
+  return lg != nullptr && lg->role == LayerRole::kTracker;
+}
+
+bool DetectorGeometry::HasDutLayers() const noexcept {
+  for (const auto& lg : layers_) {
+    if (lg.role == LayerRole::kDut) return true;
+  }
+  return false;
+}
+
+std::size_t DetectorGeometry::TrackerLayerCount() const noexcept {
+  std::size_t cnt = 0U;
+  for (const auto& lg : layers_) {
+    if (lg.role == LayerRole::kTracker) ++cnt;
+  }
+  return cnt;
+}
+
+std::vector<std::int8_t> DetectorGeometry::TrackerLayerIndices() const {
+  std::vector<std::int8_t> out;
+  out.reserve(layers_.size());
+  for (const auto& lg : layers_) {
+    if (lg.role == LayerRole::kTracker) out.push_back(lg.layer);
+  }
+  return out;
+}
+
+std::vector<std::int8_t> DetectorGeometry::DutLayerIndices() const {
+  std::vector<std::int8_t> out;
+  for (const auto& lg : layers_) {
+    if (lg.role == LayerRole::kDut) out.push_back(lg.layer);
+  }
+  return out;
+}
+
+DetectorGeometry DetectorGeometry::WithLayerRoles(
+    const std::vector<std::int8_t>& dut_layers) const {
+  DetectorGeometry out = *this;
+  if (dut_layers.empty()) {
+    return out;
+  }
+  for (auto& lg : out.layers_) {
+    lg.role = LayerRole::kTracker;
+  }
+  for (std::int8_t dl : dut_layers) {
+    if (dl >= 0 && static_cast<std::size_t>(dl) < out.layers_.size()) {
+      out.layers_[static_cast<std::size_t>(dl)].role = LayerRole::kDut;
+    }
+  }
+  return out;
+}
+
+bool DetectorGeometry::ComputeTrackerIlluminatedBox(std::int8_t target_layer,
+                                                    Box2dMm& out_box) const noexcept {
+  const auto* target = Layer(target_layer);
+  if (target == nullptr) {
+    return false;
+  }
+  const LayerGeom* z_min_tr = nullptr;
+  const LayerGeom* z_max_tr = nullptr;
+  for (const auto& lg : layers_) {
+    if (lg.role != LayerRole::kTracker) continue;
+    if (z_min_tr == nullptr || lg.z_mm < z_min_tr->z_mm) z_min_tr = &lg;
+    if (z_max_tr == nullptr || lg.z_mm > z_max_tr->z_mm) z_max_tr = &lg;
+  }
+  if (z_min_tr == nullptr || z_max_tr == nullptr ||
+      std::fabs(z_max_tr->z_mm - z_min_tr->z_mm) < 1e-3) {
+    return false;
+  }
+  const double dz_tele = z_max_tr->z_mm - z_min_tr->z_mm;
+  const double alpha = (target->z_mm - z_min_tr->z_mm) / dz_tele;
+  const double beta = 1.0 - alpha;
+
+  auto project_interval = [&](double a_min, double a_max, double b_min, double b_max,
+                              double& p_min, double& p_max) noexcept {
+    // x(z_t) = beta * x_a + alpha * x_b
+    const double t1 = beta * a_min;
+    const double t2 = beta * a_max;
+    const double u1 = alpha * b_min;
+    const double u2 = alpha * b_max;
+    p_min = std::min(t1, t2) + std::min(u1, u2);
+    p_max = std::max(t1, t2) + std::max(u1, u2);
+  };
+
+  const Box2dMm& ba = z_min_tr->fiducial_box_mm;
+  const Box2dMm& bb = z_max_tr->fiducial_box_mm;
+  // Convert tracker fiducial boxes to detector frame via translation offset, project, then
+  // transform back into target local frame.
+  const double ax_min = ba.min_x_mm + z_min_tr->alignment_params[0];
+  const double ax_max = ba.max_x_mm + z_min_tr->alignment_params[0];
+  const double ay_min = ba.min_y_mm + z_min_tr->alignment_params[1];
+  const double ay_max = ba.max_y_mm + z_min_tr->alignment_params[1];
+  const double bx_min = bb.min_x_mm + z_max_tr->alignment_params[0];
+  const double bx_max = bb.max_x_mm + z_max_tr->alignment_params[0];
+  const double by_min = bb.min_y_mm + z_max_tr->alignment_params[1];
+  const double by_max = bb.max_y_mm + z_max_tr->alignment_params[1];
+
+  double px_min = 0.0, px_max = 0.0, py_min = 0.0, py_max = 0.0;
+  project_interval(ax_min, ax_max, bx_min, bx_max, px_min, px_max);
+  project_interval(ay_min, ay_max, by_min, by_max, py_min, py_max);
+
+  // Transform projected detector-frame box corners into target local frame.
+  double lx_min = 1e9, lx_max = -1e9, ly_min = 1e9, ly_max = -1e9;
+  const double xs[2] = {px_min, px_max};
+  const double ys[2] = {py_min, py_max};
+  for (int ix = 0; ix < 2; ++ix) {
+    for (int iy = 0; iy < 2; ++iy) {
+      double lx = xs[ix], ly = ys[iy];
+      GlobalToLocalMm(target_layer, xs[ix], ys[iy], lx, ly);
+      lx_min = std::min(lx_min, lx);
+      lx_max = std::max(lx_max, lx);
+      ly_min = std::min(ly_min, ly);
+      ly_max = std::max(ly_max, ly);
+    }
+  }
+
+  const Box2dMm& tf = target->fiducial_box_mm;
+  out_box.min_x_mm = std::max(lx_min, tf.min_x_mm);
+  out_box.max_x_mm = std::min(lx_max, tf.max_x_mm);
+  out_box.min_y_mm = std::max(ly_min, tf.min_y_mm);
+  out_box.max_y_mm = std::min(ly_max, tf.max_y_mm);
+  return out_box.max_x_mm > out_box.min_x_mm && out_box.max_y_mm > out_box.min_y_mm;
 }
 
 const PlaneGeom* DetectorGeometry::Plane(std::int8_t layer, char axis) const noexcept {
