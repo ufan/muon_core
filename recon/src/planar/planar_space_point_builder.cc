@@ -12,6 +12,7 @@
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/ids.hh"
 #include "muon/edm/planar_edm.hh"
+#include "muon/pipeline/node_metrics.hh"
 #include "muon/pipeline/stage_registry.hh"
 
 namespace muon::recon {
@@ -125,6 +126,7 @@ bool PlanarSpacePointBuilder::Configure(const StageConfig& cfg,
   enforce_hitrange_ = cfg.params.GetBool("enforce_hitrange", true);
   emit_single_axis_points_ = cfg.params.GetBool("emit_single_axis_points", true);
   emit_single_axis_with_2d_ = cfg.params.GetBool("emit_single_axis_with_2d", true);
+  veto_coherent_bursts_ = cfg.params.GetBool("veto_coherent_bursts", true);
   default_z_sigma_mm_ = cfg.params.GetDouble("z_sigma_mm", 0.5);
 
   align_iov_resolver_.Reset();
@@ -172,7 +174,7 @@ bool PlanarSpacePointBuilder::Configure(const StageConfig& cfg,
 }
 
 bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
-                                      StageExecContext& /*ctx*/,
+                                      StageExecContext& ctx,
                                       std::string& error_out) {
   const auto& events = frame.ConstColumn<EventHeader>(events_slot_);
   const auto& clusters = frame.ConstColumn<Cluster1D>(clusters_slot_);
@@ -229,9 +231,15 @@ bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
   std::vector<ScoredPair> candidate_pairs;
 
   const std::size_t n_ev = events.size();
+  std::size_t vetoed_burst_events = 0U;
   for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
     const auto& ev = events[ev_i];
     sp_out.begin_event();
+    if (veto_coherent_bursts_ && (ev.event_status & kEventStatusCoherentBurst) != 0U) {
+      ++vetoed_burst_events;
+      sp_out.end_event();
+      continue;
+    }
 
     std::uint16_t active_layer_mask = 0U;
     for (auto& b : by_layer) {
@@ -445,6 +453,10 @@ bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
     }
 
     sp_out.end_event();
+  }
+  if (ctx.metrics != nullptr && vetoed_burst_events > 0U) {
+    ctx.metrics->AddCustomGauge("burst_vetoed_events",
+                                static_cast<double>(vetoed_burst_events));
   }
   return true;
 }

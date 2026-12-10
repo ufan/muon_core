@@ -24,6 +24,12 @@ enum SpacePointQualityFlags : std::uint16_t {
   kSpacePoint1DProjected = 1U << 4U,
 };
 
+enum EventStatusFlags : std::uint8_t {
+  kEventStatusComplete = 0U,
+  kEventStatusPartialWindow = 1U << 0U,
+  kEventStatusCoherentBurst = 1U << 1U,
+};
+
 // Canonical built event header (core:ADR-001).
 struct EventHeader {
   static constexpr const char* kTypeName = "muon.edm.EventHeader";
@@ -35,7 +41,7 @@ struct EventHeader {
   std::uint16_t fired_layer_mask{0};
   std::uint8_t x_plane_count{0};
   std::uint8_t y_plane_count{0};
-  std::uint8_t event_status{0};  // 0=complete, 1=partial_window
+  std::uint8_t event_status{kEventStatusComplete};  // bitmask of EventStatusFlags
   float total_charge_fc{0.0f};
 
   static constexpr auto reflect() {

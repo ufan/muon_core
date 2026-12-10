@@ -50,6 +50,7 @@ class ZeroSuppressor final : public muon::pipeline::IStage {
     std::vector<SeedKey> elec_seeds{};
     std::vector<std::pair<std::uint64_t, std::uint32_t>> event_seeds{};
     std::vector<std::uint64_t> event_keys{};
+    std::vector<float> hist_vals{};
   };
 
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};

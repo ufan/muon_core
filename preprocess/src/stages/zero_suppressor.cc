@@ -221,6 +221,12 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
   // Pass 2: emit seeds (kCalibFlagSeed) and diffused adjacent neighbors above neighbor_sn_.
   // Note: min_signal_adc_ applies to seeds only so low-amplitude diffused neighbor tails
   // (>= neighbor_sn_ and signal_adc > 0) are preserved for accurate centroiding (MED-05).
+  const bool track_hist =
+      (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist);
+  if (track_hist) {
+    scratch.hist_vals.clear();
+    scratch.hist_vals.reserve(n_in);
+  }
   for (auto d : in.rows()) {
     if ((d.flags & kCalibFlagMasked) != 0U) {
       continue;
@@ -288,9 +294,13 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       d.flags &= static_cast<std::uint8_t>(~kCalibFlagSeed);
     }
     out.push_back(d);
-    if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
-      ctx.metrics->ObservePhysics("digis_zs_sn", static_cast<double>(d.sn_ratio), 0.0, 100.0, 50U);
+    if (track_hist) {
+      scratch.hist_vals.push_back(d.sn_ratio);
     }
+  }
+  if (track_hist && !scratch.hist_vals.empty()) {
+    ctx.metrics->ObservePhysicsBatch("digis_zs_sn", scratch.hist_vals.data(),
+                                     scratch.hist_vals.size(), 0.0, 100.0, 50U);
   }
   return true;
 }

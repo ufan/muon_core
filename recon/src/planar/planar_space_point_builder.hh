@@ -46,6 +46,7 @@ class PlanarSpacePointBuilder final : public muon::pipeline::IStage {
   bool enforce_hitrange_{true};
   bool emit_single_axis_points_{true};
   bool emit_single_axis_with_2d_{true};
+  bool veto_coherent_bursts_{true};
   double default_z_sigma_mm_{0.5};
 };
 

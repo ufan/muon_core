@@ -84,20 +84,31 @@ bool CommonModeFilter::Process(BatchFrame& frame,
   scratch.burst_events.clear();
 
   const auto& rows = in.rows();
+  bool already_sorted = true;
   for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(n_rows); ++i) {
     const auto& d = rows[i];
     if ((d.flags & kCalibFlagMasked) != 0U) {
       continue;
     }
-    scratch.items.push_back(IndexedDigi{d.event_key, chip_prefix_of(d), i});
+    const std::uint32_t cp = chip_prefix_of(d);
+    if (!scratch.items.empty()) {
+      const auto& prev = scratch.items.back();
+      if (d.event_key < prev.event_key ||
+          (d.event_key == prev.event_key && cp < prev.chip_prefix)) {
+        already_sorted = false;
+      }
+    }
+    scratch.items.push_back(IndexedDigi{d.event_key, cp, i});
   }
 
-  std::sort(scratch.items.begin(), scratch.items.end(),
-            [](const IndexedDigi& a, const IndexedDigi& b) noexcept {
-              if (a.event_key != b.event_key) return a.event_key < b.event_key;
-              if (a.chip_prefix != b.chip_prefix) return a.chip_prefix < b.chip_prefix;
-              return a.row_idx < b.row_idx;
-            });
+  if (!already_sorted) {
+    std::sort(scratch.items.begin(), scratch.items.end(),
+              [](const IndexedDigi& a, const IndexedDigi& b) noexcept {
+                if (a.event_key != b.event_key) return a.event_key < b.event_key;
+                if (a.chip_prefix != b.chip_prefix) return a.chip_prefix < b.chip_prefix;
+                return a.row_idx < b.row_idx;
+              });
+  }
 
   const std::size_t required_occupancy =
       (mode_ == "dense_only") ? std::max(min_chip_occupancy_, min_channels_) : min_channels_;
@@ -188,6 +199,12 @@ bool CommonModeFilter::Process(BatchFrame& frame,
     }
   }
 
+  const bool track_hist =
+      (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist);
+  if (track_hist) {
+    scratch.hist_vals.clear();
+    scratch.hist_vals.reserve(n_rows);
+  }
   for (std::size_t i = 0U; i < n_rows; ++i) {
     CalibDigi d = rows[i];
     const float cm = scratch.chip_offsets[i];
@@ -204,10 +221,13 @@ bool CommonModeFilter::Process(BatchFrame& frame,
       d.flags |= kCalibFlagCmSubtracted;
     }
     out.push_back(d);
-    if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
-      ctx.metrics->ObservePhysics("cm_signal_adc", static_cast<double>(d.signal_adc), -512.0,
-                                  4096.0, 64U);
+    if (track_hist) {
+      scratch.hist_vals.push_back(d.signal_adc);
     }
+  }
+  if (track_hist && !scratch.hist_vals.empty()) {
+    ctx.metrics->ObservePhysicsBatch("cm_signal_adc", scratch.hist_vals.data(),
+                                     scratch.hist_vals.size(), -512.0, 4096.0, 64U);
   }
   return true;
 }

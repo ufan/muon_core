@@ -153,13 +153,18 @@ bool Adas1128Decoder::Process(BatchFrame& frame,
         d.underflow_wrapped = hit.underflow_wrapped;
         d.crc_ok = frame_crc_ok;
         digis.push_back(d);
-
-        if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
-          ctx.metrics->ObservePhysics("raw_adc_signed", static_cast<double>(d.adc_signed), 0.0,
-                                      32768.0, 64U);
-        }
       }
     }
+  }
+  if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist &&
+      !digis.empty()) {
+    std::vector<float> hist_vals;
+    hist_vals.reserve(digis.size());
+    for (const auto& d : digis.rows()) {
+      hist_vals.push_back(static_cast<float>(d.adc_signed));
+    }
+    ctx.metrics->ObservePhysicsBatch("raw_adc_signed", hist_vals.data(), hist_vals.size(), 0.0,
+                                     32768.0, 64U);
   }
   if (ctx.metrics != nullptr) {
     if (sync_mismatch_warnings > 0U) {

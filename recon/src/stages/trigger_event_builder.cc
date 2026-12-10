@@ -6,6 +6,7 @@
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
+#include "muon/pipeline/node_metrics.hh"
 #include "muon/pipeline/stage_registry.hh"
 
 namespace muon::recon {
@@ -46,6 +47,14 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
   }
   max_retired_keys_ = std::max<std::size_t>(4096U, window_triggers_ * 8U);
   expected_layers_ = conds.geometry ? conds.geometry->layer_count() : 3U;
+  burst_plane_cluster_threshold_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(0, cfg.params.GetInt("burst_plane_cluster_threshold", 20)));
+  burst_plane_strip_threshold_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(0, cfg.params.GetInt("burst_plane_strip_threshold", 64)));
+  burst_min_saturated_planes_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(0, cfg.params.GetInt("burst_min_saturated_planes", 3)));
+  burst_total_cluster_threshold_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(0, cfg.params.GetInt("burst_total_cluster_threshold", 96)));
   open_events_.clear();
   open_order_.clear();
   retired_set_.clear();
@@ -194,6 +203,7 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
         last_input_timestamp_ns_ > 0U ? last_input_timestamp_ns_ : buffered_events_.front().t0_ns);
     out_lease->set_run_id(ctx.run_id);
 
+    std::size_t batch_burst_events = 0U;
     for (std::size_t i = 0; i < take; ++i) {
       const auto& oe = buffered_events_[i];
       EventHeader eh;
@@ -204,6 +214,8 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
 
       std::uint16_t x_mask = 0U;
       std::uint16_t y_mask = 0U;
+      std::uint16_t plane_clusters[16][2]{};
+      std::uint16_t plane_strips[16][2]{};
       float qsum = 0.0f;
 
       cl_tbl.begin_event();
@@ -213,8 +225,21 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
         if (c.layer >= 0 && c.layer < 16) {
           const auto bit = static_cast<std::uint16_t>(1U << c.layer);
           eh.fired_layer_mask |= bit;
-          if (c.axis == 'X') x_mask |= bit;
-          if (c.axis == 'Y') y_mask |= bit;
+          if (c.axis == 'X') {
+            x_mask |= bit;
+            ++plane_clusters[c.layer][0];
+            plane_strips[c.layer][0] = static_cast<std::uint16_t>(
+                std::min<std::uint32_t>(65535U,
+                                        static_cast<std::uint32_t>(plane_strips[c.layer][0]) +
+                                            static_cast<std::uint32_t>(c.strip_count)));
+          } else if (c.axis == 'Y') {
+            y_mask |= bit;
+            ++plane_clusters[c.layer][1];
+            plane_strips[c.layer][1] = static_cast<std::uint16_t>(
+                std::min<std::uint32_t>(65535U,
+                                        static_cast<std::uint32_t>(plane_strips[c.layer][1]) +
+                                            static_cast<std::uint32_t>(c.strip_count)));
+          }
         }
       }
       cl_tbl.end_event();
@@ -229,13 +254,40 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
       };
       eh.x_plane_count = popcnt16(x_mask);
       eh.y_plane_count = popcnt16(y_mask);
-      eh.event_status = (expected_layers_ > 0U &&
-                         (eh.x_plane_count < expected_layers_ ||
-                          eh.y_plane_count < expected_layers_))
-                            ? 1U
-                            : 0U;
+      std::uint8_t status = kEventStatusComplete;
+      if (expected_layers_ > 0U &&
+          (eh.x_plane_count < expected_layers_ || eh.y_plane_count < expected_layers_)) {
+        status |= kEventStatusPartialWindow;
+      }
+
+      std::size_t saturated_planes = 0U;
+      for (std::size_t l = 0U; l < 16U; ++l) {
+        for (std::size_t a = 0U; a < 2U; ++a) {
+          const bool cl_sat = burst_plane_cluster_threshold_ > 0U &&
+                              plane_clusters[l][a] >= burst_plane_cluster_threshold_;
+          const bool st_sat = burst_plane_strip_threshold_ > 0U &&
+                              plane_strips[l][a] >= burst_plane_strip_threshold_;
+          if (cl_sat || st_sat) {
+            ++saturated_planes;
+          }
+        }
+      }
+      const bool is_burst =
+          (burst_min_saturated_planes_ > 0U && saturated_planes >= burst_min_saturated_planes_) ||
+          (burst_total_cluster_threshold_ > 0U &&
+           oe.clusters.size() >= burst_total_cluster_threshold_);
+      if (is_burst) {
+        status |= kEventStatusCoherentBurst;
+        ++batch_burst_events;
+      }
+
+      eh.event_status = status;
       eh.total_charge_fc = qsum;
       ev_tbl.push_back(eh);
+    }
+    if (ctx.metrics != nullptr && batch_burst_events > 0U) {
+      ctx.metrics->AddCustomGauge("event_coherent_burst_count",
+                                  static_cast<double>(batch_burst_events));
     }
     buffered_events_.erase(buffered_events_.begin(),
                            buffered_events_.begin() + static_cast<std::ptrdiff_t>(take));

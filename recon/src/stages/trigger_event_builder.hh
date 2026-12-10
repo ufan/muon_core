@@ -55,6 +55,10 @@ class TriggerEventBuilder final : public muon::pipeline::IStage {
   std::size_t window_triggers_{256U};
   std::size_t events_per_frame_{16U};
   std::size_t expected_layers_{3U};
+  std::size_t burst_plane_cluster_threshold_{20U};
+  std::size_t burst_plane_strip_threshold_{64U};
+  std::size_t burst_min_saturated_planes_{3U};
+  std::size_t burst_total_cluster_threshold_{96U};
   double tick_ns_{8.0};
   std::size_t max_retired_keys_{8192U};
   std::map<std::uint64_t, OpenEvent> open_events_{};

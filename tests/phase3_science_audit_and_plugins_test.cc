@@ -248,6 +248,18 @@ TEST_CASE("Phase 1-3 Guideline #1: Unified Boost.Histogram NodeMetrics precision
   REQUIRE(h.entries == 1008U);  // 1000 in-range + 4 underflow + 4 overflow; NaN/Inf excluded!
   REQUIRE(h.underflow == 4U);
   REQUIRE(h.overflow == 4U);
+
+  // Batch histogram API parity (float + double) with NaN/Inf filtering and under/overflow.
+  NodeMetrics batch_metrics("stage_b", "TestStage", MetricsMode::kPhysicsHist);
+  const float fvals[] = {-2.0f, 10.0f, 20.0f, std::numeric_limits<float>::quiet_NaN(), 120.0f};
+  const double dvals[] = {30.0, std::numeric_limits<double>::infinity(), -1.0, 40.0};
+  batch_metrics.ObservePhysicsBatch("charge_fc", fvals, 5U, 0.0, 100.0, 50U);
+  batch_metrics.ObservePhysicsBatch("charge_fc", dvals, 4U, 0.0, 100.0, 50U);
+  const auto bsnap = batch_metrics.Snapshot();
+  REQUIRE(bsnap.physics_hists.size() == 1U);
+  REQUIRE(bsnap.physics_hists[0].entries == 7U);
+  REQUIRE(bsnap.physics_hists[0].underflow == 2U);
+  REQUIRE(bsnap.physics_hists[0].overflow == 1U);
 }
 
 TEST_CASE("Phase 1-3 Guideline #5 & HIGH-01/06/12: GasGainNormalizer Townsend division & IOV cache",
@@ -1135,6 +1147,119 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
     REQUIRE(sps[0].quality_flags == kSpacePointNone);
     REQUIRE(sps[0].x_mm == Catch::Approx(base_dx1 + p3.layers[1].dx_mm).margin(1e-2));
     REQUIRE(sps[0].y_mm == Catch::Approx(base_dy1 + p3.layers[1].dy_mm).margin(1e-2));
+  }
+
+  // Coherent-burst flagging in TriggerEventBuilder and upstream veto in PlanarSpacePointBuilder.
+  {
+    auto ev_builder = StageRegistry::Instance().Create("TriggerEventBuilder");
+    auto spb = StageRegistry::Instance().Create("PlanarSpacePointBuilder");
+    REQUIRE(ev_builder != nullptr);
+    REQUIRE(spb != nullptr);
+
+    BatchSchema cl_schema;
+    REQUIRE(cl_schema.DeclareColumn("clusters", Cluster1D::kTypeName) != kInvalidSlotId);
+    BatchSchema ev_schema;
+    REQUIRE(ev_schema.DeclareColumn("clusters", Cluster1D::kTypeName) != kInvalidSlotId);
+    REQUIRE(ev_schema.DeclareColumn("events", EventHeader::kTypeName) != kInvalidSlotId);
+    REQUIRE(ev_schema.DeclareColumn("event.clusters", Cluster1D::kTypeName) != kInvalidSlotId);
+    REQUIRE(ev_schema.DeclareColumn("spacepoints", SpacePoint::kTypeName) != kInvalidSlotId);
+
+    auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
+    REQUIRE(muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR,
+                                                                      *geom, err));
+    ConditionsBundle cond;
+    cond.detector_model = "shentie";
+    cond.geometry = geom;
+
+    StageConfig ev_cfg{.id = "ev_builder", .type = "TriggerEventBuilder"};
+    ev_cfg.params.Set("events_per_frame", "2");
+    ev_cfg.params.Set("window_triggers", "4");
+    REQUIRE(ev_builder->Configure(ev_cfg, cond, ev_schema, err));
+
+    StageConfig sp_cfg{.id = "spb", .type = "PlanarSpacePointBuilder"};
+    REQUIRE(spb->Configure(sp_cfg, cond, ev_schema, err));
+
+    BatchFrame in_frame(ev_schema);
+    auto& in_cl = in_frame.MutableColumn<Cluster1D>(ev_schema.FindSlot("clusters"));
+    // Event 1: clean 3-layer cosmic muon (6 clusters, 2 strips each).
+    for (int l = 0; l < 3; ++l) {
+      for (char ax : {'X', 'Y'}) {
+        Cluster1D c{};
+        c.event_key = 100U;
+        c.trigger_id = 100U;
+        c.unwrapped_ticks = 1000U;
+        c.layer = static_cast<std::int8_t>(l);
+        c.axis = ax;
+        c.pos_local_mm = 10.0f;
+        c.pos_sigma_mm = 0.5f;
+        c.total_charge_fc = 60.0f;
+        c.strip_count = 2U;
+        in_cl.push_back(c);
+      }
+    }
+    // Event 2: coherent microphonics burst (20 clusters on L0 X, L1 Y, and L2 X = 3 saturated planes).
+    for (int i = 0; i < 20; ++i) {
+      Cluster1D cx{};
+      cx.event_key = 101U;
+      cx.trigger_id = 101U;
+      cx.unwrapped_ticks = 2000U;
+      cx.layer = 0;
+      cx.axis = 'X';
+      cx.pos_local_mm = static_cast<float>(i * 8 - 80);
+      cx.pos_sigma_mm = 0.5f;
+      cx.total_charge_fc = 40.0f;
+      cx.strip_count = 4U;
+      in_cl.push_back(cx);
+
+      Cluster1D cy = cx;
+      cy.layer = 1;
+      cy.axis = 'Y';
+      in_cl.push_back(cy);
+
+      Cluster1D cz = cx;
+      cz.layer = 2;
+      cz.axis = 'X';
+      in_cl.push_back(cz);
+    }
+    in_frame.CommitSlotWritten(ev_schema.FindSlot("clusters"));
+
+    FrameDepot ev_depot(4U, ev_schema, DepotKind::kEvent);
+    NodeMetrics ev_metrics("ev_builder", "TriggerEventBuilder", MetricsMode::kBasic);
+    std::vector<FrameLease> emitted;
+    StageExecContext ev_ctx{};
+    ev_ctx.event_depot = &ev_depot;
+    ev_ctx.metrics = &ev_metrics;
+
+    // Emit via explicit FlushWindowed since events_per_frame=2 and window stays open otherwise.
+    auto lease = ev_depot.AcquireOrGrow();
+    lease->MutableColumn<Cluster1D>(ev_schema.FindSlot("clusters")) = in_cl;
+    lease->CommitSlotWritten(ev_schema.FindSlot("clusters"));
+    REQUIRE(ev_builder->ProcessWindowed(lease, emitted, ev_ctx, err));
+    REQUIRE(ev_builder->FlushWindowed(emitted, ev_ctx, err));
+    REQUIRE(emitted.size() == 1U);
+
+    auto& ev_frame = *emitted[0];
+    const auto& evs = ev_frame.ConstColumn<EventHeader>(ev_schema.FindSlot("events"));
+    REQUIRE(evs.size() == 2U);
+    REQUIRE((evs[0].event_status & kEventStatusCoherentBurst) == 0U);
+    REQUIRE((evs[1].event_status & kEventStatusCoherentBurst) != 0U);
+
+    NodeMetrics sp_metrics("spb", "PlanarSpacePointBuilder", MetricsMode::kBasic);
+    StageExecContext sp_ctx{};
+    sp_ctx.metrics = &sp_metrics;
+    REQUIRE(spb->Process(ev_frame, sp_ctx, err));
+    const auto& sps = ev_frame.ConstColumn<SpacePoint>(ev_schema.FindSlot("spacepoints"));
+    REQUIRE(sps.EventCount() == 2U);
+    REQUIRE(sps.event_slice(0U).size == 9U);  // 3 2D + 6 single-axis 1D fallback points
+    REQUIRE(sps.event_slice(1U).size == 0U);  // Vetoed burst event
+
+    // When veto_coherent_bursts=false, the burst event still produces spacepoints.
+    sp_cfg.params.Set("veto_coherent_bursts", "false");
+    REQUIRE(spb->Configure(sp_cfg, cond, ev_schema, err));
+    REQUIRE(spb->Process(ev_frame, sp_ctx, err));
+    const auto& sps_noveto = ev_frame.ConstColumn<SpacePoint>(ev_schema.FindSlot("spacepoints"));
+    REQUIRE(sps_noveto.EventCount() == 2U);
+    REQUIRE(sps_noveto.event_slice(1U).size > 0U);
   }
 
   fs::remove_all(scratch);

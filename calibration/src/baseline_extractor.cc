@@ -427,17 +427,26 @@ BaselineExtractionResult BaselineExtractor::Extract(
     }
   }
 
-  // Compute frames_per_adm_min across observed active ADMs (or map ADMs).
+  // Compute frames_per_adm_min across connected ADMs in channel_map (handling sparse/dead
+  // optical links such as ADMs {1, 2, 3} with link 0 unconnected), or across observed ADMs.
   std::uint32_t min_frames_adm = std::numeric_limits<std::uint32_t>::max();
   bool any_adm = false;
   if (channel_map != nullptr && channel_map->adm_count() > 0U) {
-    const std::uint32_t limit = std::min<std::uint32_t>(
-        channel_map->adm_count(), static_cast<std::uint32_t>(collector.adm_frame_counts().size()));
-    for (std::uint32_t a = 0; a < limit; ++a) {
-      min_frames_adm = std::min(min_frames_adm, collector.adm_frame_counts()[a]);
-      any_adm = true;
+    const std::size_t n_counts = collector.adm_frame_counts().size();
+    std::vector<bool> connected_adm(n_counts, false);
+    for (const auto& entry : channel_map->entries()) {
+      if (entry.connected && entry.adm < n_counts) {
+        connected_adm[entry.adm] = true;
+      }
     }
-  } else {
+    for (std::uint32_t a = 0; a < static_cast<std::uint32_t>(n_counts); ++a) {
+      if (connected_adm[a]) {
+        min_frames_adm = std::min(min_frames_adm, collector.adm_frame_counts()[a]);
+        any_adm = true;
+      }
+    }
+  }
+  if (!any_adm) {
     for (std::uint32_t cnt : collector.adm_frame_counts()) {
       if (cnt > 0U) {
         min_frames_adm = std::min(min_frames_adm, cnt);

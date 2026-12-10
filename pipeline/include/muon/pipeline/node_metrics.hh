@@ -163,6 +163,20 @@ class NodeMetrics {
                       double max_val,
                       std::size_t n_bins);
 
+  void ObservePhysicsBatch(std::string_view hist_name,
+                           const double* values,
+                           std::size_t count,
+                           double min_val,
+                           double max_val,
+                           std::size_t n_bins);
+
+  void ObservePhysicsBatch(std::string_view hist_name,
+                           const float* values,
+                           std::size_t count,
+                           double min_val,
+                           double max_val,
+                           std::size_t n_bins);
+
   void SetOutputColumns(std::vector<std::pair<std::string, std::string>> cols);
   void RecordOutputColumnRows(std::size_t col_idx, std::uint64_t rows) noexcept;
 

@@ -43,6 +43,7 @@ class CommonModeFilter final : public muon::pipeline::IStage {
     std::vector<float> chip_offsets{};
     std::vector<float> vals{};
     std::vector<std::uint64_t> burst_events{};
+    std::vector<float> hist_vals{};
   };
 
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};

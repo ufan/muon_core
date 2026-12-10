@@ -90,6 +90,13 @@ bool ClusterCentroidFitter::Process(BatchFrame& frame,
     return 1.0;
   };
 
+  const bool track_hist =
+      (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist);
+  std::vector<float> hist_vals;
+  if (track_hist) {
+    hist_vals.reserve(n_cl);
+  }
+
   for (std::size_t ci = 0U; ci < n_cl; ++ci) {
     Cluster1D c = in_rows[ci];
     if (hits != nullptr && c.hit_count > 0U &&
@@ -254,10 +261,13 @@ bool ClusterCentroidFitter::Process(BatchFrame& frame,
 
     out.push_back(c);
 
-    if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
-      ctx.metrics->ObservePhysics("cluster_strip_count", static_cast<double>(c.strip_count), 0.0,
-                                  32.0, 32U);
+    if (track_hist) {
+      hist_vals.push_back(static_cast<float>(c.strip_count));
     }
+  }
+  if (track_hist && !hist_vals.empty()) {
+    ctx.metrics->ObservePhysicsBatch("cluster_strip_count", hist_vals.data(), hist_vals.size(),
+                                     0.0, 32.0, 32U);
   }
   return true;
 }

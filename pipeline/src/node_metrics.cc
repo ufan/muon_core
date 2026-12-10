@@ -281,12 +281,20 @@ void NodeMetrics::ObservePhysics(std::string_view hist_name,
                                  double min_val,
                                  double max_val,
                                  std::size_t n_bins) {
-  if (impl_->mode.load(std::memory_order_relaxed) != MetricsMode::kPhysicsHist ||
-      !std::isfinite(value)) {
-    return;
-  }
+  ObservePhysicsBatch(hist_name, &value, 1U, min_val, max_val, n_bins);
+}
+
+namespace {
+
+template <typename SampleT>
+void ObservePhysicsBatchImpl(WorkerStats& ws,
+                             std::string_view hist_name,
+                             const SampleT* values,
+                             std::size_t count,
+                             double min_val,
+                             double max_val,
+                             std::size_t n_bins) {
   const std::size_t safe_bins = std::max<std::size_t>(1U, n_bins);
-  auto& ws = impl_->workers.local();
   std::lock_guard<std::mutex> lock(ws.hist_mu);
   const std::string key(hist_name);
   auto it = ws.hists.find(key);
@@ -295,7 +303,43 @@ void NodeMetrics::ObservePhysics(std::string_view hist_name,
                                  MakePhysicsHist1D(safe_bins, min_val, max_val)};
     it = ws.hists.emplace(key, std::move(entry)).first;
   }
-  it->second.hist(value);
+  auto& h = it->second.hist;
+  for (std::size_t i = 0U; i < count; ++i) {
+    const double v = static_cast<double>(values[i]);
+    if (std::isfinite(v)) {
+      h(v);
+    }
+  }
+}
+
+}  // namespace
+
+void NodeMetrics::ObservePhysicsBatch(std::string_view hist_name,
+                                      const double* values,
+                                      std::size_t count,
+                                      double min_val,
+                                      double max_val,
+                                      std::size_t n_bins) {
+  if (values == nullptr || count == 0U ||
+      impl_->mode.load(std::memory_order_relaxed) != MetricsMode::kPhysicsHist) {
+    return;
+  }
+  ObservePhysicsBatchImpl(impl_->workers.local(), hist_name, values, count, min_val, max_val,
+                          n_bins);
+}
+
+void NodeMetrics::ObservePhysicsBatch(std::string_view hist_name,
+                                      const float* values,
+                                      std::size_t count,
+                                      double min_val,
+                                      double max_val,
+                                      std::size_t n_bins) {
+  if (values == nullptr || count == 0U ||
+      impl_->mode.load(std::memory_order_relaxed) != MetricsMode::kPhysicsHist) {
+    return;
+  }
+  ObservePhysicsBatchImpl(impl_->workers.local(), hist_name, values, count, min_val, max_val,
+                          n_bins);
 }
 
 void NodeMetrics::SetOutputColumns(std::vector<std::pair<std::string, std::string>> cols) {
