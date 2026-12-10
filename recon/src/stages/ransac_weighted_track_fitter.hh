@@ -5,8 +5,13 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
+
+#include <tbb/enumerable_thread_specific.h>
 
 #include "muon/conditions/detector_geometry.hh"
+#include "muon/edm/canonical_tracks.hh"
 #include "muon/pipeline/stage.hh"
 #include "muon/recon/track_quality_scorer.hh"
 
@@ -39,9 +44,52 @@ class RansacWeightedTrackFitter final : public muon::pipeline::IStage {
   bool allow_single_missing_plane_{true};
   std::uint64_t seed_{0x9E3779B97F4A7C15ULL};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  struct PrecomputedPt {
+    const muon::edm::SpacePoint* ptr{nullptr};
+    double x{0.0};
+    double y{0.0};
+    double z{0.0};
+    double ca{0.0};
+    double sa{0.0};
+    std::uint64_t layer_bit{0ULL};
+    int sel_key{0};
+    std::int8_t planar_layer{-1};
+    std::uint8_t kind{3U};  // 0=2D, 1=1DX, 2=1DY, 3=ignored
+    bool is_1d{false};
+    bool has_x{false};
+    bool has_y{false};
+  };
+
+  struct LayerSelection {
+    int key{0};
+    const PrecomputedPt* best_2d{nullptr};
+    double err_2d_sq{1e36};
+    const PrecomputedPt* best_1dx{nullptr};
+    double err_1dx{1e18};
+    const PrecomputedPt* best_1dy{nullptr};
+    double err_1dy{1e18};
+  };
+
+  struct SeenConsensus {
+    std::uint64_t hash{0ULL};
+    std::size_t offset{0U};
+    std::size_t len{0U};
+  };
+
+  struct RansacScratch {
+    std::vector<PrecomputedPt> pre_pts{};
+    std::vector<const muon::edm::SpacePoint*> anchors{};
+    std::vector<std::pair<const muon::edm::SpacePoint*, const muon::edm::SpacePoint*>> pairs{};
+    std::vector<const muon::edm::SpacePoint*> consensus{};
+    std::vector<LayerSelection> fallback_selections{};
+    std::vector<SeenConsensus> seen_consensus{};
+    std::vector<const muon::edm::SpacePoint*> seen_pool{};
+  };
+
   std::string scorer_name_{"analytic_baseline"};
   double scorer_threshold_{std::numeric_limits<double>::quiet_NaN()};
   std::unique_ptr<ITrackQualityScorer> scorer_{};
+  mutable tbb::enumerable_thread_specific<RansacScratch> tls_scratch_{};
 };
 
 void RegisterRansacWeightedTrackFitterStage();

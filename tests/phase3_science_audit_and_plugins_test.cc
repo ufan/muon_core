@@ -1262,5 +1262,96 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
     REQUIRE(sps_noveto.event_slice(1U).size > 0U);
   }
 
+  // RansacWeightedTrackFitter lossless pruning & deduplication under high-multiplicity clutter.
+  {
+    auto fitter = StageRegistry::Instance().Create("RansacWeightedTrackFitter");
+    REQUIRE(fitter != nullptr);
+
+    BatchSchema rf_schema;
+    REQUIRE(rf_schema.DeclareColumn("events", EventHeader::kTypeName) != kInvalidSlotId);
+    REQUIRE(rf_schema.DeclareColumn("spacepoints", SpacePoint::kTypeName) != kInvalidSlotId);
+    REQUIRE(rf_schema.DeclareColumn("tracks", Track::kTypeName) != kInvalidSlotId);
+
+    auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
+    REQUIRE(muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR,
+                                                                      *geom, err));
+    ConditionsBundle cond;
+    cond.detector_model = "shentie";
+    cond.geometry = geom;
+
+    StageConfig rf_cfg{.id = "rf", .type = "RansacWeightedTrackFitter"};
+    rf_cfg.params.Set("min_layers", "3");
+    rf_cfg.params.Set("max_rmse_mm", "3.0");
+    REQUIRE(fitter->Configure(rf_cfg, cond, rf_schema, err));
+
+    BatchFrame bf(rf_schema);
+    auto& evs = bf.MutableColumn<EventHeader>(rf_schema.FindSlot("events"));
+    auto& sps = bf.MutableColumn<SpacePoint>(rf_schema.FindSlot("spacepoints"));
+
+    EventHeader eh{};
+    eh.event_key = 500U;
+    eh.trigger_id = 500U;
+    eh.t0_ns = 123456789ULL;
+    evs.push_back(eh);
+
+    const double true_x0 = 15.0;
+    const double true_y0 = -20.0;
+    const double true_kx = 0.08;
+    const double true_ky = -0.05;
+    std::mt19937_64 rng(2026ULL);
+    std::uniform_real_distribution<double> noise_xy(-180.0, 180.0);
+
+    sps.begin_event();
+    for (int l = 0; l < 3; ++l) {
+      const double z = geom->Layer(l)->z_mm;
+      // 1 true muon spacepoint
+      SpacePoint sp{};
+      sp.event_key = 500U;
+      sp.trigger_id = 500U;
+      sp.layer = static_cast<std::int8_t>(l);
+      sp.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
+      sp.x_mm = true_x0 + true_kx * z;
+      sp.y_mm = true_y0 + true_ky * z;
+      sp.z_mm = z;
+      sp.cov_xx = 0.25f;
+      sp.cov_yy = 0.25f;
+      sp.cov_zz = 0.25f;
+      sp.x_charge_fc = 45.0f;
+      sp.y_charge_fc = 45.0f;
+      sp.charge_fc = 90.0f;
+      sp.x_max_sn = 15.0f;
+      sp.y_max_sn = 15.0f;
+      sp.x_cluster_size = 2U;
+      sp.y_cluster_size = 2U;
+      sps.push_back(sp);
+
+      // 8 random noise 2D spacepoints per layer -> 27 anchors (> 200 pairs)
+      for (int n = 0; n < 8; ++n) {
+        SpacePoint nsp = sp;
+        nsp.x_mm = noise_xy(rng);
+        nsp.y_mm = noise_xy(rng);
+        nsp.x_charge_fc = 20.0f;
+        nsp.y_charge_fc = 20.0f;
+        nsp.charge_fc = 40.0f;
+        sps.push_back(nsp);
+      }
+    }
+    sps.end_event();
+    bf.CommitSlotWritten(rf_schema.FindSlot("events"));
+    bf.CommitSlotWritten(rf_schema.FindSlot("spacepoints"));
+
+    StageExecContext rf_ctx{};
+    REQUIRE(fitter->Process(bf, rf_ctx, err));
+    const auto& tracks = bf.ConstColumn<Track>(rf_schema.FindSlot("tracks"));
+    REQUIRE(tracks.size() == 1U);
+    REQUIRE(tracks[0].n_layers_x == 3U);
+    REQUIRE(tracks[0].n_layers_y == 3U);
+    REQUIRE(tracks[0].x0_mm == Catch::Approx(true_x0).margin(0.05));
+    REQUIRE(tracks[0].y0_mm == Catch::Approx(true_y0).margin(0.05));
+    REQUIRE(tracks[0].kx == Catch::Approx(true_kx).margin(1e-3));
+    REQUIRE(tracks[0].ky == Catch::Approx(true_ky).margin(1e-3));
+    REQUIRE(tracks[0].t0_ns == 123456789ULL);
+  }
+
   fs::remove_all(scratch);
 }

@@ -211,6 +211,10 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
     }
   }
 
+  if (scratch.det_seeds.empty() && scratch.elec_seeds.empty()) {
+    return true;
+  }
+
   std::sort(scratch.det_seeds.begin(), scratch.det_seeds.end());
   scratch.det_seeds.erase(std::unique(scratch.det_seeds.begin(), scratch.det_seeds.end()),
                           scratch.det_seeds.end());

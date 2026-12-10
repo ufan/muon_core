@@ -105,21 +105,33 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
   fit_opts.frame_id = kTrackFrameDetector;
   fit_opts.geometry = geom_.get();
 
-  std::vector<const SpacePoint*> anchors;
-  std::vector<const SpacePoint*> all_pts;
-  std::vector<std::pair<const SpacePoint*, const SpacePoint*>> pairs;
-  std::vector<const SpacePoint*> consensus;
+  auto& sc = tls_scratch_.local();
+  auto& pre_pts = sc.pre_pts;
+  auto& anchors = sc.anchors;
+  auto& pairs = sc.pairs;
+  auto& consensus = sc.consensus;
+  auto& fallback_selections = sc.fallback_selections;
+  auto& seen_consensus = sc.seen_consensus;
+  auto& seen_pool = sc.seen_pool;
 
-  struct LayerSelection {
-    int key{0};
-    const SpacePoint* best_2d{nullptr};
-    double err_2d{1e18};
-    const SpacePoint* best_1dx{nullptr};
-    double err_1dx{1e18};
-    const SpacePoint* best_1dy{nullptr};
-    double err_1dy{1e18};
+  auto popcnt64 = [](std::uint64_t mask) noexcept -> std::size_t {
+#if defined(__GNUC__) || defined(__clang__)
+    return static_cast<std::size_t>(__builtin_popcountll(mask));
+#else
+    std::size_t c = 0U;
+    while (mask != 0ULL) {
+      c += static_cast<std::size_t>(mask & 1ULL);
+      mask >>= 1U;
+    }
+    return c;
+#endif
   };
-  std::vector<LayerSelection> selections;
+
+  constexpr double kHalfPi = 0.5 * kPi;
+  const double thresh = inlier_threshold_mm_;
+  const double thresh_sq = thresh * thresh;
+  std::array<LayerSelection, 16> planar_sels{};
+  std::array<std::uint8_t, 16> planar_order{};
 
   const std::size_t n_ev = sp_tbl.EventCount();
   for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
@@ -128,19 +140,90 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
       continue;
     }
 
+    pre_pts.clear();
     anchors.clear();
-    all_pts.clear();
+    pre_pts.reserve(slice.size);
     anchors.reserve(slice.size);
-    all_pts.reserve(slice.size);
+    bool all_fast_planar = true;
+
     for (const auto& sp : slice) {
-      all_pts.push_back(&sp);
-      if ((sp.quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY)) == 0U &&
-          sp.cov_xx < 1e4f && sp.cov_yy < 1e4f) {
-        anchors.push_back(&sp);
+      const bool single_x = (sp.quality_flags & kSpacePointSingleAxisX) != 0U;
+      const bool single_y = (sp.quality_flags & kSpacePointSingleAxisY) != 0U;
+      const bool proj_1d = (sp.quality_flags & kSpacePoint1DProjected) != 0U;
+      const bool is_tpc = (sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kTpcPad));
+
+      PrecomputedPt pt{};
+      pt.ptr = &sp;
+      pt.x = sp.x_mm;
+      pt.y = sp.y_mm;
+      pt.z = sp.z_mm;
+
+      if (is_tpc) {
+        const std::int64_t raw = static_cast<std::int64_t>(std::llround(sp.z_mm / 4.0));
+        const int z_bucket = static_cast<int>(raw);
+        pt.sel_key = (static_cast<int>(sp.layer) << 16) ^ (z_bucket & 0xFFFF);
+        const std::uint64_t bucket = static_cast<std::uint64_t>((raw % 48LL + 48LL) % 48LL);
+        pt.layer_bit = 1ULL << (16U + static_cast<unsigned>(bucket));
+        pt.planar_layer = -1;
+        all_fast_planar = false;
+      } else {
+        pt.sel_key = static_cast<int>(sp.layer) << 16;
+        if (sp.layer >= 0 && sp.layer < 16) {
+          pt.layer_bit = 1ULL << static_cast<unsigned>(sp.layer);
+          pt.planar_layer = sp.layer;
+        } else {
+          pt.layer_bit = 1ULL << 63U;
+          pt.planar_layer = -1;
+          all_fast_planar = false;
+        }
       }
+
+      if (!proj_1d && !single_x && !single_y && sp.cov_xx < 1e4f && sp.cov_yy < 1e4f) {
+        pt.is_1d = false;
+        pt.has_x = true;
+        pt.has_y = true;
+      } else if (proj_1d) {
+        pt.is_1d = true;
+        const double alpha = static_cast<double>(sp.meas_angle_rad);
+        pt.ca = std::cos(alpha);
+        pt.sa = std::sin(alpha);
+        pt.has_x = (std::fabs(pt.ca) >= 0.5);
+        pt.has_y = (std::fabs(pt.sa) >= 0.5);
+      } else if (single_x || (sp.cov_xx < 1e4f && sp.cov_yy >= 1e4f)) {
+        pt.is_1d = true;
+        pt.ca = 1.0;
+        pt.sa = 0.0;
+        pt.has_x = true;
+        pt.has_y = false;
+      } else if (single_y || (sp.cov_yy < 1e4f && sp.cov_xx >= 1e4f)) {
+        pt.is_1d = true;
+        pt.ca = 0.0;
+        pt.sa = 1.0;
+        pt.has_x = false;
+        pt.has_y = true;
+      } else {
+        pt.is_1d = false;
+        pt.has_x = (sp.cov_xx < 1e4f);
+        pt.has_y = (sp.cov_yy < 1e4f);
+      }
+
+      if (!single_x && !single_y && sp.cov_xx < 1e4f && sp.cov_yy < 1e4f) {
+        pt.kind = 0U;
+        anchors.push_back(&sp);
+      } else if (single_x || (sp.cov_xx < 1e4f && sp.cov_yy >= 1e4f)) {
+        pt.kind = 1U;
+      } else if (single_y || (sp.cov_yy < 1e4f && sp.cov_xx >= 1e4f)) {
+        pt.kind = 2U;
+      } else {
+        pt.kind = 3U;
+      }
+      pre_pts.push_back(pt);
     }
     if (anchors.size() < 2U) {
-      anchors = all_pts;
+      anchors.clear();
+      for (const auto& pt : pre_pts) {
+        anchors.push_back(pt.ptr);
+      }
     }
 
     pairs.clear();
@@ -173,64 +256,179 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
     std::size_t best_planes = 0U;
     std::size_t best_inliers = 0U;
     double best_score = std::numeric_limits<double>::max();
+    seen_consensus.clear();
+    seen_pool.clear();
 
     auto evaluate_hypothesis = [&](double x0, double kx, double y0, double ky) {
-      selections.clear();
-      auto find_or_make_sel = [&](int key) -> LayerSelection& {
-        for (auto& s : selections) {
-          if (s.key == key) return s;
+      std::uint16_t active_mask = 0U;
+      std::size_t n_sels = 0U;
+      if (!all_fast_planar) {
+        fallback_selections.clear();
+      }
+
+      auto get_sel = [&](const PrecomputedPt& pt) noexcept -> LayerSelection& {
+        if (all_fast_planar) {
+          const auto l = static_cast<std::uint8_t>(pt.planar_layer);
+          const auto bit = static_cast<std::uint16_t>(1U << l);
+          if ((active_mask & bit) == 0U) {
+            active_mask |= bit;
+            planar_order[n_sels++] = l;
+            planar_sels[l] = LayerSelection{pt.sel_key};
+          }
+          return planar_sels[l];
         }
-        selections.push_back(LayerSelection{key});
-        return selections.back();
+        for (auto& s : fallback_selections) {
+          if (s.key == pt.sel_key) return s;
+        }
+        fallback_selections.push_back(LayerSelection{pt.sel_key});
+        return fallback_selections.back();
       };
 
-      for (const SpacePoint* p : all_pts) {
-        const double err = ComputeSpacePointLineResidualMm(*p, x0, kx, y0, ky);
-        if (err > inlier_threshold_mm_) {
+      for (const auto& pt : pre_pts) {
+        if (pt.kind == 3U) {
           continue;
         }
-        const int z_bucket =
-            (p->subdet_kind == static_cast<std::uint8_t>(SubdetKind::kTpcPad))
-                ? static_cast<int>(std::llround(p->z_mm / 4.0))
-                : 0;
-        const int key = (static_cast<int>(p->layer) << 16) ^ (z_bucket & 0xFFFF);
-        auto& sel = find_or_make_sel(key);
-
-        const bool single_x = (p->quality_flags & kSpacePointSingleAxisX) != 0U;
-        const bool single_y = (p->quality_flags & kSpacePointSingleAxisY) != 0U;
-        if (!single_x && !single_y && p->cov_xx < 1e4f && p->cov_yy < 1e4f) {
-          if (err < sel.err_2d) {
-            sel.err_2d = err;
-            sel.best_2d = p;
+        const double dx = pt.x - (x0 + kx * pt.z);
+        const double dy = pt.y - (y0 + ky * pt.z);
+        if (!pt.is_1d) {
+          if (std::fabs(dx) > thresh || std::fabs(dy) > thresh) {
+            continue;
           }
-        } else if (single_x || (p->cov_xx < 1e4f && p->cov_yy >= 1e4f)) {
-          if (err < sel.err_1dx) {
-            sel.err_1dx = err;
-            sel.best_1dx = p;
+          const double err_sq = dx * dx + dy * dy;
+          if (err_sq > thresh_sq) {
+            continue;
           }
-        } else if (single_y || (p->cov_yy < 1e4f && p->cov_xx >= 1e4f)) {
-          if (err < sel.err_1dy) {
-            sel.err_1dy = err;
-            sel.best_1dy = p;
+          auto& sel = get_sel(pt);
+          if (pt.kind == 0U) {
+            if (err_sq < sel.err_2d_sq) {
+              sel.err_2d_sq = err_sq;
+              sel.best_2d = &pt;
+            }
+          } else {
+            const double err = std::sqrt(err_sq);
+            if (pt.kind == 1U) {
+              if (err < sel.err_1dx) {
+                sel.err_1dx = err;
+                sel.best_1dx = &pt;
+              }
+            } else {
+              if (err < sel.err_1dy) {
+                sel.err_1dy = err;
+                sel.best_1dy = &pt;
+              }
+            }
+          }
+        } else {
+          const double err = std::fabs(pt.ca * dx + pt.sa * dy);
+          if (err > thresh) {
+            continue;
+          }
+          auto& sel = get_sel(pt);
+          if (pt.kind == 0U) {
+            const double err_sq = err * err;
+            if (err_sq < sel.err_2d_sq) {
+              sel.err_2d_sq = err_sq;
+              sel.best_2d = &pt;
+            }
+          } else if (pt.kind == 1U) {
+            if (err < sel.err_1dx) {
+              sel.err_1dx = err;
+              sel.best_1dx = &pt;
+            }
+          } else {
+            if (err < sel.err_1dy) {
+              sel.err_1dy = err;
+              sel.best_1dy = &pt;
+            }
           }
         }
+      }
+
+      if (!all_fast_planar) {
+        n_sels = fallback_selections.size();
+      }
+      if (n_sels == 0U) {
+        return;
       }
 
       // Enforce 1-measurement-per-(layer, axis) uniqueness: prefer full 2D SpacePoint on a layer
       // when in-road; otherwise fall back to non-overlapping 1D X / 1D Y measurements (MED-13).
       consensus.clear();
-      consensus.reserve(selections.size() + 2U);
-      for (const auto& sel : selections) {
+      std::uint64_t cand_x_mask = 0ULL;
+      std::uint64_t cand_y_mask = 0ULL;
+      auto emit_sel = [&](const LayerSelection& sel) noexcept {
         if (sel.best_2d != nullptr) {
-          consensus.push_back(sel.best_2d);
+          consensus.push_back(sel.best_2d->ptr);
+          if (sel.best_2d->has_x) cand_x_mask |= sel.best_2d->layer_bit;
+          if (sel.best_2d->has_y) cand_y_mask |= sel.best_2d->layer_bit;
         } else {
-          if (sel.best_1dx != nullptr) consensus.push_back(sel.best_1dx);
-          if (sel.best_1dy != nullptr) consensus.push_back(sel.best_1dy);
+          if (sel.best_1dx != nullptr) {
+            consensus.push_back(sel.best_1dx->ptr);
+            if (sel.best_1dx->has_x) cand_x_mask |= sel.best_1dx->layer_bit;
+            if (sel.best_1dx->has_y) cand_y_mask |= sel.best_1dx->layer_bit;
+          }
+          if (sel.best_1dy != nullptr) {
+            consensus.push_back(sel.best_1dy->ptr);
+            if (sel.best_1dy->has_x) cand_x_mask |= sel.best_1dy->layer_bit;
+            if (sel.best_1dy->has_y) cand_y_mask |= sel.best_1dy->layer_bit;
+          }
+        }
+      };
+      if (all_fast_planar) {
+        for (std::size_t si = 0U; si < n_sels; ++si) {
+          emit_sel(planar_sels[planar_order[si]]);
+        }
+      } else {
+        for (const auto& sel : fallback_selections) {
+          emit_sel(sel);
         }
       }
       if (consensus.size() < 2U) {
         return;
       }
+
+      // Gate 1: exact layer requirement & dominance pruning before 2-pass 4x4 WLS.
+      const std::size_t cand_nx = popcnt64(cand_x_mask);
+      const std::size_t cand_ny = popcnt64(cand_y_mask);
+      const bool full_ok = (cand_nx >= min_layers_ && cand_ny >= min_layers_);
+      const bool miss_ok =
+          allow_single_missing_plane_ && min_layers_ >= 3U &&
+          ((cand_nx >= min_layers_ && cand_ny + 1U >= min_layers_) ||
+           (cand_ny >= min_layers_ && cand_nx + 1U >= min_layers_));
+      if (!full_ok && !miss_ok) {
+        return;
+      }
+      const std::size_t cand_planes = cand_nx + cand_ny;
+      if (found_best) {
+        if (cand_planes < best_planes ||
+            (cand_planes == best_planes && n_sels < best_inliers)) {
+          return;
+        }
+      }
+
+      // Gate 2: exact consensus pointer-tuple deduplication across anchor pairs.
+      std::uint64_t h = 14695981039346656037ULL;
+      for (const SpacePoint* cp : consensus) {
+        h ^= static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(cp));
+        h *= 1099511628211ULL;
+      }
+      for (const auto& entry : seen_consensus) {
+        if (entry.hash == h && entry.len == consensus.size()) {
+          bool same = true;
+          for (std::size_t k = 0U; k < entry.len; ++k) {
+            if (seen_pool[entry.offset + k] != consensus[k]) {
+              same = false;
+              break;
+            }
+          }
+          if (same) {
+            return;
+          }
+        }
+      }
+      const std::size_t pool_off = seen_pool.size();
+      seen_pool.insert(seen_pool.end(), consensus.begin(), consensus.end());
+      seen_consensus.push_back(SeenConsensus{h, pool_off, consensus.size()});
 
       Track refit{};
       if (!FitCoupled3dTrackFromPoints(consensus, fit_opts, refit)) {
@@ -248,17 +446,18 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
           static_cast<std::size_t>(refit.n_layers_x) + static_cast<std::size_t>(refit.n_layers_y);
       const double rmse_tot = std::hypot(refit.rmse_x_mm, refit.rmse_y_mm);
       const bool better = !found_best || n_planes > best_planes ||
-                          (n_planes == best_planes && selections.size() > best_inliers) ||
-                          (n_planes == best_planes && selections.size() == best_inliers &&
+                          (n_planes == best_planes && n_sels > best_inliers) ||
+                          (n_planes == best_planes && n_sels == best_inliers &&
                            rmse_tot < best_score);
       if (better) {
         found_best = true;
         best_planes = n_planes;
-        best_inliers = selections.size();
+        best_inliers = n_sels;
         best_score = rmse_tot;
         best_track = refit;
       }
     };
+    (void)kHalfPi;
 
     for (const auto& [pa, pb] : pairs) {
       const double dz = pb->z_mm - pa->z_mm;
