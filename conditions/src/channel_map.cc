@@ -685,8 +685,11 @@ bool LoadChannelMapFromLegacySiteDir(const std::string& legacy_site_dir,
   bool heterogeneous_adms = false;
   for (std::uint32_t adm = 0U; adm < adm_count; ++adm) {
     const auto it = link_chips_per_idx.find(static_cast<std::uint8_t>(adm));
-    const std::uint32_t c_per_idx = (it != link_chips_per_idx.end()) ? it->second : 3U;
-    chips_per_adm_list[adm] = (adm_max_idx[adm] + 1U) * c_per_idx;
+    if (it != link_chips_per_idx.end()) {
+      chips_per_adm_list[adm] = (adm_max_idx[adm] + 1U) * it->second;
+    } else {
+      chips_per_adm_list[adm] = (max_active_idx + 1U) * 3U;
+    }
     chips_per_adm = std::max(chips_per_adm, chips_per_adm_list[adm]);
     if (adm > 0U && chips_per_adm_list[adm] != chips_per_adm_list[0]) {
       heterogeneous_adms = true;

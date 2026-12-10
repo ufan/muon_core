@@ -1085,6 +1085,14 @@ class TrackingStatisticalQc final : public IQcComponent {
         for (std::size_t l = 0U; l < n_layers_; ++l) {
           if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
           const SpacePoint* sp = best_sp_scratch_[l];
+          // Restrict pulls to calib_core_box_mm (matching CosmicTrackAligner & LayerParameterTuner)
+          // so perimeter drift-field distortion and edge hot-strips never bias pull statistics.
+          if (geom_) {
+            double lx = sp->x_mm;
+            double ly = sp->y_mm;
+            geom_->GlobalToLocalMm(sp->layer, sp->x_mm, sp->y_mm, lx, ly);
+            if (!geom_->WithinCalibCoreBox(sp->layer, lx, ly)) continue;
+          }
           const double dz = sp->z_mm - tr.ref_z_mm;
           const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
           const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);
@@ -1389,6 +1397,12 @@ class AlignmentResidualQc final : public IQcComponent {
       for (std::size_t l = 0U; l < n_layers_; ++l) {
         if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
         const SpacePoint* sp = best_sp[l];
+        if (geom_) {
+          double lx = sp->x_mm;
+          double ly = sp->y_mm;
+          geom_->GlobalToLocalMm(sp->layer, sp->x_mm, sp->y_mm, lx, ly);
+          if (!geom_->WithinCalibCoreBox(sp->layer, lx, ly)) continue;
+        }
         const double dz = sp->z_mm - tr.ref_z_mm;
         const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
         const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);

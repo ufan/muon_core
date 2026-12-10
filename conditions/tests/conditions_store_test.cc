@@ -22,6 +22,7 @@
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
 #include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/detector_geometry.hh"
 #include "muon/conditions/schema_validator.hh"
 #include "muon/conditions/tabular_csv.hh"
 
@@ -744,6 +745,51 @@ void TestForkSigkillCrashRecovery(const std::string& scratch_dir) {
   }
 }
 
+void TestDeadLinkZeroLegacySiteDir(const std::string& scratch_dir) {
+  const std::string site_dir = scratch_dir + "/dead_link0_site";
+  const std::string cm_dir = site_dir + "/channel_mapping";
+  ::mkdir(site_dir.c_str(), 0755);
+  ::mkdir(cm_dir.c_str(), 0755);
+
+  {
+    std::ofstream zfs(site_dir + "/z_position.csv");
+    zfs << "150,0,-147\n";
+  }
+  {
+    std::ofstream lfs(site_dir + "/link_mapping.csv");
+    lfs << "link,idx,layer,is_x,is_pos,lsb,width,offset\n"
+        << "0,0,-1,-1,-1,-1,-1,-1\n"
+        << "0,1,-1,-1,-1,-1,-1,-1\n"
+        << "1,0,0,0,1,15,1.6,-204\n"
+        << "1,1,0,1,1,15,1.6,-204\n"
+        << "2,0,1,0,1,15,1.6,-204\n"
+        << "2,1,1,1,1,15,1.6,-204\n"
+        << "3,0,2,0,1,15,1.6,-204\n"
+        << "3,1,2,1,0,15,1.6,-204\n";
+  }
+  for (int link = 1; link <= 3; ++link) {
+    std::ofstream cfs(cm_dir + "/" + std::to_string(link) + ".csv");
+    for (int ch = 0; ch < 256; ++ch) {
+      cfs << ch << "," << ch << "\n";
+    }
+  }
+
+  muon::conditions::DetectorGeometry geom;
+  std::string err;
+  EXPECT_MSG(muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(site_dir, geom, err), err);
+  EXPECT(geom.layer_count() == 3U);
+
+  muon::conditions::ChannelMap cmap;
+  EXPECT_MSG(geom.LoadChannelMapFromLegacySiteDir(site_dir, cmap, err), err);
+  EXPECT(cmap.meta().adm_count == 4U);
+  EXPECT(cmap.meta().chips_per_adm == 6U);
+  EXPECT(cmap.Lookup(0, 0, 0) != nullptr && !cmap.Lookup(0, 0, 0)->connected);
+  EXPECT(cmap.Lookup(1, 0, 0) != nullptr && cmap.Lookup(1, 0, 0)->connected &&
+         cmap.Lookup(1, 0, 0)->layer == 0 && cmap.Lookup(1, 0, 0)->axis == 'Y');
+  EXPECT(cmap.Lookup(3, 3, 10) != nullptr && cmap.Lookup(3, 3, 10)->connected &&
+         cmap.Lookup(3, 3, 10)->layer == 2 && cmap.Lookup(3, 3, 10)->axis == 'X');
+}
+
 }  // namespace
 
 int main() {
@@ -759,6 +805,7 @@ int main() {
   TestLegacyShentieChannelMap(validator, scratch_dir);
   TestIovAndDqmLifecycle(scratch_dir);
   TestForkSigkillCrashRecovery(scratch_dir);
+  TestDeadLinkZeroLegacySiteDir(scratch_dir);
 
   RemoveRecursive(scratch_dir);
 

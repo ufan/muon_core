@@ -26,6 +26,11 @@ bool FileExists(const std::string& path) {
   return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
+bool DirExists(const std::string& path) {
+  struct stat st {};
+  return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 std::string Trim(std::string s) {
   auto is_ws = [](unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
@@ -633,12 +638,12 @@ bool DetectorGeometry::LoadFromLegacySiteDir(const std::string& site_dir,
 bool DetectorGeometry::LoadChannelMapFromLegacySiteDir(const std::string& site_dir,
                                                        ChannelMap& out,
                                                        std::string& error_out) const {
-  if (FileExists(site_dir + "/channel_mapping/0.csv")) {
+  if (DirExists(site_dir + "/channel_mapping")) {
     return muon::conditions::LoadChannelMapFromLegacySiteDir(site_dir, out, error_out);
   }
   const std::string single_map = site_dir + "/channel_mapping.csv";
   if (!FileExists(single_map)) {
-    error_out = "neither channel_mapping/0.csv nor channel_mapping.csv exists in " + site_dir;
+    error_out = "neither channel_mapping/ directory nor channel_mapping.csv exists in " + site_dir;
     return false;
   }
   // Single-file channel_mapping.csv importer supporting both 6-chip (<=384 ch/plane) and
