@@ -299,6 +299,111 @@ int main() {
     Expect(rep.plane_efficiencies[6].net_eff_2d > 0.90, "4-layer L3 Tag-and-Probe > 0.90");
   }
 
+  // Case 6: 7x24 sliding pull ring buffer (>10,000 tracks wrap-around + sequence cache parity).
+  {
+    QcProfile prof{};
+    std::string err;
+    Expect(LoadQcProfile("tunnel_quiet", prof, err, MUON_QC_CONFIGS_DIR), err);
+    // Test tracking_statistical_qc in isolation so cumulative alignment_residual_qc cannot mask
+    // whether pull_mean itself slid past the initial 10,000-track startup window.
+    prof.enabled_components = {"readout_integrity_qc", "tracking_statistical_qc"};
+    QcEngine eng;
+    Expect(eng.Configure(prof, conds, schema, err), err);
+
+    auto healthy_batch = MakeSyntheticFrame(schema, *geom3, 1050U, -1, -1, 0.0);
+    for (int b = 0; b < 10; ++b) {
+      eng.Observe(*healthy_batch);  // 10,500 healthy full-plane tracks (> 10,000 cap)
+    }
+    const auto rep1 = eng.BuildReport();
+    Expect(rep1.layer_pulls.size() == 3U && rep1.layer_pulls[1].entries_x == 10000U,
+           "ring buffer should cap L1X pull entries at 10000");
+    Expect(std::fabs(rep1.layer_pulls[1].pull_mean_x) <= prof.max_abs_pull_mean,
+           "initial 10.5k healthy window should have unbiased L1X pull_mean");
+    Expect(rep1.usability_status == UsabilityStatus::kScienceReady,
+           "initial 10.5k healthy window expected SCIENCE_READY");
+
+    // Repeated BuildReport() with no new frames hits evaluated_seq cache with bit-exact parity.
+    const auto rep1_cached = eng.BuildReport();
+    Expect(rep1_cached.layer_pulls[1].pull_mean_x == rep1.layer_pulls[1].pull_mean_x &&
+               rep1_cached.layer_pulls[1].pull_mad_sigma_x ==
+                   rep1.layer_pulls[1].pull_mad_sigma_x,
+           "cached BuildReport() must match bit-exactly when no new tracks arrive");
+
+    // Inject 10,500 post-shock shifted tracks (+0.80 mm on L1X) without reconfiguring QcEngine.
+    auto shifted_batch = MakeSyntheticFrame(schema, *geom3, 1050U, -1, 1, 0.80);
+    for (int b = 0; b < 10; ++b) {
+      eng.Observe(*shifted_batch);
+    }
+    const auto rep2 = eng.BuildReport();
+    Expect(rep2.layer_pulls[1].entries_x == 10000U && rep2.layer_pulls[1].entries_y == 10000U,
+           "post-wrap L1 pull entries must remain bounded at 10000");
+    Expect(rep2.layer_pulls[1].pull_mean_x > 0.80,
+           "sliding pull ring buffer must detect post-10k L1X shift instead of freezing, got " +
+               std::to_string(rep2.layer_pulls[1].pull_mean_x));
+    Expect(rep2.usability_status == UsabilityStatus::kRecalibrationNeeded,
+           std::string("post-10k L1X pull shift expected RECALIBRATION_NEEDED, got ") +
+               UsabilityStatusName(rep2.usability_status));
+  }
+
+  // Case 7: Asymmetric degenerate L0X covariance (v_res_x <= 0 on L0X) still bounds all other axes
+  // at 10,000, and trackless burst-vetoed frames safely take early-outs.
+  {
+    QcProfile prof{};
+    std::string err;
+    Expect(LoadQcProfile("tunnel_quiet", prof, err, MUON_QC_CONFIGS_DIR), err);
+    QcEngine eng;
+    Expect(eng.Configure(prof, conds, schema, err), err);
+
+    auto degen_batch = MakeSyntheticFrame(schema, *geom3, 1200U, -1, -1, 0.0);
+    // Force var_fit_x > eff_var_x at z = 0 (L0X only: var_fit_x(z=0) = cov_x0_x0 = 2.0, while at
+    // z >= 150 mm, 2*dz*cov_x0_kx = -2.0 restores var_fit_x <= 0 < eff_var_x on L1X and L2X).
+    auto& trs = degen_batch->MutableColumn<Track>(schema.FindSlot("tracks"));
+    for (auto& tr : trs.rows()) {
+      tr.cov_x0_x0 = 2.0;
+      tr.cov_x0_kx = -2.0 / 150.0;
+      tr.cov_kx_kx = 0.0;
+    }
+    for (int b = 0; b < 10; ++b) {
+      eng.Observe(*degen_batch);  // 12,000 tracks (> 10,000 cap)
+    }
+
+    // Also feed a trackless burst-vetoed frame (many clusters, 0 spacepoints, 0 tracks).
+    BatchFrame burst_frame(schema);
+    auto& b_evs = burst_frame.MutableColumn<EventHeader>(schema.FindSlot("events"));
+    auto& b_cls = burst_frame.MutableColumn<Cluster1D>(schema.FindSlot("clusters"));
+    EventHeader beh{};
+    beh.event_key = 999999ULL;
+    beh.t0_ns = 999999000000ULL;
+    b_evs.push_back(beh);
+    for (int c = 0; c < 64; ++c) {
+      Cluster1D cl{};
+      cl.event_key = beh.event_key;
+      cl.layer = static_cast<std::int8_t>(c % 3);
+      cl.axis = (c & 1) ? 'Y' : 'X';
+      cl.centroid_strip = static_cast<float>(c);
+      cl.hit_count = 4U;
+      cl.total_charge_fc = 80.0f;
+      b_cls.push_back(cl);
+    }
+    burst_frame.MarkSlotWritten(schema.FindSlot("events"));
+    burst_frame.MarkSlotWritten(schema.FindSlot("clusters"));
+    burst_frame.MarkSlotWritten(schema.FindSlot("spacepoints"));
+    burst_frame.MarkSlotWritten(schema.FindSlot("tracks"));
+    eng.Observe(burst_frame);
+
+    const auto rep = eng.BuildReport();
+    Expect(rep.layer_pulls.size() == 3U, "expected 3 layer pull summaries");
+    Expect(rep.layer_pulls[0].entries_x == 0U,
+           "degenerate L0X should record 0 pulls, got " +
+               std::to_string(rep.layer_pulls[0].entries_x));
+    Expect(rep.layer_pulls[0].entries_y == 10000U &&
+               rep.layer_pulls[1].entries_x == 10000U &&
+               rep.layer_pulls[1].entries_y == 10000U &&
+               rep.layer_pulls[2].entries_x == 10000U &&
+               rep.layer_pulls[2].entries_y == 10000U,
+           "all non-degenerate (layer, axis) rings must independently cap at 10000");
+  }
+
   if (g_failures > 0) {
     std::cerr << g_failures << " test failure(s)\n";
     return EXIT_FAILURE;

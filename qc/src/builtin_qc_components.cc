@@ -120,26 +120,77 @@ ExportedHist2D ExportRegular2D(
   return out;
 }
 
-double ComputeMedian(std::vector<double> v) {
-  if (v.empty()) return 0.0;
-  const std::size_t mid = v.size() / 2U;
-  std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(mid), v.end());
-  double m = v[mid];
-  if ((v.size() & 1U) == 0U) {
-    std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(mid - 1U), v.end());
-    m = 0.5 * (m + v[mid - 1U]);
+constexpr std::size_t kPullWindowCap = 10000U;
+
+double ComputeMedianInPlace(std::vector<double>& scratch) noexcept {
+  if (scratch.empty()) return 0.0;
+  const std::size_t mid = scratch.size() / 2U;
+  std::nth_element(scratch.begin(), scratch.begin() + static_cast<std::ptrdiff_t>(mid),
+                   scratch.end());
+  double m = scratch[mid];
+  if ((scratch.size() & 1U) == 0U) {
+    m = 0.5 * (m + *std::max_element(scratch.begin(),
+                                     scratch.begin() + static_cast<std::ptrdiff_t>(mid)));
   }
   return m;
 }
 
-double ComputeMadSigma(const std::vector<double>& v) {
-  if (v.size() < 4U) return 1.0;
-  const double med = ComputeMedian(v);
-  std::vector<double> ad;
-  ad.reserve(v.size());
-  for (double x : v) ad.push_back(std::fabs(x - med));
-  return 1.4826 * ComputeMedian(std::move(ad));
-}
+struct PullRingBuffer {
+  std::vector<double> buf{};
+  std::size_t head{0U};
+  std::size_t count{0U};
+  std::uint64_t write_seq{0U};
+
+  mutable std::uint64_t evaluated_seq{0U};
+  mutable double cached_median{0.0};
+  mutable double cached_mad_sigma{1.0};
+
+  void Reset(std::size_t cap = kPullWindowCap) {
+    buf.assign(cap, 0.0);
+    head = 0U;
+    count = 0U;
+    write_seq = 0U;
+    evaluated_seq = 0U;
+    cached_median = 0.0;
+    cached_mad_sigma = 1.0;
+  }
+
+  [[nodiscard]] bool empty() const noexcept { return count == 0U; }
+  [[nodiscard]] std::size_t size() const noexcept { return count; }
+
+  void Push(double val) noexcept {
+    if (buf.empty()) return;
+    buf[head] = val;
+    head = (head + 1U == buf.size()) ? 0U : (head + 1U);
+    if (count < buf.size()) ++count;
+    ++write_seq;
+  }
+
+  void EvaluateCached(std::vector<double>& scratch) const {
+    if (count == 0U) {
+      cached_median = 0.0;
+      cached_mad_sigma = 1.0;
+      evaluated_seq = write_seq;
+      return;
+    }
+    if (evaluated_seq == write_seq) {
+      return;
+    }
+    scratch.resize(count);
+    std::copy_n(buf.data(), count, scratch.data());
+    const double med = ComputeMedianInPlace(scratch);
+    double mad_sigma = 1.0;
+    if (count >= 4U) {
+      for (double& x : scratch) {
+        x = std::fabs(x - med);
+      }
+      mad_sigma = 1.4826 * ComputeMedianInPlace(scratch);
+    }
+    cached_median = med;
+    cached_mad_sigma = mad_sigma;
+    evaluated_seq = write_seq;
+  }
+};
 
 // Regularized upper incomplete gamma Q(a, x) for exact chi2 p-value (a = ndf / 2, x = chi2 / 2).
 double Chi2UpperPValue(double chi2, int ndf) noexcept {
@@ -599,8 +650,9 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
   }
 
   void Observe(const BatchFrame& frame) override {
-    if (sp_slot_ == kInvalidSlotId || !frame.SlotWritten(sp_slot_)) return;
+    if (n_layers_ < 3U || sp_slot_ == kInvalidSlotId || !frame.SlotWritten(sp_slot_)) return;
     const auto& sp_tbl = frame.ConstColumn<SpacePoint>(sp_slot_);
+    if (sp_tbl.empty()) return;
     const FlatTable<Cluster1D>* cl_tbl =
         (clusters_slot_ != kInvalidSlotId && frame.SlotWritten(clusters_slot_))
             ? &frame.ConstColumn<Cluster1D>(clusters_slot_)
@@ -616,16 +668,16 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
       if (sp.layer < 0 || static_cast<std::size_t>(sp.layer) >= n_layers_) continue;
       sp_by_ev[sp.event_key].push_back(&sp);
     }
+    if (sp_by_ev.empty()) return;
 
     std::unordered_map<std::uint64_t, std::vector<const Cluster1D*>> cl_by_ev;
     if (cl_tbl != nullptr) {
       for (const auto& c : cl_tbl->rows()) {
         if (c.layer < 0 || static_cast<std::size_t>(c.layer) >= n_layers_) continue;
+        if (sp_by_ev.find(c.event_key) == sp_by_ev.end()) continue;
         cl_by_ev[c.event_key].push_back(&c);
       }
     }
-
-    if (n_layers_ < 3U) return;
 
     // For each event, evaluate every layer p using clean 1-hit-per-tag-layer combinations on
     // the remaining (N-1) layers.
@@ -901,21 +953,41 @@ class TrackingStatisticalQc final : public IQcComponent {
     rmse_entries_ = 0U;
     chi2_full_entries_ = 0U;
     pval_entries_ = 0U;
-    pulls_x_.assign(n_layers_, {});
-    pulls_y_.assign(n_layers_, {});
+    pulls_x_.assign(n_layers_, PullRingBuffer{});
+    pulls_y_.assign(n_layers_, PullRingBuffer{});
+    for (std::size_t l = 0U; l < n_layers_; ++l) {
+      pulls_x_[l].Reset(kPullWindowCap);
+      pulls_y_[l].Reset(kPullWindowCap);
+    }
+    pull_scratch_.clear();
+    pull_scratch_.reserve(kPullWindowCap);
+    best_sp_scratch_.assign(n_layers_, nullptr);
+    best_d2_scratch_.assign(n_layers_, 25.0);
     return true;
   }
 
   void Observe(const BatchFrame& frame) override {
     if (tracks_slot_ == kInvalidSlotId || !frame.SlotWritten(tracks_slot_)) return;
     const auto& tr_tbl = frame.ConstColumn<Track>(tracks_slot_);
+    if (tr_tbl.empty()) return;
     const FlatTable<SpacePoint>* sp_tbl =
         (sp_slot_ != kInvalidSlotId && frame.SlotWritten(sp_slot_))
             ? &frame.ConstColumn<SpacePoint>(sp_slot_)
             : nullptr;
 
+    bool need_sp_index = false;
+    if (sp_tbl != nullptr && !sp_tbl->empty()) {
+      for (const auto& tr : tr_tbl.rows()) {
+        if (tr.frame_id == kTrackFrameDetector &&
+            tr.n_layers_x >= n_layers_ && tr.n_layers_y >= n_layers_) {
+          need_sp_index = true;
+          break;
+        }
+      }
+    }
+
     std::unordered_map<std::uint64_t, std::vector<const SpacePoint*>> sp_by_ev;
-    if (sp_tbl != nullptr) {
+    if (need_sp_index) {
       for (const auto& sp : sp_tbl->rows()) {
         if (sp.subdet_kind != static_cast<std::uint8_t>(SubdetKind::kPlanarStrip)) continue;
         if ((sp.quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY |
@@ -953,34 +1025,34 @@ class TrackingStatisticalQc final : public IQcComponent {
       }
 
       // Compute algebraic studentized pulls on the exact 1-per-layer closest 2D inlier SpacePoint
-      // for full-plane tracks (matching RansacWeightedTrackFitter's best_2d selection).
-      if (is_full && sp_tbl != nullptr && tr.frame_id == kTrackFrameDetector &&
-          pulls_x_[0].size() < 10000U) {
+      // for full-plane tracks (matching RansacWeightedTrackFitter's best_2d selection) into
+      // independent per-(layer, axis) sliding ring buffers.
+      if (is_full && need_sp_index && tr.frame_id == kTrackFrameDetector) {
         const auto it = sp_by_ev.find(tr.event_key);
         if (it == sp_by_ev.end()) continue;
-        std::vector<const SpacePoint*> best_sp(n_layers_, nullptr);
-        std::vector<double> best_d2(n_layers_, 25.0);  // 5.0 mm inlier road squared
+        std::fill(best_sp_scratch_.begin(), best_sp_scratch_.end(), nullptr);
+        std::fill(best_d2_scratch_.begin(), best_d2_scratch_.end(), 25.0);  // 5.0 mm road^2
         for (const SpacePoint* sp : it->second) {
           const std::size_t l = static_cast<std::size_t>(sp->layer);
           const double dz = sp->z_mm - tr.ref_z_mm;
           const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
           const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);
           const double d2 = rx * rx + ry * ry;
-          if (d2 < best_d2[l]) {
-            best_d2[l] = d2;
-            best_sp[l] = sp;
+          if (d2 < best_d2_scratch_[l]) {
+            best_d2_scratch_[l] = d2;
+            best_sp_scratch_[l] = sp;
           }
         }
         bool all_found = true;
         for (std::size_t l = 0U; l < n_layers_; ++l) {
-          if (best_sp[l] == nullptr) {
+          if (best_sp_scratch_[l] == nullptr) {
             all_found = false;
             break;
           }
         }
         if (!all_found) continue;
         for (std::size_t l = 0U; l < n_layers_; ++l) {
-          const SpacePoint* sp = best_sp[l];
+          const SpacePoint* sp = best_sp_scratch_[l];
           const double dz = sp->z_mm - tr.ref_z_mm;
           const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
           const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);
@@ -1009,8 +1081,8 @@ class TrackingStatisticalQc final : public IQcComponent {
               2.0 * tr.ky * static_cast<double>(sp->cov_yz);
           const double v_res_x = eff_var_x - var_fit_x;
           const double v_res_y = eff_var_y - var_fit_y;
-          if (v_res_x > 1e-4) pulls_x_[l].push_back(rx / std::sqrt(v_res_x));
-          if (v_res_y > 1e-4) pulls_y_[l].push_back(ry / std::sqrt(v_res_y));
+          if (v_res_x > 1e-4) pulls_x_[l].Push(rx / std::sqrt(v_res_x));
+          if (v_res_y > 1e-4) pulls_y_[l].Push(ry / std::sqrt(v_res_y));
         }
       }
     }
@@ -1102,8 +1174,9 @@ class TrackingStatisticalQc final : public IQcComponent {
       lp.entries_y = pulls_y_[l].size();
       min_pull_n = std::min({min_pull_n, lp.entries_x, lp.entries_y});
       if (!pulls_x_[l].empty()) {
-        lp.pull_mean_x = ComputeMedian(pulls_x_[l]);
-        lp.pull_mad_sigma_x = ComputeMadSigma(pulls_x_[l]);
+        pulls_x_[l].EvaluateCached(pull_scratch_);
+        lp.pull_mean_x = pulls_x_[l].cached_median;
+        lp.pull_mad_sigma_x = pulls_x_[l].cached_mad_sigma;
         max_abs_pull_mean = std::max(max_abs_pull_mean, std::fabs(lp.pull_mean_x));
         const double dev = std::fabs(lp.pull_mad_sigma_x - 1.0);
         if (dev > worst_pull_sigma_dev) {
@@ -1112,8 +1185,9 @@ class TrackingStatisticalQc final : public IQcComponent {
         }
       }
       if (!pulls_y_[l].empty()) {
-        lp.pull_mean_y = ComputeMedian(pulls_y_[l]);
-        lp.pull_mad_sigma_y = ComputeMadSigma(pulls_y_[l]);
+        pulls_y_[l].EvaluateCached(pull_scratch_);
+        lp.pull_mean_y = pulls_y_[l].cached_median;
+        lp.pull_mad_sigma_y = pulls_y_[l].cached_mad_sigma;
         max_abs_pull_mean = std::max(max_abs_pull_mean, std::fabs(lp.pull_mean_y));
         const double dev = std::fabs(lp.pull_mad_sigma_y - 1.0);
         if (dev > worst_pull_sigma_dev) {
@@ -1172,8 +1246,11 @@ class TrackingStatisticalQc final : public IQcComponent {
   std::uint64_t rmse_entries_{0U};
   std::uint64_t chi2_full_entries_{0U};
   std::uint64_t pval_entries_{0U};
-  std::vector<std::vector<double>> pulls_x_{};
-  std::vector<std::vector<double>> pulls_y_{};
+  std::vector<PullRingBuffer> pulls_x_{};
+  std::vector<PullRingBuffer> pulls_y_{};
+  mutable std::vector<double> pull_scratch_{};
+  std::vector<const SpacePoint*> best_sp_scratch_{};
+  std::vector<double> best_d2_scratch_{};
 };
 
 // ---------------------------------------------------------------------------
@@ -1222,6 +1299,17 @@ class AlignmentResidualQc final : public IQcComponent {
     }
     const auto& tr_tbl = frame.ConstColumn<Track>(tracks_slot_);
     const auto& sp_tbl = frame.ConstColumn<SpacePoint>(sp_slot_);
+    if (tr_tbl.empty() || sp_tbl.empty()) return;
+
+    bool has_full_det_track = false;
+    for (const auto& tr : tr_tbl.rows()) {
+      if (tr.frame_id == kTrackFrameDetector &&
+          tr.n_layers_x >= n_layers_ && tr.n_layers_y >= n_layers_) {
+        has_full_det_track = true;
+        break;
+      }
+    }
+    if (!has_full_det_track) return;
 
     std::unordered_map<std::uint64_t, std::vector<const SpacePoint*>> sp_by_ev;
     for (const auto& sp : sp_tbl.rows()) {
