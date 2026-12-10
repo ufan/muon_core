@@ -1,89 +1,96 @@
 # MuonCore Science Data Pipeline: Algorithm Reference & Statistical Specification
 
 Status: Active Specification (`Muon::Core` v0.3)  
-Owner: `core/` (`Muon::Calibration`, `Muon::Preprocess`, `Muon::Recon`)  
-Related ADRs: `ADR-019` (Hardware-Free `MuonCore` Boundary), `ADR-021` (`Boost.Histogram`, Alignment, Mixed Variants, Two-Tier Recon & Modular `Muon::Qc` Architecture)
+Owner: `core/` (`Muon::Calibration`, `Muon::Preprocess`, `Muon::Recon`, `Muon::Qc`)  
+Related ADRs: `ADR-019` (Hardware-Free `MuonCore` Boundary), `ADR-020` (3-Tier Modular EDM), `ADR-021` (`Boost.Histogram`, Alignment Lifecycle, Mixed Variants, Two-Tier Recon & Modular `Muon::Qc`)
 
 ---
 
-## 1. Architectural Boundary: Real-Time Preprocess vs. Combinatorial Reconstruction & Calibration
+## 1. Architectural Boundary: Real-Time Preprocess vs. Combinatorial Recon, Tuning, Calibration & QC
 
-A high-rate cosmic-ray muography telescope operates across three distinct computational regimes with fundamentally different latency, statefulness, and statistical invariants:
+A portable muography instrument operates across **four distinct computational regimes** with fundamentally different latency, statefulness, and statistical invariants:
 
 ```mermaid
 flowchart LR
   subgraph T0["Tier 0: Wire Framing (Stateless)"]
-    F1["Fx3PacketFramer"] --> F2["Adas1128Decoder / WireFx3"]
+    F1["Fx3PacketFramer / RawStreamFramer"] --> F2["Adas1128Decoder / WireFx3"]
   end
   subgraph T1["Tier 1: Fast Real-Time Preprocess (Local, O(N_ch))"]
     P1["PedestalSubtractor"] --> P2["CommonModeFilter (dense_only)"]
-    P2 --> P3["GasGainNormalizer (fC + Townsend)"]
-    P3 --> P4["ZeroSuppressor (Seed/Neighbor Hysteresis)"]
+    P2 --> P3["GasGainNormalizer (fC + Per-Layer Townsend)"]
+    P3 --> P4["ZeroSuppressor (Per-Layer Seed/Neighbor Hysteresis)"]
     P4 --> P5["DirectChannelMapper / MuxStripResolver"]
   end
-  subgraph T2["Tier 2: Event & Cluster Reduction"]
-    E1["StripClusterFinder + ClusterCentroidFitter"] --> E2["TriggerEventBuilder (window=256)"]
-    E2 --> E3["PlanarSpacePointBuilder (IOV Alignment)"]
+  subgraph T2["Tier 2: Event, Cluster & 3-Zone SpacePoint Reduction"]
+    E1["StripClusterFinder + ClusterCentroidFitter"] --> E2["TriggerEventBuilder (UTC IOV Preserved)"]
+    E2 --> E3["PlanarSpacePointBuilder (WithinReadoutBox + IOV Alignment)"]
   end
   subgraph T3["Tier 3: Combinatorial Recon & World Frame"]
-    R1["RansacWeightedTrackFitter (Coupled 4x4 WLS)"] --> R2["Combinatorial Purity & Chi2 Gate"]
+    R1["RansacWeightedTrackFitter / LinearTrackFitter"] --> R2["Two-Tier TrackQualityScorer (Analytic Baseline / MVA Plugin)"]
     R2 --> R3["SiteFrameTransformer (4-pi World Frame)"]
   end
-  subgraph CAL["Epoch-Scoped Calibration & QC (Asynchronous IOV)"]
-    C1["PedestalFitter (Guo 2011 + 3x3 LM)"]
-    C2["CosmicTrackAligner + Shadow Canary"]
-    C3["Tag-and-Probe Efficiency & Pull QC"]
+  subgraph CAL["Epoch-Scoped Calibration, Offline Tuning & Modular QC"]
+    C1["PedestalFitter + ThresholdBuilder (Mixed 6/8-Chip ADM)"]
+    C2["AlignmentCalibrator (Z-Extremum Pinned + Shadow Canary)"]
+    C3["LayerParameterTuner (5-Stage T1..T5 Commissioning)"]
+    C4["Muon::Qc (8 IQcComponents + Boost.Histogram)"]
   end
   F2 --> P1
   P5 --> E1
   E3 --> R1
   C1 -. "pedestal IOV" .-> P1
   C2 -. "detector_alignment IOV" .-> E3
-  R1 -. "clean 6P tracks" .-> C2
-  E3 -. "2-layer / 5-plane tags" .-> C3
+  C3 -. "layer_tuning_profile IOV" .-> P3
+  C3 -. "3-zone + sigma_scale + MPV" .-> E1
+  C3 -. "scorer_mode" .-> R2
+  R1 -. "calib_core 6P tracks" .-> C2
+  R3 -. "BatchFrames" .-> C4
 ```
 
-### 1.1 Why the Preprocess vs. Recon Boundary Is Essential
-1. **Fast, Robust Real-Time `Preprocess` (`O(N_channels)`, zero combinatorics)**:
-   - Operates strictly locally per `(frame, chip, channel)` without cross-layer geometry hypotheses.
-   - Must preserve **low-charge charge-shared cluster edge strips** (`neighbor_sn = 2.0`) and the **lower Landau ionization tail** (`seed_sn = 3.0`). Raising local zero-suppression thresholds globally (e.g., to `6 sigma`) to suppress electronic noise would destroy multi-strip charge-sharing centroids and carve ~20–30% efficiency holes out of single-plane detection.
-   - At `seed_sn = 3.0`, Gaussian tail noise produces $P(Z > 3.0) \approx 1.35 \times 10^{-3}$ per channel ($\approx 0.35\text{--}0.85$ single-strip $\sim 10\text{ fC}$ noise clusters per 256-strip plane per trigger). Passing these candidate hits forward is expected and computationally cheap.
+### 1.1 Why These Four Boundaries Are Strictly Separated
+1. **Fast, Robust Real-Time `Preprocess` ($O(N_{\text{ch}})$, zero cross-layer combinatorics)**:
+   - Operates strictly locally per `(frame, chip, channel)` without track hypotheses.
+   - Preserves **low-charge charge-sharing cluster flank strips** (`neighbor_sn = 2.0`, `signal_adc > 0`) and the **lower Landau ionization tail** (`seed_sn = 3.0`). Raising local zero-suppression cuts globally (e.g. to $6\sigma$) to suppress electronic noise destroys multi-strip charge-sharing centroids and carves $20\text{--}30\%$ efficiency holes out of single-plane detection.
+   - At `seed_sn = 3.0`, Gaussian tail noise produces $P(Z > 3.0) \approx 1.35 \times 10^{-3}$ per channel ($\approx 0.35\text{--}0.85$ single-strip noise clusters per plane per trigger). Passing these candidate hits forward is expected and computationally cheap.
 2. **Accurate Combinatorial `Recon` (Joint Hit–Cluster–SpacePoint–Track Pattern Recognition)**:
-   - Operates on assembled multi-layer events (`EventHeader`, `Cluster1D`, `SpacePoint`, `Track`), where **topological redundancy** ($\nu = N_{\text{meas}} - 4$ degrees of freedom) and **gas-avalanche ionization evidence** ($Q_x, Q_y, N_{\text{strips}}, \text{S/N}$) are evaluated **jointly**:
-     - A **6-of-6 track** ($\nu = 2$, 6 independent planes across 3 layers) already has overwhelming geometric coincidence selectivity ($< 10^{-4}\text{ Hz}$ accidental background), so individual planes retain full Landau acceptance, requiring only rejection of double-pedestal-noise 2D pairs.
-     - A **5-of-6 single-missing-plane rescue track** ($\nu = 1$) lacks orthogonal strip confirmation on its 1D layer. Without combinatorial ionization gating, any 2-layer muon (or 2-layer trigger when 1 layer has HV OFF) randomly picks up a $3\sigma$ `1-strip ~10 fC` electronic noise hit within the `±4 mm` 1D RANSAC road ($8\text{ mm} / 409.6\text{ mm} \times 2\text{ axes} \approx 3.9\%$ accidental pickup per noise cluster!). Joint track-cluster pattern recognition requires the unconfirmed 1D rescue cluster to exhibit genuine Micromegas avalanche characteristics (multi-strip charge sharing or high S/N + cross-layer Landau consistency + calibrated $\chi^2(\nu=1)$ probability), suppressing HV-OFF fake 5-of-6 tracks by `>98%` while preserving genuine single-plane-inefficiency muons.
-3. **Epoch-Scoped `Calibration` (`PedestalFitter`, `CosmicTrackAligner`)**:
-   - Never mutates geometry on a per-batch streaming basis. Fits immutable Interval-of-Validity (IOV) payloads gated by statistical qualification checks (`EvaluateAlignmentShadowCanary`).
+   - Operates on assembled multi-layer events (`EventHeader`, `Cluster1D`, `SpacePoint`, `Track`), where **topological redundancy** ($\nu = N_{\text{meas}} - 4$ degrees of freedom) and **gas-avalanche ionization evidence** ($Q_x/Q_{\text{mpv},l},\, Q_y/Q_{\text{mpv},l},\, N_{\text{strips}}/N_{\text{exp}},\, \text{S/N}$) are evaluated **jointly** via `ITrackQualityScorer`:
+     - A **full-$2N$-plane track** ($\nu = 2$ for 3 layers) already has overwhelming geometric coincidence selectivity ($< 10^{-4}\text{ Hz}$ accidental background), retaining full single-plane Landau acceptance while rejecting only double-pedestal-noise 2D pairs.
+     - A **single-missing-plane rescue track** (`5-of-6`, $\nu = 1$) lacks orthogonal strip confirmation on its 1D layer. Without combinatorial ionization gating, any 2-layer muon (or 2-layer trigger when 1 layer has HV OFF) randomly picks up a $3\sigma$ `1-strip` electronic noise hit within the `±4 mm` 1D RANSAC road ($8\text{ mm} / 409.6\text{ mm} \times 2\text{ axes} \approx 3.9\%$ accidental pickup per noise cluster). Joint track-cluster scoring suppresses single-layer-HV-OFF fake 5-of-6 tracks by **`>99%`** while preserving genuine single-plane-inefficiency muons.
+3. **Separate Offline/Testbench Parameter Tuning (`muon_calib tune` / `muon-pipe tune`, `T1..T5`)**:
+   - Heterogeneous detector stacks mix distinct strip pitches, drift gaps, and active areas in a single system. Parameter calibration (live 3-zone spatial boundaries, per-layer avalanche Landau MPV $Q_{\text{mpv},l}$, studentized pull scale `pos_sigma_scale`, and HV-off negative-control qualification) is executed as a dedicated 5-stage commissioning workflow producing a validated `layer_tuning_profile` IOV—never ad-hoc hand-editing of runtime code.
+4. **Epoch-Scoped `Calibration` & Modular `Muon::Qc`**:
+   - Track-based alignment (`CosmicTrackAligner`) never mutates geometry inline per batch; it solves immutable `detector_alignment` IOVs (`geometry_epoch_id`) gated by the 6-criteria `EvaluateAlignmentShadowCanary` and governed online by `CampaignConfig.alignment_policy` (default `"stage_for_approval"`).
 
 ---
 
 ## 2. Readout Framing, Clock Unwrapping & Trigger Synchronization
 
 ### 2.1 FX3 USB Packet Framing & ADAS1128 Decoding
-- **Implementation**: `core/io/src/raw_stream_framer.cc`, `core/preprocess/src/fx3_board_frame_decoder.cc`, `contracts/include/muon/wire/fx3/codec.hh`.
+- **Implementation**: `core/io/src/raw_stream_framer.cc`, `core/preprocess/src/readout/fx3/fx3_packet_framer.cc`, `core/preprocess/src/readout/fx3/adas1128_decoder.cc`, `contracts/wire/fx3/include/muon/wire/fx3/codec.hh`.
 - **Mechanism**:
-  - Scans raw byte streams for `0x55AA` / FX3 board frame headers, verifies 32-bit word alignment and CRC-32 (`crc_ok`), and unpacks per-chip ADAS1128 hit words `(channel_id, adc_raw, adc_signed, underflow_wrapped)`.
-  - **200 MHz Device Timestamp Unwrapping**: Each ADM reports a 32-bit counter at $f_{\text{clk}} = 200\text{ MHz}$ ($5\text{ ns/tick}$, wrapping every $2^{32} \times 5\text{ ns} = 21.4748\text{ s}$). `WrappingTickUnwrapper32::UnwrapWithHostMono` tracks per-ADM wrap epochs anchored against host monotonic receive timestamps so multi-minute gaps (>21.5 s) across sparse triggers never lose wrap multiples.
+  - Scans raw byte streams for `0x55AA` / FX3 board frame headers, verifies 32-bit word alignment and CRC-32 (`crc_ok`), and unpacks per-chip ADAS1128 channel words (up to **8 chips/ADM = 1,024 channels/layer**).
+  - **Device Timestamp Unwrapping (`tick_ns = 8.0 ns`, 125 MHz default)**: Each ADM reports a 32-bit device tick counter. `Fx3PacketFramer` updates `WrappingTickUnwrapper32::UnwrapWithHostMono` strictly on `crc_ok` frames anchored against host monotonic receive timestamps so corrupted packets or multi-minute sparse-trigger gaps never inject false $2^{32}$ wrap jumps.
+  - **UTC Epoch Preservation Across `TriggerEventBuilder`**: `TriggerEventBuilder` records per-event relative `EventHeader::t0_ns` from unwrapped device ticks while preserving the upstream `BatchFrame::timestamp_ns()` (real UTC epoch nanoseconds) on emitted event frames (`trigger_event_builder.cc:92,193`) so downstream `PlanarSpacePointBuilder` and `SiteFrameTransformer` resolve UTC-keyed `conditions.db` IOVs causally.
 
 ### 2.2 Event Synchronization Invariant (`trigger_id` vs. `sync_id`)
-- **Ground truth**: `trigger_id` (`uint32_t`) is latched identically by the hardware trigger distribution across all ADM boards on every accepted coincidence trigger and serves as the canonical `event_key` for `TriggerEventBuilder`.
-- **Advisory counter**: `dcm_sync_id` and `adm_sync_id` are auxiliary periodic sync counters. A mismatch (`dcm_sync_id != adm_sync_id`) increments `decode_warnings` and sets `kWarnSyncIdMismatch` in `validation_flags` for DQM trending, **never** discarding valid `trigger_id`-aligned physics frames.
+- **Ground truth**: `trigger_id` (`uint32_t`) is latched identically across all ADM boards on every accepted hardware trigger and serves as the canonical `event_key` for `TriggerEventBuilder` (with cross-batch M:1 boundary carry and automatic `run_id` transition flush).
+- **Advisory counter**: `dcm_sync_id != adm_sync_id` increments diagnostic warning counters (`kParseErrSyncMismatch`) for DQM trending, **never** discarding valid `trigger_id`-aligned physics frames.
 
 ---
 
-## 3. Offline Pedestal Calibration (`PedestalFitter`)
+## 3. Offline Pedestal Calibration & Mixed 6/8-Chip ADM Thresholding
 
-- **Rationale**: ADAS1128 16-bit charge-integrating channels exhibit per-channel DC offsets ($\mu_c \approx 16384\text{ ADC}$) and Gaussian thermal/capacitive noise ($\sigma_c \approx 15\text{--}45\text{ ADC}$), occasionally contaminated by cosmic hits or sporadic electromagnetic spikes during baseline runs.
-- **Implementation**: `core/calibration/src/pedestal_fitter.cc` (`FitChannelPedestal`).
-- **Four-Stage Robust Estimator**:
+- **Implementation**: `core/calibration/src/pedestal_fitter.cc` (`FitChannelPedestal`), `core/calibration/src/baseline_extractor.cc`, `core/calibration/src/threshold_builder.cc`.
+- **Four-Stage Robust Pedestal Estimator**:
   1. **Exact Median & MAD Seeding**:
      $$m_0 = \text{median}(x_1, \dots, x_N), \qquad \sigma_{\text{MAD}} = 1.4826 \cdot \text{median}(|x_i - m_0|)$$
   2. **Adaptive Local Histogram**: Bins samples within $[m_0 - 4\sigma_{\text{MAD}},\, m_0 + 4\sigma_{\text{MAD}}]$ with bin width $\Delta x \ge 1.0\text{ ADC}$.
-  3. **Two-Pass Weighted Log-Parabolic Fit (Guo 2011)** + **3x3 Analytical Levenberg–Marquardt Refinement**:
-     - Fits $\ln y_k = a + b u_k + c u_k^2$ in normalized coordinates $u_k = (x_k - m_0)/\sigma_{\text{MAD}}$ with iterative weights $w_k = y_k^2$ (`Pass 1`) and $w_k = \hat{y}_k^2$ (`Pass 2`), recovering $(\hat{A}, \hat{\mu}, \hat{\sigma}) = (\exp(a - b^2/4c),\, m_0 - \sigma_{\text{MAD}}\frac{b}{2c},\, \sigma_{\text{MAD}}\sqrt{-1/(2c)})$.
-     - Refines $(A, \mu, \sigma)$ directly against nonlinear Gaussian bin counts $f_k = A \exp\!\left(-\frac{(x_k - \mu)^2}{2\sigma^2}\right)$ via damped $3\times 3$ Levenberg–Marquardt iterations (`Solve3x3`).
-     - When quantization is coarse relative to noise ($\Delta x > 0.5\,\hat{\sigma}$), applies Sheppard's variance deconvolution $\hat{\sigma}_{\text{corr}} = \sqrt{\max(\hat{\sigma}^2 - \Delta x^2/12,\, 0)}$.
-  4. **3$\sigma$-Clipped Moment Fallback**: If histogram peak counts are insufficient, computes the $3\sigma$-truncated sample mean and applies the exact Gaussian truncation consistency factor $1.0136$.
+  3. **Two-Pass Weighted Log-Parabolic Fit (Guo 2011) + $3\times 3$ Levenberg–Marquardt Refinement**:
+     - Fits $\ln y_k = a + b u_k + c u_k^2$ in normalized coordinates $u_k = (x_k - m_0)/\sigma_{\text{MAD}}$ with peak-focused weights $w_k = y_k^2$ (`Pass 1`) and $w_k = \hat{y}_k^2$ (`Pass 2`), naturally suppressing 5% HV-on cosmic left tails without hard-clipping artifacts.
+     - Refines $(A, \mu, \sigma)$ via damped $3\times 3$ Levenberg–Marquardt iterations (`Solve3x3`). When bin width is coarse relative to ultra-narrow electronic noise ($\Delta x > 0.5\,\hat{\sigma}$), applies conservative half-Sheppard variance deconvolution ($\Delta x^2 / 24$).
+  4. **$3\sigma$-Clipped Moment Fallback**: For low-statistics channels ($64 \le N < 200$), computes the $3\sigma$-truncated mean/variance with Gaussian truncation consistency factor `1.0136`.
+- **Mixed 6-Chip / 8-Chip ADM Physical Channel Guard (`ChannelMap::IsPhysicalChannel`)**:
+  - Stations mixing 6-chip ADMs (`768 ch`, e.g. `0.4×384` or `1.0×384`) and 8-chip ADMs (`1,024 ch`, `0.8×512`) declare `chips_per_adm_list` in `channel_map_meta.schema.json`. Both `BaselineExtractor` and `ThresholdBuilder` query `channel_map->IsPhysicalChannel(adm, chip, ch)` so `daq_th.csv` never emits hardware thresholds for non-existent chips `6..7` on 6-chip ADMs.
 
 ---
 
@@ -91,186 +98,177 @@ flowchart LR
 
 ### 4.1 `PedestalSubtractor`
 - **Implementation**: `core/preprocess/src/stages/pedestal_subtractor.cc`.
-- For negative-polarity Micromegas strip signals (`signal_polarity = "negative"`):
+- For negative-polarity Micromegas strip signals:
   $$s_i = \mu_{\text{ped}}(e_i) - \text{ADC}_i, \qquad \text{S/N}_i = \frac{s_i}{\max(\sigma_{\text{ped}}(e_i),\, 0.5)}$$
-  Channels flagged `masked` or non-`good` in the pedestal IOV receive `kCalibFlagMasked` and are excluded from downstream clustering and common-mode estimation.
+  Masked or bad channels receive `kCalibFlagMasked` (and uncalibrated channels receive `kCalibFlagPedFallback`, monitored by `calibration_health_qc`).
 
 ### 4.2 `CommonModeFilter` (Two-Pass Clipped Estimator with Dense-Occupancy Guard)
-- **Rationale**: Capacitive pickup on a 64/128-channel front-end ASIC group shifts all channels on `(event_key, board, chip)` coherently by $\Delta_{\text{CM}}$. However, when the DAQ runs with **on-board hardware zero suppression**, only hit channels ($N_{\text{occ}} \sim 1\text{--}6$) are transmitted—computing a chip median on sparse hit-only frames would subtract the muon signal itself!
 - **Implementation**: `core/preprocess/src/stages/common_mode_filter.cc`.
-- **Mechanism**:
-  - **Occupancy Gate (`mode = "dense_only"`, `min_chip_occupancy = 96`)**: Common-mode subtraction executes on `(event_key, chip_prefix)` **if and only if** the unmasked transmitted channel count satisfies $N_{\text{occ}} \ge N_{\min}$ (`96` channels). On sparse zero-suppressed frames, `CommonModeFilter` is an exact no-op while still monitoring coherent noise bursts (`high_sn_count >= 48` channels with $s_i \ge 20\text{ ADC}$ and $\text{S/N}_i \ge 3.0$).
-  - **Pass 1 (Unclipped Median)**: $m_0 = \text{median}\{s_i : i \in \text{chip}\}$.
-  - **Pass 2 (Signal-Clipped Baseline Mean)**: Rejects genuine muon hit outliers above $3.5\sigma_i$:
-    $$\Delta_{\text{CM}} = \frac{1}{|\mathcal{B}|}\sum_{i \in \mathcal{B}} s_i, \qquad \mathcal{B} = \left\{i : |s_i - m_0| \le 3.5\,\sigma_{\text{ped},i}\right\}$$
-  - Updates $s_i \leftarrow s_i - \Delta_{\text{CM}}$ and recomputes $\text{S/N}_i = s_i / \sigma_{\text{ped},i}$.
+- **Dense-Occupancy Gate (`mode = "dense_only"`, `min_chip_occupancy = 96`)**: Executes common-mode subtraction on `(event_key, adm, chip)` **if and only if** unmasked transmitted channels satisfy $N_{\text{occ}} \ge 96$. On hardware-zero-suppressed sparse frames ($N_{\text{occ}} \sim 1\text{--}6$), `CommonModeFilter` is an exact no-op (preventing muon signals from being subtracted as baseline) while tracking `coherent_burst_count` (`high_sn_count >= 48`).
+- **Two-Pass Estimator**: Pass 1 unclipped chip median $m_0$, followed by Pass 2 baseline mean over $|s_i - m_0| \le 3.5\,\sigma_{\text{ped},i}$.
 
-### 4.3 `GasGainNormalizer` (Absolute Charge & Townsend Reference Normalization)
-- **Implementation**: `core/preprocess/src/stages/gas_gain_normalizer.cc`, `core/preprocess/src/hit_calibrator.cc:157-186`.
-- **Two-Tier Physical Reference**:
-  1. **Electronic Charge Reference (`fC/ADC`)**: Normalized to ADAS1128 charge-range code `c_sens = 15` (`0x0F`):
-     $$k_{\text{ADC}\to\text{fC}} = 15 \times k_{\text{ADAS2048}} = 15 \times 0.016276\text{ fC/ADC} = 0.24414\text{ fC/ADC}$$
-     divided by dimensionless per-channel relative gain $g_c$ (normalized to median channel gain $g_{\text{ref}} = 1.0$).
-  2. **Environmental Townsend Gas-Gain Reference**: Normalized to standard Micromegas operating conditions $(T_{\text{ref}} = 25.0^\circ\text{C},\, P_{\text{ref}} = 101.325\text{ kPa},\, V_{\text{mesh,ref}} = 880.0\text{ V})$ for $\text{Ar/CO}_2\text{ (93:7)}$:
-     $$\frac{\rho}{\rho_{\text{ref}}} = \frac{P_{\text{amb}} + P_{\text{gauge}}}{P_{\text{ref}}} \cdot \frac{T_{\text{ref,K}}}{T_{\text{box,K}}}, \qquad G_{\text{Townsend}}(l) = \exp\!\left[\alpha_V \left(V_{\text{mesh},l} - V_{\text{ref}}\right) - \alpha_\rho \left(\frac{\rho}{\rho_{\text{ref}}} - 1\right)\right]$$
-     with $\alpha_V = 0.022\text{ V}^{-1}$ (gain doubling every $\approx 31.5\text{ V}$) and $\alpha_\rho = 6.5$. The stabilized physical avalanche charge is:
-     $$q_i\text{ [fC]} = \frac{s_i \cdot k_{\text{ADC}\to\text{fC}}}{g_c \cdot G_{\text{Townsend}}(l)}$$
+### 4.3 `GasGainNormalizer` (Per-Layer Reference Mesh HV & Townsend Normalization)
+- **Implementation**: `core/preprocess/src/stages/gas_gain_normalizer.cc`, `core/preprocess/src/hit_calibrator.cc`.
+- **Electronic Charge & Relative Gain Scale**:
+  - `PlaneGeom::fc_per_adc()` converts 24-bit ADAS1128 signed deltas using `lsb * kAdas2048FcCoeff` (`kAdas2048FcCoeff = 2.048 * 0.15492e-3 = 3.17276e-4 fC/(ADC·LSB)`).
+  - Optional `gain_csv` supplies multiplicative per-channel equalization scale $c_i = 1 / g_c$ (default `1.0`).
+- **Per-Layer Environmental Townsend Factor**:
+  - Different detector variants in a mixed stack operate at distinct nominal mesh voltages $V_{\text{ref},l}$ (e.g., `820 V` on `0.4 mm` pitch vs `880 V` on `1.6 mm` pitch, sourced per layer from `DetectorGeometry::ref_mesh_hv_v` / `LayerTuningProfile`):
+    $$\frac{\rho}{\rho_{\text{ref}}} = \frac{P_{\text{amb}} + P_{\text{gauge}}}{P_{\text{ref}}} \cdot \frac{T_{\text{ref,K}}}{T_{\text{box,K}}}, \qquad G_{\text{Townsend}}(l) = \exp\!\left[\alpha_V \left(V_{\text{mesh},l} - V_{\text{ref},l}\right) - \alpha_\rho \left(\frac{\rho}{\rho_{\text{ref}}} - 1\right)\right]$$
+    with $T_{\text{ref}} = 25.0^\circ\text{C}$, $P_{\text{ref}} = 101.325\text{ kPa}$, $\alpha_V = 0.022\text{ V}^{-1}$, $\alpha_\rho = 6.5$. Collected charge is stabilized by **dividing** by $G_{\text{Townsend}}(l)$:
+    $$q_i\text{ [fC]} = s_i \cdot \frac{c_i}{G_{\text{Townsend}}(l)} \cdot k_{\text{fC/ADC}}(l)$$
 
-### 4.4 `ZeroSuppressor` & Channel Mapping (`DirectChannelMapper` / `MuxStripResolver`)
-- **Implementation**: `core/preprocess/src/stages/zero_suppressor.cc`, `core/preprocess/src/planar/direct_channel_mapper.cc`, `core/preprocess/src/planar/mux_strip_resolver.cc`.
-- **Dual-Threshold Hysteresis**:
-  - **Seed hit** (`is_seed = true`): $\text{S/N}_i \ge 3.0$ and $s_i \ge 20.0\text{ ADC}$.
-  - **Neighbor hit** (`is_seed = false`): $\text{S/N}_i \ge 2.0$ and $s_i \ge 12.0\text{ ADC}$ (retained to preserve charge-sharing tails adjacent to a seed strip).
+### 4.4 `ZeroSuppressor` (Per-Layer Seed/Neighbor Hysteresis & Hot-Strip Quarantine)
+- **Implementation**: `core/preprocess/src/stages/zero_suppressor.cc`.
+- **Per-Layer Thresholds**: Defaults to global `(seed_sn, neighbor_sn, min_signal_adc)` (`3.0, 2.0, 20.0` in `T1_standard_muon.toml`) with automatic per-layer overrides from `ConditionsBundle::layer_tuning`:
+  - **Seed hit** (`kCalibFlagSeed`): $\text{S/N}_i \ge \text{seed\_sn}_l$ and $s_i \ge s_{\min,l}$.
+  - **Adjacent neighbor hit**: $\text{S/N}_i \ge \text{neighbor\_sn}_l$ and $s_i > 0$ (no minimum ADC floor on diffused neighbor tails, preserving flank strips for accurate centroiding; unconnected channels are never rescued).
+  - **Dynamic Hot-Strip Quarantine**: When `hot_strip_occupancy_limit > 0`, tracks per-channel seed occupancy while excluding coherent EMI burst events (`>= coherent_burst_seed_threshold` seeds in one event) so transient blast/EMI spikes never falsely quarantine healthy strips.
 
 ---
 
-## 5. 1D Strip Clustering & Spatial Centroid Estimation
+## 5. Mixed Detector Variants, Multi-Pitch Clustering & Spatial Resolution
 
-### 5.1 Default `StripClusterFinder`
-- **Implementation**: `core/recon/src/planar/strip_cluster_finder.cc`.
-- **Mechanism**:
-  1. Sorts `StripHit`s lexicographically by `(event_key, layer, axis, strip)` and enforces noisy-plane protection (`max_plane_hits = 64`).
-  2. **Dead-Strip-Aware Gap Bridging (`gap_policy = "masked_only"`, `max_gap = 1`)**: Two hits at strips $s_a$ and $s_b$ with $s_b - s_a = 2$ are merged **if and only if** interior strip $s_a + 1$ is registered in `masked_strips_` (unmapped in `ChannelMap`, flagged bad/masked in `pedestal_csv`, or listed in `dead_strips`). Live unhit strips are never bridged across gaps, preventing nearby noise strips from pulling centroids by $1.6\text{ mm}$.
-  3. **Two-Peak Valley Splitting & Proportional Valley Sharing**: When a contiguous group exhibits two local charge maxima $q_{p_1}, q_{p_2}$ separated by a valley minimum $q_v < r_{\text{valley}} \min(q_{p_1}, q_{p_2})$ ($r_{\text{valley}} = 0.5$), the group is split at strip $v$. With `share_valley_strip = true`, strip $v$ is shared between both sub-clusters, and `ClusterCentroidFitter` partitions $q_v$ proportionally to the flanking shoulder charges $q_{v-1}$ and $q_{v+1}$:
-     $$f_{\text{left}} = \text{clamp}\!\left(\frac{q_{v-1}}{q_{v-1} + q_{v+1}},\, 0.05,\, 0.95\right), \qquad f_{\text{right}} = 1 - f_{\text{left}}$$
-  4. **Seed Requirement**: Every emitted `Cluster1D` must contain at least one `is_seed` strip and satisfy $Q_{\text{tot}} \ge Q_{\min}$.
+### 5.1 Supported Detector Variants & Hybrid Stack Architecture
+`MuonCore` natively supports homogeneous and mixed-variant detector stacks within a single station:
 
-### 5.2 Default `ClusterCentroidFitter`
-- **Implementation**: `core/recon/src/planar/cluster_centroid_fitter.cc`.
-- **Awes Logarithmic Charge Weighting (`weighting = "log"`, $w_0 = 4.5$)**:
-  - Standard linear charge centroids $\bar{s}_{\text{lin}} = \sum q_k s_k / \sum q_k$ are strongly pulled by asymmetric high-charge $\delta$-ray knock-on electrons on a single flank strip. Following Awes et al. (NIM A311, 1992), logarithmic weights damp extreme tail asymmetry smoothly without sharp window-truncation discontinuities:
-    $$w_k = \max\!\left(0,\; w_0 + \ln\!\frac{q_k}{Q_{\text{tot}}}\right), \qquad \bar{s}_{\text{log}} = \frac{\sum_k w_k s_k}{\sum_k w_k}$$
-    (falling back to $\bar{s}_{\text{lin}}$ if fewer than 2 strips have $w_k > 0$). Local coordinate is mapped via `DetectorGeometry::StripToLocalMm(layer, axis, centroid_strip)`.
-- **Spatial Resolution & Open-Sky Cosmic Covariance Calibration**:
-  - Continuous intrinsic model (`cluster_centroid_fitter.cc:196-208`, pitch $p = 1.6\text{ mm}$):
-    $$\sigma_{\text{intr}}(N_s, \text{S/N}) = \begin{cases} p / \sqrt{12} \approx 0.462\text{ mm}, & N_s = 1 \\ p \sqrt{0.165^2 + (0.85/\text{S/N})^2} \approx 0.27\text{--}0.38\text{ mm}, & 2 \le N_s \le 3 \\ p \sqrt{(0.18 + 0.07(N_s - 3))^2 + (0.85/\text{S/N})^2}, & N_s \ge 4 \end{cases}$$
-  - **Empirical Open-Sky Cosmic Broadening (see §8.2)**: In wide-angle ($0^\circ\text{--}55^\circ$) sea-level cosmic-ray operation across a $d_{\text{gap}} = 5\text{ mm}$ Micromegas drift gap and $150\text{ mm}$ inter-layer spacing, effective single-plane resolution incorporates thresholded 2-strip discretization ($\sigma_{N=2} \approx 0.56\text{ mm}$ vs $\sigma_{N=3} \approx 0.45\text{ mm}$), longitudinal primary-ionization cluster fluctuations along inclined tracks ($\sigma_{\text{drift}}(\theta) \approx 0.58\,|k|\text{ mm}$), and multiple Coulomb scattering ($\sigma_{\text{MCS}} \approx 0.15\text{ mm}$):
-    $$\sigma_{\text{eff}}^2(N_s, \text{S/N}, k) = \sigma_{\text{base}}^2(N_s, \text{S/N}) + \sigma_{\text{MCS}}^2 + (c_{\text{drift}}\, k)^2$$
+| Variant ID | Subdetector Kind | Strip Pitch | Strips / Plane | Active Area | Chips / ADM (X+Y) | Typical Use |
+|---|---|---|---|---|---|---|
+| `mm_0p4_384` | `planar_strip` (`0`) | `0.4 mm` | `384` | `153.6 × 153.6 mm²` | `6` (`768 ch`) | High-resolution tracker (`150test`) |
+| `mm_0p8_512` | `planar_strip` (`0`) | `0.8 mm` | `512` | `409.6 × 409.6 mm²` | `8` (`1,024 ch`) | Fine-pitch 400 mm muography module |
+| `mm_1p0_384` | `planar_strip` (`0`) | `1.0 mm` | `384` | `384.0 × 384.0 mm²` | `6` (`768 ch`) | Medium-pitch 384 mm module |
+| `mm_1p6_256` | `planar_strip` (`0`) | `1.6 mm` | `256` | `409.6 × 409.6 mm²` | `4–6` (`512–768 ch`) | Standard `shentie` / `nankeda` 400 mm |
+| `tpc_minimal` | `tpc_pad` (`1`) | Configurable | Configurable | Configurable | Drift-time + pad | Minimal TPC EDM/recon extension |
 
-### 5.3 Pluggable Clustering & Centroid Alternatives (`libmuon_clustering_plugins.so`)
-- **Implementation**: `core/plugins/clustering/src/clustering_plugins.cc`.
-- Loaded dynamically via `muon-pipe run --plugin libmuon_clustering_plugins.so`:
-  1. `MathiesonPeakClusterFinder` (Mathieson 1988): Analytical Gatti–Mathieson cathode induced-charge profile ($K_2 = 0.88$) with Expectation–Maximization (EM) multi-peak deconvolution for overlapping high-multiplicity clusters.
-  2. `SimpleContiguousClusterFinder`: Zero-gap, no-split contiguous baseline for A/B regression studies.
-  3. `EtaCorrectedCentroidFitter` (Belau et al. 1983): Nonlinear 2-strip charge-sharing S-curve correction $\eta = q_R / (q_L + q_R)$ compensating inter-strip capacitive discretization bias.
+- **Non-Monotonic-$Z$ Stacks**: Real mixed testbenches (e.g., `legacy/config/150test/fullsys` with layers `0..2 = 0.4×384` at $Z = [-70, 0, +70]\text{ mm}$ and layer `3 = 1.6×256` at $Z = -174.3\text{ mm}$) are handled without assuming layer index order equals vertical $Z$ order.
+- **Hybrid Planar + TPC Bitmask Isolation (`track_fit_math.cc:32-44`)**: `LayerBitFor(SpacePoint)` maps `kPlanarStrip` layers to bits `0..15` and `kTpcPad` / `kPixel` layers to bits `16..63`, preventing layer-0 bitmask collisions in hybrid planar+TPC telescopes.
+
+### 5.2 `StripClusterFinder` & `ClusterCentroidFitter`
+- **`StripClusterFinder` (`core/recon/src/planar/strip_cluster_finder.cc`)**:
+  - Sorts hits by `(event_key, layer, axis, strip)` (supporting multi-digit layer specs in `dead_strips`), enforces `max_plane_hits = 64`, bridges single-strip gaps **only** across known dead/masked strips (`gap_policy = "masked_only"`), and splits two-peak clusters at deep valleys ($q_v < 0.5\min(q_{p_1}, q_{p_2})$) with proportional valley-strip charge sharing (`share_valley_strip = true`).
+- **`ClusterCentroidFitter` (`core/recon/src/planar/cluster_centroid_fitter.cc`)**:
+  - **Awes Logarithmic Weighting** (Awes et al., 1992; per-layer tunable `log_w0`, default `4.5`):
+    $$w_k = \max\!\left(0,\; w_{0,l} + \ln\!\frac{q_k}{Q_{\text{tot}}}\right), \qquad \bar{s}_{\text{log}} = \frac{\sum_k w_k s_k}{\sum_k w_k}$$
+    damping $\delta$-ray flank asymmetry (`-29.9%` Layer-1 LOO residual MAD improvement on `shentie-device-3` over unweighted COG).
+  - **Dimensionless Pitch-Normalized Spatial Resolution Model**:
+    Let transverse diffusion scale be $\sigma_{\text{diff}}(d_{\text{gap}}) = 0.42\text{ mm}\sqrt{d_{\text{gap}} / 5.0\text{ mm}}$ and dimensionless diffusion-to-pitch ratio $\rho = \sigma_{\text{diff}} / p$. Base single-plane resolution $\sigma_{\text{base}}(p, d_{\text{gap}}, N_s, \text{S/N})$ scales continuously from coarse quantization ($\rho \ll 0.5$, e.g. `1.6 mm` pitch where 2-strip thresholded discretization gives `0.58 mm` and 3-strip optimal sharing gives `0.49 mm`) to fine multi-strip charge sharing ($\rho \gtrsim 0.5$, e.g. `0.4 mm` pitch where $N_s \sim 3\text{--}5$ achieves `~0.11–0.14 mm`), multiplied by per-layer `pos_sigma_scale` from `LayerTuningProfile`.
+- **Pluggable Clustering Alternatives (`libmuon_clustering_plugins.so`)**:
+  - `MathiesonPeakClusterFinder`: Gatti–Mathieson EM multi-peak deconvolution with pitch- and gap-scaled $K_{2,\text{strip}} = K_{2,\text{ref}}\,(p / 1.6\text{ mm})\sqrt{5.0\text{ mm} / d_{\text{gap}}}$ and unbiased $K=1$ direct centroiding.
+  - `BelauEtaCentroidFitter`: Precomputed per-`(layer, axis)` Gaussian-diffusion $\eta = q_R / (q_L + q_R)$ S-curve lookup table + `pos_sigma_scale`.
+  - `GaussianParabolaCentroidFitter`: 3-strip logarithmic Gaussian parabola interpolation + `pos_sigma_scale`.
 
 ---
 
-## 6. Event Building & Planar SpacePoint Construction
+## 6. Three-Zone Spatial Apertures & `PlanarSpacePointBuilder`
 
-### 6.1 `TriggerEventBuilder`
-- **Implementation**: `core/recon/src/stages/trigger_event_builder.cc`.
-- Maintains a bounded `window_triggers = 256` map keyed by `trigger_id`, merging asynchronous board fragments into canonical `EventHeader` + CSR-indexed `event.clusters` (`FlatTable<Cluster1D>`).
+### 6.1 Retirement of Arbitrary `[-200, +200] mm` Hit-Range -> Three Physical Zones
+Unconstrained (`enforce_hitrange = false`) profiling of real `409.6 mm` Micromegas data (`256 × 1.6 mm = [-204.8, +204.8] mm`) proved that the legacy hard-coded `[-200, +200] mm` cut arbitrarily clipped 3 live strips on every edge (`-1.56%` loss of real 6-plane muons) while still failing to exclude the `~15 mm` perimeter drift-frame E-field distortion zone during alignment—and was completely invalid for `153.6 mm` (`0.4×384`) or `384.0 mm` (`1.0×384`) layers.
+
+`DetectorGeometry` (`detector_geometry.hh:35-80`) therefore maintains **three nested per-layer 2D boxes (`Box2dMm`)** in local plane coordinates, automatically computed from `(n_strips, pitch, offset, drift_gap_mm)` and refinable via `LayerTuningProfile`:
+
+1. **`readout_box_mm` (Active Physical Readout Envelope)**:
+   - Spans the full active unmasked strip envelope (e.g. `[-204.8, +204.8] mm` on `1.6×256`; `[-76.8, +76.8] mm` on `0.4×384`).
+   - Enforced by **`PlanarSpacePointBuilder::WithinReadoutBox`** so every live outer-strip hit participates in full-plane tracking.
+2. **`fiducial_box_mm` (50% Efficiency Missing-Plane Extrapolation Aperture)**:
+   - Inset from `readout_box_mm` by $\max(1.5\,p,\, 0.5\,d_{\text{gap}})$ (e.g. `[-202.3, +202.3] mm` on `1.6×256`).
+   - Enforced by **`CheckMissingPlaneFiducial`** in all track fitters so a track missing one plane must extrapolate strictly inside the active gas volume on the unmeasured axis.
+3. **`calib_core_box_mm` (Undistorted Drift-Field Calibration Core)**:
+   - Inset from `fiducial_box_mm` by $\max(15.0\text{ mm},\, 3.0\,d_{\text{gap}})$ (e.g. `[-187.3, +187.3] mm` on `1.6×256`).
+   - Enforced by **`CosmicTrackAligner`** and **`TagAndProbeEfficiencyQc`** so perimeter electric-field inward pull and geometric edge roll-off never bias alignment parameters or plateau efficiency metrics.
 
 ### 6.2 `PlanarSpacePointBuilder`
 - **Implementation**: `core/recon/src/planar/planar_space_point_builder.cc`.
-- **XY Avalanche Charge-Sharing Pair Ranking**:
-  - Both X and Y strip planes read out the **same** Micromegas mesh electron avalanche. When multiple clusters exist on a layer, candidate `(ix, iy)` pairs (after sorting each axis by descending `total_charge_fc`) are ranked by:
-    $$\text{cost}(i_x, i_y) = (i_x + i_y) + 1.5\,\frac{|Q_x - Q_y|}{Q_x + Q_y} + 0.25\,|i_x - i_y|$$
-    preferring charge-balanced true avalanche pairs over `(muon, noise)` combinations, and filtering by `DetectorGeometry::WithinFiducialHitRange(layer, lx, ly)`.
-- **Alignment Overlay Modes & $3\times 3$ Covariance Rotation**:
-  - Controlled by `alignment_mode` (`"full_3d"` default, `"offset_only_2d"`, or `"off"`), resolved lock-free per event timestamp via `CachedIovResolver` against `SqliteConditionsStore`:
-    $$\mathbf{r}_{\text{det}} = R_l\,\mathbf{r}_{\text{local}} + \Delta\mathbf{t}_l, \qquad \Sigma_{\text{det}} = R_l\,\text{diag}(\sigma_x^2, \sigma_y^2, \sigma_z^2)\,R_l^T$$
-- **Exact 1D Projected Single-Axis SpacePoints**:
-  - Emits up to 2 single-axis fallback `SpacePoint`s per layer (`kSpacePointSingleAxisX | kSpacePoint1DProjected` or `kSpacePointSingleAxisY | kSpacePoint1DProjected`) storing exact strip-normal angle $\alpha_m = \text{meas\_angle\_rad}$ and 1D uncertainty $\sigma_m = \text{meas\_sigma\_mm}$ without 1000 mm dummy-variance distortion.
+- Ranks candidate `(ix, iy)` 2D pairs by avalanche charge-sharing consistency $\text{cost}(i_x, i_y) = (i_x + i_y) + 1.5\frac{|Q_x - Q_y|}{Q_x + Q_y} + 0.25|i_x - i_y|$, filters by `WithinReadoutBox`, populates `x_max_sn`, `y_max_sn`, `plane_cluster_mult`, applies `alignment_mode` (`"full_3d"`, `"offset_only_2d"`, `"base_survey_only"`, or `"off"`), and emits exact 1D projected `SpacePoint`s (`meas_angle_rad`, `meas_sigma_mm`).
 
 ---
 
-## 7. Track Reconstruction, Fiducial 5-of-6 Rescue & World Frame Transformation
+## 7. Track Reconstruction, Fiducial 5-of-6 Rescue & Two-Tier Combinatorial Selection
 
-### 7.1 Coupled 4x4 3D RANSAC + Weighted Least Squares (`RansacWeightedTrackFitter`)
-- **Implementation**: `core/recon/src/stages/ransac_weighted_track_fitter.cc`, `core/recon/src/stages/track_fit_math.cc:180-513`.
-- **Parameterization**: Straight-line trajectory in detector coordinates at reference plane $z_{\text{ref}} = 0$:
-  $$x(z) = x_0 + k_x z, \qquad y(z) = y_0 + k_y z, \qquad \boldsymbol{\tau} = [x_0,\, k_x,\, y_0,\, k_y]^T$$
-- **RANSAC Hypothesis & Consensus**:
-  1. Seeds candidate lines from pairs of 2D anchor `SpacePoint`s on distinct layers, sorted by largest $\Delta z$ lever arm (`L0–L2` $\Delta z = 297\text{ mm}$ first; deterministically shuffled before `stable_sort` when pairs exceed `max_iterations = 256`).
-  2. Within road `inlier_threshold_mm` (`4.0 mm`), enforces **strict 1-measurement-per-`(layer, axis)` uniqueness**: prefers the closest in-road 2D `SpacePoint` on each layer, falling back to at most one 1D X or 1D Y `SpacePoint` if no 2D pair lies in road.
-- **Two-Pass Coupled $4\times 4$ WLS Solve**:
-  - Centers longitudinal coordinates at $\bar{z} = \frac{1}{N}\sum z_i$ (`dz = z_i - z_bar`) for optimal condition number.
-  - **2D SpacePoint Contribution**: Projects full $3\times 3$ aligned covariance $\Sigma_{\text{det},i}$ onto the transverse plane at slope $(k_x, k_y)$:
-    $$C_{xx,\text{eff}} = \text{cov}_{xx} + k_x^2(\text{cov}_{zz} + c_{\text{drift}}) - 2 k_x \text{cov}_{xz}$$
-    $$C_{yy,\text{eff}} = \text{cov}_{yy} + k_y^2(\text{cov}_{zz} + c_{\text{drift}}) - 2 k_y \text{cov}_{yz}$$
-    $$C_{xy,\text{eff}} = \text{cov}_{xy} + k_x k_y \text{cov}_{zz} - k_x \text{cov}_{yz} - k_y \text{cov}_{xz}$$
-    Inverts the $2\times 2$ block $W_i = C_{\text{eff},i}^{-1}$ (coupling $x$ and $y$ whenever layer roll $\Delta\phi_l \ne 0$ or $k_x k_y \text{cov}_{zz} \ne 0$) and accumulates $H_i^T W_i H_i$ into the $4\times 4$ normal matrix $M$.
-  - **1D Projected Strip Contribution**: Projects along measurement normal $\mathbf{n} = (\cos\alpha_m, \sin\alpha_m)$ with $u_m = x_m\cos\alpha_m + y_m\sin\alpha_m$, row Jacobian $\mathbf{h} = [\cos\alpha_m,\, \Delta z\cos\alpha_m,\, \sin\alpha_m,\, \Delta z\sin\alpha_m]$, and scalar weight $w_u = \left[\sigma_m^2 + (k_x\cos\alpha_m + k_y\sin\alpha_m)^2(\text{cov}_{zz} + c_{\text{drift}})\right]^{-1}$.
-  - Solves $M\bar{\boldsymbol{\tau}} = \mathbf{b}$ and $C_{\bar{\tau}} = M^{-1}$ via $4\times 4$ Gauss–Jordan elimination with partial pivoting, then shifts back to $z_{\text{ref}} = 0$ via $J_{\text{shift}}$:
-    $$\boldsymbol{\tau}_0 = J_{\text{shift}}\bar{\boldsymbol{\tau}}, \qquad C_{\tau_0} = J_{\text{shift}}\,C_{\bar{\tau}}\,J_{\text{shift}}^T, \qquad J_{\text{shift}} = \begin{pmatrix} 1 & -\bar{z} & 0 & 0 \\ 0 & 1 & 0 & 0 \\ 0 & 0 & 1 & -\bar{z} \\ 0 & 0 & 0 & 1 \end{pmatrix}$$
+### 7.1 Coupled 3D (`RansacWeightedTrackFitter`, `LinearTrackFitter`) & Decoupled 2D (`libmuon_track_fit_2d_plugin.so`)
+- **Coupled $4\times 4$ 3D WLS (`track_fit_math.cc`)**: Parameterizes $\mathbf{r}(z) = (x_0 + k_x z,\, y_0 + k_y z)^T$, enforces strict 1-measurement-per-`(layer, axis)` uniqueness (`best_2d` preferred over 1D fallback), and performs a 2-pass coupled $4\times 4$ Gauss–Jordan WLS fit incorporating $3\times 3$ rotated layer covariances, longitudinal drift-gap ionization broadening $k^2(\text{cov}_{zz} + c_{\text{drift},l}^2)$ ($c_{\text{drift}} = 0.116\,d_{\text{gap}} \approx 0.58\text{ mm/slope}$), and multiple Coulomb scattering $\sigma_{\text{MCS},l}^2$ (`0.15 mm`).
+- **Decoupled 2D Plugin (`T7_planar_2d_offset_only.toml`)**: `Decoupled2dLinearTrackFitter` and `Decoupled2dRansacTrackFitter` solve independent $2\times 2$ WLS lines with identical 2-pass drift/MCS broadening, 3-zone `fiducial_box_mm` checks, and `ITrackQualityScorer` gating.
+- **4-$\pi$ World Frame (`SiteFrameTransformer`)**: Rotates unit direction vectors across the full $4\pi$ sphere and propagates $4\times 4$ ray–plane Jacobian covariances.
 
-### 7.2 Definition of `"Fiducial 5-of-6"` Tracks & Combinatorial Purity Gate
-- **What `"5-of-6"` Means**: A 3-layer X–Y strip telescope comprises $3 \times 2 = 6$ independent 1D strip planes (`L0X, L0Y, L1X, L1Y, L2X, L2Y`). Because $4$ track parameters $(x_0, k_x, y_0, k_y)$ require at least $5$ scalar measurements for an overdetermined fit ($\nu = 5 - 4 = 1$ degree of freedom), a track with $(N_x = 3, N_y = 2)$ or $(N_x = 2, N_y = 3)$ (`quality_flags = 1`) recovers genuine cosmic muons when exactly **one** of the 6 planes suffers gas-gap/dead-strip inefficiency ($\approx 6\,\epsilon^5(1-\epsilon)$ binomial fraction).
-- **What `"Fiducial"` Means (`track_fit_math.cc:442-454`)**:
-  - On the layer missing one axis (say `L0Y` is missing, only `L0X` fired), $x(z_0)$ is measured, **but $y(z_0) = y_0 + k_y z_0$ is unconstrained on Layer 0 and only extrapolated from Layers 1 and 2**.
-  - Without a fiducial aperture check on $(x(z_l), y(z_l))$, a steep 2-layer muon hitting `L1` and `L2` that physically exited the side of the telescope before reaching `L0` ($|y(z_0)| > 200\text{ mm}$, outside the active gas volume!) could accidentally pick up a random X-strip noise hit at $x(z_0)$ and be misclassified as a 3-layer track.
-  - `"Fiducial 5-of-6"` enforces that the fitted trajectory $(x(z_l), y(z_l))$ intersects the **active detector fiducial boundary** (`WithinFiducialHitRange`, $[-200, +200]\text{ mm}$ on `shentie`) on **all three layers**, including the unmeasured orthogonal coordinate.
-- **Combinatorial Pattern-Recognition Purity Gate (Recommended Recon Gate)**:
-  - **2D Anchor Integrity**: Every 2D anchor layer in a 5-of-6 candidate must exhibit gas-avalanche charge ($Q_x + Q_y \ge 36\text{ fC}$, $\min(Q_x, Q_y) \ge 13\text{ fC}$, $|Q_x - Q_y|/(Q_x + Q_y) \le 0.78$), preventing two `~10 fC` noise strips on an HV-OFF layer from forming a fake 2D anchor.
-  - **1D Rescue Ionization Gate**: An unconfirmed 1D single-axis rescue cluster must exhibit gas-avalanche ionization: $(N_{\text{strips}} \ge 2 \land Q \ge 22\text{ fC} \land \text{S/N} \ge 4.8) \lor (Q \ge 32\text{ fC} \land \text{S/N} \ge 6.8)$, plus cross-layer Landau consistency $Q_{1\text{D}} \ge 0.22 \min_{l \in \text{2D}} \bar{Q}_l$.
-  - **Statistical $\chi^2(\nu)$ Probability Gate**: Replaces raw `RMSE` box cuts with $\chi^2(\nu=2) \le 13.82$ ($p \ge 10^{-3}$) for 6-of-6 tracks and $\chi^2(\nu=1) \le 6.63$ ($p \ge 10^{-2}$) for 5-of-6 tracks.
+### 7.2 Physics of `"Fiducial 5-of-6"` Tracks & the HV-Off Negative-Control Paradox
+- **Definition**: On an $N$-layer X–Y telescope ($2N$ planes; 6 planes for $N=3$), 4 track parameters leave $\nu = 5 - 4 = 1$ degree of freedom when one plane misses (`quality_flags = 1`). `"Fiducial"` means the fitted trajectory $(x(z_l), y(z_l))$ transformed via `GlobalToLocalMm` lies inside `fiducial_box_mm` on **all layers, including the unmeasured orthogonal axis**, distinguishing true internal single-plane inefficiency ($\approx 6\epsilon^5(1-\epsilon)$) from steep 2-layer muons that exited the side of the detector.
+- **Resolving the Single-Layer HV-Off Paradox (`seg_0002`, L0 HV = 0 V)**: Under a 2-layer hardware trigger (`L1 & L2`), real cosmic muons traverse `L1` and `L2` at $\sim 12\text{ Hz}$. Although `L0` has zero gas amplification, random $3\sigma$ single-strip electronic noise hits on `L0X` or `L0Y` occasionally fall inside the `±4 mm` 1D RANSAC road of the `L1–L2` track, creating fake 5-of-6 candidates unless gated by joint track–cluster ionization evidence.
 
-### 7.3 Decoupled 2D Plugin (`libmuon_track_fit_2d_plugin.so`) & 4-$\pi$ World Frame (`SiteFrameTransformer`)
-- **Decoupled 2D Track Fitters (`core/plugins/track_fit_2d/src/track_fit_2d_plugin.cc`)**: `Decoupled2dLinearTrackFitter` and `Decoupled2dRansacTrackFitter` solve independent $2\times 2$ WLS lines in $x(z)$ and $y(z)$ with translation-only alignment (`offset_only_2d`) when requested via `--plugin`.
-- **4-$\pi$ World Frame Transformation (`core/recon/src/stages/site_frame_transformer.cc`, `track_fit_math.cc:684-902`)**:
-  - Rotates unit direction vector $\mathbf{d}_{\text{world}} = R_{\text{site}}(\text{roll}, \text{pitch}, \text{yaw})\,\mathbf{d}_{\text{det}}$ across the full $4\pi$ sphere (preserving vertical/horizontal wall-scanning tracks where $d_{z,\text{world}} \to 0$).
-  - When $|d_{z,\text{world}}| > 10^{-5}$, propagates the $4\times 4$ slope-intercept covariance via the exact ray–plane intersection Jacobian $C_{\text{world}} = J_{\text{ray}}\,C_{\text{det}}\,J_{\text{ray}}^T$.
+### 7.3 Two-Tier Combinatorial Track Quality Selection (`ITrackQualityScorer`)
+All four track fitters evaluate `ExtractTrackQualityFeatures` (`core/recon/src/track_quality_scorer.cc`), which normalizes charges by per-layer `mpv_charge_fc` ($Q_{\text{mpv},l}$) and strip counts by `ExpectedNormalIncidenceStrips(pitch_mm, drift_gap_mm) * sec(theta_proj)` so cuts and learned weights transfer invariantly across `0.4 / 0.8 / 1.0 / 1.6 mm` pitches:
+
+1. **Tier 1 — Predictable, Explainable Analytical Baseline (`quality_scorer = "analytic_baseline"`, default in `T1_standard_muon.toml`)**:
+   - **Full-Plane Tracks ($\nu = 2N - 4$)**: Calibrated upper-tail probability gate $\chi^2 \le \chi^2_{p=10^{-3}}(\nu)$ (`13.82` for $\nu=2$) and rejection of double-pedestal-tail 2D noise pairs ($Q_{\text{sum}}/Q_{\text{mpv}} < 0.35 \land N_{s,x}+N_{s,y} \le 2 \land \text{S/N}_{\max} < 4.5$).
+   - **Single-Missing-Plane Rescue Tracks ($\nu = 2N - 5$)**: Requires `min_inward_margin_mm >= 0` (`fiducial_box_mm`), $\chi^2 \le \chi^2_{p=10^{-2}}(\nu)$ (`6.63` for $\nu=1$), non-burst 1D plane multiplicity (`plane_mult_1d <= 6`), 2D anchor avalanche integrity ($Q_{\min}/Q_{\text{mpv}} \ge 0.28$, $\sum Q_{\min}/Q_{\text{mpv}} \ge 0.72$, $|Q_x - Q_y|/(Q_x + Q_y) \le 0.78$), and 1D rescue avalanche ionization ($(N_s \ge 1.25\,N_{\text{exp}} \land Q_{1\text{D}}/Q_{\text{mpv}} \ge 0.45 \land \text{S/N} \ge 4.8) \lor (Q_{1\text{D}}/Q_{\text{mpv}} \ge 0.68 \land \text{S/N} \ge 6.8)$).
+2. **Tier 2 — Advanced Multivariate Pattern-Recognition Plugin (`T8_advanced_mva_muon.toml` + `libmuon_mva_recon_plugin.so`)**:
+   - **Zero external ML runtime (`ADR-019`)**: Deterministic `constexpr` weights (`mva_weights_generated.hh`) trained on unbiased data-driven signal (axis-masked real 6-of-6 cosmic tracks) vs pure hardware background (`seg_0002` L0-HV-OFF 5-of-6 noise pickups) over a **10D dimensionless variant-normalized feature space**:
+     `[0] ln_q_ratio`, `[1] ln_sn1`, `[2] ns_excess`, `[3] ln_pm1`, `[4] ln_qamin`, `[5] ln_qa_bal`, `[6] max_asym`, `[7] ns2d_corr`, `[8] ln_chi2`, `[9] edge_pen_mm = max(0, 7.6 - inward_margin_mm)`.
+   - Guarded by hard physical pre-gates (`fiducial_box_mm`, $\chi^2_{p=10^{-2}}$, `plane_mult_1d <= 8`) and auto-loaded dynamically whenever requested by `quality_scorer` or a `LayerTuningProfile` IOV:
+     - **`gbdt_phys` (Recommended MVA Default)**: Histogram Gradient Boosted Decision Trees (`87.5%` true 5-of-6 retention @ `99.22%` L0-HV-OFF fake rejection).
+     - **`mlp_phys`**: Compact `[10 -> 16 -> 8 -> 1]` ReLU neural network (`89.1%` retention @ `99.22%` HV-off rejection).
+     - **`svd_qda`**: Whitened SVD Quadratic Discriminant Analysis log-likelihood ratio (`65.4%` retention @ `99.22%` HV-off rejection).
 
 ---
 
-## 8. Alignment Calibration, Detector Efficiency & Statistical Verification
+## 8. Rate Forensics, Alignment Lifecycle, 5-Stage Tuning & Modular `Muon::Qc`
 
-### 8.1 Calibration-Scoped Layer Alignment (`CosmicTrackAligner`)
-- **Implementation**: `core/recon/src/cosmic_track_aligner.cc`.
-- **Gauge Pinning**: Pins outer layers $L_0$ and $L_{N-1}$ in translation ($\Delta x_0 = \Delta y_0 = \Delta x_{N-1} = \Delta y_{N-1} = 0$) and $L_0$ in rotation ($\Delta\phi_0 = 0$) to eliminate the 4 global Galilean weak modes $(x_0, y_0, k_x, k_y)$ of a parallel-plane cosmic telescope (Blobel et al., Millepede-II).
-- **Solver & Canary Gate**: Minimizes weighted track-to-hit residuals over $(\Delta x_l, \Delta y_l, \Delta\phi_l)$ via damped Gauss–Newton iterations with coarse-to-fine outlier annealing (`5.0 mm -> 2.5 mm`). Promotion to `SqliteConditionsStore` requires passing all 6 `EvaluateAlignmentShadowCanary` gates (`tracks_used >= 400`, `converged`, Hessian $\kappa \le 10^6$, `rms_after <= rms_before`, shift/rotation bounds, per-layer residual bias $\le 0.15\text{ mm}$).
+### 8.1 First-Principles Cosmic-Ray Rate Verification & `legacy/muon_tools/rate_estimate` Audit
+- **First-Principles Geometric Acceptance**: For a horizontal 3-layer `409.6 × 409.6 mm²` stack spanning $H = z_{\max} - z_{\min} = 297\text{--}300\text{ mm}$, integrating the PDG / EcoMug sea-level muon intensity $I(\theta) = I_0 \cos^2\theta$ ($I_{\text{int}} \approx 168\text{ m}^{-2}\text{s}^{-1}$) over the exact overlapping-rectangle differential aperture:
+  $$R_{\text{geom}} = \int_0^{2\pi}\!\!d\phi \int_0^{\pi/2}\!\!d\theta\; I_0 \cos^3\theta \sin\theta \max(0,\, W_x - H\tan\theta|\cos\phi|)\max(0,\, W_y - H\tan\theta|\sin\phi|) \approx 9.85\text{ Hz}$$
+  Weighted by measured Tag-and-Probe layer efficiencies ($\epsilon_{6\text{P}} \approx 0.86\text{--}0.91$, plus binomial 5-of-6 recovery), the observed steady-state open-sky rate of **`8.8–9.3 Hz`** is in quantitative agreement with sea-level cosmic-ray physics.
+- **Forensic Audit of `legacy/muon_tools/rate_estimate`**: Source inspection revealed that `rate_estimate` defaulted its CLI inclination parameter `--angle` to **`55°` (tilted borehole pose, predicting `3.63 Hz`)** rather than `0°` horizontal zenith (`9.85 Hz`), and lacked `t >= 0` forward-ray checks. At `--angle 0`, `rate_estimate` agrees with the first-principles `~9.85 Hz` horizontal ceiling.
 
-### 8.2 Unbiased Background-Subtracted Tag-and-Probe Plane Efficiency
-- **Why 6-of-6 Ratios Are Insufficient**: Computing efficiency solely from `6P / (6P + 5P)` breaks whenever an entire layer is degraded or HV-OFF (both `L0X` and `L0Y` fail simultaneously) or when accidental noise contaminates `5P`.
-- **Unbiased Tag-and-Probe Method**:
-  1. **Tag Selection**: Require unambiguous, single-muon 2D avalanche hits ($Q_x, Q_y \ge 24\text{ fC}$, $\text{S/N} \ge 5.0$, $|Q_x - Q_y|/(Q_x + Q_y) \le 0.65$) on the **two non-probe layers** $l_a, l_b \ne l_p$, forming a clean track ($\theta \le 22^\circ$) whose extrapolated intercept $(x_{\text{pred}}(z_{l_p}), y_{\text{pred}}(z_{l_p}))$ lies deep inside the probe layer's central fiducial zone ($[-165, +165]\text{ mm}$, $>35\text{ mm}$ from chamber edges). *(When probing single-axis electronic/strip efficiency on an active layer, a 5-plane tag additionally requires the orthogonal axis $\bar{a}_p$ on layer $l_p$ to confirm the muon).*
-  2. **Signal & Sideband Windows**:
-     - Signal window: $\mathcal{W}_{\text{sig}} = \{|u_{\text{meas}} - u_{\text{pred}}| \le W\}$ ($W = 6.0\text{ mm}$, width $2W = 12.0\text{ mm}$), hit fraction $f_{\text{sig}}$.
-     - Control sideband: $\mathcal{W}_{\text{sb}} = \{18.0\text{ mm} \le |u_{\text{meas}} - u_{\text{pred}}| \le 42.0\text{ mm}\}$ (width $48.0\text{ mm} = 4 \times 2W$), yielding local accidental hit probability per $2W$ road $p_{\text{acc}} = f_{\text{sb}} / 4$.
-  3. **Exact Accidental-Subtracted Plane Efficiency**:
-     Since $f_{\text{sig}} = \epsilon + (1 - \epsilon)p_{\text{acc}}$, the unbiased efficiency estimator and its binomial standard error are:
-     $$\hat{\epsilon}_{l_p, a_p} = \frac{f_{\text{sig}} - p_{\text{acc}}}{1 - p_{\text{acc}}}, \qquad \sigma_{\hat{\epsilon}} = \frac{1}{1 - p_{\text{acc}}}\sqrt{\frac{f_{\text{sig}}(1 - f_{\text{sig}})}{N_{\text{tag}}}}$$
+### 8.2 Calibration-Scoped Alignment (`CosmicTrackAligner`) & `"stage_for_approval"` Policy
+- **Implementation**: `core/recon/src/cosmic_track_aligner.cc`, `core/calibration/src/alignment_calibrator.cc` (`muon_calib align` / `muon-pipe align`).
+- **Physical $Z$-Extremum Gauge Pinning & Core Restriction**:
+  - Selects strictly 1-per-layer closest full-plane tracks inside `calib_core_box_mm` using `alignment_mode = "base_survey_only"` (preserving base survey `rotation_3x3` and `is_pos` orientation flips without double-subtracting dynamic alignment IOVs).
+  - Pins the **physical $Z$-extremum layers** $l_{\min} = \arg\min_l z_l$ and $l_{\max} = \arg\max_l z_l$ in translation and $l_{\min}$ in rotation—eliminating the 4 Galilean parallel-plane weak modes even on non-monotonic-$Z$ stacks (`150test/fullsys`).
+  - Promotion to `conditions.db` (`geometry_epoch_id`) requires passing all 6 `EvaluateAlignmentShadowCanary` gates.
+- **Online Instrument Policy (`CampaignConfig.alignment_policy = "stage_for_approval"`)**:
+  - On post-`pose.tilt_shifted` or post-`vibration.shock_detected` settling (or `live_qc` `RECALIBRATION_NEEDED`), `InstrumentCoordinator` stages an alignment recalibration alert (`muon.instrument.alignment_recalibration_needed`) for operator approval via `RunCalibration(kind="alignment")` (`muonctl calibrate --kind alignment` or Web UI), or promotes automatically when configured to `"auto_shadow_canary"`.
 
-### 8.3 Studentized Pulls, $\chi^2(\nu)$, $p$-Values, and Why `RMSE` Is Rayleigh-Distributed
-1. **Why Track `RMSE` Is Not Gaussian**:
-   - For a 6-plane straight-line fit ($3$ layers in $X$, $3$ layers in $Y$; $4$ parameters $x_0, k_x, y_0, k_y$), each projection has $\nu_x = 3 - 2 = 1$ and $\nu_y = 3 - 2 = 1$ degree of freedom ($\nu_{\text{tot}} = 2$).
-   - Under Gaussian measurement errors $\epsilon \sim \mathcal{N}(0, \sigma^2)$, $\text{RSS}_x = \sigma^2 Z_x^2$ and $\text{RSS}_y = \sigma^2 Z_y^2$ with $Z_x, Z_y \sim \mathcal{N}(0,1)$, so:
-     $$\text{RMSE}_{\text{tot}} = \sqrt{\frac{\text{RSS}_x}{3} + \frac{\text{RSS}_y}{3}} = \frac{\sigma}{\sqrt{3}}\sqrt{Z_x^2 + Z_y^2}$$
-     follows a **Rayleigh distribution** ($f(r) = \frac{r}{s^2}e^{-r^2/(2s^2)}$, vanishing at $r = 0$ and peaking at $s = \sigma/\sqrt{3}$), **never** a zero-mean normal curve.
-2. **True Studentized Residual Pulls**:
-   - Because the fitted track is pulled toward the measured points, the fit residual $r_i = m_i - (H\hat{\boldsymbol{\tau}})_i$ has reduced variance $\text{Var}(r_i) = \sigma_{m,i}^2 - (H C_\tau H^T)_{ii}$. Dividing $r_i$ naively by $\sigma_{m,i}$ yields an artificially narrow width ($\sqrt{2/3} \approx 0.816$ at $L_1$ and $\sqrt{1/6} \approx 0.408$ at $L_0, L_2$).
-   - The **exact studentized pull** (identically equal to the Leave-One-Out interpolation pull at middle layer $L_1$ with $\alpha = (z_1 - z_0)/(z_2 - z_0)$):
-     $$p_{1,x} = \frac{r_{1,x}}{\sqrt{\sigma_{1,x}^2 - (H C_\tau H^T)_{11,x}}} \equiv \frac{x_1 - \left[(1-\alpha)x_0 + \alpha x_2\right]}{\sqrt{\sigma_{1,x}^2 + (1-\alpha)^2\sigma_{0,x}^2 + \alpha^2\sigma_{2,x}^2}}$$
-     satisfies $p_{1,x}, p_{1,y} \sim \mathcal{N}(0, 1)$, $\chi^2 = p_{1,x}^2 + p_{1,y}^2 \sim \chi^2(\nu=2)$ ($\mathbb{E}[\chi^2] = 2.00$, $\text{median} = 2\ln 2 = 1.386$), and upper-tail probability $P = \exp(-\chi^2 / 2) \sim \text{Uniform}(0, 1)$ whenever per-plane variances $\sigma^2(N_s, \text{S/N}, k)$ are properly calibrated (with Molière multiple-scattering power-law tails beyond $|p| > 3.5$).
+### 8.3 Dedicated 5-Stage Offline/Testbench Parameter Tuning (`muon_calib tune` / `muon-pipe tune`)
+Executed via `RunOfflineLayerParameterTuning` (`core/calibration/src/layer_parameter_tuner.cc`) to commission new or mixed-variant detector stacks into an immutable `layer_tuning_profile` IOV:
+1. **`T1` — Unconstrained 3-Zone Spatial Profiling**: Runs with `enforce_hitrange = false` on 1-per-layer full-plane inliers to verify live strip boundaries (`readout_box_mm`, trimming only if $\ge 4$ outer strips are dead), `fiducial_box_mm`, and `calib_core_box_mm`, alongside $N$-layer 2D Tag-and-Probe efficiency (`tag_probe_eff_x/y`).
+2. **`T2` — Per-Layer Core Landau MPV Calibration**: Estimates normal-incidence-corrected ($\div \sec\theta$) avalanche MPV $Q_{\text{mpv},l} \approx \text{median}(Q_{\text{core},l}) / 1.18$ inside `calib_core_box_mm`.
+3. **`T3` — Idempotent Studentized Pull Variance Calibration**: Computes 1-per-layer algebraic studentized pull widths $\sigma_{\text{MAD}}(p_{l,x}), \sigma_{\text{MAD}}(p_{l,y})$ and updates `pos_sigma_scale_new = pos_sigma_scale_old * 0.5 * (mad_x + mad_y)` so subsequent runs converge idempotently to $\sigma_{\text{MAD}}(p) \approx 1.00$.
+4. **`T4` — HV-Off Negative-Control Fake-Track Audit**: Re-runs the candidate `LayerTuningProfile` on an optional HV-off / single-layer-HV-off capture (`--negative-control-input`) to measure fake tracks per event.
+5. **`T5` — Qualification Gate & IOV Publication**: Requires sufficient full-plane statistics (`>= min_tracks`) and negative-control fake rate `< 0.005` tracks/event before publishing `layer_tuning_profile` to `conditions.db`.
+
+### 8.4 Unbiased Tag-and-Probe Efficiency & Exact 1-per-Layer Studentized Pulls
+1. **Generalized $N$-Layer Sideband-Subtracted Tag-and-Probe (`TagAndProbeEfficiencyQc`)**:
+   - Uses clean 1-hit-per-layer collinear tags on the $N - 1$ non-probe layers whose predicted impact on probe layer $l_p$ falls inside `calib_core_box_mm`.
+   - Subtracts local annular/1D sideband accidental probability ($r \in [30, 60]\text{ mm}$ vs signal $r \le 15\text{ mm}$):
+     $$\hat{\epsilon} = \frac{f_{\text{sig}} - p_{\text{acc}}}{1 - p_{\text{acc}}}$$
+     reporting both **2D layer efficiency** (`4P` tag, sensitive to correlated gas-gap/HV losses; `0.000` on HV-off layers) and **single-axis strip efficiency** (`5P` tag, `94.5%–100.0%` on `shentie` steady soak).
+2. **Why `RMSE` Is Rayleigh-Distributed & Exact 1-per-Layer Inlier Studentized Pulls (`TrackingStatisticalQc`)**:
+   - For a 6-plane line fit ($\nu_x = 1, \nu_y = 1$), $\text{RMSE}_{\text{tot}} = \frac{\sigma}{\sqrt{3}}\sqrt{Z_x^2 + Z_y^2}$ follows a **Rayleigh distribution** (never a zero-mean Gaussian).
+   - True statistical verification selects **strictly the single closest 2D inlier SpacePoint per layer** (excluding split-cluster combinatorial ghost pairs) in detector frame and evaluates the exact projected measurement variance including longitudinal $z$-uncertainty and drift/MCS broadening:
+     $$\sigma_{\text{eff},x}^2 = \text{cov}_{xx} + \sigma_{\text{MCS},l}^2 + k_x^2(\text{cov}_{zz} + c_{\text{drift},l}^2) - 2 k_x \text{cov}_{xz}, \qquad p_{l,x} = \frac{r_{l,x}}{\sqrt{\sigma_{\text{eff},x}^2 - (H C_\tau H^T)_{ll,x}}}$$
+     yielding $p_{l,x}, p_{l,y} \sim \mathcal{N}(0, 1)$, full-plane $\chi^2 \sim \chi^2(\nu=2)$ ($\text{median} = 2\ln 2 = 1.386$), and $p$-value $\sim \text{Uniform}(0, 1)$.
+
+### 8.5 Modular Scientific Data Quality Control (`Muon::Qc`)
+- **Implementation**: `core/qc/` (`QcEngine`, `QcComponentRegistry`, `QcCollectorSink`), shared identically between offline `muon-pipe qc` and online `muon_online_pipe` (`PipelineMetricsSnapshot.live_qc` + server-side `Boost.Histogram` 1D/2D exports).
+- **8 Built-In `IQcComponent`s**: `readout_integrity_qc`, `calibration_health_qc`, `strip_health_qc`, `plane_cluster_qc` (area-normalized across mixed-size variants), `tag_and_probe_efficiency_qc`, `tracking_statistical_qc`, `alignment_residual_qc` (`Boost.Histogram` `accumulators::mean<double>` profiles + rotational shear), and `angular_exposure_qc` (exact `DetectorGeometry` 2D $(\theta,\phi)$ aperture integration).
+- **5 Declarative TOML Profiles (`core/configs/qc/`)**: `open_sky_bench.toml`, `tunnel_quiet.toml` (disables open-sky $\cos^2\theta$ TVD under rock overburden), `tunnel_excavating.toml`, `canary_fast.toml`, and `mixed_testbench.toml`.
+- **5 Self-Describing `UsabilityStatus` Verdicts**: `SCIENCE_READY`, `RECALIBRATION_NEEDED`, `DEGRADED_USABLE`, `REJECT_UNUSABLE`, and `INCONCLUSIVE_LOW_STATS`.
 
 ---
 
 ## 9. Source Map & Literature References
 
 ### 9.1 Implementation File Map
-| Pipeline Stage / Utility | Primary Source File | Key Entry Points |
+| Pipeline Stage / Component | Primary Source File | Key Entry Points |
 |---|---|---|
-| FX3 Packet Framer & Wire Codec | `core/io/src/raw_stream_framer.cc`, `core/preprocess/src/fx3_board_frame_decoder.cc` | `Fx3BoardFrameDecoder::DecodeFrame` |
-| Robust Pedestal Calibration | `core/calibration/src/pedestal_fitter.cc` | `FitChannelPedestal`, `FitGuo2011TwoPass` |
-| Pedestal Subtraction | `core/preprocess/src/stages/pedestal_subtractor.cc` | `PedestalSubtractor::Process` |
-| Common-Mode Noise Filter | `core/preprocess/src/stages/common_mode_filter.cc` | `CommonModeFilter::Process` |
-| Charge & Townsend Normalization | `core/preprocess/src/stages/gas_gain_normalizer.cc`, `core/preprocess/src/hit_calibrator.cc` | `GasGainNormalizer::Process`, `ComputeTownsendGainScaleFactor` |
-| Hysteresis Zero Suppression | `core/preprocess/src/stages/zero_suppressor.cc` | `ZeroSuppressor::Process` |
-| 1D Strip Clustering | `core/recon/src/planar/strip_cluster_finder.cc` | `StripClusterFinder::Process`, `CanBridgeGap` |
-| Awes Log Centroid & Resolution | `core/recon/src/planar/cluster_centroid_fitter.cc` | `ClusterCentroidFitter::Process` |
-| Pluggable Clustering & $\eta$ Fit | `core/plugins/clustering/src/clustering_plugins.cc` | `MathiesonPeakClusterFinder`, `EtaCorrectedCentroidFitter` |
-| Trigger Window Event Builder | `core/recon/src/stages/trigger_event_builder.cc` | `TriggerEventBuilder::Process` |
-| 2D/1D SpacePoint & Alignment IOV | `core/recon/src/planar/planar_space_point_builder.cc` | `PlanarSpacePointBuilder::Process`, `ApplyLayerTransformAndCov` |
-| Coupled 4x4 3D RANSAC + WLS | `core/recon/src/stages/ransac_weighted_track_fitter.cc`, `core/recon/src/stages/track_fit_math.cc` | `RansacWeightedTrackFitter::Process`, `FitCoupled3dTrackFromPoints` |
-| Decoupled 2D Track Fit Plugin | `core/plugins/track_fit_2d/src/track_fit_2d_plugin.cc` | `Decoupled2dLinearTrackFitter`, `Decoupled2dRansacTrackFitter` |
-| 4-$\pi$ World Frame Transform | `core/recon/src/stages/site_frame_transformer.cc` | `SiteFrameTransformer::Process`, `TransformTrackToWorld` |
-| Cosmic Layer Alignment & Canary | `core/recon/src/cosmic_track_aligner.cc`, `core/calibration/src/alignment_calibrator.cc` | `SolveCosmicLayerAlignment`, `RunAlignmentCalibration` |
-| Offline 5-Stage Parameter Tuner | `core/calibration/src/layer_parameter_tuner.cc` | `RunOfflineLayerParameterTuning` (`muon_calib tune`) |
-| Two-Tier Track Quality Scorers | `core/recon/src/track_quality_scorer.cc`, `core/plugins/mva_recon/src/mva_recon_plugin.cc` | `analytic_baseline` (Tier 1), `gbdt_phys`/`mlp_phys`/`svd_qda` (Tier 2) |
-| Modular Scientific QC Engine | `core/qc/src/{qc_types,qc_engine,builtin_qc_components}.cc` | `QcEngine`, `QcComponentRegistry`, 8 built-in `IQcComponent`s |
-| 3-Zone Mixed-Variant Geometry | `core/conditions/src/{detector_geometry,layer_tuning_profile,channel_map}.cc` | `Box2dMm` (`readout`/`fiducial`/`calib_core`), `IsPhysicalChannel`, `LayerTuningProfile` |
+| FX3 Framing & Wire Codec | `core/io/src/raw_stream_framer.cc`, `core/preprocess/src/readout/fx3/{fx3_packet_framer,adas1128_decoder}.cc` | `Fx3PacketFramer`, `Adas1128Decoder` |
+| Robust Pedestal & Mixed-ADM Thresholds | `core/calibration/src/{pedestal_fitter,baseline_extractor,threshold_builder}.cc` | `FitChannelPedestal`, `IsPhysicalChannel` |
+| Pedestal, Dense-Only CM, Gain & ZS | `core/preprocess/src/stages/{pedestal_subtractor,common_mode_filter,gas_gain_normalizer,zero_suppressor}.cc` | `CommonModeFilter`, `GasGainNormalizer`, `ZeroSuppressor` |
+| 3-Zone Mixed-Variant Geometry & Tuning IOV | `core/conditions/src/{detector_geometry,channel_map,layer_tuning_profile,detector_alignment}.cc` | `DetectorGeometry::WithLayerTuning`, `Box2dMm` |
+| Strip Clustering & Pitch-Normalized Centroids | `core/recon/src/planar/{strip_cluster_finder,cluster_centroid_fitter}.cc`, `core/plugins/clustering/src/clustering_plugins.cc` | `StripClusterFinder`, `ClusterCentroidFitter`, `MathiesonPeakClusterFinder`, `BelauEtaCentroidFitter` |
+| Trigger Event Builder & 3-Zone SpacePoints | `core/recon/src/stages/trigger_event_builder.cc`, `core/recon/src/planar/planar_space_point_builder.cc` | `TriggerEventBuilder`, `PlanarSpacePointBuilder` |
+| Coupled 3D & Decoupled 2D Track Fitters | `core/recon/src/stages/{ransac_weighted_track_fitter,linear_track_fitter,track_fit_math}.cc`, `core/plugins/track_fit_2d/src/track_fit_2d_plugin.cc` | `FitCoupled3dTrackFromPoints`, `FitDecoupled2dTrackFromPoints` |
+| Two-Tier Track Quality Scorers (Baseline + MVA) | `core/recon/src/track_quality_scorer.cc`, `core/plugins/mva_recon/src/mva_recon_plugin.cc` | `AnalyticBaselineScorer`, `GbdtPhysScorer`, `MlpPhysScorer`, `SvdQdaScorer` |
+| Cosmic Layer Alignment & 5-Stage Tuner | `core/recon/src/cosmic_track_aligner.cc`, `core/calibration/src/{alignment_calibrator,layer_parameter_tuner}.cc` | `SolveCosmicLayerAlignment`, `RunAlignmentCalibration`, `RunOfflineLayerParameterTuning` |
+| Modular Scientific QC Engine (`Muon::Qc`) | `core/qc/src/{qc_types,qc_engine,builtin_qc_components}.cc` | `QcEngine`, `QcComponentRegistry` |
 
 ### 9.2 References
 1. **Pedestal Gaussian Fitting**: H. Guo, *"A Simple Algorithm for Fitting a Gaussian Function [DSP Tips and Tricks]"*, IEEE Signal Processing Magazine **28**(5), 134–137 (2011).
@@ -281,3 +279,4 @@ flowchart LR
 6. **Non-Linear Two-Strip $\eta$ Centroid Correction**: E. Belau et al., *"Charge collection in silicon strip detectors"*, NIM **214**, 253–260 (1983).
 7. **Track-Based Detector Alignment & Weak Modes**: V. Blobel, *"Software alignment for tracking detectors"*, NIM A **566**, 5–13 (2006).
 8. **Sea-Level Cosmic-Ray Muon Flux & EcoMug Generator**: D. Pagano et al., *"EcoMug: An Efficient COsmic MUon Generator for cosmic-ray muon applications"*, NIM A **1014**, 165732 (2021); Particle Data Group (R. L. Workman et al.), *"Cosmic Rays"*, PTEP **2022**, 083C01 (§30.3.1).
+9. **Multivariate Gradient Boosting & HEP Pattern Recognition**: J. H. Friedman, *"Greedy Function Approximation: A Gradient Boosting Machine"*, Annals of Statistics **29**(5), 1189–1232 (2001); A. Hoecker et al., *"TMVA — Toolkit for Multivariate Data Analysis"*, PoS ACAT **040** (2007).

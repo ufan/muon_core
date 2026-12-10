@@ -1,8 +1,11 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 
+#include "muon/conditions/detector_geometry.hh"
 #include "muon/pipeline/stage.hh"
+#include "muon/recon/track_quality_scorer.hh"
 
 namespace muon::recon {
 
@@ -31,6 +34,9 @@ class LinearTrackFitter final : public muon::pipeline::IStage {
   bool allow_single_missing_plane_{true};
   double max_rmse_mm_{10.0};
   double fiducial_half_width_mm_{215.0};
+  double scorer_threshold_{0.0};
+  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::unique_ptr<ITrackQualityScorer> scorer_{};
 };
 
 void RegisterLinearTrackFitterStage();

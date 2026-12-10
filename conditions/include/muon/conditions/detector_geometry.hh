@@ -61,6 +61,7 @@ struct LayerGeom {
   double size_x_mm{409.6};
   double size_y_mm{409.6};
   double drift_gap_mm{5.0};
+  double drift_broadening_mm_per_slope{0.0};
   double mcs_sigma_mm{0.15};
   double ref_mesh_hv_v{880.0};
   double mpv_charge_fc{45.0};

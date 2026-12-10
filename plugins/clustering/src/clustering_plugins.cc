@@ -66,12 +66,13 @@ class MathiesonPeakClusterFinder final : public IStage {
   }
 
   bool Configure(const StageConfig& cfg,
-                 const ConditionsBundle& /*conds*/,
+                 const ConditionsBundle& conds,
                  const BatchSchema& schema,
                  std::string& error_out) override {
     const auto desc = Describe();
     hits_slot_ = ResolveConfiguredSlot(cfg, desc, "hits", schema, true, error_out);
     out_slot_ = ResolveConfiguredSlot(cfg, desc, "clusters", schema, true, error_out);
+    geom_ = conds.geometry;
     max_gap_ = static_cast<int>(std::max<std::int64_t>(0, cfg.params.GetInt("max_gap", 0)));
     require_seed_ = cfg.params.GetBool("require_seed", true);
     min_cluster_charge_ = static_cast<float>(cfg.params.GetDouble("min_cluster_charge_fc", 0.0));
@@ -140,14 +141,25 @@ class MathiesonPeakClusterFinder final : public IStage {
       return 1.0;
     };
 
-    // Integrated Mathieson charge fraction over strip [s - 0.5, s + 0.5] centered at mu (strip units).
-    const double k2 = mathieson_k2_;
-    const double norm_k1 = 1.0 / (4.0 * std::atan(std::sqrt(std::tanh(0.5 * kPi * k2))));
-    auto mathieson_strip_prob = [&](double s_center, double mu) noexcept -> double {
+    // Integrated Mathieson charge fraction over strip [s - 0.5, s + 0.5] centered at mu (strip units),
+    // scaling K2_strip = K2_ref * (pitch_mm / 1.6) * sqrt(5.0 / drift_gap_mm) across mixed pitches.
+    auto mathieson_strip_prob = [&](std::int8_t layer, char axis, double s_center, double mu) noexcept -> double {
+      double pitch_mm = 1.6;
+      double gap_mm = 5.0;
+      if (geom_) {
+        if (const auto* pg = geom_->Plane(layer, axis)) {
+          if (pg->width_mm > 0.05) pitch_mm = pg->width_mm;
+        }
+        if (const auto* lg = geom_->Layer(layer)) {
+          if (lg->drift_gap_mm > 0.5) gap_mm = lg->drift_gap_mm;
+        }
+      }
+      const double k2 = std::clamp(
+          mathieson_k2_ * (pitch_mm / 1.6) * std::sqrt(5.0 / gap_mm), 0.08, 4.0);
+      const double st = std::sqrt(std::max(1e-12, std::tanh(0.5 * kPi * k2)));
+      const double norm_k1 = 1.0 / (4.0 * std::atan(st));
       auto cdf = [&](double u) noexcept -> double {
-        const double t = std::tanh(0.5 * kPi * k2 * u);
-        const double st = std::sqrt(std::max(1e-12, std::tanh(0.5 * kPi * k2)));
-        return std::atan(t / st);
+        return std::atan(std::tanh(0.5 * kPi * k2 * u) / st);
       };
       const double val = 2.0 * norm_k1 * (cdf(s_center + 0.5 - mu) - cdf(s_center - 0.5 - mu));
       return std::max(1e-9, val);
@@ -221,21 +233,9 @@ class MathiesonPeakClusterFinder final : public IStage {
         }
         double sum_wq = 0.0;
         for (std::size_t k = pos; k < end; ++k) sum_wq += hit_q(k);
+        // For single peak (K=1), mixture responsibility r_{k,1} = 1 identically, so the unbiased
+        // M-step estimator is the direct charge centroid (without squaring the spatial kernel).
         double mu = (sum_wq > 0.0) ? (ws / sum_wq) : static_cast<double>(seed_strip);
-        // Refine single-peak center via 4 EM Mathieson steps.
-        if (m >= 2U && sum_wq > 0.0) {
-          for (int it = 0; it < 4; ++it) {
-            double num = 0.0, den = 0.0;
-            for (std::size_t k = pos; k < end; ++k) {
-              const double s = static_cast<double>(order[k].strip);
-              const double p = mathieson_strip_prob(s, mu);
-              const double w = hit_q(k) * p;
-              num += w * s;
-              den += w;
-            }
-            if (den > 0.0) mu = num / den;
-          }
-        }
 
         if ((!require_seed_ || has_seed) && static_cast<float>(q_tot) >= min_cluster_charge_) {
           Cluster1D c;
@@ -278,7 +278,8 @@ class MathiesonPeakClusterFinder final : public IStage {
           const double s = static_cast<double>(order[pos + i].strip);
           double denom = 0.0;
           for (std::size_t j = 0U; j < K; ++j) {
-            const double p = amp[j] * mathieson_strip_prob(s, mu[j]);
+            const double p =
+                amp[j] * mathieson_strip_prob(order[pos].layer, order[pos].axis, s, mu[j]);
             resp[i * K + j] = p;
             denom += p;
           }
@@ -366,6 +367,7 @@ class MathiesonPeakClusterFinder final : public IStage {
   int em_iterations_{8};
   double mathieson_k2_{0.88};
   double valley_ratio_{0.65};
+  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
 };
 
 // 2. BelauEtaCentroidFitter (Belau et al., NIM 214 (1983) 253):
@@ -401,6 +403,46 @@ class BelauEtaCentroidFitter final : public IStage {
     diffusion_sigma_strips_ =
         std::clamp(cfg.params.GetDouble("diffusion_sigma_strips", 0.28), 0.08, 1.5);
     has_explicit_sigma_strips_ = cfg.params.Has("diffusion_sigma_strips");
+    layer_sigma_scales_.fill(1.0);
+    if (conds.layer_tuning) {
+      for (const auto& lt : conds.layer_tuning->layers) {
+        if (lt.layer >= 0 && static_cast<std::size_t>(lt.layer) < layer_sigma_scales_.size() &&
+            lt.pos_sigma_scale > 0.0) {
+          layer_sigma_scales_[static_cast<std::size_t>(lt.layer)] = lt.pos_sigma_scale;
+        }
+      }
+    }
+    auto make_eta_lut = [](double sigma_s) -> std::array<double, 101> {
+      std::array<double, 101> lut{};
+      const double inv_sqrt2_sig = 1.0 / (std::sqrt(2.0) * std::clamp(sigma_s, 0.08, 1.5));
+      for (std::size_t i = 0U; i <= 100U; ++i) {
+        const double u = static_cast<double>(i) * 0.01;
+        const double ql =
+            0.5 * (std::erf((0.5 - u) * inv_sqrt2_sig) - std::erf((-0.5 - u) * inv_sqrt2_sig));
+        const double qr =
+            0.5 * (std::erf((1.5 - u) * inv_sqrt2_sig) - std::erf((0.5 - u) * inv_sqrt2_sig));
+        lut[i] = (ql + qr > 1e-12) ? (qr / (ql + qr)) : u;
+      }
+      return lut;
+    };
+    default_lut_ = make_eta_lut(diffusion_sigma_strips_);
+    layer_x_luts_.fill(default_lut_);
+    layer_y_luts_.fill(default_lut_);
+    layer_lut_valid_.fill(false);
+    if (!has_explicit_sigma_strips_ && geom_) {
+      for (const auto& lg : geom_->layers()) {
+        if (lg.layer >= 0 && static_cast<std::size_t>(lg.layer) < 16U) {
+          const std::size_t idx = static_cast<std::size_t>(lg.layer);
+          const double gap_scale =
+              (lg.drift_gap_mm > 0.5) ? std::sqrt(lg.drift_gap_mm / 5.0) : 1.0;
+          const double px = (lg.x_plane.width_mm > 0.05) ? lg.x_plane.width_mm : 1.6;
+          const double py = (lg.y_plane.width_mm > 0.05) ? lg.y_plane.width_mm : px;
+          layer_x_luts_[idx] = make_eta_lut((diffusion_sigma_mm_ * gap_scale) / px);
+          layer_y_luts_[idx] = make_eta_lut((diffusion_sigma_mm_ * gap_scale) / py);
+          layer_lut_valid_[idx] = true;
+        }
+      }
+    }
     return in_slot_ != kInvalidSlotId && out_slot_ != kInvalidSlotId;
   }
 
@@ -419,39 +461,14 @@ class BelauEtaCentroidFitter final : public IStage {
             : nullptr;
     const auto& rel_pool = in.relation_pool();
 
-    auto make_eta_lut = [](double sigma_s) -> std::array<double, 101> {
-      std::array<double, 101> lut{};
-      const double inv_sqrt2_sig = 1.0 / (std::sqrt(2.0) * std::clamp(sigma_s, 0.08, 1.5));
-      for (std::size_t i = 0U; i <= 100U; ++i) {
-        const double u = static_cast<double>(i) * 0.01;
-        const double ql =
-            0.5 * (std::erf((0.5 - u) * inv_sqrt2_sig) - std::erf((-0.5 - u) * inv_sqrt2_sig));
-        const double qr =
-            0.5 * (std::erf((1.5 - u) * inv_sqrt2_sig) - std::erf((0.5 - u) * inv_sqrt2_sig));
-        lut[i] = (ql + qr > 1e-12) ? (qr / (ql + qr)) : u;
-      }
-      return lut;
-    };
-    const auto default_lut = make_eta_lut(diffusion_sigma_strips_);
-    std::array<std::array<double, 101>, 16> layer_luts{};
-    std::array<bool, 16> layer_lut_valid{};
-    if (!has_explicit_sigma_strips_ && geom_) {
-      for (const auto& lg : geom_->layers()) {
-        if (lg.layer >= 0 && static_cast<std::size_t>(lg.layer) < 16U) {
-          const double pitch = (lg.x_plane.width_mm > 0.0) ? lg.x_plane.width_mm : 1.6;
-          layer_luts[static_cast<std::size_t>(lg.layer)] =
-              make_eta_lut(diffusion_sigma_mm_ / pitch);
-          layer_lut_valid[static_cast<std::size_t>(lg.layer)] = true;
-        }
-      }
-    }
-
-    auto invert_eta = [&](std::int8_t layer, double eta) noexcept -> double {
-      const auto& eta_lut =
+    auto invert_eta = [&](std::int8_t layer, char axis, double eta) noexcept -> double {
+      const bool valid =
           (layer >= 0 && static_cast<std::size_t>(layer) < 16U &&
-           layer_lut_valid[static_cast<std::size_t>(layer)])
-              ? layer_luts[static_cast<std::size_t>(layer)]
-              : default_lut;
+           layer_lut_valid_[static_cast<std::size_t>(layer)]);
+      const auto& eta_lut =
+          valid ? ((axis == 'Y' || axis == 'y') ? layer_y_luts_[static_cast<std::size_t>(layer)]
+                                                : layer_x_luts_[static_cast<std::size_t>(layer)])
+                : default_lut_;
       if (eta <= eta_lut.front()) return 0.0;
       if (eta >= eta_lut.back()) return 1.0;
       const auto it = std::lower_bound(eta_lut.begin(), eta_lut.end(), eta);
@@ -494,12 +511,12 @@ class BelauEtaCentroidFitter final : public IStage {
         if (q_peak > 0.0 && (q_minus > 0.0 || q_plus > 0.0)) {
           if (q_plus >= q_minus) {
             const double eta = q_plus / (q_peak + q_plus);
-            c.centroid_strip =
-                static_cast<float>(static_cast<double>(s_peak) + invert_eta(c.layer, eta));
+            c.centroid_strip = static_cast<float>(static_cast<double>(s_peak) +
+                                                  invert_eta(c.layer, c.axis, eta));
           } else {
             const double eta = q_peak / (q_minus + q_peak);
-            c.centroid_strip =
-                static_cast<float>(static_cast<double>(s_peak - 1) + invert_eta(c.layer, eta));
+            c.centroid_strip = static_cast<float>(static_cast<double>(s_peak - 1) +
+                                                  invert_eta(c.layer, c.axis, eta));
           }
         }
       }
@@ -514,8 +531,12 @@ class BelauEtaCentroidFitter final : public IStage {
       } else {
         c.pos_local_mm = c.centroid_strip;
       }
-      c.pos_sigma_mm =
-          static_cast<float>(ComputeContinuousSigmaMm(pitch_mm, c.strip_count, c.max_sn));
+      const double sig_scale =
+          (c.layer >= 0 && static_cast<std::size_t>(c.layer) < layer_sigma_scales_.size())
+              ? layer_sigma_scales_[static_cast<std::size_t>(c.layer)]
+              : 1.0;
+      c.pos_sigma_mm = static_cast<float>(
+          sig_scale * ComputeContinuousSigmaMm(pitch_mm, c.strip_count, c.max_sn));
       out.push_back(c);
       if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
         ctx.metrics->ObservePhysics("cluster_strip_count", static_cast<double>(c.strip_count), 0.0,
@@ -533,6 +554,11 @@ class BelauEtaCentroidFitter final : public IStage {
   double diffusion_sigma_mm_{0.42};
   double diffusion_sigma_strips_{0.28};
   bool has_explicit_sigma_strips_{false};
+  std::array<double, 16> layer_sigma_scales_{};
+  std::array<double, 101> default_lut_{};
+  std::array<std::array<double, 101>, 16> layer_x_luts_{};
+  std::array<std::array<double, 101>, 16> layer_y_luts_{};
+  std::array<bool, 16> layer_lut_valid_{};
 };
 
 // 3. GaussianParabolaCentroidFitter:
@@ -563,6 +589,15 @@ class GaussianParabolaCentroidFitter final : public IStage {
     in_slot_ = ResolveConfiguredSlot(cfg, desc, "clusters_in", schema, true, error_out);
     out_slot_ = ResolveConfiguredSlot(cfg, desc, "clusters", schema, true, error_out);
     geom_ = conds.geometry;
+    layer_sigma_scales_.fill(1.0);
+    if (conds.layer_tuning) {
+      for (const auto& lt : conds.layer_tuning->layers) {
+        if (lt.layer >= 0 && static_cast<std::size_t>(lt.layer) < layer_sigma_scales_.size() &&
+            lt.pos_sigma_scale > 0.0) {
+          layer_sigma_scales_[static_cast<std::size_t>(lt.layer)] = lt.pos_sigma_scale;
+        }
+      }
+    }
     return in_slot_ != kInvalidSlotId && out_slot_ != kInvalidSlotId;
   }
 
@@ -637,8 +672,12 @@ class GaussianParabolaCentroidFitter final : public IStage {
       } else {
         c.pos_local_mm = c.centroid_strip;
       }
-      c.pos_sigma_mm =
-          static_cast<float>(ComputeContinuousSigmaMm(pitch_mm, c.strip_count, c.max_sn));
+      const double sig_scale =
+          (c.layer >= 0 && static_cast<std::size_t>(c.layer) < layer_sigma_scales_.size())
+              ? layer_sigma_scales_[static_cast<std::size_t>(c.layer)]
+              : 1.0;
+      c.pos_sigma_mm = static_cast<float>(
+          sig_scale * ComputeContinuousSigmaMm(pitch_mm, c.strip_count, c.max_sn));
       out.push_back(c);
     }
     return true;
@@ -649,6 +688,7 @@ class GaussianParabolaCentroidFitter final : public IStage {
   SlotId in_slot_{kInvalidSlotId};
   SlotId out_slot_{kInvalidSlotId};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::array<double, 16> layer_sigma_scales_{};
 };
 
 void RegisterPlugin(StageRegistry& registry) {

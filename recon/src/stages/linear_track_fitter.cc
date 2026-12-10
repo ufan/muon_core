@@ -59,6 +59,23 @@ bool LinearTrackFitter::Configure(const StageConfig& cfg,
     }
   }
   fiducial_half_width_mm_ = cfg.params.GetDouble("fiducial_half_width_mm", default_fid);
+  geom_ = conds.geometry;
+  std::string default_scorer = "analytic_baseline";
+  if (conds.layer_tuning && !conds.layer_tuning->scorer_mode.empty()) {
+    default_scorer = conds.layer_tuning->scorer_mode;
+  }
+  const std::string scorer_name = cfg.params.GetString("quality_scorer", default_scorer);
+  scorer_threshold_ = std::numeric_limits<double>::quiet_NaN();
+  if (cfg.params.Has("quality_scorer_threshold")) {
+    scorer_threshold_ = cfg.params.GetDouble("quality_scorer_threshold", 0.0);
+  } else if (conds.layer_tuning && conds.layer_tuning->has_scorer_threshold) {
+    scorer_threshold_ = conds.layer_tuning->scorer_threshold;
+  }
+  scorer_ = TrackQualityScorerRegistry::Instance().Create(scorer_name);
+  if (!scorer_) {
+    error_out = "LinearTrackFitter unknown quality_scorer '" + scorer_name + "'";
+    return false;
+  }
   return sp_slot_ != kInvalidSlotId && tracks_slot_ != kInvalidSlotId;
 }
 
@@ -80,6 +97,7 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
   full_opts.allow_single_missing_plane = false;
   full_opts.max_rmse_mm = max_rmse_mm_;
   full_opts.fiducial_half_width_mm = fiducial_half_width_mm_;
+  full_opts.geometry = geom_.get();
   full_opts.frame_id = kTrackFrameDetector;
 
   TrackFitOptions rescue_opts = full_opts;
@@ -361,6 +379,13 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
           }
           Track cand{};
           if (FitWeightedTrackFromPoints(combined, opts, cand)) {
+            if (scorer_) {
+              const auto feat = ExtractTrackQualityFeatures(
+                  cand, combined.data(), combined.size(), geom_.get());
+              if (!scorer_->Evaluate(feat, scorer_threshold_).accepted) {
+                continue;
+              }
+            }
             const double tot = std::hypot(cand.rmse_x_mm, cand.rmse_y_mm);
             if (!found || tot < best_rmse_out) {
               best_rmse_out = tot;

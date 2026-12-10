@@ -63,6 +63,7 @@ class TriggerEventBuilder final : public muon::pipeline::IStage {
   std::deque<std::uint64_t> retired_fifo_{};
   std::deque<OpenEvent> buffered_events_{};
   std::uint64_t emitted_batches_{0U};
+  std::uint64_t last_input_timestamp_ns_{0U};
   std::string last_run_id_{};
 };
 

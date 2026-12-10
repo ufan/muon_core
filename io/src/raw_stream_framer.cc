@@ -145,24 +145,27 @@ class Fx3RawStreamFramer final : public IRawStreamFramer {
     void OnAcquisitionFrame(muon::wire::fx3::ByteSpan bytes,
                             const muon::wire::fx3::DemuxFrameMeta& meta,
                             std::uint64_t obs_ns) override {
-      const std::uint8_t adm =
-          (bytes.size >= 8U) ? static_cast<std::uint8_t>(bytes.data[7]) : 0U;
-      auto& unwrapper = (adm < muon::wire::fx3::kMaxAdms)
-                            ? self.adm_unwrappers_[adm]
-                            : self.ext_unwrappers_[adm];
-      const std::uint64_t unwrapped_ticks = unwrapper.Unwrap(meta.device_timestamp_ticks);
-      if (!self.has_first_ticks_) {
-        self.first_ticks_ = unwrapped_ticks;
-        self.has_first_ticks_ = true;
+      std::uint64_t frame_ts_ns = self.last_timestamp_ns_;
+      if (meta.crc_ok) {
+        const std::uint8_t adm =
+            (bytes.size >= 8U) ? static_cast<std::uint8_t>(bytes.data[7]) : 0U;
+        auto& unwrapper = (adm < muon::wire::fx3::kMaxAdms)
+                              ? self.adm_unwrappers_[adm]
+                              : self.ext_unwrappers_[adm];
+        const std::uint64_t unwrapped_ticks = unwrapper.Unwrap(meta.device_timestamp_ticks);
+        if (!self.has_first_ticks_) {
+          self.first_ticks_ = unwrapped_ticks;
+          self.has_first_ticks_ = true;
+        }
+        frame_ts_ns =
+            (self.base_utc_ns_ > 0U)
+                ? (self.base_utc_ns_ +
+                   ((unwrapped_ticks >= self.first_ticks_)
+                        ? (unwrapped_ticks - self.first_ticks_) * 8ULL
+                        : 0ULL))
+                : (unwrapped_ticks * 8ULL);
+        self.last_timestamp_ns_ = frame_ts_ns;
       }
-      const std::uint64_t frame_ts_ns =
-          (self.base_utc_ns_ > 0U)
-              ? (self.base_utc_ns_ +
-                 ((unwrapped_ticks >= self.first_ticks_)
-                      ? (unwrapped_ticks - self.first_ticks_) * 8ULL
-                      : 0ULL))
-              : (unwrapped_ticks * 8ULL);
-      self.last_timestamp_ns_ = frame_ts_ns;
 
       if (self.current_.frame_count == 0U) {
         self.current_.first_frame_index = meta.frame_index;

@@ -28,9 +28,9 @@ class AlignSampleCollectorSink final : public IDataSink {
 
   bool Open(const BatchSchema& schema, std::string& error_out) override {
     sp_slot_ = schema.FindSlot("spacepoints");
-    tracks_slot_ = schema.FindSlot("tracks.world");
+    tracks_slot_ = schema.FindSlot("tracks");
     if (tracks_slot_ == kInvalidSlotId) {
-      tracks_slot_ = schema.FindSlot("tracks");
+      tracks_slot_ = schema.FindSlot("tracks.world");
     }
     if (sp_slot_ == kInvalidSlotId || tracks_slot_ == kInvalidSlotId) {
       error_out = "AlignSampleCollectorSink requires 'spacepoints' and 'tracks' columns";
@@ -132,11 +132,27 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     return rep;
   }
 
-  // Ensure SpacePointBuilder outputs unaligned detector-frame coordinates (alignment_mode="off")
-  // and SiteFrameTransformer stays in detector frame (or bypasses world rotation) during solving.
+  // Keep base survey transforms active while bypassing any previously overlaid dynamic
+  // detector_alignment IOV so GlobalToLocalMm and WithInternalAlignment stay consistent.
+  // Also disable tight post-alignment chi2 cuts (quality_scorer="off") and widen the
+  // pre-alignment road (>= 6.0 mm) so unaligned fine-pitch chambers still supply tracks.
+  base_cfg.conditions.max_track_rmse_mm =
+      std::max(base_cfg.conditions.max_track_rmse_mm, 6.0);
   for (auto& st : base_cfg.stages) {
-    if (st.type == "PlanarSpacePointBuilder") {
-      st.params.Set("alignment_mode", "off");
+    if (st.type == "PlanarSpacePointBuilder" || st.type == "LayerSpacePointBuilder") {
+      st.params.Set("alignment_mode", "base_survey_only");
+    } else if (st.type == "RansacWeightedTrackFitter" ||
+               st.type == "Coupled3dRansacTrackFitter" ||
+               st.type == "LinearTrackFitter" ||
+               st.type == "Decoupled2dLinearTrackFitter" ||
+               st.type == "Decoupled2dRansacTrackFitter") {
+      st.params.Set("quality_scorer", "off");
+      if (st.params.GetDouble("inlier_threshold_mm", 5.0) < 6.0) {
+        st.params.Set("inlier_threshold_mm", "6.0");
+      }
+      if (st.params.GetDouble("max_rmse_mm", 3.0) < 6.0) {
+        st.params.Set("max_rmse_mm", "6.0");
+      }
     }
   }
 
@@ -161,6 +177,9 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     }
     if (!opts.detector_model.empty()) {
       cfg.conditions.detector_model = opts.detector_model;
+      if (opts.site_config_dir.empty()) {
+        cfg.conditions.site_config_dir.clear();
+      }
     }
     if (!opts.conditions_db_dir.empty()) {
       cfg.conditions.conditions_db_path = opts.conditions_db_dir;
@@ -237,12 +256,7 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       rep.ok = false;
       return rep;
     }
-    const std::int64_t valid_from =
-        (opts.valid_from_utc_ns > 0)
-            ? opts.valid_from_utc_ns
-            : std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::system_clock::now().time_since_epoch())
-                  .count();
+    const std::int64_t valid_from = (opts.valid_from_utc_ns >= 0) ? opts.valid_from_utc_ns : 0;
     auto pub_payload = rep.solution.payload;
     pub_payload.geometry_epoch_id = 0U;  // let PublishDetectorAlignmentIov increment cleanly
     if (!muon::conditions::PublishDetectorAlignmentIov(

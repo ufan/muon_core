@@ -16,6 +16,7 @@
 #include "muon/pipeline/stage.hh"
 #include "muon/pipeline/stage_registry.hh"
 #include "muon/recon/track_fit_math.hh"
+#include "muon/recon/track_quality_scorer.hh"
 
 namespace muon::plugin::track_fit_2d {
 namespace {
@@ -76,6 +77,22 @@ class Decoupled2dLinearTrackFitter final : public IStage {
     fiducial_half_width_mm_ =
         cfg.params.GetDouble("fiducial_half_width_mm", DefaultFiducialHalfWidth(conds));
     geom_ = conds.geometry;
+    std::string def_sc = "analytic_baseline";
+    if (conds.layer_tuning && !conds.layer_tuning->scorer_mode.empty()) {
+      def_sc = conds.layer_tuning->scorer_mode;
+    }
+    const std::string sc_name = cfg.params.GetString("quality_scorer", def_sc);
+    scorer_threshold_ = std::numeric_limits<double>::quiet_NaN();
+    if (cfg.params.Has("quality_scorer_threshold")) {
+      scorer_threshold_ = cfg.params.GetDouble("quality_scorer_threshold", 0.0);
+    } else if (conds.layer_tuning && conds.layer_tuning->has_scorer_threshold) {
+      scorer_threshold_ = conds.layer_tuning->scorer_threshold;
+    }
+    scorer_ = TrackQualityScorerRegistry::Instance().Create(sc_name);
+    if (!scorer_) {
+      error_out = "Decoupled2dLinearTrackFitter unknown quality_scorer '" + sc_name + "'";
+      return false;
+    }
     return sp_slot_ != kInvalidSlotId && tracks_slot_ != kInvalidSlotId;
   }
 
@@ -283,6 +300,11 @@ class Decoupled2dLinearTrackFitter final : public IStage {
 
             Track cand{};
             if (FitDecoupled2dTrackFromPoints(combined, opts, cand)) {
+              if (scorer_) {
+                const auto feat = ExtractTrackQualityFeatures(
+                    cand, combined.data(), combined.size(), geom_.get());
+                if (!scorer_->Evaluate(feat, scorer_threshold_).accepted) continue;
+              }
               const double tot = std::hypot(cand.rmse_x_mm, cand.rmse_y_mm);
               if (!found || tot < best_rmse_out) {
                 found = true;
@@ -324,7 +346,9 @@ class Decoupled2dLinearTrackFitter final : public IStage {
   bool allow_single_missing_plane_{true};
   double max_rmse_mm_{10.0};
   double fiducial_half_width_mm_{215.0};
+  double scorer_threshold_{0.0};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::unique_ptr<ITrackQualityScorer> scorer_{};
 };
 
 // Standalone 2D decoupled RANSAC + WLS track fitter plugin stage.
@@ -363,6 +387,22 @@ class Decoupled2dRansacTrackFitter final : public IStage {
     allow_single_missing_plane_ = cfg.params.GetBool("allow_single_missing_plane", true);
     seed_ = static_cast<std::uint64_t>(cfg.params.GetInt("seed", 12345));
     geom_ = conds.geometry;
+    std::string def_sc = "analytic_baseline";
+    if (conds.layer_tuning && !conds.layer_tuning->scorer_mode.empty()) {
+      def_sc = conds.layer_tuning->scorer_mode;
+    }
+    const std::string sc_name = cfg.params.GetString("quality_scorer", def_sc);
+    scorer_threshold_ = std::numeric_limits<double>::quiet_NaN();
+    if (cfg.params.Has("quality_scorer_threshold")) {
+      scorer_threshold_ = cfg.params.GetDouble("quality_scorer_threshold", 0.0);
+    } else if (conds.layer_tuning && conds.layer_tuning->has_scorer_threshold) {
+      scorer_threshold_ = conds.layer_tuning->scorer_threshold;
+    }
+    scorer_ = TrackQualityScorerRegistry::Instance().Create(sc_name);
+    if (!scorer_) {
+      error_out = "Decoupled2dRansacTrackFitter unknown quality_scorer '" + sc_name + "'";
+      return false;
+    }
     return sp_slot_ != kInvalidSlotId && tracks_slot_ != kInvalidSlotId;
   }
 
@@ -500,6 +540,11 @@ class Decoupled2dRansacTrackFitter final : public IStage {
 
         Track refit{};
         if (!FitDecoupled2dTrackFromPoints(consensus, fit_opts, refit)) continue;
+        if (scorer_) {
+          const auto feat = ExtractTrackQualityFeatures(
+              refit, consensus.data(), consensus.size(), geom_.get());
+          if (!scorer_->Evaluate(feat, scorer_threshold_).accepted) continue;
+        }
         const std::size_t n_planes =
             static_cast<std::size_t>(refit.n_layers_x) + static_cast<std::size_t>(refit.n_layers_y);
         const double rmse_tot = std::hypot(refit.rmse_x_mm, refit.rmse_y_mm);
@@ -540,7 +585,9 @@ class Decoupled2dRansacTrackFitter final : public IStage {
   double fiducial_half_width_mm_{215.0};
   bool allow_single_missing_plane_{true};
   std::uint64_t seed_{12345ULL};
+  double scorer_threshold_{0.0};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::unique_ptr<ITrackQualityScorer> scorer_{};
 };
 
 void RegisterPlugin(StageRegistry& registry) {

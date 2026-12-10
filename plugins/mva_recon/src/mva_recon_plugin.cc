@@ -42,6 +42,10 @@ class GbdtPhysScorer final : public ITrackQualityScorer {
       double threshold_override) const noexcept override {
     if (f.is_full_plane) return EvaluateCommonFullPlane(f);
     if (f.min_inward_margin_mm < 0.0) return {false, -10.0, "MISSING_PLANE_OUTSIDE_FIDUCIAL"};
+    if (f.ndf > 0U && f.chi2 > CalibratedChi2UpperBound(f.ndf, 1e-2)) {
+      return {false, -10.0, "MISSING_PLANE_CHI2_TAIL"};
+    }
+    if (f.plane_mult_1d > 8U) return {false, -10.0, "MISSING_PLANE_COHERENT_BURST"};
     if (!f.has_planar_charge_info || !f.has_1d_rescue) return {true, 1.0, "PASS_GEOMETRIC_ONLY"};
 
     double score = static_cast<double>(kGbdtBaseScore);
@@ -75,6 +79,10 @@ class MlpPhysScorer final : public ITrackQualityScorer {
       double threshold_override) const noexcept override {
     if (f.is_full_plane) return EvaluateCommonFullPlane(f);
     if (f.min_inward_margin_mm < 0.0) return {false, -10.0, "MISSING_PLANE_OUTSIDE_FIDUCIAL"};
+    if (f.ndf > 0U && f.chi2 > CalibratedChi2UpperBound(f.ndf, 1e-2)) {
+      return {false, -10.0, "MISSING_PLANE_CHI2_TAIL"};
+    }
+    if (f.plane_mult_1d > 8U) return {false, -10.0, "MISSING_PLANE_COHERENT_BURST"};
     if (!f.has_planar_charge_info || !f.has_1d_rescue) return {true, 1.0, "PASS_GEOMETRIC_ONLY"};
 
     std::array<double, 10> z{};
@@ -120,6 +128,10 @@ class SvdQdaScorer final : public ITrackQualityScorer {
       double threshold_override) const noexcept override {
     if (f.is_full_plane) return EvaluateCommonFullPlane(f);
     if (f.min_inward_margin_mm < 0.0) return {false, -10.0, "MISSING_PLANE_OUTSIDE_FIDUCIAL"};
+    if (f.ndf > 0U && f.chi2 > CalibratedChi2UpperBound(f.ndf, 1e-2)) {
+      return {false, -10.0, "MISSING_PLANE_CHI2_TAIL"};
+    }
+    if (f.plane_mult_1d > 8U) return {false, -10.0, "MISSING_PLANE_COHERENT_BURST"};
     if (!f.has_planar_charge_info || !f.has_1d_rescue) return {true, 1.0, "PASS_GEOMETRIC_ONLY"};
 
     std::array<double, 10> z{};

@@ -54,7 +54,9 @@ void LayerBroadeningTerms(const SpacePoint& p,
   double s_mcs = opts.mcs_sigma_mm;
   if (opts.geometry != nullptr) {
     if (const auto* lg = opts.geometry->Layer(p.layer)) {
-      if (lg->drift_gap_mm > 0.0) {
+      if (lg->drift_broadening_mm_per_slope > 0.0) {
+        c_drift = lg->drift_broadening_mm_per_slope;
+      } else if (lg->drift_gap_mm > 0.0) {
         c_drift = 0.116 * lg->drift_gap_mm;
       }
       if (lg->mcs_sigma_mm >= 0.0) {
@@ -590,17 +592,49 @@ bool FitDecoupled2dTrackFromPoints(const SpacePoint* const* pts,
   std::size_t cnt_x = 0U, cnt_y = 0U, valid_pts = 0U;
   const SpacePoint* first_pt = nullptr;
 
+  auto point_has_x = [](const SpacePoint& p) noexcept -> bool {
+    if ((p.quality_flags & kSpacePointSingleAxisY) != 0U) return false;
+    if ((p.quality_flags & kSpacePoint1DProjected) != 0U) {
+      return (p.quality_flags & kSpacePointSingleAxisX) != 0U;
+    }
+    return p.cov_xx < 1e4f;
+  };
+  auto point_has_y = [](const SpacePoint& p) noexcept -> bool {
+    if ((p.quality_flags & kSpacePointSingleAxisX) != 0U) return false;
+    if ((p.quality_flags & kSpacePoint1DProjected) != 0U) {
+      return (p.quality_flags & kSpacePointSingleAxisY) != 0U;
+    }
+    return p.cov_yy < 1e4f;
+  };
+  auto eff_vx_for = [&](const SpacePoint& p, double slope_x, bool use_drift) noexcept -> double {
+    double dv = 0.0, mv = 0.0;
+    LayerBroadeningTerms(p, opts, use_drift, dv, mv);
+    const double base_v = ((p.quality_flags & kSpacePoint1DProjected) != 0U && p.meas_sigma_mm > 0.0f)
+                              ? (static_cast<double>(p.meas_sigma_mm) * static_cast<double>(p.meas_sigma_mm))
+                              : ((p.cov_xx > 1e-4f) ? static_cast<double>(p.cov_xx) : 1.0);
+    const double v = base_v + mv + slope_x * slope_x * (static_cast<double>(p.cov_zz) + dv);
+    return std::max(1e-4, v);
+  };
+  auto eff_vy_for = [&](const SpacePoint& p, double slope_y, bool use_drift) noexcept -> double {
+    double dv = 0.0, mv = 0.0;
+    LayerBroadeningTerms(p, opts, use_drift, dv, mv);
+    const double base_v = ((p.quality_flags & kSpacePoint1DProjected) != 0U && p.meas_sigma_mm > 0.0f)
+                              ? (static_cast<double>(p.meas_sigma_mm) * static_cast<double>(p.meas_sigma_mm))
+                              : ((p.cov_yy > 1e-4f) ? static_cast<double>(p.cov_yy) : 1.0);
+    const double v = base_v + mv + slope_y * slope_y * (static_cast<double>(p.cov_zz) + dv);
+    return std::max(1e-4, v);
+  };
+
   for (std::size_t i = 0U; i < n_pts; ++i) {
     const SpacePoint* p = pts[i];
     if (p == nullptr) continue;
     if (first_pt == nullptr) first_pt = p;
     ++valid_pts;
-    const bool has_x = (p->quality_flags & kSpacePointSingleAxisY) == 0U && p->cov_xx < 1e4f;
-    const bool has_y = (p->quality_flags & kSpacePointSingleAxisX) == 0U && p->cov_yy < 1e4f;
+    const bool has_x = point_has_x(*p);
+    const bool has_y = point_has_y(*p);
     const std::uint64_t bit = LayerBitFor(*p);
     if (has_x) {
-      const double vx = (p->cov_xx > 1e-4f) ? static_cast<double>(p->cov_xx) : 1.0;
-      const double w = 1.0 / vx;
+      const double w = 1.0 / eff_vx_for(*p, 0.0, false);
       sw_x += w;
       swz_x += w * p->z_mm;
       swv_x += w * p->x_mm;
@@ -608,8 +642,7 @@ bool FitDecoupled2dTrackFromPoints(const SpacePoint* const* pts,
       ++cnt_x;
     }
     if (has_y) {
-      const double vy = (p->cov_yy > 1e-4f) ? static_cast<double>(p->cov_yy) : 1.0;
-      const double w = 1.0 / vy;
+      const double w = 1.0 / eff_vy_for(*p, 0.0, false);
       sw_y += w;
       swz_y += w * p->z_mm;
       swv_y += w * p->y_mm;
@@ -630,28 +663,26 @@ bool FitDecoupled2dTrackFromPoints(const SpacePoint* const* pts,
     return false;
   }
 
-  const double mzx = swz_x / sw_x;
-  const double mx = swv_x / sw_x;
-  const double mzy = swz_y / sw_y;
-  const double my = swv_y / sw_y;
+  double mzx = swz_x / sw_x;
+  double mx = swv_x / sw_x;
+  double mzy = swz_y / sw_y;
+  double my = swv_y / sw_y;
 
   double swzz_x = 0.0, swzx_x = 0.0, swxx_x = 0.0;
   double swzz_y = 0.0, swzy_y = 0.0, swyy_y = 0.0;
   for (std::size_t i = 0U; i < n_pts; ++i) {
     const SpacePoint* p = pts[i];
     if (p == nullptr) continue;
-    const bool has_x = (p->quality_flags & kSpacePointSingleAxisY) == 0U && p->cov_xx < 1e4f;
-    const bool has_y = (p->quality_flags & kSpacePointSingleAxisX) == 0U && p->cov_yy < 1e4f;
-    if (has_x) {
-      const double w = 1.0 / ((p->cov_xx > 1e-4f) ? static_cast<double>(p->cov_xx) : 1.0);
+    if (point_has_x(*p)) {
+      const double w = 1.0 / eff_vx_for(*p, 0.0, false);
       const double dz = p->z_mm - mzx;
       const double dx = p->x_mm - mx;
       swzz_x += w * dz * dz;
       swzx_x += w * dz * dx;
       swxx_x += w * dx * dx;
     }
-    if (has_y) {
-      const double w = 1.0 / ((p->cov_yy > 1e-4f) ? static_cast<double>(p->cov_yy) : 1.0);
+    if (point_has_y(*p)) {
+      const double w = 1.0 / eff_vy_for(*p, 0.0, false);
       const double dz = p->z_mm - mzy;
       const double dy = p->y_mm - my;
       swzz_y += w * dz * dz;
@@ -663,26 +694,78 @@ bool FitDecoupled2dTrackFromPoints(const SpacePoint* const* pts,
     return false;
   }
 
-  const double kx = swzx_x / swzz_x;
-  const double x0 = mx - kx * mzx;
-  const double ky = swzy_y / swzz_y;
-  const double y0 = my - ky * mzy;
+  double kx = swzx_x / swzz_x;
+  double x0 = mx - kx * mzx;
+  double ky = swzy_y / swzz_y;
+  double y0 = my - ky * mzy;
+
+  // Pass 2: refine weights with drift-angle + cov_zz slope broadening.
+  if (opts.include_drift_angle_broadening) {
+    sw_x = swz_x = swv_x = sw_y = swz_y = swv_y = 0.0;
+    for (std::size_t i = 0U; i < n_pts; ++i) {
+      const SpacePoint* p = pts[i];
+      if (p == nullptr) continue;
+      if (point_has_x(*p)) {
+        const double w = 1.0 / eff_vx_for(*p, kx, true);
+        sw_x += w;
+        swz_x += w * p->z_mm;
+        swv_x += w * p->x_mm;
+      }
+      if (point_has_y(*p)) {
+        const double w = 1.0 / eff_vy_for(*p, ky, true);
+        sw_y += w;
+        swz_y += w * p->z_mm;
+        swv_y += w * p->y_mm;
+      }
+    }
+    if (sw_x > 1e-12 && sw_y > 1e-12) {
+      mzx = swz_x / sw_x;
+      mx = swv_x / sw_x;
+      mzy = swz_y / sw_y;
+      my = swv_y / sw_y;
+      swzz_x = swzx_x = swxx_x = swzz_y = swzy_y = swyy_y = 0.0;
+      for (std::size_t i = 0U; i < n_pts; ++i) {
+        const SpacePoint* p = pts[i];
+        if (p == nullptr) continue;
+        if (point_has_x(*p)) {
+          const double w = 1.0 / eff_vx_for(*p, kx, true);
+          const double dz = p->z_mm - mzx;
+          const double dx = p->x_mm - mx;
+          swzz_x += w * dz * dz;
+          swzx_x += w * dz * dx;
+          swxx_x += w * dx * dx;
+        }
+        if (point_has_y(*p)) {
+          const double w = 1.0 / eff_vy_for(*p, ky, true);
+          const double dz = p->z_mm - mzy;
+          const double dy = p->y_mm - my;
+          swzz_y += w * dz * dz;
+          swzy_y += w * dz * dy;
+          swyy_y += w * dy * dy;
+        }
+      }
+      if (swzz_x > 1e-9 && swzz_y > 1e-9) {
+        kx = swzx_x / swzz_x;
+        x0 = mx - kx * mzx;
+        ky = swzy_y / swzz_y;
+        y0 = my - ky * mzy;
+      }
+    }
+  }
 
   double rss_x = 0.0, chi2_x = 0.0;
   double rss_y = 0.0, chi2_y = 0.0;
   for (std::size_t i = 0U; i < n_pts; ++i) {
     const SpacePoint* p = pts[i];
     if (p == nullptr) continue;
-    const bool has_x = (p->quality_flags & kSpacePointSingleAxisY) == 0U && p->cov_xx < 1e4f;
-    const bool has_y = (p->quality_flags & kSpacePointSingleAxisX) == 0U && p->cov_yy < 1e4f;
-    if (has_x) {
-      const double w = 1.0 / ((p->cov_xx > 1e-4f) ? static_cast<double>(p->cov_xx) : 1.0);
+    if (point_has_x(*p)) {
+      const double w = 1.0 / eff_vx_for(*p, kx, true);
       const double ex = p->x_mm - (x0 + kx * p->z_mm);
       rss_x += ex * ex;
       chi2_x += w * ex * ex;
     }
-    if (has_y) {
-      const double w = 1.0 / ((p->cov_yy > 1e-4f) ? static_cast<double>(p->cov_yy) : 1.0);
+    if (point_has_y(*p)) {
+      const double w = 1.0 / eff_vy_for(*p, ky, true);
       const double ey = p->y_mm - (y0 + ky * p->z_mm);
       rss_y += ey * ey;
       chi2_y += w * ey * ey;

@@ -115,9 +115,9 @@ bool PlanarSpacePointBuilder::Configure(const StageConfig& cfg,
   effective_base_geom_ = base_geom_;
   alignment_mode_ = cfg.params.GetString("alignment_mode", "full_3d");
   if (alignment_mode_ != "full_3d" && alignment_mode_ != "offset_only_2d" &&
-      alignment_mode_ != "off") {
+      alignment_mode_ != "base_survey_only" && alignment_mode_ != "off") {
     error_out = "PlanarSpacePointBuilder invalid alignment_mode '" + alignment_mode_ +
-                "' (expected full_3d|offset_only_2d|off)";
+                "' (expected full_3d|offset_only_2d|base_survey_only|off)";
     return false;
   }
   max_pairs_per_layer_ = static_cast<std::size_t>(
@@ -128,9 +128,12 @@ bool PlanarSpacePointBuilder::Configure(const StageConfig& cfg,
   default_z_sigma_mm_ = cfg.params.GetDouble("z_sigma_mm", 0.5);
 
   align_iov_resolver_.Reset();
-  const bool include_rot = (alignment_mode_ == "full_3d");
+  const bool include_rot =
+      (alignment_mode_ == "full_3d" || alignment_mode_ == "base_survey_only");
+  const bool overlay_dynamic_align =
+      (alignment_mode_ != "off" && alignment_mode_ != "base_survey_only");
   const std::string align_json_path = cfg.params.GetString("alignment_json");
-  if (!align_json_path.empty() && alignment_mode_ != "off") {
+  if (!align_json_path.empty() && overlay_dynamic_align) {
     std::ifstream ifs(align_json_path);
     if (!ifs.is_open()) {
       error_out = "PlanarSpacePointBuilder failed to open alignment_json: " + align_json_path;
@@ -146,7 +149,7 @@ bool PlanarSpacePointBuilder::Configure(const StageConfig& cfg,
       effective_base_geom_ = std::make_shared<muon::conditions::DetectorGeometry>(
           base_geom_->WithInternalAlignment(payload, include_rot));
     }
-  } else if (alignment_mode_ != "off" && base_geom_ && conds.conditions_store &&
+  } else if (overlay_dynamic_align && base_geom_ && conds.conditions_store &&
              conds.conditions_store->IsOpen()) {
     const auto bg = base_geom_;
     const std::string align_tag =
@@ -192,7 +195,8 @@ bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
   }
 
   const bool apply_align = (alignment_mode_ != "off");
-  const bool include_rot = (alignment_mode_ == "full_3d");
+  const bool include_rot =
+      (alignment_mode_ == "full_3d" || alignment_mode_ == "base_survey_only");
   constexpr double kHalfPi = 1.57079632679489661923;
 
   struct ClRef {

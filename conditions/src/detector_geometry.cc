@@ -923,6 +923,9 @@ DetectorGeometry DetectorGeometry::WithLayerTuning(const LayerTuningProfilePaylo
     if (te.drift_gap_mm > 0.0) {
       lg.drift_gap_mm = te.drift_gap_mm;
     }
+    if (te.drift_broadening_mm_per_slope > 0.0) {
+      lg.drift_broadening_mm_per_slope = te.drift_broadening_mm_per_slope;
+    }
     if (te.mcs_sigma_mm >= 0.0) {
       lg.mcs_sigma_mm = te.mcs_sigma_mm;
     }

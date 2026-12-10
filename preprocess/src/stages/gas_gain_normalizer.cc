@@ -174,11 +174,24 @@ bool GasGainNormalizer::Configure(const StageConfig& cfg,
       const double t_c = cfg.params.GetDouble("temperature_c", ref_temperature_c_);
       const double p_kpa = cfg.params.GetDouble("pressure_kpa", ref_pressure_kpa_);
       const double v_mesh = cfg.params.GetDouble("mesh_hv_v", ref_mesh_hv_v_);
-      const double f = ComputeTownsendGainScaleFactor(t_c, 0.0, p_kpa, v_mesh, ref_temperature_c_,
-                                                      ref_pressure_kpa_, ref_mesh_hv_v_);
-      const float clamped_f = static_cast<float>((f > 0.0) ? std::max(0.05, f) : 1.0);
-      static_townsend_.mean_factor = clamped_f;
-      static_townsend_.layer_factors.fill(clamped_f);
+      const double f_mean = ComputeTownsendGainScaleFactor(
+          t_c, 0.0, p_kpa, v_mesh, ref_temperature_c_, ref_pressure_kpa_, ref_mesh_hv_v_);
+      static_townsend_.mean_factor =
+          static_cast<float>((f_mean > 0.0) ? std::max(0.05, f_mean) : 1.0);
+      for (std::size_t l = 0U; l < static_townsend_.layer_factors.size(); ++l) {
+        const double l_ref_v =
+            (l < layer_ref_mesh_hv_v_.size() && layer_ref_mesh_hv_v_[l] > 0.0)
+                ? layer_ref_mesh_hv_v_[l]
+                : ref_mesh_hv_v_;
+        const double v_l = cfg.params.Has("mesh_hv_v") ? v_mesh : l_ref_v;
+        const double f_l = ComputeTownsendGainScaleFactor(
+            t_c, 0.0, p_kpa, v_l, ref_temperature_c_, ref_pressure_kpa_, l_ref_v);
+        static_townsend_.layer_factors[l] =
+            static_cast<float>((f_l > 0.0) ? std::max(0.05, f_l) : 1.0);
+      }
+      static_townsend_.layer_count =
+          geom_ ? std::min(geom_->layer_count(), static_townsend_.layer_factors.size())
+                : static_townsend_.layer_factors.size();
       has_static_env_override_ = true;
     } else if (conds.conditions_store != nullptr && conds.conditions_store->IsOpen()) {
       const double rt = ref_temperature_c_;

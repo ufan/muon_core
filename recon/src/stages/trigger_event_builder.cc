@@ -87,6 +87,9 @@ bool TriggerEventBuilder::ProcessWindowed(const FrameLease& in_lease,
   if (!in_lease->run_id().empty()) {
     last_run_id_ = in_lease->run_id();
   }
+  if (in_lease->timestamp_ns() > 0U) {
+    last_input_timestamp_ns_ = in_lease->timestamp_ns();
+  }
   const auto& in_clusters = in_lease->ConstColumn<Cluster1D>(in_slot_);
   for (const auto& c : in_clusters.rows()) {
     if (retired_set_.count(c.event_key) > 0U) {
@@ -187,7 +190,8 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
     out_lease->set_batch_id(idx);
     out_lease->set_seq_no(idx);
     out_lease->set_event_key(buffered_events_.front().event_key);
-    out_lease->set_timestamp_ns(buffered_events_.front().t0_ns);
+    out_lease->set_timestamp_ns(
+        last_input_timestamp_ns_ > 0U ? last_input_timestamp_ns_ : buffered_events_.front().t0_ns);
     out_lease->set_run_id(ctx.run_id);
 
     for (std::size_t i = 0; i < take; ++i) {

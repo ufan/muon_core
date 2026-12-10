@@ -174,6 +174,58 @@ double Chi2UpperPValue(double chi2, int ndf) noexcept {
   return std::clamp(p, 0.0, 1.0);
 }
 
+double TagProbeMatchRadiusMm(const muon::conditions::DetectorGeometry* geom,
+                             std::size_t layer) noexcept {
+  if (geom == nullptr || layer >= geom->layer_count()) return 15.0;
+  const auto& lg = geom->layers()[layer];
+  const double pitch = std::max(0.05, std::max(lg.x_plane.width_mm, lg.y_plane.width_mm));
+  const double min_size = std::max(20.0, std::min(lg.size_x_mm, lg.size_y_mm));
+  return std::clamp(10.0 * pitch, 4.0, std::min(15.0, 0.08 * min_size));
+}
+
+const SpacePoint* SelectCleanTagPoint(const std::vector<const SpacePoint*>& cands,
+                                      const muon::conditions::DetectorGeometry* geom,
+                                      std::size_t layer) noexcept {
+  if (cands.empty()) return nullptr;
+  bool has_charge = false;
+  for (const SpacePoint* sp : cands) {
+    if (sp != nullptr && (sp->x_charge_fc + sp->y_charge_fc) > 0.0f) {
+      has_charge = true;
+      break;
+    }
+  }
+  if (!has_charge) {
+    return (cands.size() == 1U) ? cands[0] : nullptr;
+  }
+  double q_mpv = 45.0;
+  if (geom != nullptr && layer < geom->layer_count() && geom->layers()[layer].mpv_charge_fc > 0.0) {
+    q_mpv = geom->layers()[layer].mpv_charge_fc;
+  }
+  const SpacePoint* best = nullptr;
+  double best_q = 0.0;
+  double second_q = 0.0;
+  std::size_t clean_count = 0U;
+  for (const SpacePoint* sp : cands) {
+    if (sp == nullptr) continue;
+    const double qx = static_cast<double>(sp->x_charge_fc);
+    const double qy = static_cast<double>(sp->y_charge_fc);
+    const double qsum = qx + qy;
+    if (std::min(qx, qy) < 0.30 * q_mpv || qsum < 0.90 * q_mpv) continue;
+    if (qsum > 1e-6 && (std::fabs(qx - qy) / qsum) > 0.65) continue;
+    ++clean_count;
+    if (qsum > best_q) {
+      second_q = best_q;
+      best_q = qsum;
+      best = sp;
+    } else if (qsum > second_q) {
+      second_q = qsum;
+    }
+  }
+  if (clean_count == 1U) return best;
+  if (clean_count >= 2U && clean_count <= 4U && best_q >= 2.0 * second_q) return best;
+  return nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // 1. ReadoutIntegrityQc
 // ---------------------------------------------------------------------------
@@ -203,7 +255,7 @@ class ReadoutIntegrityQc final : public IQcComponent {
       if (last_t0_ns_ > 0U && e.t0_ns > 0U && e.t0_ns + 1000000ULL < last_t0_ns_) {
         ++non_monotonic_ts_;
       }
-      if (e.t0_ns > last_t0_ns_) last_t0_ns_ = e.t0_ns;
+      if (e.t0_ns > 0U) last_t0_ns_ = e.t0_ns;
     }
   }
 
@@ -593,11 +645,12 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
         bool clean_tag = true;
         for (std::size_t l = 0U; l < n_layers_; ++l) {
           if (l == probe) continue;
-          if (by_l[l].size() != 1U) {
+          const SpacePoint* tag = SelectCleanTagPoint(by_l[l], geom_.get(), l);
+          if (tag == nullptr) {
             clean_tag = false;
             break;
           }
-          tag_pts.push_back(by_l[l][0]);
+          tag_pts.push_back(tag);
         }
         if (!clean_tag || tag_pts.size() < 2U) continue;
 
@@ -620,13 +673,19 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
         const double x_bar = sx * inv_n;
         const double y_bar = sy * inv_n;
 
-        // If N > 3, require tag points themselves to be collinear (< 3 mm residual).
+        // If N > 3, require tag points themselves to be collinear.
         bool tag_collinear = true;
         if (tag_pts.size() >= 3U) {
+          double probe_pitch = 1.6;
+          if (geom_ && probe < geom_->layer_count()) {
+            const auto& lg = geom_->layers()[probe];
+            probe_pitch = std::max(0.05, std::max(lg.x_plane.width_mm, lg.y_plane.width_mm));
+          }
+          const double col_tol = std::clamp(2.5 * probe_pitch, 1.5, 4.0);
           for (const SpacePoint* tp : tag_pts) {
             const double px = x_bar + kx * (tp->z_mm - z_bar);
             const double py = y_bar + ky * (tp->z_mm - z_bar);
-            if (std::hypot(tp->x_mm - px, tp->y_mm - py) > 3.0) {
+            if (std::hypot(tp->x_mm - px, tp->y_mm - py) > col_tol) {
               tag_collinear = false;
               break;
             }
@@ -653,15 +712,15 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
         auto& acc = stats_[probe];
         ++acc.tags_2d;
 
-        constexpr double kMatchRadMm = 15.0;
-        constexpr double kSidebandInnerMm = 30.0;
-        constexpr double kSidebandOuterMm = 60.0;
+        const double match_r = TagProbeMatchRadiusMm(geom_.get(), probe);
+        const double sb_in = 2.0 * match_r;
+        const double sb_out = 4.0 * match_r;
         bool matched_2d = false;
         bool sideband_2d = false;
         for (const SpacePoint* cand : by_l[probe]) {
           const double dr = std::hypot(cand->x_mm - pred_x, cand->y_mm - pred_y);
-          if (dr <= kMatchRadMm) matched_2d = true;
-          if (dr >= kSidebandInnerMm && dr <= kSidebandOuterMm) sideband_2d = true;
+          if (dr <= match_r) matched_2d = true;
+          if (dr >= sb_in && dr <= sb_out) sideband_2d = true;
         }
         if (matched_2d) ++acc.hits_2d;
         if (sideband_2d) ++acc.sideband_2d;
@@ -679,12 +738,12 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
             if (static_cast<std::size_t>(c->layer) != probe) continue;
             if (c->axis == 'X') {
               const double d = std::fabs(static_cast<double>(c->pos_local_mm) - lx_pred);
-              if (d <= kMatchRadMm) hit_x = true;
-              if (d >= kSidebandInnerMm && d <= kSidebandOuterMm) sb_x = true;
+              if (d <= match_r) hit_x = true;
+              if (d >= sb_in && d <= sb_out) sb_x = true;
             } else if (c->axis == 'Y') {
               const double d = std::fabs(static_cast<double>(c->pos_local_mm) - ly_pred);
-              if (d <= kMatchRadMm) hit_y = true;
-              if (d >= kSidebandInnerMm && d <= kSidebandOuterMm) sb_y = true;
+              if (d <= match_r) hit_y = true;
+              if (d >= sb_in && d <= sb_out) sb_y = true;
             }
           }
           // Tag X using Y matched; tag Y using X matched.
@@ -814,6 +873,7 @@ class TrackingStatisticalQc final : public IQcComponent {
       : rmse_fine_h_(bh::make_histogram(bh::axis::regular<double>(500, 0.0, 10.0))),
         rmse_export_h_(bh::make_histogram(bh::axis::regular<double>(50, 0.0, 5.0))),
         chi2_h_(bh::make_histogram(bh::axis::regular<double>(200, 0.0, 20.0))),
+        chi2_full_h_(bh::make_histogram(bh::axis::regular<double>(200, 0.0, 20.0))),
         pval_h_(bh::make_histogram(bh::axis::regular<double>(10, 0.0, 1.0))) {}
 
   std::string_view Id() const noexcept override { return "tracking_statistical_qc"; }
@@ -835,9 +895,11 @@ class TrackingStatisticalQc final : public IQcComponent {
     rmse_fine_h_.reset();
     rmse_export_h_.reset();
     chi2_h_.reset();
+    chi2_full_h_.reset();
     pval_h_.reset();
     rmse_sum_ = rmse_sum2_ = 0.0;
     rmse_entries_ = 0U;
+    chi2_full_entries_ = 0U;
     pval_entries_ = 0U;
     pulls_x_.assign(n_layers_, {});
     pulls_y_.assign(n_layers_, {});
@@ -880,23 +942,48 @@ class TrackingStatisticalQc final : public IQcComponent {
       ++rmse_entries_;
 
       if (tr.ndf > 0U && std::isfinite(tr.chi2)) {
+        if (is_full) {
+          chi2_full_h_(tr.chi2);
+          ++chi2_full_entries_;
+        }
         chi2_h_(tr.chi2);
         const double p = Chi2UpperPValue(tr.chi2, static_cast<int>(tr.ndf));
         pval_h_(std::clamp(p, 0.0, 0.999999));
         ++pval_entries_;
       }
 
-      // Compute algebraic studentized pulls for full-plane tracks (capped at 10000 samples/layer
-      // to keep memory bounded in long online runs).
-      if (is_full && sp_tbl != nullptr && pulls_x_[0].size() < 10000U) {
+      // Compute algebraic studentized pulls on the exact 1-per-layer closest 2D inlier SpacePoint
+      // for full-plane tracks (matching RansacWeightedTrackFitter's best_2d selection).
+      if (is_full && sp_tbl != nullptr && tr.frame_id == kTrackFrameDetector &&
+          pulls_x_[0].size() < 10000U) {
         const auto it = sp_by_ev.find(tr.event_key);
         if (it == sp_by_ev.end()) continue;
+        std::vector<const SpacePoint*> best_sp(n_layers_, nullptr);
+        std::vector<double> best_d2(n_layers_, 25.0);  // 5.0 mm inlier road squared
         for (const SpacePoint* sp : it->second) {
           const std::size_t l = static_cast<std::size_t>(sp->layer);
           const double dz = sp->z_mm - tr.ref_z_mm;
           const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
           const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);
-          if (std::fabs(rx) > 10.0 || std::fabs(ry) > 10.0) continue;
+          const double d2 = rx * rx + ry * ry;
+          if (d2 < best_d2[l]) {
+            best_d2[l] = d2;
+            best_sp[l] = sp;
+          }
+        }
+        bool all_found = true;
+        for (std::size_t l = 0U; l < n_layers_; ++l) {
+          if (best_sp[l] == nullptr) {
+            all_found = false;
+            break;
+          }
+        }
+        if (!all_found) continue;
+        for (std::size_t l = 0U; l < n_layers_; ++l) {
+          const SpacePoint* sp = best_sp[l];
+          const double dz = sp->z_mm - tr.ref_z_mm;
+          const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
+          const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);
           const double var_fit_x =
               tr.cov_x0_x0 + 2.0 * dz * tr.cov_x0_kx + dz * dz * tr.cov_kx_kx;
           const double var_fit_y =
@@ -905,15 +992,21 @@ class TrackingStatisticalQc final : public IQcComponent {
           double mcs_sigma = 0.15;
           if (geom_ && l < geom_->layer_count()) {
             const auto& lg = geom_->layers()[l];
-            if (lg.drift_gap_mm > 0.0) drift_broad = 0.58 * (lg.drift_gap_mm / 5.0);
-            if (lg.mcs_sigma_mm > 0.0) mcs_sigma = lg.mcs_sigma_mm;
+            if (lg.drift_broadening_mm_per_slope > 0.0) {
+              drift_broad = lg.drift_broadening_mm_per_slope;
+            } else if (lg.drift_gap_mm > 0.0) {
+              drift_broad = 0.116 * lg.drift_gap_mm;
+            }
+            if (lg.mcs_sigma_mm >= 0.0) mcs_sigma = lg.mcs_sigma_mm;
           }
-          const double eff_var_x = static_cast<double>(sp->cov_xx) +
-                                   (drift_broad * tr.kx) * (drift_broad * tr.kx) +
-                                   mcs_sigma * mcs_sigma;
-          const double eff_var_y = static_cast<double>(sp->cov_yy) +
-                                   (drift_broad * tr.ky) * (drift_broad * tr.ky) +
-                                   mcs_sigma * mcs_sigma;
+          const double eff_var_x =
+              static_cast<double>(sp->cov_xx) + mcs_sigma * mcs_sigma +
+              tr.kx * tr.kx * (static_cast<double>(sp->cov_zz) + drift_broad * drift_broad) -
+              2.0 * tr.kx * static_cast<double>(sp->cov_xz);
+          const double eff_var_y =
+              static_cast<double>(sp->cov_yy) + mcs_sigma * mcs_sigma +
+              tr.ky * tr.ky * (static_cast<double>(sp->cov_zz) + drift_broad * drift_broad) -
+              2.0 * tr.ky * static_cast<double>(sp->cov_yz);
           const double v_res_x = eff_var_x - var_fit_x;
           const double v_res_y = eff_var_y - var_fit_y;
           if (v_res_x > 1e-4) pulls_x_[l].push_back(rx / std::sqrt(v_res_x));
@@ -932,7 +1025,9 @@ class TrackingStatisticalQc final : public IQcComponent {
     report.rmse_p50_mm = (rmse_entries_ > 0U) ? HistQuantile(rmse_fine_h_, 0.50) : 0.0;
     report.rmse_p90_mm = (rmse_entries_ > 0U) ? HistQuantile(rmse_fine_h_, 0.90) : 0.0;
     report.rmse_p99_mm = (rmse_entries_ > 0U) ? HistQuantile(rmse_fine_h_, 0.99) : 0.0;
-    report.chi2_median = (pval_entries_ > 0U) ? HistQuantile(chi2_h_, 0.50) : 0.0;
+    report.chi2_median = (chi2_full_entries_ > 0U)
+                             ? HistQuantile(chi2_full_h_, 0.50)
+                             : ((pval_entries_ > 0U) ? HistQuantile(chi2_h_, 0.50) : 0.0);
 
     double pval_tvd = 0.0;
     if (pval_entries_ > 0U) {
@@ -1070,10 +1165,12 @@ class TrackingStatisticalQc final : public IQcComponent {
   bh::histogram<std::tuple<bh::axis::regular<double>>> rmse_fine_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> rmse_export_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> chi2_h_;
+  bh::histogram<std::tuple<bh::axis::regular<double>>> chi2_full_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> pval_h_;
   double rmse_sum_{0.0};
   double rmse_sum2_{0.0};
   std::uint64_t rmse_entries_{0U};
+  std::uint64_t chi2_full_entries_{0U};
   std::uint64_t pval_entries_{0U};
   std::vector<std::vector<double>> pulls_x_{};
   std::vector<std::vector<double>> pulls_y_{};
@@ -1101,11 +1198,18 @@ class AlignmentResidualQc final : public IQcComponent {
     profiles_.clear();
     profiles_.reserve(n_layers_);
     for (std::size_t l = 0U; l < n_layers_; ++l) {
+      double half_x = 200.0;
+      double half_y = 200.0;
+      if (geom_ && l < geom_->layer_count()) {
+        const auto& lg = geom_->layers()[l];
+        if (lg.size_x_mm > 1.0) half_x = 0.5 * lg.size_x_mm;
+        if (lg.size_y_mm > 1.0) half_y = 0.5 * lg.size_y_mm;
+      }
       LayerProf p;
       p.res_x_vs_y = bh::make_histogram_with(bh::dense_storage<bh::accumulators::mean<double>>(),
-                                             bh::axis::regular<double>(8, -200.0, 200.0));
+                                             bh::axis::regular<double>(8, -half_y, half_y));
       p.res_y_vs_x = bh::make_histogram_with(bh::dense_storage<bh::accumulators::mean<double>>(),
-                                             bh::axis::regular<double>(8, -200.0, 200.0));
+                                             bh::axis::regular<double>(8, -half_x, half_x));
       profiles_.push_back(std::move(p));
     }
     return true;
@@ -1131,15 +1235,36 @@ class AlignmentResidualQc final : public IQcComponent {
     }
 
     for (const auto& tr : tr_tbl.rows()) {
+      if (tr.frame_id != kTrackFrameDetector) continue;
       if (tr.n_layers_x < n_layers_ || tr.n_layers_y < n_layers_) continue;
       const auto it = sp_by_ev.find(tr.event_key);
       if (it == sp_by_ev.end()) continue;
+      std::vector<const SpacePoint*> best_sp(n_layers_, nullptr);
+      std::vector<double> best_d2(n_layers_, 25.0);
       for (const SpacePoint* sp : it->second) {
         const std::size_t l = static_cast<std::size_t>(sp->layer);
         const double dz = sp->z_mm - tr.ref_z_mm;
         const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
         const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);
-        if (std::fabs(rx) > 5.0 || std::fabs(ry) > 5.0) continue;
+        const double d2 = rx * rx + ry * ry;
+        if (d2 < best_d2[l]) {
+          best_d2[l] = d2;
+          best_sp[l] = sp;
+        }
+      }
+      bool all_found = true;
+      for (std::size_t l = 0U; l < n_layers_; ++l) {
+        if (best_sp[l] == nullptr) {
+          all_found = false;
+          break;
+        }
+      }
+      if (!all_found) continue;
+      for (std::size_t l = 0U; l < n_layers_; ++l) {
+        const SpacePoint* sp = best_sp[l];
+        const double dz = sp->z_mm - tr.ref_z_mm;
+        const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
+        const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);
         auto& lp = profiles_[l];
         lp.res_x_mean(rx);
         lp.res_y_mean(ry);
@@ -1254,10 +1379,20 @@ class AngularExposureQc final : public IQcComponent {
     tracks_slot_ = schema.FindSlot("tracks.world");
     if (tracks_slot_ == kInvalidSlotId) tracks_slot_ = schema.FindSlot("tracks");
     geom_ = conds.geometry;
+    double max_half = 200.0;
+    if (geom_ && geom_->layer_count() > 0U) {
+      double mh = 0.0;
+      for (const auto& lg : geom_->layers()) {
+        mh = std::max({mh, 0.5 * lg.size_x_mm, 0.5 * lg.size_y_mm});
+      }
+      if (mh > 1.0) max_half = mh;
+    }
+    const double bound = 1.1 * max_half;
+    impact_h_ = bh::make_histogram(bh::axis::regular<double>(24, -bound, bound),
+                                   bh::axis::regular<double>(24, -bound, bound));
     theta_h_.reset();
     phi_h_.reset();
     sky_h_.reset();
-    impact_h_.reset();
     theta_sum_ = theta_sum2_ = 0.0;
     phi_sum_ = phi_sum2_ = 0.0;
     entries_ = 0U;

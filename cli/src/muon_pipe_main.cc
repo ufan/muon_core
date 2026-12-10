@@ -688,10 +688,31 @@ bool CompileSingleFilePipeline(const std::string& config_path,
                                const std::string& conditions_db_dir,
                                const std::string& until_stage,
                                std::unique_ptr<muon::pipeline::CompiledPipeline>& pipe_out,
-                               std::string& err_out) {
+                               std::string& err_out,
+                               bool for_alignment = false) {
   muon::pipeline::PipelineConfig cfg;
   if (!muon::pipeline::LoadPipelineConfigFromToml(config_path, cfg, err_out)) {
     return false;
+  }
+  if (for_alignment) {
+    cfg.conditions.max_track_rmse_mm = std::max(cfg.conditions.max_track_rmse_mm, 6.0);
+    for (auto& st : cfg.stages) {
+      if (st.type == "PlanarSpacePointBuilder" || st.type == "LayerSpacePointBuilder") {
+        st.params.Set("alignment_mode", "base_survey_only");
+      } else if (st.type == "RansacWeightedTrackFitter" ||
+                 st.type == "Coupled3dRansacTrackFitter" ||
+                 st.type == "LinearTrackFitter" ||
+                 st.type == "Decoupled2dLinearTrackFitter" ||
+                 st.type == "Decoupled2dRansacTrackFitter") {
+        st.params.Set("quality_scorer", "off");
+        if (st.params.GetDouble("inlier_threshold_mm", 5.0) < 6.0) {
+          st.params.Set("inlier_threshold_mm", "6.0");
+        }
+        if (st.params.GetDouble("max_rmse_mm", 3.0) < 6.0) {
+          st.params.Set("max_rmse_mm", "6.0");
+        }
+      }
+    }
   }
   const std::string ext = std::filesystem::path(file_path).extension().string();
   cfg.sources[0].path = file_path;
@@ -868,17 +889,19 @@ int HandleAlign(const std::string& input_path,
   std::vector<muon::recon::AlignmentTrackSample> samples;
   std::size_t detected_layers = 3U;
   std::string resolved_model = detector_model.empty() ? "shentie" : detector_model;
+  std::shared_ptr<const muon::conditions::DetectorGeometry> resolved_geom;
   std::string err;
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
     // Note: when solving fresh alignment from base survey geometry, do not overlay an existing
     // conditions_db alignment unless explicitly desired; pass empty conditions_db during sample collection.
     if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, "", "track_fitter",
-                                   pipe, err)) {
+                                   pipe, err, /*for_alignment=*/true)) {
       std::cerr << "align compile error (" << f << "): " << err << "\n";
       return 1;
     }
     if (pipe->resolved_conditions().geometry) {
+      resolved_geom = pipe->resolved_conditions().geometry;
       detected_layers =
           std::max<std::size_t>(3U, pipe->resolved_conditions().geometry->layer_count());
       resolved_model = pipe->resolved_conditions().geometry->detector_model();
@@ -894,6 +917,7 @@ int HandleAlign(const std::string& input_path,
   align_opts.layer_count = detected_layers;
   align_opts.max_iterations = max_iterations;
   align_opts.detector_model = resolved_model;
+  align_opts.geometry = resolved_geom.get();
   align_opts.trigger_reason =
       trigger_reason.empty() ? "manual_calibration" : trigger_reason;
   align_opts.geometry_epoch_id = 0U;  // auto-increment on publish, or 1 if standalone

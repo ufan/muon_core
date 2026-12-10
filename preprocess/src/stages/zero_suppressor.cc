@@ -91,6 +91,13 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
   scratch.det_seeds.clear();
   scratch.elec_seeds.clear();
 
+  auto thresholds_for_layer = [&](int layer) noexcept -> LayerThresholds {
+    if (layer >= 0 && static_cast<std::size_t>(layer) < layer_thresholds_.size()) {
+      return layer_thresholds_[static_cast<std::size_t>(layer)];
+    }
+    return LayerThresholds{seed_sn_, neighbor_sn_, min_signal_adc_};
+  };
+
   std::unordered_set<std::uint32_t> local_quarantined;
   if (hot_strip_occupancy_limit_ > 0.0) {
     scratch.event_keys.clear();
@@ -102,13 +109,15 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       if ((d.flags & kCalibFlagMasked) != 0U) continue;
       const std::uint32_t eid =
           (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
+      LayerThresholds th{seed_sn_, neighbor_sn_, min_signal_adc_};
       if (cmap_) {
         const auto* entry = cmap_->LookupByElecId(eid);
         if (entry == nullptr || !entry->connected) {
           continue;
         }
+        th = thresholds_for_layer(entry->layer);
       }
-      if (d.signal_adc >= min_signal_adc_ && d.sn_ratio >= seed_sn_) {
+      if (d.signal_adc >= th.min_signal_adc && d.sn_ratio >= th.seed_sn) {
         scratch.event_seeds.emplace_back(d.event_key, eid);
       }
     }
@@ -168,13 +177,6 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       ctx.metrics->SetCustomGauge("hot_strips_quarantined", static_cast<double>(quarantined_n));
     }
   }
-
-  auto thresholds_for_layer = [&](int layer) noexcept -> LayerThresholds {
-    if (layer >= 0 && static_cast<std::size_t>(layer) < layer_thresholds_.size()) {
-      return layer_thresholds_[static_cast<std::size_t>(layer)];
-    }
-    return LayerThresholds{seed_sn_, neighbor_sn_, min_signal_adc_};
-  };
 
   auto is_quarantined = [&](std::uint32_t eid) noexcept -> bool {
     return !local_quarantined.empty() && local_quarantined.count(eid) > 0U;

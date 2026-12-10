@@ -39,6 +39,58 @@ double ComputeMadSigma(const std::vector<double>& vals) {
   return 1.4826 * ComputeMedian(std::move(abs_dev));
 }
 
+double TagProbeMatchRadiusMm(const muon::conditions::DetectorGeometry* geom,
+                             std::size_t layer) noexcept {
+  if (geom == nullptr || layer >= geom->layer_count()) return 15.0;
+  const auto& lg = geom->layers()[layer];
+  const double pitch = std::max(0.05, std::max(lg.x_plane.width_mm, lg.y_plane.width_mm));
+  const double min_size = std::max(20.0, std::min(lg.size_x_mm, lg.size_y_mm));
+  return std::clamp(10.0 * pitch, 4.0, std::min(15.0, 0.08 * min_size));
+}
+
+const SpacePoint* SelectCleanTagPoint(const std::vector<const SpacePoint*>& cands,
+                                      const muon::conditions::DetectorGeometry* geom,
+                                      std::size_t layer) noexcept {
+  if (cands.empty()) return nullptr;
+  bool has_charge = false;
+  for (const SpacePoint* sp : cands) {
+    if (sp != nullptr && (sp->x_charge_fc + sp->y_charge_fc) > 0.0f) {
+      has_charge = true;
+      break;
+    }
+  }
+  if (!has_charge) {
+    return (cands.size() == 1U) ? cands[0] : nullptr;
+  }
+  double q_mpv = 45.0;
+  if (geom != nullptr && layer < geom->layer_count() && geom->layers()[layer].mpv_charge_fc > 0.0) {
+    q_mpv = geom->layers()[layer].mpv_charge_fc;
+  }
+  const SpacePoint* best = nullptr;
+  double best_q = 0.0;
+  double second_q = 0.0;
+  std::size_t clean_count = 0U;
+  for (const SpacePoint* sp : cands) {
+    if (sp == nullptr) continue;
+    const double qx = static_cast<double>(sp->x_charge_fc);
+    const double qy = static_cast<double>(sp->y_charge_fc);
+    const double qsum = qx + qy;
+    if (std::min(qx, qy) < 0.30 * q_mpv || qsum < 0.90 * q_mpv) continue;
+    if (qsum > 1e-6 && (std::fabs(qx - qy) / qsum) > 0.65) continue;
+    ++clean_count;
+    if (qsum > best_q) {
+      second_q = best_q;
+      best_q = qsum;
+      best = sp;
+    } else if (qsum > second_q) {
+      second_q = qsum;
+    }
+  }
+  if (clean_count == 1U) return best;
+  if (clean_count >= 2U && clean_count <= 4U && best_q >= 2.0 * second_q) return best;
+  return nullptr;
+}
+
 class TuningCollectorSink final : public IDataSink {
  public:
   explicit TuningCollectorSink(std::shared_ptr<const muon::conditions::DetectorGeometry> geom)
@@ -51,15 +103,18 @@ class TuningCollectorSink final : public IDataSink {
     layer_charges_fc.resize(nl);
     layer_pulls_x.resize(nl);
     layer_pulls_y.resize(nl);
+    tp_tags_2d.assign(nl, 0U);
+    tp_hits_2d.assign(nl, 0U);
+    tp_sb_2d.assign(nl, 0U);
   }
 
   std::string_view Name() const noexcept override { return "tuning_collector"; }
 
   bool Open(const BatchSchema& schema, std::string& error_out) override {
     sp_slot_ = schema.FindSlot("spacepoints");
-    tracks_slot_ = schema.FindSlot("tracks.world");
+    tracks_slot_ = schema.FindSlot("tracks");
     if (tracks_slot_ == kInvalidSlotId) {
-      tracks_slot_ = schema.FindSlot("tracks");
+      tracks_slot_ = schema.FindSlot("tracks.world");
     }
     events_slot_ = schema.FindSlot("events");
     if (sp_slot_ == kInvalidSlotId || tracks_slot_ == kInvalidSlotId) {
@@ -93,19 +148,102 @@ class TuningCollectorSink final : public IDataSink {
       by_ev[sp.event_key].push_back(&sp);
     }
 
+    // Unbiased N-layer 2D Tag-and-Probe inside calib_core_box_mm:
+    if (nl >= 3U) {
+      for (const auto& [_, sps] : by_ev) {
+        std::vector<std::vector<const SpacePoint*>> by_l(nl);
+        for (const SpacePoint* p : sps) {
+          by_l[static_cast<std::size_t>(p->layer)].push_back(p);
+        }
+        for (std::size_t probe = 0U; probe < nl; ++probe) {
+          std::vector<const SpacePoint*> tag_pts;
+          bool clean = true;
+          for (std::size_t l = 0U; l < nl; ++l) {
+            if (l == probe) continue;
+            const SpacePoint* tag = SelectCleanTagPoint(by_l[l], geom_.get(), l);
+            if (tag == nullptr) {
+              clean = false;
+              break;
+            }
+            tag_pts.push_back(tag);
+          }
+          if (!clean || tag_pts.size() < 2U) continue;
+          double sz = 0.0, szz = 0.0, sx = 0.0, szx = 0.0, sy = 0.0, szy = 0.0;
+          const double inv_n = 1.0 / static_cast<double>(tag_pts.size());
+          for (const SpacePoint* tp : tag_pts) {
+            sz += tp->z_mm;
+            szz += tp->z_mm * tp->z_mm;
+            sx += tp->x_mm;
+            szx += tp->z_mm * tp->x_mm;
+            sy += tp->y_mm;
+            szy += tp->z_mm * tp->y_mm;
+          }
+          const double zb = sz * inv_n;
+          const double den = szz - sz * zb;
+          if (std::fabs(den) < 1.0) continue;
+          const double kx = (szx - zb * sx) / den;
+          const double ky = (szy - zb * sy) / den;
+          const double zp = (geom_ && probe < geom_->layer_count()) ? geom_->layers()[probe].z_mm : 0.0;
+          const double px = sx * inv_n + kx * (zp - zb);
+          const double py = sy * inv_n + ky * (zp - zb);
+          if (geom_ && probe < geom_->layer_count()) {
+            double lx = px, ly = py;
+            geom_->GlobalToLocalMm(static_cast<int>(probe), px, py, lx, ly);
+            if (!geom_->WithinCalibCoreBox(static_cast<int>(probe), lx, ly)) continue;
+          }
+          ++tp_tags_2d[probe];
+          const double match_r = TagProbeMatchRadiusMm(geom_.get(), probe);
+          const double sb_in = 2.0 * match_r;
+          const double sb_out = 4.0 * match_r;
+          bool hit = false, sb = false;
+          for (const SpacePoint* cand : by_l[probe]) {
+            const double dr = std::hypot(cand->x_mm - px, cand->y_mm - py);
+            if (dr <= match_r) hit = true;
+            if (dr >= sb_in && dr <= sb_out) sb = true;
+          }
+          if (hit) ++tp_hits_2d[probe];
+          if (sb) ++tp_sb_2d[probe];
+        }
+      }
+    }
+
     for (const auto& tr : tr_tbl.rows()) {
       if (tr.quality_flags != 0U) continue;
+      if (tr.frame_id != kTrackFrameDetector) continue;
       const auto it = by_ev.find(tr.event_key);
       if (it == by_ev.end() || it->second.size() < nl) continue;
-      ++full_tracks_seen;
 
+      // Strictly select the single closest 2D SpacePoint inlier per layer (matching track fitter).
+      std::vector<const SpacePoint*> chosen(nl, nullptr);
+      std::vector<double> best_d2(nl, 25.0);
       for (const SpacePoint* sp : it->second) {
         const auto l = static_cast<std::size_t>(sp->layer);
-        const double px = tr.x0_mm + tr.kx * sp->z_mm;
-        const double py = tr.y0_mm + tr.ky * sp->z_mm;
+        const double dz = sp->z_mm - tr.ref_z_mm;
+        const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
+        const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);
+        const double d2 = rx * rx + ry * ry;
+        if (d2 < best_d2[l]) {
+          best_d2[l] = d2;
+          chosen[l] = sp;
+        }
+      }
+      bool complete = true;
+      for (std::size_t l = 0U; l < nl; ++l) {
+        if (chosen[l] == nullptr) {
+          complete = false;
+          break;
+        }
+      }
+      if (!complete) continue;
+      ++full_tracks_seen;
+
+      for (std::size_t l = 0U; l < nl; ++l) {
+        const SpacePoint* sp = chosen[l];
+        const double dz = sp->z_mm - tr.ref_z_mm;
+        const double px = tr.x0_mm + tr.kx * dz;
+        const double py = tr.y0_mm + tr.ky * dz;
         const double rx = sp->x_mm - px;
         const double ry = sp->y_mm - py;
-        if (rx * rx + ry * ry > 25.0) continue;
 
         double lx = sp->x_mm;
         double ly = sp->y_mm;
@@ -135,19 +273,27 @@ class TuningCollectorSink final : public IDataSink {
         double s_mcs = 0.15;
         if (geom_) {
           if (const auto* lg = geom_->Layer(sp->layer)) {
-            drift_c = 0.116 * std::max(1.0, lg->drift_gap_mm);
+            if (lg->drift_broadening_mm_per_slope > 0.0) {
+              drift_c = lg->drift_broadening_mm_per_slope;
+            } else {
+              drift_c = 0.116 * std::max(1.0, lg->drift_gap_mm);
+            }
             s_mcs = std::max(0.0, lg->mcs_sigma_mm);
           }
         }
-        const double z = sp->z_mm;
+        const double z = sp->z_mm - tr.ref_z_mm;
         const double var_fit_x =
             tr.cov_x0_x0 + 2.0 * z * tr.cov_x0_kx + z * z * tr.cov_kx_kx;
         const double var_fit_y =
             tr.cov_y0_y0 + 2.0 * z * tr.cov_y0_ky + z * z * tr.cov_ky_ky;
-        const double var_mx = static_cast<double>(sp->cov_xx) + s_mcs * s_mcs +
-                              tr.kx * tr.kx * (static_cast<double>(sp->cov_zz) + drift_c * drift_c);
-        const double var_my = static_cast<double>(sp->cov_yy) + s_mcs * s_mcs +
-                              tr.ky * tr.ky * (static_cast<double>(sp->cov_zz) + drift_c * drift_c);
+        const double var_mx =
+            static_cast<double>(sp->cov_xx) + s_mcs * s_mcs +
+            tr.kx * tr.kx * (static_cast<double>(sp->cov_zz) + drift_c * drift_c) -
+            2.0 * tr.kx * static_cast<double>(sp->cov_xz);
+        const double var_my =
+            static_cast<double>(sp->cov_yy) + s_mcs * s_mcs +
+            tr.ky * tr.ky * (static_cast<double>(sp->cov_zz) + drift_c * drift_c) -
+            2.0 * tr.ky * static_cast<double>(sp->cov_yz);
         const double denom_x = var_mx - var_fit_x;
         const double denom_y = var_my - var_fit_y;
         if (denom_x > 1e-3 && layer_pulls_x[l].size() < 20000U) {
@@ -173,6 +319,9 @@ class TuningCollectorSink final : public IDataSink {
   std::vector<std::vector<double>> layer_charges_fc{};
   std::vector<std::vector<double>> layer_pulls_x{};
   std::vector<std::vector<double>> layer_pulls_y{};
+  std::vector<std::uint64_t> tp_tags_2d{};
+  std::vector<std::uint64_t> tp_hits_2d{};
+  std::vector<std::uint64_t> tp_sb_2d{};
 
  private:
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_;
@@ -199,12 +348,13 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
 
   // T1: Run unconstrained (enforce_hitrange=false) so empirical live edges are observable.
   for (auto& st : base_cfg.stages) {
-    if (st.type == "PlanarSpacePointBuilder") {
+    if (st.type == "PlanarSpacePointBuilder" || st.type == "LayerSpacePointBuilder") {
       st.params.Set("enforce_hitrange", "false");
     }
   }
 
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom;
+  std::shared_ptr<const muon::conditions::LayerTuningProfilePayload> active_tuning;
   std::shared_ptr<TuningCollectorSink> collector;
 
   for (const auto& fpath : opts.input_files) {
@@ -215,7 +365,10 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
       cfg.sources[0].kind = (ext == ".mcap") ? "mcap" : ((ext == ".edm") ? "edm" : "raw_dat");
     }
     if (!opts.site_config_dir.empty()) cfg.conditions.site_config_dir = opts.site_config_dir;
-    if (!opts.detector_model.empty()) cfg.conditions.detector_model = opts.detector_model;
+    if (!opts.detector_model.empty()) {
+      cfg.conditions.detector_model = opts.detector_model;
+      if (opts.site_config_dir.empty()) cfg.conditions.site_config_dir.clear();
+    }
     if (!opts.conditions_db_dir.empty()) cfg.conditions.conditions_db_path = opts.conditions_db_dir;
 
     CompileOptions copts{};
@@ -227,6 +380,7 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
     }
     if (!geom) {
       geom = pipe->resolved_conditions().geometry;
+      active_tuning = pipe->resolved_conditions().layer_tuning;
       collector = std::make_shared<TuningCollectorSink>(geom);
     }
     if (opts.source_factory && !pipe->config().sources.empty()) {
@@ -257,19 +411,40 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
 
   for (std::size_t l = 0U; l < rep.payload.layers.size(); ++l) {
     auto& e = rep.payload.layers[l];
-    // T1: empirical readout & fiducial bounds when enough hits observed
+    double old_scale = 1.0;
+    if (active_tuning) {
+      if (const auto* prev = active_tuning->FindLayer(e.layer)) {
+        if (prev->pos_sigma_scale > 0.0) old_scale = prev->pos_sigma_scale;
+      }
+    }
+    // T1: empirical readout & fiducial bounds (preserving physical active readout envelope unless
+    // >= 4 strips of outer edge are genuinely dead).
     if (collector->full_tracks_seen >= 30U && collector->layer_x_max[l] > collector->layer_x_min[l] &&
         collector->layer_y_max[l] > collector->layer_y_min[l]) {
       const double pad = 0.5 * e.pitch_mm;
+      const double dead_margin = 4.0 * e.pitch_mm;
+      const auto& def_ro = e.readout_box_mm;
+      const double rx_min = (collector->layer_x_min[l] - def_ro.min_x_mm > dead_margin)
+                                ? (collector->layer_x_min[l] - pad)
+                                : def_ro.min_x_mm;
+      const double rx_max = (def_ro.max_x_mm - collector->layer_x_max[l] > dead_margin)
+                                ? (collector->layer_x_max[l] + pad)
+                                : def_ro.max_x_mm;
+      const double ry_min = (collector->layer_y_min[l] - def_ro.min_y_mm > dead_margin)
+                                ? (collector->layer_y_min[l] - pad)
+                                : def_ro.min_y_mm;
+      const double ry_max = (def_ro.max_y_mm - collector->layer_y_max[l] > dead_margin)
+                                ? (collector->layer_y_max[l] + pad)
+                                : def_ro.max_y_mm;
       e.has_readout_box = true;
-      e.readout_box_mm = {collector->layer_x_min[l] - pad, collector->layer_x_max[l] + pad,
-                          collector->layer_y_min[l] - pad, collector->layer_y_max[l] + pad};
+      e.readout_box_mm = {rx_min, rx_max, ry_min, ry_max};
+      const double fid_inset = std::max(1.5 * e.pitch_mm, 0.5 * e.drift_gap_mm);
       e.has_fiducial_box = true;
-      e.fiducial_box_mm = {collector->layer_x_min[l] + e.pitch_mm,
-                           collector->layer_x_max[l] - e.pitch_mm,
-                           collector->layer_y_min[l] + e.pitch_mm,
-                           collector->layer_y_max[l] - e.pitch_mm};
-      const double core_inset = std::max(15.0, 3.0 * e.drift_gap_mm);
+      e.fiducial_box_mm = {rx_min + fid_inset, rx_max - fid_inset, ry_min + fid_inset,
+                           ry_max - fid_inset};
+      const double min_span = std::min(rx_max - rx_min, ry_max - ry_min);
+      const double core_inset =
+          std::min(0.15 * min_span, std::max(15.0, 3.0 * e.drift_gap_mm));
       e.has_calib_core_box = true;
       e.calib_core_box_mm = {
           std::min(0.0, e.fiducial_box_mm.min_x_mm + core_inset),
@@ -278,12 +453,24 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
           std::max(0.0, e.fiducial_box_mm.max_y_mm - core_inset),
       };
     }
+    // Unbiased sideband-subtracted 2D Tag-and-Probe efficiency:
+    if (l < collector->tp_tags_2d.size() && collector->tp_tags_2d[l] > 0U) {
+      constexpr double kAreaRatio2D = (15.0 * 15.0) / (60.0 * 60.0 - 30.0 * 30.0);
+      const double raw = static_cast<double>(collector->tp_hits_2d[l]) /
+                         static_cast<double>(collector->tp_tags_2d[l]);
+      const double acc = std::clamp(kAreaRatio2D * static_cast<double>(collector->tp_sb_2d[l]) /
+                                        static_cast<double>(collector->tp_tags_2d[l]),
+                                    0.0, 0.99);
+      const double net = std::clamp((raw - acc) / std::max(1e-6, 1.0 - acc), 0.0, 1.0);
+      e.tag_probe_eff_x = net;
+      e.tag_probe_eff_y = net;
+    }
     // T2: Landau MPV proxy (median / 1.18 for Landau peak-to-median ratio)
     if (collector->layer_charges_fc[l].size() >= 20U) {
       const double med_q = ComputeMedian(collector->layer_charges_fc[l]);
       e.mpv_charge_fc = std::clamp(med_q / 1.18, 10.0, 300.0);
     }
-    // T3: studentized pull sigma_MAD -> calibrate pos_sigma_scale
+    // T3: studentized pull sigma_MAD -> idempotently calibrate pos_sigma_scale
     if (collector->layer_pulls_x[l].size() >= 20U) {
       e.loo_pull_mad_x = ComputeMadSigma(collector->layer_pulls_x[l]);
     }
@@ -292,22 +479,34 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
     }
     if (collector->layer_pulls_x[l].size() >= 20U && collector->layer_pulls_y[l].size() >= 20U) {
       const double avg_mad = 0.5 * (e.loo_pull_mad_x + e.loo_pull_mad_y);
-      e.pos_sigma_scale = std::clamp(avg_mad, 0.5, 2.5);
+      e.pos_sigma_scale = std::clamp(old_scale * avg_mad, 0.5, 2.5);
     }
   }
 
-  // T4: Optional HV-off / negative-control fake-track audit
+  // T4: Optional HV-off / negative-control fake-track audit (evaluated WITH the newly tuned profile!)
   if (!opts.negative_control_files.empty()) {
     auto neg_collector = std::make_shared<TuningCollectorSink>(geom);
+    auto tuned_ptr = std::make_shared<const muon::conditions::LayerTuningProfilePayload>(rep.payload);
+    PipelineConfig neg_base = base_cfg;
+    for (auto& st : neg_base.stages) {
+      if (st.type == "PlanarSpacePointBuilder" || st.type == "LayerSpacePointBuilder") {
+        st.params.Set("enforce_hitrange", "true");
+      }
+    }
     for (const auto& nf : opts.negative_control_files) {
-      PipelineConfig ncfg = base_cfg;
+      PipelineConfig ncfg = neg_base;
       if (!ncfg.sources.empty()) {
         ncfg.sources[0].path = nf;
         const auto ext = std::filesystem::path(nf).extension().string();
         ncfg.sources[0].kind = (ext == ".mcap") ? "mcap" : ((ext == ".edm") ? "edm" : "raw_dat");
       }
       if (!opts.site_config_dir.empty()) ncfg.conditions.site_config_dir = opts.site_config_dir;
-      if (!opts.detector_model.empty()) ncfg.conditions.detector_model = opts.detector_model;
+      if (!opts.detector_model.empty()) {
+        ncfg.conditions.detector_model = opts.detector_model;
+        if (opts.site_config_dir.empty()) ncfg.conditions.site_config_dir.clear();
+      }
+      if (!opts.conditions_db_dir.empty()) ncfg.conditions.conditions_db_path = opts.conditions_db_dir;
+      ncfg.conditions.layer_tuning = tuned_ptr;
       CompileOptions copts{};
       copts.until_stage = "track_fitter";
       std::unique_ptr<CompiledPipeline> npipe;
@@ -328,12 +527,12 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
     rep.neg_control_fake_tracks = neg_collector->tracks_seen;
   }
 
-  // T5: Qualification gate
+  // T5: Qualification gate (< 0.005 fake tracks/event on single-layer-HV-off negative control)
   const bool stats_ok = (collector->full_tracks_seen >= opts.min_tracks_for_qualification);
   const bool neg_ok = (rep.neg_control_events == 0U) ||
                       (static_cast<double>(rep.neg_control_fake_tracks) /
                            static_cast<double>(std::max<std::uint64_t>(1U, rep.neg_control_events)) <
-                       0.01);
+                       0.005);
   rep.qualified = stats_ok && neg_ok;
   rep.payload.qualified = rep.qualified;
   rep.payload.qualification_reason =
@@ -365,12 +564,7 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
       rep.ok = false;
       return rep;
     }
-    const std::int64_t valid_from =
-        (opts.valid_from_utc_ns > 0)
-            ? opts.valid_from_utc_ns
-            : std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::system_clock::now().time_since_epoch())
-                  .count();
+    const std::int64_t valid_from = (opts.valid_from_utc_ns >= 0) ? opts.valid_from_utc_ns : 0;
     auto pub_payload = rep.payload;
     pub_payload.tuning_epoch_id = 0U;
     if (!muon::conditions::PublishLayerTuningProfileIov(

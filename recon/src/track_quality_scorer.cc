@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "muon/edm/ids.hh"
+#include "muon/pipeline/stage_registry.hh"
 
 namespace muon::recon {
 
@@ -191,6 +192,11 @@ TrackQualityFeatures ExtractTrackQualityFeatures(
     const bool is_1d =
         (p->quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY |
                              kSpacePoint1DProjected)) != 0U;
+    if (is_1d && (p->quality_flags & kSpacePointSingleAxisY) != 0U && geom != nullptr) {
+      if (const auto* lg = geom->Layer(p->layer)) {
+        if (lg->y_plane.width_mm > 0.0) pitch = lg->y_plane.width_mm;
+      }
+    }
     const double n0_exp = ExpectedNormalIncidenceStrips(pitch, gap);
 
     if (is_1d) {
@@ -298,12 +304,29 @@ void TrackQualityScorerRegistry::Register(std::string name, FactoryFn factory) {
 std::unique_ptr<ITrackQualityScorer> TrackQualityScorerRegistry::Create(
     std::string_view name) const {
   auto& st = RegistryState();
-  std::lock_guard<std::mutex> lk(st.mu);
-  const auto it = st.factories.find(std::string(name));
-  if (it == st.factories.end()) {
-    return nullptr;
+  {
+    std::lock_guard<std::mutex> lk(st.mu);
+    const auto it = st.factories.find(std::string(name));
+    if (it != st.factories.end()) {
+      return it->second();
+    }
   }
-  return it->second();
+  if (name == "gbdt_phys" || name == "mlp_phys" || name == "svd_qda") {
+    for (const char* cand : {"libmuon_mva_recon_plugin.so",
+                             "plugins/mva_recon/libmuon_mva_recon_plugin.so",
+                             "../plugins/mva_recon/libmuon_mva_recon_plugin.so"}) {
+      std::string perr;
+      if (muon::pipeline::StageRegistry::Instance().LoadPlugin(cand, perr)) {
+        break;
+      }
+    }
+    std::lock_guard<std::mutex> lk(st.mu);
+    const auto it = st.factories.find(std::string(name));
+    if (it != st.factories.end()) {
+      return it->second();
+    }
+  }
+  return nullptr;
 }
 
 std::vector<std::string> TrackQualityScorerRegistry::ListNames() const {

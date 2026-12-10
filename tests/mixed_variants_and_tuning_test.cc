@@ -219,13 +219,13 @@ TEST_CASE("Two-Tier Track Quality Scorers: Tier-1 analytic_baseline + Tier-2 MVA
   clean.qa_sum_min_mpv_norm = 2.2;
   clean.max_asym = 0.10;
   clean.min_inward_margin_mm = 60.0;
-  clean.mva_features = {0.1f, 2.9f, 0.2f, 0.0f, 0.0f, 0.0f, 0.1f, 0.1f, 0.6f, 60.0f};
+  clean.mva_features = {0.1f, 2.9f, 0.2f, 0.0f, 0.0f, 0.0f, 0.1f, 0.1f, 0.6f, 0.0f};
 
   TrackQualityFeatures fake{};
   fake.is_full_plane = false;
   fake.has_planar_charge_info = true;
   fake.has_1d_rescue = true;
-  fake.chi2 = 12.0;
+  fake.chi2 = 4.2;
   fake.ndf = 1U;
   fake.q1_mpv_norm = 0.15;
   fake.sn1 = 3.2;
@@ -234,7 +234,7 @@ TEST_CASE("Two-Tier Track Quality Scorers: Tier-1 analytic_baseline + Tier-2 MVA
   fake.qa_sum_min_mpv_norm = 0.25;
   fake.max_asym = 0.85;
   fake.min_inward_margin_mm = 40.0;
-  fake.mva_features = {-2.0f, 1.1f, -1.5f, 1.6f, -2.3f, -1.5f, 0.85f, -1.2f, 2.5f, 40.0f};
+  fake.mva_features = {-2.0f, 1.1f, -1.5f, 1.6f, -2.3f, -1.5f, 0.85f, -1.2f, 1.4f, 0.0f};
 
   REQUIRE(t1->Evaluate(clean, t1->DefaultThreshold()).accepted);
   REQUIRE_FALSE(t1->Evaluate(fake, t1->DefaultThreshold()).accepted);
