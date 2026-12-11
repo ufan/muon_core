@@ -991,6 +991,30 @@ int main() {
                  std::to_string(tvd_iov));
       pstore->Close();
       std::filesystem::remove_all(tmp_pose_db, ec);
+
+      // (i) ClassifyUsability monotonicity: INCONCLUSIVE_LOW_STATS + WARN must stay
+      // INCONCLUSIVE_LOW_STATS (overall_pass == false), never promote to DEGRADED_USABLE.
+      {
+        QcProfile prof_mono{};
+        Expect(LoadQcProfile("open_sky_bench", prof_mono, err, MUON_QC_CONFIGS_DIR), err);
+        prof_mono.enabled_components = {
+            "readout_integrity_qc", "tag_and_probe_efficiency_qc", "angular_exposure_qc"};
+        prof_mono.min_events_qc = 100U;
+        prof_mono.min_tracks_qc = 40U;
+        prof_mono.min_tags_efficiency = 5000U;   // forces Tag-and-Probe kInconclusiveLowStats
+        prof_mono.max_angular_tvd_vs_cos2 = 0.001;  // forces AngularExposureQc kWarn
+        prof_mono.reject_angular_tvd_vs_cos2 = 1.0;
+        QcEngine eng_mono;
+        Expect(eng_mono.Configure(prof_mono, conds, schema, err), err);
+        auto fr_mono = MakeSyntheticFrame(schema, *geom3, 250U, -1, -1, 0.0);
+        eng_mono.Observe(*fr_mono);
+        const auto rep_mono = eng_mono.BuildReport();
+        Expect(rep_mono.usability_status == UsabilityStatus::kInconclusiveLowStats,
+               std::string("INCONCLUSIVE_LOW_STATS + WARN must not promote to DEGRADED_USABLE, got ") +
+                   UsabilityStatusName(rep_mono.usability_status));
+        Expect(!rep_mono.overall_pass,
+               "INCONCLUSIVE_LOW_STATS + WARN must have overall_pass == false");
+      }
     }
   }
 

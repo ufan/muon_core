@@ -63,11 +63,11 @@ UsabilityStatus ClassifyUsability(const QcProfile& profile,
   if (has_recalib) {
     return UsabilityStatus::kRecalibrationNeeded;
   }
-  if (has_degraded) {
-    return UsabilityStatus::kDegradedUsable;
-  }
   if (has_low_stats_only) {
     return UsabilityStatus::kInconclusiveLowStats;
+  }
+  if (has_degraded) {
+    return UsabilityStatus::kDegradedUsable;
   }
   return UsabilityStatus::kScienceReady;
 }
