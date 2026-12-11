@@ -66,21 +66,31 @@ class AlignSampleCollectorSink final : public IDataSink {
 
       std::vector<const SpacePoint*> chosen(n_layers, nullptr);
       std::vector<double> best_d2(n_layers, 1e18);
+      std::vector<double> best_q(n_layers, -1.0);
       for (const SpacePoint* sp : it->second) {
         const auto l = static_cast<std::size_t>(sp->layer);
-        const double px = tr.x0_mm + tr.kx * sp->z_mm;
-        const double py = tr.y0_mm + tr.ky * sp->z_mm;
+        const bool is_dut = geom_ && geom_->IsDutLayer(static_cast<std::int8_t>(l));
+        const double max_d2 = is_dut ? 900.0 : 100.0;
+        const double dz = sp->z_mm - tr.ref_z_mm;
+        const double px = tr.x0_mm + tr.kx * dz;
+        const double py = tr.y0_mm + tr.ky * dz;
         const double d2 = (sp->x_mm - px) * (sp->x_mm - px) + (sp->y_mm - py) * (sp->y_mm - py);
-        if (d2 < best_d2[l]) {
+        if (d2 > max_d2) continue;
+        const double q = static_cast<double>(sp->x_charge_fc) + static_cast<double>(sp->y_charge_fc);
+        // Prefer highest-charge muon SpacePoint within road so low-charge satellite clusters near
+        // zero pre-alignment residual never mask a multi-mm physical misalignment (e.g. S06_150only).
+        const bool better = (chosen[l] == nullptr) ||
+                            (q > best_q[l] + 1e-6) ||
+                            (std::fabs(q - best_q[l]) <= 1e-6 && d2 < best_d2[l]);
+        if (better) {
           best_d2[l] = d2;
+          best_q[l] = q;
           chosen[l] = sp;
         }
       }
       bool complete = true;
       for (std::size_t l = 0U; l < n_layers; ++l) {
-        const bool is_dut = geom_ && geom_->IsDutLayer(static_cast<std::int8_t>(l));
-        const double max_d2 = is_dut ? 900.0 : 64.0;
-        if (chosen[l] == nullptr || best_d2[l] > max_d2) {
+        if (chosen[l] == nullptr) {
           complete = false;
           break;
         }

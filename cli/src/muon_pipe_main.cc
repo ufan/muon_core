@@ -826,6 +826,7 @@ class MemoryAlignCollector final : public muon::pipeline::IDataSink {
 
     std::vector<const SpacePoint*> best(layer_count_, nullptr);
     std::vector<double> best_dist(layer_count_, 1e9);
+    std::vector<double> best_q(layer_count_, -1.0);
 
     const std::size_t n_ev = sp_tbl.EventCount();
     for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
@@ -841,22 +842,33 @@ class MemoryAlignCollector final : public muon::pipeline::IDataSink {
 
       std::fill(best.begin(), best.end(), nullptr);
       std::fill(best_dist.begin(), best_dist.end(), 1e9);
+      std::fill(best_q.begin(), best_q.end(), -1.0);
       for (const auto& sp : slice) {
         if (sp.layer < 0 || static_cast<std::size_t>(sp.layer) >= layer_count_) continue;
         if ((sp.quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY)) != 0U ||
             sp.cov_xx >= 1e4f || sp.cov_yy >= 1e4f) {
           continue;
         }
+        const auto l = static_cast<std::size_t>(sp.layer);
+        const bool is_dut = geom_ && geom_->IsDutLayer(static_cast<std::int8_t>(l));
+        const double max_dist = is_dut ? 30.0 : 10.0;
         double dist = 0.0;
         if (tr != nullptr) {
           const double px = tr->x0_mm + tr->kx * (sp.z_mm - tr->ref_z_mm);
           const double py = tr->y0_mm + tr->ky * (sp.z_mm - tr->ref_z_mm);
           dist = std::hypot(sp.x_mm - px, sp.y_mm - py);
+          if (dist > max_dist) continue;
         }
-        const auto l = static_cast<std::size_t>(sp.layer);
-        if (best[l] == nullptr || dist < best_dist[l]) {
+        const double q = static_cast<double>(sp.x_charge_fc) + static_cast<double>(sp.y_charge_fc);
+        // Prefer highest-charge SpacePoint within road so satellite noise clusters near zero
+        // pre-alignment residual never mask a multi-mm mechanical layer offset (e.g. S06_150only).
+        const bool better = (best[l] == nullptr) ||
+                            (q > best_q[l] + 1e-6) ||
+                            (std::fabs(q - best_q[l]) <= 1e-6 && dist < best_dist[l]);
+        if (better) {
           best[l] = &sp;
           best_dist[l] = dist;
+          best_q[l] = q;
         }
       }
 

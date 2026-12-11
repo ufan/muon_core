@@ -365,8 +365,17 @@ class CalibrationHealthQc final : public IQcComponent {
     if (digis_slot_ == kInvalidSlotId) digis_slot_ = schema.FindSlot("digis.ped");
     clusters_slot_ = schema.FindSlot("event.clusters");
     if (clusters_slot_ == kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
-    has_pedestal_source_ = !conds.pedestal_csv_path.empty() ||
-                           (conds.conditions_store != nullptr && conds.conditions_store->IsOpen());
+    has_pedestal_source_ = !conds.pedestal_csv_path.empty();
+    if (!has_pedestal_source_ && conds.conditions_store != nullptr &&
+        conds.conditions_store->IsOpen()) {
+      std::optional<muon::conditions::IovRecord> before_iov;
+      std::optional<muon::conditions::IovRecord> after_iov;
+      std::string iov_err;
+      if (conds.conditions_store->ResolveBracketedIovsAt("pedestal", "default", 0, before_iov,
+                                                         after_iov, iov_err)) {
+        has_pedestal_source_ = before_iov.has_value() || after_iov.has_value();
+      }
+    }
     total_digis_ = 0U;
     fallback_digis_ = 0U;
     total_clusters_ = 0U;
@@ -1622,14 +1631,14 @@ class AngularExposureQc final : public IQcComponent {
       if (min_sy < std::numeric_limits<double>::max() && min_sy > 1.0) wy = min_sy;
     }
 
-    constexpr int kBins = 18;  // 0..90 deg in 5 deg bins for TVD stability
+    constexpr int kBins = 15;  // 0..90 deg in exact 6 deg bins (2x 3-deg bins, zero aliasing)
     std::array<double, kBins> obs_p{};
     std::array<double, kBins> exp_p{};
     double obs_tot = 0.0;
     double exp_tot = 0.0;
     for (int i = 0; i < 30; ++i) {
       const double c = static_cast<double>(theta_h_.at(i));
-      const int b = std::min(kBins - 1, (i * 3) / 5);
+      const int b = std::min(kBins - 1, i / 2);
       obs_p[static_cast<std::size_t>(b)] += c;
       obs_tot += c;
     }
@@ -1693,7 +1702,7 @@ class AngularExposureQc final : public IQcComponent {
         rotate_to_world(ux, uy, uz);
         const double cos_th_world = std::clamp(std::fabs(uz), 0.0, 1.0);
         const double th_world_deg = std::acos(cos_th_world) * (180.0 / kPi);
-        const int b = std::clamp(static_cast<int>(th_world_deg / 5.0), 0, kBins - 1);
+        const int b = std::clamp(static_cast<int>(th_world_deg / 6.0), 0, kBins - 1);
         const double w = (cos_th_world * cos_th_world) * (area * cos_th) * sin_th * dth * dph;
         exp_p[static_cast<std::size_t>(b)] += w;
         exp_tot += w;

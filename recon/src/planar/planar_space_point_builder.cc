@@ -325,8 +325,12 @@ bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
             (include_rot && active_geom != nullptr)
                 ? active_geom->PlaneMeasurementAngleRad(layer, 'X')
                 : 0.0);
+        const double z_sig =
+            (lg != nullptr && std::max(lg->x_plane.width_mm, lg->y_plane.width_mm) <= 0.9)
+                ? std::min(default_z_sigma_mm_, 0.15)
+                : default_z_sigma_mm_;
         ApplyLayerTransformAndCov(lg, apply_align, include_rot, lx, 0.0, sigma_c, 1000.0,
-                                  default_z_sigma_mm_, sp);
+                                  z_sig, sp);
       } else {
         sp.y_cluster = OneToOne<Cluster1D>{c.idx};
         sp.y_charge_fc = c.ptr->total_charge_fc;
@@ -337,8 +341,12 @@ bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
             (include_rot && active_geom != nullptr)
                 ? active_geom->PlaneMeasurementAngleRad(layer, 'Y')
                 : kHalfPi);
+        const double z_sig =
+            (lg != nullptr && std::max(lg->x_plane.width_mm, lg->y_plane.width_mm) <= 0.9)
+                ? std::min(default_z_sigma_mm_, 0.15)
+                : default_z_sigma_mm_;
         ApplyLayerTransformAndCov(lg, apply_align, include_rot, 0.0, ly, 1000.0, sigma_c,
-                                  default_z_sigma_mm_, sp);
+                                  z_sig, sp);
       }
       sp_out.push_back(sp);
     };
@@ -430,8 +438,12 @@ bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
         sp.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
         sp.time_ns = ev.t0_ns;
         sp.sigma_t_ns = 8.0f;
+        const double z_sig =
+            (lg != nullptr && std::max(lg->x_plane.width_mm, lg->y_plane.width_mm) <= 0.9)
+                ? std::min(default_z_sigma_mm_, 0.15)
+                : default_z_sigma_mm_;
         ApplyLayerTransformAndCov(lg, apply_align, include_rot, lx, ly, sx, sy,
-                                  default_z_sigma_mm_, sp);
+                                  z_sig, sp);
         sp_out.push_back(sp);
         ++emitted;
       }

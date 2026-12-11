@@ -51,7 +51,9 @@ LayerTuningProfilePayload MakeDefaultLayerTuningProfile(const DetectorGeometry& 
     e.min_signal_adc = 20.0;
     e.log_w0 = 4.5;
     e.pos_sigma_scale = 1.0;
-    e.drift_broadening_mm_per_slope = 0.116 * lg.drift_gap_mm;
+    e.drift_broadening_mm_per_slope =
+        (lg.drift_broadening_mm_per_slope > 0.0) ? lg.drift_broadening_mm_per_slope
+                                                 : (0.116 * lg.drift_gap_mm);
     e.mcs_sigma_mm = lg.mcs_sigma_mm;
     if (lg.has_zones) {
       e.has_readout_box = true;

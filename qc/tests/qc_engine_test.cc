@@ -777,6 +777,102 @@ int main() {
     const auto rep_t = eng_t.BuildReport();
     Expect(rep_t.usability_status == UsabilityStatus::kRejectUnusable,
            "Dead L1 (eff=0.10) with low L0/L2 tags must produce REJECT_UNUSABLE");
+
+    // (e) Exact analytical horizontal cos^2(theta)*overlap*cos(theta)*sin(theta) distribution
+    //     must yield angular_tvd_vs_cos2 < 0.03 (regression for 3-deg-into-5-deg rebinning aliasing).
+    {
+      QcProfile pa{};
+      pa.enabled_components = {"angular_exposure_qc"};
+      pa.min_tracks_qc = 50;
+      QcEngine eng_a;
+      Expect(eng_a.Configure(pa, cb_s, schema, err), err);
+      BatchFrame bfa(schema);
+      auto& ev_a = bfa.MutableColumn<EventHeader>(schema.FindSlot("events"));
+      auto& tr_a = bfa.MutableColumn<Track>(schema.FindSlot("tracks"));
+      const double wx = cb_s.geometry->layers()[0].size_x_mm;
+      const double wy = cb_s.geometry->layers()[0].size_y_mm;
+      const double h =
+          std::fabs(cb_s.geometry->layers().back().z_mm - cb_s.geometry->layers().front().z_mm);
+      constexpr double kPiL = 3.14159265358979323846;
+      std::uint64_t ek = 1;
+      for (int t = 0; t < 30; ++t) {
+        const double th_deg = (static_cast<double>(t) + 0.5) * 3.0;
+        const double th = th_deg * kPiL / 180.0;
+        const double tan_t = std::tan(th);
+        double area_sum = 0.0;
+        for (int p = 0; p < 36; ++p) {
+          const double ph = (static_cast<double>(p) + 0.5) * (2.0 * kPiL / 36.0);
+          const double ox = std::max(0.0, wx - h * std::fabs(tan_t * std::cos(ph)));
+          const double oy = std::max(0.0, wy - h * std::fabs(tan_t * std::sin(ph)));
+          area_sum += ox * oy;
+        }
+        const double w =
+            std::pow(std::cos(th), 3.0) * std::sin(th) * (area_sum / 36.0) / (wx * wy);
+        const int n_emit = static_cast<int>(std::llround(w * 20000.0));
+        for (int k = 0; k < n_emit; ++k) {
+          EventHeader eh{};
+          eh.event_key = ek;
+          eh.t0_ns = ek * 1000000ULL;
+          ev_a.push_back(eh);
+          Track tr{};
+          tr.event_key = ek;
+          tr.theta_deg = th_deg;
+          tr.phi_deg = 0.0;
+          tr.n_layers_x = 3;
+          tr.n_layers_y = 3;
+          tr_a.push_back(tr);
+          ++ek;
+        }
+      }
+      bfa.MarkSlotWritten(schema.FindSlot("events"));
+      bfa.MarkSlotWritten(schema.FindSlot("tracks"));
+      eng_a.Observe(bfa);
+      const auto rep_a = eng_a.BuildReport();
+      Expect(rep_a.angular_tvd_vs_cos2 < 0.03,
+             "Exact cos^2(theta) horizontal acceptance must yield TVD < 0.03, got " +
+                 std::to_string(rep_a.angular_tvd_vs_cos2));
+    }
+
+    // (f) CalibrationHealthQc with an open SqliteConditionsStore that has NO pedestal IOV
+    //     (alignment-only DB) must emit kInfo, not kFail, on 100% fallback clusters.
+    {
+      const auto tmp_db =
+          std::filesystem::temp_directory_path() / "muon_qc_align_only_db_test";
+      std::error_code ec;
+      std::filesystem::remove_all(tmp_db, ec);
+      auto store = std::make_shared<muon::conditions::SqliteConditionsStore>();
+      Expect(store->Open(tmp_db.string(), err), "open align-only store: " + err);
+      muon::pipeline::ConditionsBundle cb_ao{};
+      cb_ao.geometry = cb_s.geometry;
+      cb_ao.conditions_store = store;
+      QcProfile pc{};
+      pc.enabled_components = {"calibration_health_qc"};
+      QcEngine eng_c;
+      Expect(eng_c.Configure(pc, cb_ao, schema, err), err);
+      BatchFrame bfc(schema);
+      auto& cl_c = bfc.MutableColumn<Cluster1D>(schema.FindSlot("clusters"));
+      for (int i = 0; i < 40; ++i) {
+        Cluster1D c{};
+        c.event_key = static_cast<std::uint64_t>(i + 1);
+        c.layer = 0;
+        c.axis = 'X';
+        c.calib_flags = kCalibFlagPedFallback;
+        cl_c.push_back(c);
+      }
+      bfc.MarkSlotWritten(schema.FindSlot("clusters"));
+      eng_c.Observe(bfc);
+      const auto rep_c = eng_c.BuildReport();
+      bool saw_info = false;
+      for (const auto& f : rep_c.findings) {
+        if (f.check_id == "pedestal_fallback_fraction" && f.severity == QcSeverity::kInfo) {
+          saw_info = true;
+        }
+      }
+      Expect(saw_info,
+             "Alignment-only conditions_store (no pedestal IOV) must report kInfo, not kFail");
+      store->Close();
+      std::filesystem::remove_all(tmp_db, ec);
+    }
   }
 
   if (g_failures > 0) {

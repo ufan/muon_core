@@ -168,8 +168,14 @@ void DetectorGeometry::ComputeDefaultZones(LayerGeom& lg) noexcept {
       if (std::fabs(lg.mcs_sigma_mm - 0.15) < 1e-6) {
         lg.mcs_sigma_mm = 0.05;
       }
+      if (lg.drift_broadening_mm_per_slope <= 0.0) {
+        lg.drift_broadening_mm_per_slope = 0.25;
+      }
     } else if (std::fabs(px - 0.8) < 0.05 && lg.n_strips_x == 512U) {
       lg.variant_id = "0.8x512";
+      if (lg.drift_broadening_mm_per_slope <= 0.0) {
+        lg.drift_broadening_mm_per_slope = 0.38;
+      }
     } else if (std::fabs(px - 1.0) < 0.05 && lg.n_strips_x == 384U) {
       lg.variant_id = "1.0x384";
     } else if (std::fabs(px - 1.6) < 0.05 && lg.n_strips_x == 256U) {
