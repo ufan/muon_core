@@ -529,6 +529,85 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
     }
   }
 
+  // Self-consistent T3 second pass when initial pull MAD deviates >15% from unity (accounts for
+  // nonlinear coupling between pos_sigma_scale, track covariance, and unscaled Z variance).
+  double max_mad_dev = 0.0;
+  for (const auto& e : rep.payload.layers) {
+    if (e.loo_pull_mad_x > 0.0) max_mad_dev = std::max(max_mad_dev, std::fabs(e.loo_pull_mad_x - 1.0));
+    if (e.loo_pull_mad_y > 0.0) max_mad_dev = std::max(max_mad_dev, std::fabs(e.loo_pull_mad_y - 1.0));
+  }
+  if (max_mad_dev > 0.15 && collector->full_tracks_seen >= 30U) {
+    auto tuned_ptr =
+        std::make_shared<const muon::conditions::LayerTuningProfilePayload>(rep.payload);
+    auto refine_geom =
+        std::make_shared<const muon::conditions::DetectorGeometry>(geom->WithLayerTuning(rep.payload));
+    auto refine_collector = std::make_shared<TuningCollectorSink>(refine_geom);
+    PipelineConfig ref_base = base_cfg;
+    for (auto& st : ref_base.stages) {
+      if (st.type == "PlanarSpacePointBuilder" || st.type == "LayerSpacePointBuilder") {
+        st.params.Set("enforce_hitrange", "true");
+      }
+    }
+    bool ref_ok = true;
+    for (const auto& fpath : opts.input_files) {
+      PipelineConfig rcfg = ref_base;
+      if (!rcfg.sources.empty()) {
+        rcfg.sources[0].path = fpath;
+        const auto ext = std::filesystem::path(fpath).extension().string();
+        rcfg.sources[0].kind = (ext == ".mcap") ? "mcap" : ((ext == ".edm") ? "edm" : "raw_dat");
+      }
+      if (!opts.site_config_dir.empty()) rcfg.conditions.site_config_dir = opts.site_config_dir;
+      if (!opts.detector_model.empty()) {
+        rcfg.conditions.detector_model = opts.detector_model;
+        if (opts.site_config_dir.empty()) rcfg.conditions.site_config_dir.clear();
+      }
+      if (!opts.conditions_db_dir.empty()) rcfg.conditions.conditions_db_path = opts.conditions_db_dir;
+      if (!opts.dut_layers.empty()) rcfg.conditions.dut_layers = opts.dut_layers;
+      if (opts.has_mount_rotation_deg) {
+        rcfg.conditions.has_mount_rotation_deg = true;
+        rcfg.conditions.mount_rotation_deg = opts.mount_rotation_deg;
+      }
+      rcfg.conditions.layer_tuning = tuned_ptr;
+      CompileOptions copts{};
+      copts.until_stage = "track_fitter";
+      std::unique_ptr<CompiledPipeline> rpipe;
+      if (!PipelineCompiler::Compile(rcfg, copts, rpipe, err)) {
+        ref_ok = false;
+        break;
+      }
+      if (opts.source_factory && !rpipe->config().sources.empty()) {
+        auto src = opts.source_factory(rpipe->config().sources[0], err);
+        if (!src || !rpipe->AttachSource(rpipe->config().sources[0].id, src, err)) {
+          ref_ok = false;
+          break;
+        }
+      }
+      const std::string out_id =
+          rpipe->config().outputs.empty() ? std::string("default") : rpipe->config().outputs[0].id;
+      if (!rpipe->AttachSink(out_id, refine_collector, err) || !rpipe->Run(err)) {
+        ref_ok = false;
+        break;
+      }
+    }
+    if (ref_ok && refine_collector->full_tracks_seen >= 30U) {
+      for (std::size_t l = 0U; l < rep.payload.layers.size(); ++l) {
+        auto& e = rep.payload.layers[l];
+        if (refine_collector->layer_pulls_x[l].size() >= 20U &&
+            refine_collector->layer_pulls_y[l].size() >= 20U) {
+          const double mx = ComputeMadSigma(refine_collector->layer_pulls_x[l]);
+          const double my = ComputeMadSigma(refine_collector->layer_pulls_y[l]);
+          const double avg2 = 0.5 * (mx + my);
+          e.pos_sigma_scale = std::clamp(e.pos_sigma_scale * avg2, 0.25, 3.0);
+          e.mcs_sigma_mm = std::clamp(e.mcs_sigma_mm * avg2, 0.02, 0.60);
+          e.drift_broadening_mm_per_slope =
+              std::clamp(e.drift_broadening_mm_per_slope * avg2, 0.05, 1.80);
+          e.loo_pull_mad_x = mx / std::max(0.25, avg2);
+          e.loo_pull_mad_y = my / std::max(0.25, avg2);
+        }
+      }
+    }
+  }
+
   // T4: Optional HV-off / negative-control fake-track audit (evaluated WITH the newly tuned profile!)
   if (!opts.negative_control_files.empty()) {
     auto neg_collector = std::make_shared<TuningCollectorSink>(geom);

@@ -258,7 +258,7 @@ bool ClusterCentroidFitter::Process(BatchFrame& frame,
     const double beta_eff = (1.0 - w_fine) * beta + w_fine * (0.45 * beta);
     const double sigma_mm =
         sigma_scale * pitch_mm * std::hypot(alpha, beta_eff / sn_eff);
-    c.pos_sigma_mm = static_cast<float>(std::clamp(sigma_mm, 0.12 * pitch_mm, 4.0 * pitch_mm));
+    c.pos_sigma_mm = static_cast<float>(std::clamp(sigma_mm, 0.07 * pitch_mm, 4.0 * pitch_mm));
 
     out.push_back(c);
 

@@ -24,6 +24,7 @@
 #include <nanoarrow/nanoarrow_ipc.hpp>
 
 #include "muon/calibration/alignment_calibrator.hh"
+#include "muon/calibration/auto_recalibrator.hh"
 #include "muon/calibration/baseline_extractor.hh"
 #include "muon/calibration/calibration_stages.hh"
 #include "muon/calibration/layer_parameter_tuner.hh"
@@ -839,133 +840,6 @@ bool CompileSingleFilePipeline(const std::string& config_path,
   return true;
 }
 
-class MemoryAlignCollector final : public muon::pipeline::IDataSink {
- public:
-  MemoryAlignCollector(std::vector<muon::recon::AlignmentTrackSample>& out,
-                       std::size_t layer_count,
-                       std::shared_ptr<const muon::conditions::DetectorGeometry> geom = {})
-      : out_(out),
-        layer_count_(std::max<std::size_t>(3U, layer_count)),
-        geom_(std::move(geom)),
-        ref_layer_count_(
-            (geom_ && geom_->HasDutLayers()) ? geom_->TrackerLayerCount() : layer_count_) {}
-  [[nodiscard]] std::string_view Name() const noexcept override { return "MemoryAlignCollector"; }
-  [[nodiscard]] bool Open(const muon::edm::BatchSchema& schema, std::string& err) override {
-    sp_slot_ = schema.FindSlot("spacepoints");
-    tr_slot_ = schema.FindSlot("tracks");
-    if (sp_slot_ == muon::edm::kInvalidSlotId) {
-      err = "spacepoints column not present for alignment";
-      return false;
-    }
-    return true;
-  }
-  [[nodiscard]] bool Consume(const muon::edm::BatchFrame& frame, std::string&) override {
-    using namespace muon::edm;
-    if (!frame.SlotWritten(sp_slot_)) return true;
-    const auto& sp_tbl = frame.ConstColumn<SpacePoint>(sp_slot_);
-    const FlatTable<Track>* tracks =
-        (tr_slot_ != kInvalidSlotId && frame.SlotWritten(tr_slot_))
-            ? &frame.ConstColumn<Track>(tr_slot_)
-            : nullptr;
-
-    std::map<std::uint64_t, const Track*> tr_by_ev;
-    if (tracks != nullptr) {
-      for (const auto& t : tracks->rows()) {
-        if (t.n_layers_x >= ref_layer_count_ && t.n_layers_y >= ref_layer_count_) {
-          tr_by_ev[t.event_key] = &t;
-        }
-      }
-    }
-
-    std::vector<const SpacePoint*> best(layer_count_, nullptr);
-    std::vector<double> best_dist(layer_count_, 1e9);
-    std::vector<double> best_q(layer_count_, -1.0);
-
-    const std::size_t n_ev = sp_tbl.EventCount();
-    for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
-      const auto slice = sp_tbl.event_slice(ev_i);
-      if (slice.size < layer_count_) continue;
-      const auto ev_key = slice[0].event_key;
-      const Track* tr = nullptr;
-      if (tracks != nullptr) {
-        auto it = tr_by_ev.find(ev_key);
-        if (it == tr_by_ev.end()) continue;
-        tr = it->second;
-      }
-
-      std::fill(best.begin(), best.end(), nullptr);
-      std::fill(best_dist.begin(), best_dist.end(), 1e9);
-      std::fill(best_q.begin(), best_q.end(), -1.0);
-      for (const auto& sp : slice) {
-        if (sp.layer < 0 || static_cast<std::size_t>(sp.layer) >= layer_count_) continue;
-        if ((sp.quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY)) != 0U ||
-            sp.cov_xx >= 1e4f || sp.cov_yy >= 1e4f) {
-          continue;
-        }
-        const auto l = static_cast<std::size_t>(sp.layer);
-        const bool is_dut = geom_ && geom_->IsDutLayer(static_cast<std::int8_t>(l));
-        const double max_dist = is_dut ? 30.0 : 10.0;
-        double dist = 0.0;
-        if (tr != nullptr) {
-          const double px = tr->x0_mm + tr->kx * (sp.z_mm - tr->ref_z_mm);
-          const double py = tr->y0_mm + tr->ky * (sp.z_mm - tr->ref_z_mm);
-          dist = std::hypot(sp.x_mm - px, sp.y_mm - py);
-          if (dist > max_dist) continue;
-        }
-        const double q = static_cast<double>(sp.x_charge_fc) + static_cast<double>(sp.y_charge_fc);
-        // Prefer highest-charge SpacePoint within road so satellite noise clusters near zero
-        // pre-alignment residual never mask a multi-mm mechanical layer offset (e.g. S06_150only).
-        const bool better = (best[l] == nullptr) ||
-                            (q > best_q[l] + 1e-6) ||
-                            (std::fabs(q - best_q[l]) <= 1e-6 && dist < best_dist[l]);
-        if (better) {
-          best[l] = &sp;
-          best_dist[l] = dist;
-          best_q[l] = q;
-        }
-      }
-
-      bool all_layers_hit = true;
-      for (std::size_t l = 0U; l < layer_count_; ++l) {
-        if (best[l] == nullptr) {
-          all_layers_hit = false;
-          break;
-        }
-      }
-      if (all_layers_hit) {
-        muon::recon::AlignmentTrackSample sample;
-        sample.layers.reserve(layer_count_);
-        sample.x_mm.reserve(layer_count_);
-        sample.y_mm.reserve(layer_count_);
-        sample.z_mm.reserve(layer_count_);
-        sample.sigma_x_mm.reserve(layer_count_);
-        sample.sigma_y_mm.reserve(layer_count_);
-        for (std::size_t l = 0U; l < layer_count_; ++l) {
-          sample.layers.push_back(static_cast<std::int32_t>(l));
-          sample.x_mm.push_back(best[l]->x_mm);
-          sample.y_mm.push_back(best[l]->y_mm);
-          sample.z_mm.push_back(best[l]->z_mm);
-          sample.sigma_x_mm.push_back(
-              std::sqrt(std::max(1e-3, static_cast<double>(best[l]->cov_xx))));
-          sample.sigma_y_mm.push_back(
-              std::sqrt(std::max(1e-3, static_cast<double>(best[l]->cov_yy))));
-        }
-        out_.push_back(std::move(sample));
-      }
-    }
-    return true;
-  }
-  [[nodiscard]] bool Close(std::string&) override { return true; }
-
- private:
-  std::vector<muon::recon::AlignmentTrackSample>& out_;
-  std::size_t layer_count_{3U};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
-  std::size_t ref_layer_count_{3U};
-  muon::edm::SlotId sp_slot_{muon::edm::kInvalidSlotId};
-  muon::edm::SlotId tr_slot_{muon::edm::kInvalidSlotId};
-};
-
 int HandleAlign(const std::string& input_path,
                 const std::string& config_path,
                 const std::string& output_json,
@@ -994,80 +868,35 @@ int HandleAlign(const std::string& input_path,
     return 1;
   }
 
-  std::vector<muon::recon::AlignmentTrackSample> samples;
-  std::size_t detected_layers = 3U;
-  std::string resolved_model = detector_model.empty() ? "shentie" : detector_model;
-  std::shared_ptr<const muon::conditions::DetectorGeometry> resolved_geom;
-  for (const auto& f : files) {
-    std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
-    // Use conditions_db_dir for pedestals while forcing alignment_mode="base_survey_only"
-    // inside CompileSingleFilePipeline(..., for_alignment=true).
-    if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, conditions_db_dir,
-                                   "track_fitter", pipe, err, /*for_alignment=*/true, dut_layers,
-                                   has_mount_rot, mount_rot)) {
-      std::cerr << "align compile error (" << f << "): " << err << "\n";
-      return 1;
-    }
-    if (pipe->resolved_conditions().geometry) {
-      resolved_geom = pipe->resolved_conditions().geometry;
-      detected_layers =
-          std::max<std::size_t>(3U, pipe->resolved_conditions().geometry->layer_count());
-      resolved_model = pipe->resolved_conditions().geometry->detector_model();
-    }
-    auto sink = std::make_shared<MemoryAlignCollector>(samples, detected_layers, resolved_geom);
-    if (!pipe->AttachSink("default", sink, err) || !pipe->Run(err)) {
-      std::cerr << "align run error (" << f << "): " << err << "\n";
-      return 1;
-    }
+  muon::calib::AlignmentCalibrationOptions opts{};
+  opts.input_files = files;
+  opts.config_path = cfg_path;
+  opts.site_config_dir = site_config_dir;
+  opts.detector_model = detector_model;
+  opts.conditions_db_dir = conditions_db_dir;
+  opts.dut_layers = dut_layers;
+  opts.has_mount_rotation_deg = has_mount_rot;
+  opts.mount_rotation_deg = mount_rot;
+  opts.trigger_reason = trigger_reason.empty() ? "manual_calibration" : trigger_reason;
+  opts.max_iterations = max_iterations;
+  opts.publish_conditions = publish_conditions;
+  opts.force_publish = force_publish;
+  opts.source_factory = [](const muon::pipeline::SourceSpec& s, std::string& e) {
+    return muon::io::CreateDataSourceFromSpec(s, e);
+  };
+
+  const auto rep = muon::calib::RunAlignmentCalibration(opts);
+  if (!rep.error.empty() && (!rep.ok || (publish_conditions && !rep.published))) {
+    std::cerr << "align error: " << rep.error << "\n";
+    return 1;
   }
-
-  muon::recon::CosmicAlignmentOptions align_opts;
-  align_opts.layer_count = detected_layers;
-  align_opts.max_iterations = max_iterations;
-  align_opts.detector_model = resolved_model;
-  align_opts.geometry = resolved_geom.get();
-  align_opts.trigger_reason =
-      trigger_reason.empty() ? "manual_calibration" : trigger_reason;
-  align_opts.geometry_epoch_id = 0U;  // auto-increment on publish, or 1 if standalone
-
-  auto sol = muon::recon::SolveCosmicLayerAlignment(samples, align_opts);
-  auto& pay = sol.payload;
+  auto pay = rep.solution.payload;
   if (pay.geometry_epoch_id == 0U) {
     pay.geometry_epoch_id = 1U;
   }
-
-  bool published = false;
-  std::string published_sha256;
-  std::int64_t published_iov_id = 0;
-  if (publish_conditions) {
-    if (conditions_db_dir.empty()) {
-      std::cerr << "align error: --publish-conditions requires --conditions-db <dir>\n";
-      return 1;
-    }
-    if (!pay.shadow_canary_passed && !force_publish) {
-      std::cerr << "align error: Shadow-Canary Gate rejected candidate ("
-                << pay.shadow_canary_reason
-                << "); pass --force-publish to override\n";
-      return 1;
-    }
-    muon::conditions::SqliteConditionsStore store;
-    if (!store.Open(conditions_db_dir, err)) {
-      std::cerr << "align error: cannot open conditions_db '" << conditions_db_dir
-                << "': " << err << "\n";
-      return 1;
-    }
-    auto to_pub = pay;
-    to_pub.geometry_epoch_id = 0U;  // auto-increment epoch in store
-    std::uint64_t assigned_epoch = 0U;
-    if (!muon::conditions::PublishDetectorAlignmentIov(store, std::move(to_pub), 0,
-                                                       published_sha256, published_iov_id,
-                                                       assigned_epoch, err)) {
-      std::cerr << "align error: failed publishing alignment IOV: " << err << "\n";
-      return 1;
-    }
-    pay.geometry_epoch_id = assigned_epoch;
-    published = true;
-  }
+  const bool published = rep.published;
+  const std::string& published_sha256 = rep.blob_sha256;
+  const std::int64_t published_iov_id = rep.iov_id;
 
   nlohmann::json layers = nlohmann::json::array();
   for (const auto& le : pay.layers) {
@@ -1486,7 +1315,11 @@ int HandleQc(const std::string& run_dir,
              const std::string& qc_profile_name,
              bool include_histograms,
              bool list_components,
-             std::size_t max_segments) {
+             std::size_t max_segments,
+             bool auto_recalibrate = false,
+             const std::vector<std::string>& calib_search_dirs = {},
+             std::size_t max_calib_segments = 24U,
+             std::size_t min_calib_tracks = 200U) {
   muon::qc::RegisterBuiltinQcComponents();
   if (list_components) {
     for (const auto& id : muon::qc::QcComponentRegistry::Instance().ListIds()) {
@@ -1497,6 +1330,96 @@ int HandleQc(const std::string& run_dir,
   if (run_dir.empty()) {
     std::cerr << "qc error: -r/--run-dir is required unless --list-qc-components is passed\n";
     return 1;
+  }
+
+  if (auto_recalibrate) {
+    std::string err;
+    const auto dut_layers = ParseDutLayersCsv(dut_layers_csv);
+    bool has_mount_rot = false;
+    std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
+    if (!ParseMountRotationCsv(mount_rotation_csv, has_mount_rot, mount_rot, err)) {
+      std::cerr << "qc error: " << err << "\n";
+      return 1;
+    }
+
+    std::filesystem::path ephem_db;
+    struct EphemGuard {
+      std::filesystem::path p;
+      ~EphemGuard() {
+        if (!p.empty()) {
+          std::error_code e;
+          std::filesystem::remove_all(p, e);
+        }
+      }
+    } guard{};
+
+    std::string eff_cond_db = conditions_db_dir;
+    if (eff_cond_db.empty()) {
+      const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+      ephem_db =
+          std::filesystem::temp_directory_path() / ("muon_qc_autorecal_db_" + std::to_string(stamp));
+      guard.p = ephem_db;
+      eff_cond_db = ephem_db.string();
+    }
+
+    muon::calib::AutoRecalibrationOptions ropts{};
+    ropts.target_run_dir = run_dir;
+    ropts.max_target_segments = max_segments;
+    ropts.config_path = ResolveDefaultTopologyConfig(config_path);
+    ropts.qc_profile_name = qc_profile_name;
+    ropts.qc_configs_dir = MUON_DEFAULT_QC_CONFIGS_DIR;
+    ropts.site_config_dir = site_config_dir;
+    ropts.detector_model = detector_model;
+    ropts.conditions_db_dir = eff_cond_db;
+    ropts.dut_layers = dut_layers;
+    ropts.has_mount_rotation_deg = has_mount_rot;
+    ropts.mount_rotation_deg = mount_rot;
+    ropts.calib_search_dirs = calib_search_dirs;
+    ropts.max_calib_segments = max_calib_segments;
+    ropts.min_calib_tracks = min_calib_tracks;
+    ropts.include_histograms = include_histograms;
+    ropts.source_factory = [](const muon::pipeline::SourceSpec& s, std::string& e) {
+      return muon::io::CreateDataSourceFromSpec(s, e);
+    };
+
+    const auto ar = muon::calib::RunAutoRecalibration(ropts);
+    if (!ar.ok) {
+      std::cerr << "qc auto-recalibration error: " << ar.error << "\n";
+      return 1;
+    }
+
+    nlohmann::json qj =
+        nlohmann::json::parse(muon::qc::QcReportToJsonString(ar.final_qc, include_histograms));
+    qj["auto_recalibration"] = {
+        {"recalibration_needed", ar.recalibration_needed},
+        {"recalibration_attempted", ar.recalibration_attempted},
+        {"promoted", ar.promoted},
+        {"improved", ar.improved},
+        {"rolled_back", ar.rolled_back},
+        {"initial_usability_status",
+         muon::qc::UsabilityStatusName(ar.initial_qc.usability_status)},
+        {"final_usability_status", muon::qc::UsabilityStatusName(ar.final_qc.usability_status)},
+        {"trigger_checks", ar.trigger_checks},
+        {"selected_baseline_source", ar.selected_baseline_source},
+        {"pedestal_published", ar.pedestal_published},
+        {"selected_alignment_source", ar.selected_alignment_source},
+        {"alignment_published", ar.alignment_published},
+        {"alignment_tracks_used", ar.alignment_tracks_used},
+        {"selected_tuning_source", ar.selected_tuning_source},
+        {"tuning_published", ar.tuning_published},
+        {"tuning_tracks_used", ar.tuning_tracks_used},
+    };
+    const std::string dumped = qj.dump(2) + "\n";
+    if (!output_json.empty()) {
+      std::ofstream ofs(output_json, std::ios::out | std::ios::trunc);
+      if (!ofs.is_open()) {
+        std::cerr << "qc error: failed to open '" << output_json << "'\n";
+        return 1;
+      }
+      ofs << dumped;
+    }
+    std::cout << dumped;
+    return ar.final_qc.overall_pass ? 0 : 1;
   }
 
   muon::qc::QcProfile profile{};
@@ -1747,7 +1670,11 @@ int main(int argc, char** argv) {
   std::string qc_profile = "open_sky_bench";
   bool qc_include_hist = false;
   bool qc_list_components = false;
+  bool qc_auto_recalibrate = false;
+  std::vector<std::string> qc_calib_search_dirs;
   std::size_t qc_max_segs = 0U;
+  std::size_t qc_max_calib_segs = 24U;
+  std::size_t qc_min_calib_tracks = 200U;
   cmd_qc->add_option("-r,--run-dir", qc_run_dir, "Run directory or MCAP/.dat file");
   cmd_qc->add_option("-c,--config", qc_config, "Pipeline TOML recipe (default T1_standard_muon.toml)");
   cmd_qc->add_option("-o,--output", qc_output, "Optional QC JSON report output path");
@@ -1765,6 +1692,52 @@ int main(int argc, char** argv) {
   cmd_qc->add_flag("--list-qc-components", qc_list_components,
                    "List registered Muon::Qc components and exit");
   cmd_qc->add_option("--max-segments", qc_max_segs, "Max segments to sample (0=all)");
+  cmd_qc->add_flag("--auto-recalibrate", qc_auto_recalibrate,
+                   "Automatically search companion archive baseline/cosmic datasets and recalibrate when RECALIBRATION_NEEDED");
+  cmd_qc->add_option("--calib-search-dir", qc_calib_search_dirs,
+                     "Archive directory to search for companion baseline/cosmic calibration runs (repeatable)");
+  cmd_qc->add_option("--max-calib-segments", qc_max_calib_segs,
+                     "Max segments to sample from discovered cosmic calibration dataset (default 24)");
+  cmd_qc->add_option("--min-calib-tracks", qc_min_calib_tracks,
+                     "Minimum Shadow-Canary tracks required to accept a cosmic calibration candidate (default 200)");
+
+  // 10. recalibrate subcommand (Closed-loop RECALIBRATION_NEEDED archive discovery & recovery)
+  auto* cmd_recal = app.add_subcommand(
+      "recalibrate",
+      "Closed-loop RECALIBRATION_NEEDED diagnosis, archive calibration discovery, and Canary-gated IOV recovery");
+  std::string rec_run_dir;
+  std::string rec_config;
+  std::string rec_output;
+  std::string rec_site;
+  std::string rec_detector;
+  std::string rec_cond_db;
+  std::string rec_dut_layers;
+  std::string rec_mount_rot;
+  std::string rec_profile = "open_sky_bench";
+  std::vector<std::string> rec_calib_search_dirs;
+  std::size_t rec_max_segs = 0U;
+  std::size_t rec_max_calib_segs = 24U;
+  std::size_t rec_min_calib_tracks = 200U;
+  bool rec_include_hist = false;
+  cmd_recal->add_option("-r,--run-dir,-i,--input", rec_run_dir, "Target run directory or capture file")
+      ->required();
+  cmd_recal->add_option("-c,--config", rec_config, "Pipeline TOML recipe (default T1_standard_muon.toml)");
+  cmd_recal->add_option("-o,--output", rec_output, "Output AutoRecalibrationReport JSON path");
+  cmd_recal->add_option("--site-config", rec_site, "Override detector config directory");
+  cmd_recal->add_option("--detector", rec_detector, "Detector preset (shentie|nankeda)");
+  cmd_recal->add_option("--conditions-db", rec_cond_db, "Conditions store directory")->required();
+  cmd_recal->add_option("--dut-layers", rec_dut_layers, "Comma-separated DUT layer indices");
+  cmd_recal->add_option("--mount-rotation", rec_mount_rot, "Mount Euler rotation 'roll,pitch,yaw' in deg");
+  cmd_recal->add_option("--profile", rec_profile, "QC profile preset or TOML path");
+  cmd_recal->add_option("--calib-search-dir", rec_calib_search_dirs,
+                        "Archive directory to search for companion baseline/cosmic calibration runs (repeatable)");
+  cmd_recal->add_option("--max-segments", rec_max_segs, "Max target segments to evaluate (0=all)");
+  cmd_recal->add_option("--max-calib-segments", rec_max_calib_segs,
+                        "Max segments to sample from discovered cosmic calibration dataset (default 24)");
+  cmd_recal->add_option("--min-calib-tracks", rec_min_calib_tracks,
+                        "Minimum Shadow-Canary tracks required (default 200)");
+  cmd_recal->add_flag("--include-histograms", rec_include_hist,
+                      "Include exported 1D/2D Boost.Histogram arrays in final_qc JSON");
 
   // 9. tune subcommand (Offline/testbench 5-stage parameter tuning T1..T5)
   auto* cmd_tune = app.add_subcommand(
@@ -1840,7 +1813,50 @@ int main(int argc, char** argv) {
   if (*cmd_qc) {
     return HandleQc(qc_run_dir, qc_config, qc_output, qc_site, qc_detector, qc_cond_db,
                     qc_dut_layers, qc_mount_rot, qc_profile, qc_include_hist, qc_list_components,
-                    qc_max_segs);
+                    qc_max_segs, qc_auto_recalibrate, qc_calib_search_dirs, qc_max_calib_segs,
+                    qc_min_calib_tracks);
+  }
+  if (*cmd_recal) {
+    muon::qc::RegisterBuiltinQcComponents();
+    std::string m_err;
+    bool has_mount_rot = false;
+    std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
+    if (!ParseMountRotationCsv(rec_mount_rot, has_mount_rot, mount_rot, m_err)) {
+      std::cerr << "recalibrate error: " << m_err << "\n";
+      return 1;
+    }
+    muon::calib::AutoRecalibrationOptions ropts{};
+    ropts.target_run_dir = rec_run_dir;
+    ropts.max_target_segments = rec_max_segs;
+    ropts.config_path = ResolveDefaultTopologyConfig(rec_config);
+    ropts.qc_profile_name = rec_profile;
+    ropts.qc_configs_dir = MUON_DEFAULT_QC_CONFIGS_DIR;
+    ropts.site_config_dir = rec_site;
+    ropts.detector_model = rec_detector;
+    ropts.conditions_db_dir = rec_cond_db;
+    ropts.dut_layers = ParseDutLayersCsv(rec_dut_layers);
+    ropts.has_mount_rotation_deg = has_mount_rot;
+    ropts.mount_rotation_deg = mount_rot;
+    ropts.calib_search_dirs = rec_calib_search_dirs;
+    ropts.max_calib_segments = rec_max_calib_segs;
+    ropts.min_calib_tracks = rec_min_calib_tracks;
+    ropts.include_histograms = rec_include_hist;
+    ropts.source_factory = [](const muon::pipeline::SourceSpec& s, std::string& e) {
+      return muon::io::CreateDataSourceFromSpec(s, e);
+    };
+    const auto rep = muon::calib::RunAutoRecalibration(ropts);
+    if (!rep.ok) {
+      std::cerr << "recalibrate error: " << rep.error << "\n";
+      return 1;
+    }
+    const std::string dumped =
+        muon::calib::AutoRecalibrationReportToJsonString(rep, rec_include_hist);
+    if (!rec_output.empty()) {
+      std::ofstream ofs(rec_output, std::ios::out | std::ios::trunc);
+      if (ofs.is_open()) ofs << dumped;
+    }
+    std::cout << dumped;
+    return rep.final_qc.overall_pass ? 0 : 1;
   }
   if (*cmd_tune) {
     tune_opts.config_path = ResolveDefaultTopologyConfig(tune_opts.config_path);

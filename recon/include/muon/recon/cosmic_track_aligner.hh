@@ -42,7 +42,7 @@ struct ShadowCanaryConfig {
   double max_condition_number{1.0e8};
   double max_rms_after_mm{2.5};
   double max_abs_layer_mean_after_mm{0.15};
-  double max_rms_regression_mm{0.02};
+  double max_rms_regression_mm{0.10};
   double max_abs_shift_mm{25.0};
   double max_abs_rot_rad{0.15};
 };

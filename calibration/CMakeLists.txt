@@ -8,6 +8,7 @@ add_library(muon_core_calibration SHARED
   src/threshold_builder.cc
   src/alignment_calibrator.cc
   src/layer_parameter_tuner.cc
+  src/auto_recalibrator.cc
   src/stages/pedestal_calibrator.cc
   src/calibration_stages.cc
 )
@@ -31,6 +32,7 @@ target_link_libraries(muon_core_calibration
     Muon::Pipeline
     Muon::Preprocess
     Muon::Recon
+    Muon::Qc
   PRIVATE
     Muon::WireFx3
     nlohmann_json::nlohmann_json

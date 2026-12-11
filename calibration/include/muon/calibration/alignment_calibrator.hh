@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,10 @@ struct AlignmentCalibrationOptions {
   bool publish_conditions{false};
   bool force_publish{false};
   bool restrict_to_calib_core{true};
+  bool enable_two_pass_refinement{true};
+  // Optional coarse alignment seed (e.g. from a companion nominal-gain epoch reference run)
+  // to skip unaligned Pass-1 search and perform fine closest-inlier refinement directly.
+  std::optional<muon::conditions::DetectorAlignmentPayload> seed_alignment{};
   std::function<std::shared_ptr<muon::pipeline::IDataSource>(
       const muon::pipeline::SourceSpec&, std::string&)>
       source_factory{};

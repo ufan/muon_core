@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "muon/calibration/auto_recalibrator.hh"
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
 #include "muon/conditions/detector_geometry.hh"
@@ -363,4 +364,80 @@ TEST_CASE("Reference-telescope + DUT 4-DOF pose alignment (pins trackers, solves
   REQUIRE(dut_sol.dy_mm == Approx(true_dy).margin(0.05));
   REQUIRE(dut_sol.dz_mm == Approx(true_dz).margin(0.20));
   REQUIRE(dut_sol.dphi_rad == Approx(true_dphi).margin(0.0005));
+}
+
+TEST_CASE("CosmicTrackAligner core-median polish rejects asymmetric delta-ray tail bias",
+          "[align][polish]") {
+  const double true_dx1 = 0.0;
+  const double true_dy1 = -3.20;
+  std::mt19937 rng(42U);
+  std::normal_distribution<double> core_noise(0.0, 0.14);
+
+  std::vector<muon::recon::AlignmentTrackSample> samples;
+  samples.reserve(500U);
+  for (int i = 0; i < 500; ++i) {
+    // Off-center beam illumination (<y0> = -45 mm) tests weak-mode twist decoupling as well.
+    const double x0 = -60.0 + 120.0 * static_cast<double>(i % 25) / 24.0;
+    const double y0 = -105.0 + 120.0 * static_cast<double>((i / 25) % 20) / 19.0;
+    const double kx = -0.18 + 0.36 * static_cast<double>((i * 5) % 19) / 18.0;
+    const double ky = -0.18 + 0.36 * static_cast<double>((i * 9) % 23) / 22.0;
+
+    muon::recon::AlignmentTrackSample s{};
+    s.layers = {0, 1, 2};
+    s.z_mm = {0.0, 150.0, 300.0};
+    s.sigma_x_mm = {0.25, 0.25, 0.25};
+    s.sigma_y_mm = {0.25, 0.25, 0.25};
+
+    for (int l = 0; l < 3; ++l) {
+      const double z = s.z_mm[static_cast<std::size_t>(l)];
+      double xr = x0 + kx * z + core_noise(rng);
+      double yr = y0 + ky * z + core_noise(rng);
+      if (l == 1) {
+        xr -= true_dx1;
+        yr -= true_dy1;
+        // Inject 22% one-sided +1.6 mm asymmetric delta-ray / crosstalk tail on Layer 1 X.
+        if ((i % 9) < 2) {
+          xr += 1.60;
+        }
+      }
+      s.x_mm.push_back(xr);
+      s.y_mm.push_back(yr);
+    }
+    samples.push_back(std::move(s));
+  }
+
+  muon::recon::CosmicAlignmentOptions aopts{};
+  aopts.layer_count = 3U;
+  aopts.max_iterations = 15U;
+  const auto sol = muon::recon::SolveCosmicLayerAlignment(samples, aopts);
+  REQUIRE(sol.ok);
+  REQUIRE(sol.payload.converged);
+  REQUIRE(sol.payload.shadow_canary_passed);
+  // Despite 22% +1.6 mm asymmetric tail (which shifts arithmetic mean by ~+0.35 mm),
+  // core-median polish suppresses >80% of the tail shift (analytic contaminated-normal median ~0.06 mm).
+  REQUIRE(sol.payload.layers[1].dx_mm == Approx(true_dx1).margin(0.09));
+  REQUIRE(sol.payload.layers[1].dy_mm == Approx(true_dy1).margin(0.09));
+}
+
+TEST_CASE("AutoRecalibrator input validation & JSON report contract", "[autorecal]") {
+  muon::calib::AutoRecalibrationOptions opts{};
+  auto rep_missing = muon::calib::RunAutoRecalibration(opts);
+  REQUIRE_FALSE(rep_missing.ok);
+  REQUIRE_FALSE(rep_missing.error.empty());
+
+  muon::calib::AutoRecalibrationReport rep{};
+  rep.ok = true;
+  rep.recalibration_needed = true;
+  rep.recalibration_attempted = true;
+  rep.promoted = true;
+  rep.improved = true;
+  rep.need_alignment = true;
+  rep.need_tuning = true;
+  rep.trigger_checks = {"pull_mean"};
+  rep.initial_qc.usability_status = muon::qc::UsabilityStatus::kRecalibrationNeeded;
+  rep.final_qc.usability_status = muon::qc::UsabilityStatus::kScienceReady;
+  const std::string json = muon::calib::AutoRecalibrationReportToJsonString(rep, false);
+  REQUIRE(json.find("\"initial_usability_status\": \"RECALIBRATION_NEEDED\"") != std::string::npos);
+  REQUIRE(json.find("\"final_usability_status\": \"SCIENCE_READY\"") != std::string::npos);
+  REQUIRE(json.find("\"promoted\": true") != std::string::npos);
 }
