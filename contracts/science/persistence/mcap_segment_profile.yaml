@@ -1,6 +1,6 @@
 # Machine-readable container profile for Foxglove MCAP raw segments (mcap.v1, DAQ-2 approved).
 # Consumed by muon::daq::McapRawSegmentWriter / McapRawSegmentReader
-# (core/daq/include/muon/daq/persistence/raw_segment.hh) and offline muon_preprocess.
+# (daq/include/muon/daq/persistence/raw_segment.hh) and offline muon_preprocess.
 # See daq:ADR-010 and platform ADR-016.
 
 schema_version: 1
@@ -38,6 +38,19 @@ metadata_records:
       - started_utc_ns
       - started_mono_ns
       - started_sync_state
+    optional_keys:
+      - campaign_id
+      - run_type
+      - trigger_threshold_config_sha256
+      - threshold_epoch_id
+      - comment
+
+attachments:
+  - name: muon.trigger_threshold_config
+    media_type: application/json
+    description: >
+      Optional embedded snapshot of the active trigger and threshold
+      configuration applied at run start.
 
 channels:
   - topic: /daq/raw_frames
