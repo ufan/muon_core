@@ -33,6 +33,24 @@ bool ParseExtrinsicsPoseJson(std::string_view json_text,
       };
       return true;
     }
+    if (j.contains("site_rotation_deg") && j["site_rotation_deg"].is_array() &&
+        j["site_rotation_deg"].size() == 3U) {
+      pose_out.origin_mm = {0.0, 0.0, 0.0};
+      if (j.contains("site_origin_mm") && j["site_origin_mm"].is_array() &&
+          j["site_origin_mm"].size() == 3U) {
+        pose_out.origin_mm = {
+            j["site_origin_mm"][0].get<double>(),
+            j["site_origin_mm"][1].get<double>(),
+            j["site_origin_mm"][2].get<double>(),
+        };
+      }
+      pose_out.rot_deg = {
+          j["site_rotation_deg"][0].get<double>(),
+          j["site_rotation_deg"][1].get<double>(),
+          j["site_rotation_deg"][2].get<double>(),
+      };
+      return true;
+    }
     error_out = "station_extrinsics JSON missing site_pose_6dof object";
     return false;
   } catch (const std::exception& ex) {

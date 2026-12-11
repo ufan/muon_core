@@ -790,6 +790,52 @@ void TestDeadLinkZeroLegacySiteDir(const std::string& scratch_dir) {
          cmap.Lookup(3, 3, 10)->layer == 2 && cmap.Lookup(3, 3, 10)->axis == 'X');
 }
 
+void TestLegacyAlignmentBaseIgnored(const std::string& scratch_dir) {
+  const std::string site_dir = scratch_dir + "/legacy_alignbase_ignored";
+  ::mkdir(site_dir.c_str(), 0755);
+  {
+    std::ofstream zfs(site_dir + "/z_position.csv");
+    zfs << "150,0,-150\n";
+  }
+  {
+    std::ofstream lfs(site_dir + "/link_mapping.csv");
+    lfs << "link,idx,layer,is_x,is_pos,lsb,width,offset\n"
+        << "0,0,0,0,1,15,1.6,-204\n"
+        << "0,1,0,1,1,15,1.6,-204\n"
+        << "1,0,1,0,1,15,1.6,-204\n"
+        << "1,1,1,1,1,15,1.6,-204\n"
+        << "2,0,2,0,1,15,1.6,-204\n"
+        << "2,1,2,1,0,15,1.6,-204\n";
+  }
+  {
+    std::ofstream afs(site_dir + "/alignmentbase.csv");
+    afs << "1.5 -2.5 0.5 0 0 0 0 0\n"
+        << "-3.2 4.1 0.0 0 0 0 0 0\n"
+        << "2.0 -1.0 0.2 0 0 0 0 0\n";
+  }
+  {
+    std::ofstream rfs(site_dir + "/rotatebase.csv");
+    rfs << "0 1 0\n-1 0 0\n0 0 1\n"
+        << "0 1 0\n-1 0 0\n0 0 1\n"
+        << "0 1 0\n-1 0 0\n0 0 1\n";
+  }
+  muon::conditions::DetectorGeometry geom;
+  std::string err;
+  EXPECT_MSG(muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(site_dir, geom, err), err);
+  EXPECT(geom.layer_count() == 3U);
+  for (std::size_t l = 0U; l < geom.layer_count(); ++l) {
+    const auto* lg = geom.Layer(static_cast<std::int8_t>(l));
+    EXPECT(lg != nullptr);
+    for (double v : lg->alignment_params) {
+      EXPECT(std::abs(v) < 1e-12);
+    }
+    EXPECT(std::abs(lg->rotation_3x3[0] - 1.0) < 1e-12 &&
+           std::abs(lg->rotation_3x3[4] - 1.0) < 1e-12 &&
+           std::abs(lg->rotation_3x3[8] - 1.0) < 1e-12 &&
+           std::abs(lg->rotation_3x3[1]) < 1e-12);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -806,6 +852,7 @@ int main() {
   TestIovAndDqmLifecycle(scratch_dir);
   TestForkSigkillCrashRecovery(scratch_dir);
   TestDeadLinkZeroLegacySiteDir(scratch_dir);
+  TestLegacyAlignmentBaseIgnored(scratch_dir);
 
   RemoveRecursive(scratch_dir);
 

@@ -384,6 +384,10 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
     }
     if (!opts.conditions_db_dir.empty()) cfg.conditions.conditions_db_path = opts.conditions_db_dir;
     if (!opts.dut_layers.empty()) cfg.conditions.dut_layers = opts.dut_layers;
+    if (opts.has_mount_rotation_deg) {
+      cfg.conditions.has_mount_rotation_deg = true;
+      cfg.conditions.mount_rotation_deg = opts.mount_rotation_deg;
+    }
 
     CompileOptions copts{};
     copts.until_stage = "track_fitter";
@@ -549,6 +553,10 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
       }
       if (!opts.conditions_db_dir.empty()) ncfg.conditions.conditions_db_path = opts.conditions_db_dir;
       if (!opts.dut_layers.empty()) ncfg.conditions.dut_layers = opts.dut_layers;
+      if (opts.has_mount_rotation_deg) {
+        ncfg.conditions.has_mount_rotation_deg = true;
+        ncfg.conditions.mount_rotation_deg = opts.mount_rotation_deg;
+      }
       ncfg.conditions.layer_tuning = tuned_ptr;
       CompileOptions copts{};
       copts.until_stage = "track_fitter";

@@ -199,6 +199,11 @@ bool ResolveConditions(const PipelineConfig& cfg,
     out.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
         out.geometry->WithLayerRoles(out.dut_layers));
   }
+  if (out.geometry && out.has_mount_rotation_deg) {
+    auto mounted = std::make_shared<muon::conditions::DetectorGeometry>(*out.geometry);
+    mounted->set_site_rotation_deg(out.mount_rotation_deg);
+    out.geometry = std::move(mounted);
+  }
 
   if (!out.channel_map && !out.channel_map_dir.empty() && fs::exists(out.channel_map_dir)) {
     auto cmap = std::make_shared<muon::conditions::ChannelMap>();
@@ -1694,6 +1699,25 @@ bool LoadPipelineConfigFromTomlString(std::string_view toml_text,
             }
           }
         }
+      }
+      if (const auto* mr = (*cond)["mount_rotation_deg"].as_array()) {
+        if (mr->size() != 3U) {
+          error_out = "conditions.mount_rotation_deg must have exactly 3 numeric elements [roll, pitch, yaw]";
+          return false;
+        }
+        std::array<double, 3> rot{0.0, 0.0, 0.0};
+        for (std::size_t i = 0U; i < 3U; ++i) {
+          if (auto dv = (*mr)[i].value<double>()) {
+            rot[i] = *dv;
+          } else if (auto iv = (*mr)[i].value<std::int64_t>()) {
+            rot[i] = static_cast<double>(*iv);
+          } else {
+            error_out = "conditions.mount_rotation_deg elements must be numeric";
+            return false;
+          }
+        }
+        c.has_mount_rotation_deg = true;
+        c.mount_rotation_deg = rot;
       }
       if (auto v = (*cond)["signal_polarity"].value<std::string>()) {
         if (!ParseSignalPolarity(*v, c.signal_polarity)) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -23,6 +24,8 @@ struct AlignmentCalibrationOptions {
   std::string conditions_db_dir{};
   std::string contracts_dir{};
   std::vector<std::int8_t> dut_layers{};
+  bool has_mount_rotation_deg{false};
+  std::array<double, 3> mount_rotation_deg{{0.0, 0.0, 0.0}};
   std::string trigger_reason{"manual_calibration"};
   std::string iov_tag{muon::conditions::kDetectorAlignmentDefaultTag};
   std::int64_t valid_from_utc_ns{0};

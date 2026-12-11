@@ -229,6 +229,39 @@ std::vector<std::int8_t> ParseDutLayersCsv(const std::string& csv) {
   return out;
 }
 
+bool ParseMountRotationCsv(const std::string& csv,
+                           bool& has_out,
+                           std::array<double, 3>& rot_deg_out,
+                           std::string& err_out) {
+  has_out = false;
+  rot_deg_out = {0.0, 0.0, 0.0};
+  if (csv.empty()) {
+    return true;
+  }
+  const auto toks = SplitComma(csv);
+  if (toks.size() != 3U) {
+    err_out = "--mount-rotation expects 3 comma-separated degrees 'roll,pitch,yaw' (got '" + csv +
+              "')";
+    return false;
+  }
+  for (std::size_t i = 0U; i < 3U; ++i) {
+    try {
+      std::size_t idx = 0U;
+      const double v = std::stod(toks[i], &idx);
+      if (idx != toks[i].size() || !std::isfinite(v)) {
+        err_out = "--mount-rotation invalid numeric token '" + toks[i] + "'";
+        return false;
+      }
+      rot_deg_out[i] = v;
+    } catch (...) {
+      err_out = "--mount-rotation invalid numeric token '" + toks[i] + "'";
+      return false;
+    }
+  }
+  has_out = true;
+  return true;
+}
+
 int HandleRun(const std::string& config_path,
               const std::string& input_path,
               const std::string& input_aux_path,
@@ -243,6 +276,7 @@ int HandleRun(const std::string& config_path,
               const std::string& site_config_dir,
               const std::string& detector_model,
               const std::string& dut_layers_csv,
+              const std::string& mount_rotation_csv,
               std::uint32_t workers,
               const std::vector<std::string>& cli_taps) {
   std::string err;
@@ -298,7 +332,14 @@ int HandleRun(const std::string& config_path,
     opts.override_metrics = m;
   }
   const auto parsed_dut = ParseDutLayersCsv(dut_layers_csv);
-  if (!site_config_dir.empty() || !detector_model.empty() || !parsed_dut.empty()) {
+  bool has_mount_rot = false;
+  std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
+  if (!ParseMountRotationCsv(mount_rotation_csv, has_mount_rot, mount_rot, err)) {
+    std::cerr << "error: " << err << "\n";
+    return 1;
+  }
+  if (!site_config_dir.empty() || !detector_model.empty() || !parsed_dut.empty() ||
+      has_mount_rot) {
     auto cb = cfg.conditions;
     if (!site_config_dir.empty()) {
       cb.site_config_dir = site_config_dir;
@@ -315,6 +356,11 @@ int HandleRun(const std::string& config_path,
     }
     if (!parsed_dut.empty()) {
       cb.dut_layers = parsed_dut;
+      cb.geometry.reset();
+    }
+    if (has_mount_rot) {
+      cb.has_mount_rotation_deg = true;
+      cb.mount_rotation_deg = mount_rot;
       cb.geometry.reset();
     }
     opts.override_conditions = cb;
@@ -710,7 +756,9 @@ bool CompileSingleFilePipeline(const std::string& config_path,
                                std::unique_ptr<muon::pipeline::CompiledPipeline>& pipe_out,
                                std::string& err_out,
                                bool for_alignment = false,
-                               const std::vector<std::int8_t>& dut_layers = {}) {
+                               const std::vector<std::int8_t>& dut_layers = {},
+                               bool has_mount_rot = false,
+                               const std::array<double, 3>& mount_rot = {{0.0, 0.0, 0.0}}) {
   muon::pipeline::PipelineConfig cfg;
   if (!muon::pipeline::LoadPipelineConfigFromToml(config_path, cfg, err_out)) {
     return false;
@@ -748,7 +796,7 @@ bool CompileSingleFilePipeline(const std::string& config_path,
   muon::pipeline::CompileOptions opts;
   opts.until_stage = until_stage;
   if (!site_config_dir.empty() || !detector_model.empty() || !conditions_db_dir.empty() ||
-      !dut_layers.empty()) {
+      !dut_layers.empty() || has_mount_rot) {
     auto cb = cfg.conditions;
     if (!site_config_dir.empty()) {
       cb.site_config_dir = site_config_dir;
@@ -769,6 +817,11 @@ bool CompileSingleFilePipeline(const std::string& config_path,
     }
     if (!dut_layers.empty()) {
       cb.dut_layers = dut_layers;
+      cb.geometry.reset();
+    }
+    if (has_mount_rot) {
+      cb.has_mount_rotation_deg = true;
+      cb.mount_rotation_deg = mount_rot;
       cb.geometry.reset();
     }
     opts.override_conditions = cb;
@@ -920,6 +973,7 @@ int HandleAlign(const std::string& input_path,
                 const std::string& detector_model,
                 const std::string& conditions_db_dir,
                 const std::string& dut_layers_csv,
+                const std::string& mount_rotation_csv,
                 bool publish_conditions,
                 bool force_publish,
                 const std::string& trigger_reason,
@@ -932,18 +986,25 @@ int HandleAlign(const std::string& input_path,
     return 1;
   }
   const auto dut_layers = ParseDutLayersCsv(dut_layers_csv);
+  bool has_mount_rot = false;
+  std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
+  std::string err;
+  if (!ParseMountRotationCsv(mount_rotation_csv, has_mount_rot, mount_rot, err)) {
+    std::cerr << "align error: " << err << "\n";
+    return 1;
+  }
 
   std::vector<muon::recon::AlignmentTrackSample> samples;
   std::size_t detected_layers = 3U;
   std::string resolved_model = detector_model.empty() ? "shentie" : detector_model;
   std::shared_ptr<const muon::conditions::DetectorGeometry> resolved_geom;
-  std::string err;
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
     // Use conditions_db_dir for pedestals while forcing alignment_mode="base_survey_only"
     // inside CompileSingleFilePipeline(..., for_alignment=true).
     if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, conditions_db_dir,
-                                   "track_fitter", pipe, err, /*for_alignment=*/true, dut_layers)) {
+                                   "track_fitter", pipe, err, /*for_alignment=*/true, dut_layers,
+                                   has_mount_rot, mount_rot)) {
       std::cerr << "align compile error (" << f << "): " << err << "\n";
       return 1;
     }
@@ -1421,6 +1482,7 @@ int HandleQc(const std::string& run_dir,
              const std::string& detector_model,
              const std::string& conditions_db_dir,
              const std::string& dut_layers_csv,
+             const std::string& mount_rotation_csv,
              const std::string& qc_profile_name,
              bool include_histograms,
              bool list_components,
@@ -1452,12 +1514,19 @@ int HandleQc(const std::string& run_dir,
   }
 
   const auto dut_layers = ParseDutLayersCsv(dut_layers_csv);
+  bool has_mount_rot = false;
+  std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
+  if (!ParseMountRotationCsv(mount_rotation_csv, has_mount_rot, mount_rot, err)) {
+    std::cerr << "qc error: " << err << "\n";
+    return 1;
+  }
   auto engine = std::make_shared<muon::qc::QcEngine>();
   bool engine_configured = false;
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
     if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, conditions_db_dir,
-                                   "", pipe, err, /*for_alignment=*/false, dut_layers)) {
+                                   "", pipe, err, /*for_alignment=*/false, dut_layers,
+                                   has_mount_rot, mount_rot)) {
       std::cerr << "qc compile error (" << f << "): " << err << "\n";
       return 1;
     }
@@ -1547,6 +1616,7 @@ int main(int argc, char** argv) {
   std::string run_site_config;
   std::string run_detector_model;
   std::string run_dut_layers;
+  std::string run_mount_rot;
   std::uint32_t run_workers = 0U;
   std::vector<std::string> run_taps;
   cmd_run->add_option("--config", run_config, "Pipeline TOML recipe")
@@ -1574,6 +1644,8 @@ int main(int argc, char** argv) {
       ->envname("MUON_PIPE_DETECTOR");
   cmd_run->add_option("--dut-layers", run_dut_layers,
                       "Comma-separated DUT layer indices excluded from reference tracking (e.g. 3)");
+  cmd_run->add_option("--mount-rotation", run_mount_rot,
+                      "Physical mount Euler rotation 'roll,pitch,yaw' in deg (overrides system.json; station_extrinsics IOV takes precedence)");
   cmd_run->add_option("--workers,-j", run_workers, "TBB worker threads (0=auto)")
       ->envname("MUON_PIPE_WORKERS");
   cmd_run->add_option("--tap", run_taps, "Intermediate tap spec `stage[:rate_hz[:out.jsonl]]`");
@@ -1620,6 +1692,7 @@ int main(int argc, char** argv) {
   std::string align_detector;
   std::string align_cond_db;
   std::string align_dut_layers;
+  std::string align_mount_rot;
   std::string align_trigger_reason = "manual_calibration";
   bool align_publish = false;
   bool align_force_publish = false;
@@ -1633,6 +1706,8 @@ int main(int argc, char** argv) {
   cmd_align->add_option("--conditions-db", align_cond_db, "Conditions store directory for IOV publication");
   cmd_align->add_option("--dut-layers", align_dut_layers,
                         "Comma-separated DUT layer indices (pins all tracker layers to solve DUT pose)");
+  cmd_align->add_option("--mount-rotation", align_mount_rot,
+                        "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
   cmd_align->add_flag("--publish-conditions", align_publish,
                       "Publish Shadow-Canary-qualified detector_alignment IOV to --conditions-db");
   cmd_align->add_flag("--force-publish", align_force_publish,
@@ -1668,6 +1743,7 @@ int main(int argc, char** argv) {
   std::string qc_detector;
   std::string qc_cond_db;
   std::string qc_dut_layers;
+  std::string qc_mount_rot;
   std::string qc_profile = "open_sky_bench";
   bool qc_include_hist = false;
   bool qc_list_components = false;
@@ -1680,6 +1756,8 @@ int main(int argc, char** argv) {
   cmd_qc->add_option("--conditions-db", qc_cond_db, "Conditions store directory");
   cmd_qc->add_option("--dut-layers", qc_dut_layers,
                      "Comma-separated DUT layer indices for DutCalibrationQc (e.g. 3)");
+  cmd_qc->add_option("--mount-rotation", qc_mount_rot,
+                     "Physical mount Euler rotation 'roll,pitch,yaw' in deg (overrides system.json; station_extrinsics IOV takes precedence)");
   cmd_qc->add_option("--profile", qc_profile,
                      "QC profile preset or TOML path (open_sky_bench|tunnel_quiet|tunnel_excavating|canary_fast|mixed_testbench|dut_calibration_bench)");
   cmd_qc->add_flag("--include-histograms", qc_include_hist,
@@ -1695,6 +1773,7 @@ int main(int argc, char** argv) {
   std::string tune_neg_input;
   std::string tune_output;
   std::string tune_dut_layers;
+  std::string tune_mount_rot;
   std::size_t tune_max_segs = 0U;
   muon::calib::LayerTuningOptions tune_opts{};
   cmd_tune->add_option("-i,--input", tune_input, "Cosmic commissioning file or dir")->required();
@@ -1707,6 +1786,8 @@ int main(int argc, char** argv) {
   cmd_tune->add_option("--conditions-db", tune_opts.conditions_db_dir, "Conditions store directory");
   cmd_tune->add_option("--dut-layers", tune_dut_layers,
                        "Comma-separated DUT layer indices (protects DUT from T1 aperture trimming)");
+  cmd_tune->add_option("--mount-rotation", tune_mount_rot,
+                       "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
   cmd_tune->add_option("--profile-id", tune_opts.profile_id, "Profile identifier");
   cmd_tune->add_option("--scorer-mode", tune_opts.scorer_mode,
                        "Recommended scorer mode (analytic_baseline|gbdt_phys|mlp_phys|svd_qda)");
@@ -1721,7 +1802,8 @@ int main(int argc, char** argv) {
   if (*cmd_run) {
     return HandleRun(run_config, run_input, run_input_aux, run_output, run_output_dir, run_until,
                      run_from, run_keep, run_plugins, run_metrics_out, run_metrics_mode,
-                     run_site_config, run_detector_model, run_dut_layers, run_workers, run_taps);
+                     run_site_config, run_detector_model, run_dut_layers, run_mount_rot,
+                     run_workers, run_taps);
   }
   if (*cmd_cal) {
     return HandleCalibrate(cal_input, cal_output, cal_site_dir);
@@ -1748,8 +1830,8 @@ int main(int argc, char** argv) {
   }
   if (*cmd_align) {
     return HandleAlign(align_input, align_config, align_output, align_site, align_detector,
-                       align_cond_db, align_dut_layers, align_publish, align_force_publish,
-                       align_trigger_reason, align_iters, align_max_segs);
+                       align_cond_db, align_dut_layers, align_mount_rot, align_publish,
+                       align_force_publish, align_trigger_reason, align_iters, align_max_segs);
   }
   if (*cmd_export) {
     return HandleExport(export_input, export_config, export_output, export_fmt, export_site,
@@ -1757,12 +1839,19 @@ int main(int argc, char** argv) {
   }
   if (*cmd_qc) {
     return HandleQc(qc_run_dir, qc_config, qc_output, qc_site, qc_detector, qc_cond_db,
-                    qc_dut_layers, qc_profile, qc_include_hist, qc_list_components, qc_max_segs);
+                    qc_dut_layers, qc_mount_rot, qc_profile, qc_include_hist, qc_list_components,
+                    qc_max_segs);
   }
   if (*cmd_tune) {
     tune_opts.config_path = ResolveDefaultTopologyConfig(tune_opts.config_path);
     tune_opts.input_files = CollectInputFiles(tune_input, tune_max_segs);
     tune_opts.dut_layers = ParseDutLayersCsv(tune_dut_layers);
+    std::string m_err;
+    if (!ParseMountRotationCsv(tune_mount_rot, tune_opts.has_mount_rotation_deg,
+                               tune_opts.mount_rotation_deg, m_err)) {
+      std::cerr << "tune error: " << m_err << "\n";
+      return 1;
+    }
     if (!tune_neg_input.empty()) {
       tune_opts.negative_control_files = CollectInputFiles(tune_neg_input, tune_max_segs);
     }

@@ -108,6 +108,10 @@ struct ConditionsBundle {
   std::string geometry_json_path{};
   std::string run_id{"offline-run"};
   std::vector<std::int8_t> dut_layers{};
+  // Optional physical mounting rotation override [roll_deg, pitch_deg, yaw_deg]
+  // overriding legacy system.json [0,0,0]; station_extrinsics IOV still takes highest precedence.
+  bool has_mount_rotation_deg{false};
+  std::array<double, 3> mount_rotation_deg{{0.0, 0.0, 0.0}};
 
   SignalPolarity signal_polarity{SignalPolarity::kNegative};
   double seed_sn{5.0};

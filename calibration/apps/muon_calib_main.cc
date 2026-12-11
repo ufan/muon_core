@@ -971,6 +971,7 @@ int main(int argc, char** argv) {
   std::string align_conditions_db;
   std::string align_contracts_dir;
   std::string align_dut_layers;
+  std::string align_mount_rot;
   std::string align_trigger_reason{"manual_calibration"};
   std::string align_iov_tag{muon::conditions::kDetectorAlignmentDefaultTag};
   std::int64_t align_valid_from{0};
@@ -989,6 +990,8 @@ int main(int argc, char** argv) {
   cmd_align->add_option("--conditions-db", align_conditions_db, "Conditions SQLite store dir");
   cmd_align->add_option("--dut-layers", align_dut_layers,
                         "Comma-separated DUT layer indices (pins all tracker layers)");
+  cmd_align->add_option("--mount-rotation", align_mount_rot,
+                        "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
   cmd_align->add_option("--contracts-dir", align_contracts_dir, "Contracts JSON schema dir");
   cmd_align->add_option("--trigger-reason", align_trigger_reason,
                         "Alignment trigger reason (manual_calibration|pose_shift_settled|post_shock_settled|periodic_qc_drift)");
@@ -1008,6 +1011,7 @@ int main(int argc, char** argv) {
   std::string tune_conditions_db;
   std::string tune_contracts_dir;
   std::string tune_dut_layers;
+  std::string tune_mount_rot;
   std::string tune_profile_id{"tuned-profile"};
   std::string tune_scorer_mode{"analytic_baseline"};
   std::string tune_iov_tag{muon::conditions::kLayerTuningDefaultTag};
@@ -1029,6 +1033,8 @@ int main(int argc, char** argv) {
   cmd_tune->add_option("--conditions-db", tune_conditions_db, "Conditions SQLite store dir");
   cmd_tune->add_option("--dut-layers", tune_dut_layers,
                        "Comma-separated DUT layer indices (protects DUT from T1 trimming)");
+  cmd_tune->add_option("--mount-rotation", tune_mount_rot,
+                       "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
   cmd_tune->add_option("--contracts-dir", tune_contracts_dir, "Contracts JSON schema dir");
   cmd_tune->add_option("--profile-id", tune_profile_id, "Profile identifier");
   cmd_tune->add_option("--scorer-mode", tune_scorer_mode,
@@ -1040,9 +1046,30 @@ int main(int argc, char** argv) {
   cmd_tune->add_flag("--publish-conditions", tune_publish, "Publish validated IOV to conditions.db");
   cmd_tune->add_flag("--force-publish", tune_force_publish, "Publish even if qualification fails");
 
+  std::string pose_conditions_db;
+  std::string pose_mount_rot;
+  std::string pose_origin_m{"0,0,0"};
+  std::string pose_iov_tag{"default"};
+  std::string pose_source{"imu_or_manual"};
+  std::int64_t pose_valid_from{0};
+  std::int64_t pose_valid_to{0};
+  CLI::App* cmd_pose = app.add_subcommand(
+      "publish-pose", "Publish station_extrinsics 6-DOF pose IOV (roll,pitch,yaw deg + origin m) to conditions.db");
+  cmd_pose->add_option("--conditions-db", pose_conditions_db, "Conditions SQLite store dir")
+      ->required();
+  cmd_pose->add_option("--mount-rotation", pose_mount_rot,
+                       "Physical mount Euler rotation 'roll,pitch,yaw' in deg")
+      ->required();
+  cmd_pose->add_option("--origin-m", pose_origin_m,
+                       "Station world origin 'x,y,z' in meters (default 0,0,0)");
+  cmd_pose->add_option("--iov-tag", pose_iov_tag, "Conditions IOV tag (default 'default')");
+  cmd_pose->add_option("--source", pose_source, "Pose provenance tag (e.g. mysql_imu|conditions_csv|manual)");
+  cmd_pose->add_option("--valid-from-utc-ns", pose_valid_from, "IOV valid_from UTC ns (default 0)");
+  cmd_pose->add_option("--valid-to-utc-ns", pose_valid_to, "IOV valid_to UTC ns (0 = open-ended)");
+
   if (argc < 2) {
     PrintErrorJson("muon_calib",
-                   "subcommand required (extract|build-thresholds|align|tune|inspect); pass --help for usage");
+                   "subcommand required (extract|build-thresholds|align|tune|publish-pose|inspect); pass --help for usage");
     return kExitUsage;
   }
 
@@ -1060,6 +1087,8 @@ int main(int argc, char** argv) {
       subcmd = "align";
     } else if (cmd_tune->parsed()) {
       subcmd = "tune";
+    } else if (cmd_pose->parsed()) {
+      subcmd = "publish-pose";
     } else if (cmd_inspect->parsed()) {
       subcmd = "inspect";
     } else if (argc >= 2 && argv[1][0] != '-') {
@@ -1100,8 +1129,44 @@ int main(int argc, char** argv) {
       }
       return out;
     };
+    auto parse_vec3_csv = [](const std::string& csv, std::array<double, 3>& out,
+                             std::string& perr) -> bool {
+      std::stringstream ss(csv);
+      std::string tok;
+      std::vector<std::string> toks;
+      while (std::getline(ss, tok, ',')) {
+        if (!tok.empty()) toks.push_back(tok);
+      }
+      if (toks.size() != 3U) {
+        perr = "expected 3 comma-separated numbers (got '" + csv + "')";
+        return false;
+      }
+      for (std::size_t i = 0U; i < 3U; ++i) {
+        try {
+          std::size_t idx = 0U;
+          const double v = std::stod(toks[i], &idx);
+          if (idx != toks[i].size() || !std::isfinite(v)) {
+            perr = "invalid numeric token '" + toks[i] + "'";
+            return false;
+          }
+          out[i] = v;
+        } catch (...) {
+          perr = "invalid numeric token '" + toks[i] + "'";
+          return false;
+        }
+      }
+      return true;
+    };
     aopts.conditions_db_dir = align_conditions_db;
     aopts.dut_layers = parse_dut_csv(align_dut_layers);
+    if (!align_mount_rot.empty()) {
+      std::string perr;
+      if (!parse_vec3_csv(align_mount_rot, aopts.mount_rotation_deg, perr)) {
+        PrintErrorJson("align", "--mount-rotation: " + perr);
+        return kExitUsage;
+      }
+      aopts.has_mount_rotation_deg = true;
+    }
     aopts.contracts_dir = ResolveContractsDir(align_contracts_dir);
     aopts.trigger_reason = align_trigger_reason;
     aopts.iov_tag = align_iov_tag;
@@ -1150,6 +1215,31 @@ int main(int argc, char** argv) {
       }
     }
     topts.conditions_db_dir = tune_conditions_db;
+    if (!tune_mount_rot.empty()) {
+      std::stringstream ss(tune_mount_rot);
+      std::string tok;
+      std::vector<double> vals;
+      while (std::getline(ss, tok, ',')) {
+        try {
+          std::size_t idx = 0U;
+          const double v = std::stod(tok, &idx);
+          if (idx != tok.size() || !std::isfinite(v)) {
+            PrintErrorJson("tune", "--mount-rotation invalid token '" + tok + "'");
+            return kExitUsage;
+          }
+          vals.push_back(v);
+        } catch (...) {
+          PrintErrorJson("tune", "--mount-rotation invalid token '" + tok + "'");
+          return kExitUsage;
+        }
+      }
+      if (vals.size() != 3U) {
+        PrintErrorJson("tune", "--mount-rotation expects 3 comma-separated degrees 'roll,pitch,yaw'");
+        return kExitUsage;
+      }
+      topts.has_mount_rotation_deg = true;
+      topts.mount_rotation_deg = {vals[0], vals[1], vals[2]};
+    }
     topts.contracts_dir = ResolveContractsDir(tune_contracts_dir);
     topts.profile_id = tune_profile_id;
     topts.scorer_mode = tune_scorer_mode;
@@ -1175,7 +1265,99 @@ int main(int argc, char** argv) {
     std::cout << rep.payload_json << "\n";
     return (rep.qualified || !tune_publish || tune_force_publish) ? kExitOk : kExitFail;
   }
+  if (cmd_pose->parsed()) {
+    auto parse_vec3 = [](const std::string& csv, std::array<double, 3>& out,
+                         std::string& perr) -> bool {
+      std::stringstream ss(csv);
+      std::string tok;
+      std::vector<double> vals;
+      while (std::getline(ss, tok, ',')) {
+        try {
+          std::size_t idx = 0U;
+          const double v = std::stod(tok, &idx);
+          if (idx != tok.size() || !std::isfinite(v)) {
+            perr = "invalid numeric token '" + tok + "'";
+            return false;
+          }
+          vals.push_back(v);
+        } catch (...) {
+          perr = "invalid numeric token '" + tok + "'";
+          return false;
+        }
+      }
+      if (vals.size() != 3U) {
+        perr = "expected 3 comma-separated numbers (got '" + csv + "')";
+        return false;
+      }
+      out = {vals[0], vals[1], vals[2]};
+      return true;
+    };
+    std::array<double, 3> rot_deg{0.0, 0.0, 0.0};
+    std::array<double, 3> origin_m{0.0, 0.0, 0.0};
+    std::string perr;
+    if (!parse_vec3(pose_mount_rot, rot_deg, perr)) {
+      PrintErrorJson("publish-pose", "--mount-rotation: " + perr);
+      return kExitUsage;
+    }
+    if (!parse_vec3(pose_origin_m, origin_m, perr)) {
+      PrintErrorJson("publish-pose", "--origin-m: " + perr);
+      return kExitUsage;
+    }
+    muon::conditions::SqliteConditionsStore store;
+    if (!store.Open(pose_conditions_db, perr)) {
+      PrintErrorJson("publish-pose", "failed opening conditions store: " + perr);
+      return kExitFail;
+    }
+    nlohmann::json payload = {
+        {"schema_version", 1},
+        {"source", pose_source},
+        {"site_pose_6dof",
+         {
+             {"x_m", origin_m[0]},
+             {"y_m", origin_m[1]},
+             {"z_m", origin_m[2]},
+             {"roll_deg", rot_deg[0]},
+             {"pitch_deg", rot_deg[1]},
+             {"yaw_deg", rot_deg[2]},
+         }},
+        {"site_rotation_deg", {rot_deg[0], rot_deg[1], rot_deg[2]}},
+    };
+    const std::string payload_str = payload.dump(2);
+    std::string sha256;
+    if (!store.PutBlob("station_extrinsics", payload_str, "{}", sha256, perr, "json",
+                       pose_valid_from)) {
+      PrintErrorJson("publish-pose", "PutBlob failed: " + perr);
+      return kExitFail;
+    }
+    muon::conditions::IovRecord iov{};
+    iov.subsystem = "station_extrinsics";
+    iov.tag = pose_iov_tag;
+    iov.valid_from_ns = pose_valid_from;
+    if (pose_valid_to > 0) {
+      iov.valid_to_ns = pose_valid_to;
+    }
+    iov.blob_sha256 = sha256;
+    iov.origin_tier = "offline_reconciled";
+    std::int64_t iov_id = 0;
+    if (!store.PublishIov(iov, iov_id, perr)) {
+      PrintErrorJson("publish-pose", "PublishIov failed: " + perr);
+      return kExitFail;
+    }
+    nlohmann::json out = {
+        {"ok", true},
+        {"command", "publish-pose"},
+        {"subsystem", "station_extrinsics"},
+        {"tag", pose_iov_tag},
+        {"iov_id", iov_id},
+        {"blob_sha256", sha256},
+        {"valid_from_ns", pose_valid_from},
+        {"valid_to_ns", pose_valid_to},
+        {"site_pose_6dof", payload["site_pose_6dof"]},
+    };
+    std::cout << out.dump(2) << "\n";
+    return kExitOk;
+  }
 
-  PrintErrorJson("muon_calib", "unknown subcommand (expected extract, build-thresholds, align, tune, or inspect)");
+  PrintErrorJson("muon_calib", "unknown subcommand (expected extract, build-thresholds, align, tune, publish-pose, or inspect)");
   return kExitUsage;
 }

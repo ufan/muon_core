@@ -559,34 +559,11 @@ bool DetectorGeometry::LoadFromLegacySiteDir(const std::string& site_dir,
     }
   }
 
-  // Optional alignmentbase.{csv,txt} and rotatebase.{csv,txt}.
-  std::vector<double> align_vals;
-  if (FileExists(site_dir + "/alignmentbase.csv")) {
-    LoadTextMatrixDoubles(site_dir + "/alignmentbase.csv", align_vals);
-  } else if (FileExists(site_dir + "/alignmentbase.txt")) {
-    LoadTextMatrixDoubles(site_dir + "/alignmentbase.txt", align_vals);
-  }
-  if (align_vals.size() >= geom.layers_.size() * 8U) {
-    for (std::size_t l = 0; l < geom.layers_.size(); ++l) {
-      for (std::size_t k = 0; k < 8U; ++k) {
-        geom.layers_[l].alignment_params[k] = align_vals[l * 8U + k];
-      }
-    }
-  }
-
-  std::vector<double> rot_vals;
-  if (FileExists(site_dir + "/rotatebase.csv")) {
-    LoadTextMatrixDoubles(site_dir + "/rotatebase.csv", rot_vals);
-  } else if (FileExists(site_dir + "/rotatebase.txt")) {
-    LoadTextMatrixDoubles(site_dir + "/rotatebase.txt", rot_vals);
-  }
-  if (rot_vals.size() >= geom.layers_.size() * 9U) {
-    for (std::size_t l = 0; l < geom.layers_.size(); ++l) {
-      for (std::size_t k = 0; k < 9U; ++k) {
-        geom.layers_[l].rotation_3x3[k] = rot_vals[l * 9U + k];
-      }
-    }
-  }
+  // Legacy alignmentbase.{csv,txt} and rotatebase.{csv,txt} are intentionally NOT loaded:
+  // legacy site configs can contain stale or wrong-convention alignment parameters.
+  // Nominal mechanical geometry (alignment_params = 0, rotation_3x3 = I) is the authoritative
+  // base survey, and v3 CosmicTrackAligner (`detector_alignment` IOV) provides the sole
+  // authoritative internal layer alignment.
 
   // Optional fiducial detector_hitrange/{0..N}.{csv,txt} or detector_hitrange.{csv,txt}.
   std::vector<double> global_hr;

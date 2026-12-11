@@ -17,7 +17,9 @@
 #include <vector>
 
 #include <boost/histogram.hpp>
+#include <nlohmann/json.hpp>
 
+#include "muon/conditions/conditions_store.hh"
 #include "muon/conditions/detector_geometry.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
@@ -1566,6 +1568,14 @@ class AngularExposureQc final : public IQcComponent {
     tracks_slot_ = schema.FindSlot("tracks.world");
     if (tracks_slot_ == kInvalidSlotId) tracks_slot_ = schema.FindSlot("tracks");
     geom_ = conds.geometry;
+    conds_store_ = conds.conditions_store;
+    has_iov_rot_ = false;
+    iov_rot_resolved_from_ts_ = false;
+    iov_rot_deg_ = {0.0, 0.0, 0.0};
+    if (conds_store_ && conds_store_->IsOpen()) {
+      (void)TryResolveExtrinsicsRotAt(std::numeric_limits<std::int64_t>::max() / 2,
+                                      iov_rot_deg_, has_iov_rot_);
+    }
     double max_half = 200.0;
     if (geom_ && geom_->layer_count() > 0U) {
       double mh = 0.0;
@@ -1590,6 +1600,18 @@ class AngularExposureQc final : public IQcComponent {
     if (tracks_slot_ == kInvalidSlotId || !frame.SlotWritten(tracks_slot_)) return;
     const auto& tr_tbl = frame.ConstColumn<Track>(tracks_slot_);
     for (const auto& tr : tr_tbl.rows()) {
+      if (!iov_rot_resolved_from_ts_ && conds_store_ && conds_store_->IsOpen()) {
+        const std::uint64_t ts = (tr.t0_ns > 0U) ? tr.t0_ns : frame.timestamp_ns();
+        if (ts > 0U) {
+          std::array<double, 3> rot{0.0, 0.0, 0.0};
+          bool found = false;
+          if (TryResolveExtrinsicsRotAt(static_cast<std::int64_t>(ts), rot, found) && found) {
+            iov_rot_deg_ = rot;
+            has_iov_rot_ = true;
+          }
+          iov_rot_resolved_from_ts_ = true;
+        }
+      }
       // Fold undirected cosmic-ray zenith > 90 deg (e.g. 90-deg vertical pose) into [0, 90] deg.
       const double th = (tr.theta_deg > 90.0) ? (180.0 - tr.theta_deg) : tr.theta_deg;
       const double ph = tr.phi_deg;
@@ -1642,8 +1664,12 @@ class AngularExposureQc final : public IQcComponent {
       obs_p[static_cast<std::size_t>(b)] += c;
       obs_tot += c;
     }
+    // Precedence matches SiteFrameTransformer:
+    //   1) station_extrinsics IOV in conditions.db (highest)
+    //   2) DetectorGeometry::site_rotation_deg() (CLI --mount-rotation / TOML mount_rotation_deg > system.json)
     const std::array<double, 3> rot_deg =
-        geom_ ? geom_->site_rotation_deg() : std::array<double, 3>{{0.0, 0.0, 0.0}};
+        has_iov_rot_ ? iov_rot_deg_
+                     : (geom_ ? geom_->site_rotation_deg() : std::array<double, 3>{{0.0, 0.0, 0.0}});
     auto rotate_to_world = [&](double& x, double& y, double& z) noexcept {
       const double to_rad = kPi / 180.0;
       if (rot_deg[0] != 0.0) {
@@ -1676,10 +1702,10 @@ class AngularExposureQc final : public IQcComponent {
     };
 
     // Integrate over detector-local (theta_loc, phi_loc) and project into world zenith bins
-    // using geom_->site_rotation_deg() so tilted (e.g. 35 deg) and vertical (90 deg) stations
+    // using resolved mounting rotation so tilted (e.g. 30-35 deg) and vertical (90 deg) stations
     // are compared against their exact rotated cos^2(theta_world) acceptance.
-    constexpr int kThSteps = 45;
-    constexpr int kPhiSteps = 36;
+    constexpr int kThSteps = 90;
+    constexpr int kPhiSteps = 72;
     const double dth = (0.5 * kPi) / static_cast<double>(kThSteps);
     const double dph = (2.0 * kPi) / static_cast<double>(kPhiSteps);
     for (int t = 0; t < kThSteps; ++t) {
@@ -1755,8 +1781,54 @@ class AngularExposureQc final : public IQcComponent {
   }
 
  private:
+  bool TryResolveExtrinsicsRotAt(std::int64_t ts_ns,
+                                 std::array<double, 3>& rot_deg_out,
+                                 bool& found_out) const {
+    found_out = false;
+    if (!conds_store_ || !conds_store_->IsOpen()) return true;
+    std::optional<muon::conditions::IovRecord> iov;
+    std::string qerr;
+    if (!conds_store_->ResolveIovAt("station_extrinsics", "default", ts_ns, iov, qerr) ||
+        !iov.has_value()) {
+      return false;
+    }
+    muon::conditions::BlobRecord blob;
+    if (!conds_store_->GetBlob(iov->blob_sha256, blob, qerr)) {
+      return false;
+    }
+    try {
+      const auto j = nlohmann::json::parse(blob.bytes);
+      if (j.contains("site_pose_6dof") && j["site_pose_6dof"].is_object()) {
+        const auto& p = j["site_pose_6dof"];
+        rot_deg_out = {
+            p.value("roll_deg", 0.0),
+            p.value("pitch_deg", 0.0),
+            p.value("yaw_deg", 0.0),
+        };
+        found_out = true;
+        return true;
+      }
+      if (j.contains("site_rotation_deg") && j["site_rotation_deg"].is_array() &&
+          j["site_rotation_deg"].size() == 3U) {
+        rot_deg_out = {
+            j["site_rotation_deg"][0].get<double>(),
+            j["site_rotation_deg"][1].get<double>(),
+            j["site_rotation_deg"][2].get<double>(),
+        };
+        found_out = true;
+        return true;
+      }
+    } catch (...) {
+    }
+    return false;
+  }
+
   SlotId tracks_slot_{kInvalidSlotId};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::shared_ptr<muon::conditions::SqliteConditionsStore> conds_store_{};
+  bool has_iov_rot_{false};
+  bool iov_rot_resolved_from_ts_{false};
+  std::array<double, 3> iov_rot_deg_{{0.0, 0.0, 0.0}};
   bh::histogram<std::tuple<bh::axis::regular<double>>> theta_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> phi_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>, bh::axis::regular<double>>> sky_h_;

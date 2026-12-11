@@ -41,8 +41,12 @@ bool LinearTrackFitter::Configure(const StageConfig& cfg,
   events_slot_ = ResolveConfiguredSlot(cfg, desc, "events", schema, false, error_out);
   sp_slot_ = ResolveConfiguredSlot(cfg, desc, "spacepoints", schema, true, error_out);
   tracks_slot_ = ResolveConfiguredSlot(cfg, desc, "tracks", schema, true, error_out);
+  std::int64_t default_min_layers = 3;
+  if (conds.geometry && conds.geometry->TrackerLayerCount() >= 2U) {
+    default_min_layers = static_cast<std::int64_t>(conds.geometry->TrackerLayerCount());
+  }
   min_layers_ = static_cast<std::size_t>(
-      std::max<std::int64_t>(2, cfg.params.GetInt("min_layers", 3)));
+      std::max<std::int64_t>(2, cfg.params.GetInt("min_layers", default_min_layers)));
   max_candidates_per_layer_ = static_cast<std::size_t>(
       std::max<std::int64_t>(1, cfg.params.GetInt("max_candidates_per_layer", 64)));
   max_combinations_ = static_cast<std::size_t>(

@@ -873,6 +873,125 @@ int main() {
       store->Close();
       std::filesystem::remove_all(tmp_db, ec);
     }
+
+    // (g) Tilt-aware AngularExposureQc exact cos^2(theta_world) acceptance at 0, 35, and 90 deg
+    //     must yield TVD < 0.05 on synthetic rotated rays (folding theta_world > 90 deg).
+    {
+      constexpr double kPiL = 3.14159265358979323846;
+      const double wx = cb_s.geometry->layers()[0].size_x_mm;
+      const double wy = cb_s.geometry->layers()[0].size_y_mm;
+      const double h =
+          std::fabs(cb_s.geometry->layers().back().z_mm - cb_s.geometry->layers().front().z_mm);
+
+      auto run_tilted_tvd = [&](double pitch_deg,
+                                const std::shared_ptr<muon::conditions::SqliteConditionsStore>& st,
+                                const std::array<double, 3>& geom_rot_deg) -> double {
+        auto g_t = std::make_shared<muon::conditions::DetectorGeometry>(
+            muon::conditions::DetectorGeometry::MakeDefaultShentie());
+        g_t->set_site_rotation_deg(geom_rot_deg);
+        muon::pipeline::ConditionsBundle cb_t{};
+        cb_t.geometry = g_t;
+        cb_t.conditions_store = st;
+        QcProfile pt_a{};
+        pt_a.enabled_components = {"angular_exposure_qc"};
+        pt_a.min_tracks_qc = 50;
+        QcEngine eng_ta;
+        Expect(eng_ta.Configure(pt_a, cb_t, schema, err), err);
+        BatchFrame bfta(schema);
+        auto& ev_ta = bfta.MutableColumn<EventHeader>(schema.FindSlot("events"));
+        auto& tr_ta = bfta.MutableColumn<Track>(schema.FindSlot("tracks"));
+
+        const double a = pitch_deg * kPiL / 180.0;
+        const double ca = std::cos(a);
+        const double sa = std::sin(a);
+        std::array<double, 30> bin_w{};
+        double w_tot = 0.0;
+        constexpr int kTh = 60;
+        constexpr int kPh = 48;
+        const double dth = (0.5 * kPiL) / static_cast<double>(kTh);
+        const double dph = (2.0 * kPiL) / static_cast<double>(kPh);
+        for (int t = 0; t < kTh; ++t) {
+          const double th = (static_cast<double>(t) + 0.5) * dth;
+          const double st_v = std::sin(th);
+          const double ct_v = std::cos(th);
+          const double tan_t = st_v / std::max(1e-9, ct_v);
+          for (int p = 0; p < kPh; ++p) {
+            const double ph = (static_cast<double>(p) + 0.5) * dph;
+            const double ox = std::max(0.0, wx - h * std::fabs(tan_t * std::cos(ph)));
+            const double oy = std::max(0.0, wy - h * std::fabs(tan_t * std::sin(ph)));
+            const double area = ox * oy;
+            if (area <= 0.0) continue;
+            const double ux_loc = st_v * std::cos(ph);
+            const double uz_loc = ct_v;
+            // Pitch rotation around Y: uz_world = -sin(a)*ux_loc + cos(a)*uz_loc
+            const double uz_w = -sa * ux_loc + ca * uz_loc;
+            const double th_w_deg = std::acos(std::clamp(uz_w, -1.0, 1.0)) * (180.0 / kPiL);
+            const double th_fold = (th_w_deg > 90.0) ? (180.0 - th_w_deg) : th_w_deg;
+            const double cos_w = std::clamp(std::fabs(uz_w), 0.0, 1.0);
+            const double w = (cos_w * cos_w) * (area * ct_v) * st_v * dth * dph;
+            const int b = std::clamp(static_cast<int>(th_fold / 3.0), 0, 29);
+            bin_w[static_cast<std::size_t>(b)] += w;
+            w_tot += w;
+          }
+        }
+        std::uint64_t ek = 1;
+        for (int b = 0; b < 30; ++b) {
+          const int n_emit = static_cast<int>(std::llround((bin_w[static_cast<std::size_t>(b)] / w_tot) * 6000.0));
+          const double th_deg = (static_cast<double>(b) + 0.5) * 3.0;
+          for (int k = 0; k < n_emit; ++k) {
+            EventHeader eh{};
+            eh.event_key = ek;
+            eh.t0_ns = 1000000000ULL + ek * 1000000ULL;
+            ev_ta.push_back(eh);
+            Track tr{};
+            tr.event_key = ek;
+            tr.t0_ns = eh.t0_ns;
+            // Test both unfolded (>90 deg) and folded zenith angles on 90-deg vertical mount.
+            tr.theta_deg = (pitch_deg >= 89.0 && (k & 1) != 0) ? (180.0 - th_deg) : th_deg;
+            tr.phi_deg = 0.0;
+            tr.n_layers_x = 3;
+            tr.n_layers_y = 3;
+            tr_ta.push_back(tr);
+            ++ek;
+          }
+        }
+        bfta.MarkSlotWritten(schema.FindSlot("events"));
+        bfta.MarkSlotWritten(schema.FindSlot("tracks"));
+        eng_ta.Observe(bfta);
+        return eng_ta.BuildReport().angular_tvd_vs_cos2;
+      };
+
+      for (double tilt : {0.0, 35.0, 90.0}) {
+        const double tvd = run_tilted_tvd(tilt, nullptr, {0.0, tilt, 0.0});
+        Expect(tvd < 0.05, "Tilted AngularExposureQc at " + std::to_string(tilt) +
+                               " deg must yield TVD < 0.05, got " + std::to_string(tvd));
+      }
+
+      // (h) station_extrinsics IOV in conditions.db MUST override geom site_rotation_deg=[0,0,0].
+      const auto tmp_pose_db =
+          std::filesystem::temp_directory_path() / "muon_qc_pose_iov_precedence_test";
+      std::error_code ec;
+      std::filesystem::remove_all(tmp_pose_db, ec);
+      auto pstore = std::make_shared<muon::conditions::SqliteConditionsStore>();
+      Expect(pstore->Open(tmp_pose_db.string(), err), "open pose store: " + err);
+      std::string sha;
+      const std::string pose_json =
+          R"json({"schema_version":1,"source":"test_imu","site_pose_6dof":{"x_m":0,"y_m":0,"z_m":0,"roll_deg":0.0,"pitch_deg":35.0,"yaw_deg":0.0}})json";
+      Expect(pstore->PutBlob("station_extrinsics", pose_json, "{}", sha, err, "json", 0), err);
+      muon::conditions::IovRecord piov{};
+      piov.subsystem = "station_extrinsics";
+      piov.tag = "default";
+      piov.valid_from_ns = 0;
+      piov.blob_sha256 = sha;
+      std::int64_t piov_id = 0;
+      Expect(pstore->PublishIov(piov, piov_id, err), err);
+      const double tvd_iov = run_tilted_tvd(35.0, pstore, {0.0, 0.0, 0.0});
+      Expect(tvd_iov < 0.05,
+             "station_extrinsics IOV (35 deg) must override system.json [0,0,0], got TVD=" +
+                 std::to_string(tvd_iov));
+      pstore->Close();
+      std::filesystem::remove_all(tmp_pose_db, ec);
+    }
   }
 
   if (g_failures > 0) {

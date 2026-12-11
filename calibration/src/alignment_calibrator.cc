@@ -199,6 +199,10 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     if (!opts.dut_layers.empty()) {
       cfg.conditions.dut_layers = opts.dut_layers;
     }
+    if (opts.has_mount_rotation_deg) {
+      cfg.conditions.has_mount_rotation_deg = true;
+      cfg.conditions.mount_rotation_deg = opts.mount_rotation_deg;
+    }
 
     CompileOptions copts{};
     copts.until_stage = "track_fitter";
