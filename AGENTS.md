@@ -8,11 +8,11 @@
 |---|---|
 | `edm/` | SoA `FlatTable<T>`, `BatchSchema`/`SlotId`, `FrameLease`, `FrameDepot` |
 | `conditions/` | Schema validator, `ChannelMap`, `DetectorGeometry`, `SqliteConditionsStore` |
-| `pipeline/` | `oneTBB` `PipelineCompiler` (`T1..T5` TOML), `IStage`/`StageRegistry`, `NodeMetrics`, `NodeTap` |
-| `preprocess/`, `recon/` | Modular decoding, calibration-prep, clustering, event builder, tracking, fusion stages |
-| `calibration/`, `monitoring/` | Pedestal/threshold tools, DQM metrics/SQLite telemetry (no HTTP server) |
-| `io/`, `cli/`, `plugins/demo_voxel/` | `.dat`/`.mcap`/`.edm`/CSV/JSONL I/O, `muon-pipe`, external plugin demo |
-| `configs/topologies/` | Declarative TOML DAGs `T1..T5` |
+| `pipeline/` | `oneTBB` `PipelineCompiler` (`T1..T10` TOML), `IStage`/`StageRegistry`, `NodeMetrics`, `NodeTap` |
+| `preprocess/`, `recon/` | Decoding, calibration-prep, clustering, event builder, 3D/DUT tracking, fusion |
+| `calibration/`, `monitoring/`, `qc/` | Pedestal/threshold/align/tune/pose CLI, `Boost.Histogram` DQM, 9-component `Muon::Qc` |
+| `io/`, `cli/`, `plugins/` | `.dat`/`.mcap`/`.edm`/CSV/JSONL I/O, `muon-pipe`, plugins (`demo_voxel`, `clustering`, `track_fit_2d`, `mva_recon`) |
+| `configs/{topologies,qc}/` | Declarative TOML DAGs (`T1..T10`) & QC profiles |
 
 ## Rules
 

@@ -1,8 +1,8 @@
 # Core Scientific Architecture & Decisions (`core/`)
 
-Status: current design baseline (confirmed by owner 2026-12-03).  
-System constraints: [platform ADR-001](../../platform/docs/adr/ADR-001_reconstruction_runtime.md), [ADR-002](../../platform/docs/adr/ADR-002_muon_edm_serialization.md), [ADR-008](../../platform/docs/adr/ADR-008_data_sources_and_verification.md), [ADR-016](../../platform/docs/adr/ADR-016_edge_buildroot_and_multi_backend_analytics.md).  
-Target hardware baseline: Forlinx OK3568-C (`RK3568` 4× Cortex-A55, 4 GB RAM, 32 GB onboard eMMC + optional external SSD), Buildroot Linux 5.10 (`C++17`, GCC 9.3/10.3) and x86_64/ARM64 Linux servers/desktops.
+Status: current design baseline (updated 2026-12-11 per ADR-019/020/021).  
+System constraints: [platform ADR-001](../../platform/docs/adr/ADR-001_reconstruction_runtime.md), [ADR-002](../../platform/docs/adr/ADR-002_muon_edm_serialization.md), [ADR-008](../../platform/docs/adr/ADR-008_data_sources_and_verification.md), [ADR-016](../../platform/docs/adr/ADR-016_edge_buildroot_and_multi_backend_analytics.md), [ADR-019](../../platform/docs/adr/ADR-019_unified_v3_backbone_gateway_core_and_ok3568_bsp.md), [ADR-020](../../platform/docs/adr/ADR-020_v3_modular_contracts_edm_layering_and_webui.md), [ADR-021](../../platform/docs/adr/ADR-021_unified_boost_histogram_alignment_lifecycle_and_modular_qc.md).  
+Target hardware baseline: Forlinx OK3568-C (`RK3568` 4× Cortex-A55, 4 GB RAM, 32 GB onboard eMMC + optional external SSD), Linux `6.1.118`, Buildroot `2024.02` (`C++17`, GCC `12.4.0`, `glibc 2.41`, `systemd 254.9`) and x86_64/ARM64 Linux servers/desktops.
 
 ---
 
@@ -38,8 +38,8 @@ Target hardware baseline: Forlinx OK3568-C (`RK3568` 4× Cortex-A55, 4 GB RAM, 3
 - Every preprocessing and reconstruction stage is a compiled `muon::pipeline::IStage` (`StageRegistry`, inspired by **JANA2 `JOmniFactory`** and **CERN `Gaudi::Functional`**), completely specified by `StageDescriptor` ports:
   - Remappable input/output column tags resolved to integer `SlotId`s at `PipelineCompiler::Compile()` time;
   - Read-only `ConditionsBundle` (geometry, 3-zone apertures, channel map, `LayerTuningProfile`, alignment, pedestals);
-  - Runtime TOML parameters without recompilation (`T1_standard_muon.toml` Tier-1 analytical baseline, `T8_advanced_mva_muon.toml` Tier-2 MVA plugin).
-- Execution uses **`oneTBB`** (`tbb::flow::graph` + bounded token concurrency, C++17 compatible with OK3568-C GCC 10.3.1). At startup, `PipelineCompiler` validates producer/consumer handles (acyclic, single writer per slot) and synthesizes the parallel DAG automatically.
+  - Runtime TOML parameters without recompilation (`T1_standard_muon.toml` Tier-1 analytical baseline, `T8_advanced_mva_muon.toml` Tier-2 MVA plugin, `T9_dut_calibration_bench.toml` Reference-Telescope + DUT calibration, `T10_4layer_muon.toml` 4-layer stacks).
+- Execution uses **`oneTBB`** (`tbb::flow::graph` + bounded token concurrency, C++17 compatible with OK3568-C GCC `12.4.0`). At startup, `PipelineCompiler` validates producer/consumer handles (acyclic, single writer per slot) and synthesizes the parallel DAG automatically.
 - Stages declare concurrency traits (`kParallel` vs `kSerial` for stateful cross-batch assembly such as `TriggerEventBuilder` carrying partial events across segment boundaries).
 
 ---
@@ -50,4 +50,4 @@ Target hardware baseline: Forlinx OK3568-C (`RK3568` 4× Cortex-A55, 4 GB RAM, 3
 
 - Inspired by **CERN `daqling`** and **`Gaudi::Accumulators`**, hot-path code never allocates strings, formats JSON, or takes locks:
   - `oneTBB` worker stages update per-stage metrics and pImpl-isolated `Boost.Histogram` accumulators (`ADR-021`, `<boost/histogram.hpp>` strictly in `.cc`).
-  - Modular offline & online scientific Data Quality Control lives in `Muon::Qc` (`IQcComponent` registry, 8 built-in components, declarative TOML profiles in `core/configs/qc/`, and 5-state `UsabilityStatus` classification).
+  - Modular offline & online scientific Data Quality Control lives in `Muon::Qc` (`IQcComponent` registry, 9 built-in components including `DutCalibrationQc`, bounded sliding-window `PullRingBuffer`, `90×72` tilt-aware `AngularExposureQc`, 6 declarative TOML profiles in `core/configs/qc/`, and 5-state `UsabilityStatus` classification).
