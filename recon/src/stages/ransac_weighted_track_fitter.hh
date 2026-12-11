@@ -77,6 +77,11 @@ class RansacWeightedTrackFitter final : public muon::pipeline::IStage {
     std::size_t len{0U};
   };
 
+  struct StagedTrack {
+    muon::edm::Track track{};
+    TrackWorkingPointDecision dec{};
+  };
+
   struct RansacScratch {
     std::vector<PrecomputedPt> pre_pts{};
     std::vector<const muon::edm::SpacePoint*> anchors{};
@@ -85,11 +90,10 @@ class RansacWeightedTrackFitter final : public muon::pipeline::IStage {
     std::vector<LayerSelection> fallback_selections{};
     std::vector<SeenConsensus> seen_consensus{};
     std::vector<const muon::edm::SpacePoint*> seen_pool{};
+    std::vector<StagedTrack> staged_tracks{};
   };
 
-  std::string scorer_name_{"analytic_baseline"};
-  double scorer_threshold_{std::numeric_limits<double>::quiet_NaN()};
-  std::unique_ptr<ITrackQualityScorer> scorer_{};
+  TrackWorkingPointEvaluator wp_eval_{};
   mutable tbb::enumerable_thread_specific<RansacScratch> tls_scratch_{};
 };
 

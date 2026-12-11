@@ -35,9 +35,8 @@ class LinearTrackFitter final : public muon::pipeline::IStage {
   bool exclude_dut_layers_{true};
   double max_rmse_mm_{10.0};
   double fiducial_half_width_mm_{215.0};
-  double scorer_threshold_{0.0};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
-  std::unique_ptr<ITrackQualityScorer> scorer_{};
+  TrackWorkingPointEvaluator wp_eval_{};
 };
 
 void RegisterLinearTrackFitterStage();

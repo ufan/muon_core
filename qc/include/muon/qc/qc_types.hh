@@ -202,6 +202,9 @@ struct QcReport {
   std::uint64_t tracks_total{0U};
   std::uint64_t tracks_full_planes{0U};
   std::uint64_t tracks_missing_plane{0U};
+  std::uint64_t tracks_tier1_tight{0U};
+  std::uint64_t tracks_tier2_mva{0U};
+  std::uint64_t tracks_tier2_guarded{0U};
   double full_plane_fraction{0.0};
 
   std::unordered_map<std::string, std::uint64_t> plane_clusters{};

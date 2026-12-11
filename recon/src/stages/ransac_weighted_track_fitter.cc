@@ -69,21 +69,8 @@ bool RansacWeightedTrackFitter::Configure(const StageConfig& cfg,
   exclude_dut_layers_ = cfg.params.GetBool("exclude_dut_layers", true);
   seed_ = static_cast<std::uint64_t>(cfg.params.GetInt("seed", 12345));
 
-  std::string default_scorer = "analytic_baseline";
-  if (conds.layer_tuning && !conds.layer_tuning->scorer_mode.empty()) {
-    default_scorer = conds.layer_tuning->scorer_mode;
-  }
-  scorer_name_ = cfg.params.GetString("quality_scorer", default_scorer);
-  scorer_threshold_ = std::numeric_limits<double>::quiet_NaN();
-  if (cfg.params.Has("quality_scorer_threshold")) {
-    scorer_threshold_ = cfg.params.GetDouble("quality_scorer_threshold", 0.0);
-  } else if (conds.layer_tuning && conds.layer_tuning->has_scorer_threshold) {
-    scorer_threshold_ = conds.layer_tuning->scorer_threshold;
-  }
-  scorer_ = TrackQualityScorerRegistry::Instance().Create(scorer_name_);
-  if (!scorer_) {
-    error_out = "RansacWeightedTrackFitter unknown quality_scorer '" + scorer_name_ +
-                "' (load libmuon_mva_recon_plugin.so for gbdt_phys/mlp_phys/svd_qda)";
+  if (!wp_eval_.ConfigureFromStage(cfg, conds, error_out)) {
+    error_out = "RansacWeightedTrackFitter " + error_out;
     return false;
   }
   return sp_slot_ != kInvalidSlotId && tracks_slot_ != kInvalidSlotId;
@@ -118,6 +105,10 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
   auto& fallback_selections = sc.fallback_selections;
   auto& seen_consensus = sc.seen_consensus;
   auto& seen_pool = sc.seen_pool;
+  auto& staged_tracks = sc.staged_tracks;
+  staged_tracks.clear();
+  std::uint64_t batch_mva_full = 0U;
+  std::uint64_t batch_mva_total = 0U;
 
   auto popcnt64 = [](std::uint64_t mask) noexcept -> std::size_t {
 #if defined(__GNUC__) || defined(__clang__)
@@ -152,11 +143,15 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
     bool all_fast_planar = true;
 
     const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
+    std::uint32_t ev_max_plane_mult = 1U;
+    std::size_t ev_n_2d_anchors = 0U;
     for (const auto& sp : slice) {
       if (filter_dut && sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
           geom_->IsDutLayer(sp.layer)) {
         continue;
       }
+      ev_max_plane_mult =
+          std::max<std::uint32_t>(ev_max_plane_mult, std::max<std::uint16_t>(1U, sp.plane_cluster_mult));
       const bool single_x = (sp.quality_flags & kSpacePointSingleAxisX) != 0U;
       const bool single_y = (sp.quality_flags & kSpacePointSingleAxisY) != 0U;
       const bool proj_1d = (sp.quality_flags & kSpacePoint1DProjected) != 0U;
@@ -220,6 +215,7 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
       if (!single_x && !single_y && sp.cov_xx < 1e4f && sp.cov_yy < 1e4f) {
         pt.kind = 0U;
         anchors.push_back(&sp);
+        ++ev_n_2d_anchors;
       } else if (single_x || (sp.cov_xx < 1e4f && sp.cov_yy >= 1e4f)) {
         pt.kind = 1U;
       } else if (single_y || (sp.cov_yy < 1e4f && sp.cov_xx >= 1e4f)) {
@@ -266,11 +262,19 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
       pairs.resize(max_iterations_);
     }
 
+    EventOccupancyContext ev_occ{};
+    ev_occ.min_layers = min_layers_;
+    ev_occ.max_plane_mult = ev_max_plane_mult;
+    ev_occ.n_2d_anchors = ev_n_2d_anchors;
+
     bool found_best = false;
     Track best_track{};
+    TrackWorkingPointDecision best_dec{};
     std::size_t best_planes = 0U;
     std::size_t best_inliers = 0U;
     double best_score = std::numeric_limits<double>::max();
+    bool ev_has_mva_any = false;
+    bool ev_has_mva_full = false;
     seen_consensus.clear();
     seen_pool.clear();
 
@@ -416,7 +420,7 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
       const std::size_t cand_planes = cand_nx + cand_ny;
       if (found_best) {
         if (cand_planes < best_planes ||
-            (cand_planes == best_planes && n_sels < best_inliers)) {
+            (cand_planes == best_planes && best_dec.passes_tier1 && n_sels < best_inliers)) {
           return;
         }
       }
@@ -449,27 +453,45 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
       if (!FitCoupled3dTrackFromPoints(consensus, fit_opts, refit)) {
         return;
       }
-      if (scorer_) {
-        const auto qfeat =
-            ExtractTrackQualityFeatures(refit, consensus.data(), consensus.size(), geom_.get());
-        const auto qdec = scorer_->Evaluate(qfeat, scorer_threshold_);
-        if (!qdec.accepted) {
-          return;
+      const auto wdec = wp_eval_.EvaluateCandidate(
+          refit, consensus.data(), consensus.size(), geom_.get(), ev_occ);
+      if (wdec.passes_tier2) {
+        ev_has_mva_any = true;
+        if (IsTrackFullPlane(wdec.base_quality_flags)) {
+          ev_has_mva_full = true;
         }
       }
+      if (!wdec.candidate_accepted) {
+        return;
+      }
+      refit.quality_flags = wdec.base_quality_flags;
       const std::size_t n_planes =
           static_cast<std::size_t>(refit.n_layers_x) + static_cast<std::size_t>(refit.n_layers_y);
       const double rmse_tot = std::hypot(refit.rmse_x_mm, refit.rmse_y_mm);
-      const bool better = !found_best || n_planes > best_planes ||
-                          (n_planes == best_planes && n_sels > best_inliers) ||
-                          (n_planes == best_planes && n_sels == best_inliers &&
-                           rmse_tot < best_score);
+      // Prefer more planes (6-of-6 > 5-of-6), then Tier-1 tight acceptance (preserves exact
+      // analytic_baseline parity inside dual/guarded working points), then clean event occupancy,
+      // then more layer selections, then smaller RMSE.
+      bool better = !found_best;
+      if (!better) {
+        if (n_planes != best_planes) {
+          better = (n_planes > best_planes);
+        } else if (wdec.passes_tier1 != best_dec.passes_tier1) {
+          better = wdec.passes_tier1;
+        } else if (wdec.passes_event_occupancy != best_dec.passes_event_occupancy) {
+          better = wdec.passes_event_occupancy;
+        } else if (n_sels != best_inliers) {
+          better = (n_sels > best_inliers);
+        } else {
+          better = (rmse_tot < best_score);
+        }
+      }
       if (better) {
         found_best = true;
         best_planes = n_planes;
         best_inliers = n_sels;
         best_score = rmse_tot;
         best_track = refit;
+        best_dec = wdec;
       }
     };
     (void)kHalfPi;
@@ -484,15 +506,38 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
       evaluate_hypothesis(x0, kx, y0, ky);
     }
 
+    if (ev_has_mva_any) {
+      ++batch_mva_total;
+      if (ev_has_mva_full) {
+        ++batch_mva_full;
+      }
+    }
+
     if (found_best) {
       if (events != nullptr && ev_i < events->size()) {
         best_track.t0_ns = (*events)[ev_i].t0_ns;
       }
-      tracks_out.push_back(best_track);
-      if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
-        ctx.metrics->ObservePhysics("track_theta_deg", best_track.theta_deg, 0.0, 90.0, 45U);
-      }
+      staged_tracks.push_back(StagedTrack{best_track, best_dec});
     }
+  }
+
+  const bool regime_guard_ok =
+      wp_eval_.UpdateAndCheckRegimeGuard(batch_mva_full, batch_mva_total);
+  for (auto& st : staged_tracks) {
+    if (!wp_eval_.FinalizeTrack(st.track, st.dec, regime_guard_ok)) {
+      continue;
+    }
+    tracks_out.push_back(st.track);
+    if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
+      ctx.metrics->ObservePhysics("track_theta_deg", st.track.theta_deg, 0.0, 90.0, 45U);
+    }
+  }
+  if (ctx.metrics != nullptr && ctx.metrics->mode() != MetricsMode::kOff &&
+      wp_eval_.evaluates_mva()) {
+    ctx.metrics->SetCustomGauge("mva_open_loop_six_plane_fraction",
+                                wp_eval_.LastOpenLoopSixPlaneFraction());
+    ctx.metrics->SetCustomGauge("mva_stability_guard_tripped",
+                                wp_eval_.IsGuardTripped() ? 1.0 : 0.0);
   }
   return true;
 }

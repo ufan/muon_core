@@ -129,6 +129,44 @@ struct SpacePoint {
 
 using SpacePoint3D = SpacePoint;
 
+// Bitmask flags for Track::quality_flags (bit 0 = topology completeness; bits 1..3 = working points).
+enum TrackQualityFlags : std::uint8_t {
+  kTrackQualityFullPlane = 0U,
+  kTrackMissingPlane = 1U << 0U,        // Single-missing-plane rescue track (e.g., 5-of-6)
+  kTrackPassTier1Tight = 1U << 1U,      // Passes Tier-1 conservative analytical baseline (`analytic_baseline`)
+  kTrackPassTier2Mva = 1U << 2U,        // Passes Tier-2 physics MVA scorer (`gbdt_phys` / `mlp_phys` / `svd_qda`)
+  kTrackPassStabilityGuard = 1U << 3U,  // Passes event-occupancy & sliding six_plane_fraction stability guard
+};
+
+[[nodiscard]] constexpr bool IsTrackFullPlane(std::uint8_t quality_flags) noexcept {
+  return (quality_flags & kTrackMissingPlane) == 0U;
+}
+
+[[nodiscard]] constexpr bool TrackPassesTier1Tight(std::uint8_t quality_flags) noexcept {
+  // Legacy tracks produced with quality_scorer="off" or without working-point bits default to full-plane check
+  // only when neither Tier-1 nor Tier-2 bit is stamped.
+  return (quality_flags & (kTrackPassTier1Tight | kTrackPassTier2Mva)) == 0U
+             ? true
+             : ((quality_flags & kTrackPassTier1Tight) != 0U);
+}
+
+[[nodiscard]] constexpr bool TrackPassesTier2Mva(std::uint8_t quality_flags) noexcept {
+  return (quality_flags & (kTrackPassTier1Tight | kTrackPassTier2Mva)) == 0U
+             ? true
+             : ((quality_flags & kTrackPassTier2Mva) != 0U);
+}
+
+[[nodiscard]] constexpr bool TrackPassesGuardedMva(std::uint8_t quality_flags) noexcept {
+  if ((quality_flags & (kTrackPassTier1Tight | kTrackPassTier2Mva)) == 0U) {
+    return true;
+  }
+  if ((quality_flags & kTrackPassTier1Tight) != 0U) {
+    return true;
+  }
+  return (quality_flags & (kTrackPassTier2Mva | kTrackPassStabilityGuard)) ==
+         (kTrackPassTier2Mva | kTrackPassStabilityGuard);
+}
+
 // Canonical scientific track output (core:ADR-001) — unified handoff to imaging & analysis.
 struct Track {
   static constexpr const char* kTypeName = "muon.edm.Track";

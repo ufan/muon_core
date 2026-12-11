@@ -146,7 +146,7 @@ TrackQualityFeatures ExtractTrackQualityFeatures(
     std::size_t n_pts,
     const muon::conditions::DetectorGeometry* geom) noexcept {
   TrackQualityFeatures f{};
-  f.is_full_plane = (track.quality_flags == 0U);
+  f.is_full_plane = IsTrackFullPlane(track.quality_flags);
   f.chi2 = std::max(0.0, track.chi2);
   f.ndf = track.ndf;
 
@@ -311,7 +311,9 @@ std::unique_ptr<ITrackQualityScorer> TrackQualityScorerRegistry::Create(
       return it->second();
     }
   }
-  if (name == "gbdt_phys" || name == "mlp_phys" || name == "svd_qda") {
+  if (name == "gbdt_phys" || name == "mlp_phys" || name == "svd_qda" ||
+      name == "gbdt_phys_guarded" || name == "mlp_phys_guarded" || name == "svd_qda_guarded" ||
+      name == "guarded_mva" || name == "dual_working_points" || name == "dual") {
     for (const char* cand : {"libmuon_mva_recon_plugin.so",
                              "plugins/mva_recon/libmuon_mva_recon_plugin.so",
                              "../plugins/mva_recon/libmuon_mva_recon_plugin.so"}) {
@@ -319,6 +321,80 @@ std::unique_ptr<ITrackQualityScorer> TrackQualityScorerRegistry::Create(
       if (muon::pipeline::StageRegistry::Instance().LoadPlugin(cand, perr)) {
         break;
       }
+    }
+    if (name == "gbdt_phys_guarded" || name == "guarded_mva" ||
+        name == "mlp_phys_guarded" || name == "svd_qda_guarded") {
+      std::string base_name = "gbdt_phys";
+      if (name == "mlp_phys_guarded") base_name = "mlp_phys";
+      if (name == "svd_qda_guarded") base_name = "svd_qda";
+      std::unique_ptr<ITrackQualityScorer> mva;
+      {
+        std::lock_guard<std::mutex> lk(st.mu);
+        const auto it = st.factories.find(base_name);
+        if (it != st.factories.end()) mva = it->second();
+      }
+      if (!mva) return nullptr;
+      class GuardedFeatureScorer final : public ITrackQualityScorer {
+       public:
+        GuardedFeatureScorer(std::string nm, std::unique_ptr<ITrackQualityScorer> inner)
+            : name_(std::move(nm)), mva_(std::move(inner)) {}
+        [[nodiscard]] std::string_view Name() const noexcept override { return name_; }
+        [[nodiscard]] std::string_view Tier() const noexcept override { return "guarded_mva"; }
+        [[nodiscard]] double DefaultThreshold() const noexcept override {
+          return mva_->DefaultThreshold();
+        }
+        [[nodiscard]] TrackQualityDecision Evaluate(
+            const TrackQualityFeatures& f,
+            double thr) const noexcept override {
+          AnalyticBaselineScorer base;
+          const auto t1 = base.Evaluate(f, 0.0);
+          if (t1.accepted) return t1;
+          if (!f.is_full_plane && f.plane_mult_1d > 6U) {
+            return {false, -10.0, "GUARD_HIGH_1D_PLANE_OCCUPANCY"};
+          }
+          return mva_->Evaluate(f, thr);
+        }
+
+       private:
+        std::string name_;
+        std::unique_ptr<ITrackQualityScorer> mva_;
+      };
+      return std::make_unique<GuardedFeatureScorer>(std::string(name), std::move(mva));
+    }
+    if (name == "dual_working_points" || name == "dual") {
+      std::unique_ptr<ITrackQualityScorer> mva;
+      {
+        std::lock_guard<std::mutex> lk(st.mu);
+        const auto it = st.factories.find("gbdt_phys");
+        if (it != st.factories.end()) mva = it->second();
+      }
+      if (!mva) return nullptr;
+      class DualUnionScorer final : public ITrackQualityScorer {
+       public:
+        DualUnionScorer(std::string nm, std::unique_ptr<ITrackQualityScorer> inner)
+            : name_(std::move(nm)), mva_(std::move(inner)) {}
+        [[nodiscard]] std::string_view Name() const noexcept override { return name_; }
+        [[nodiscard]] std::string_view Tier() const noexcept override {
+          return "dual_working_points";
+        }
+        [[nodiscard]] double DefaultThreshold() const noexcept override {
+          return mva_->DefaultThreshold();
+        }
+        [[nodiscard]] TrackQualityDecision Evaluate(
+            const TrackQualityFeatures& f,
+            double thr) const noexcept override {
+          AnalyticBaselineScorer base;
+          const auto t1 = base.Evaluate(f, 0.0);
+          const auto t2 = mva_->Evaluate(f, thr);
+          if (t1.accepted) return t1;
+          return t2;
+        }
+
+       private:
+        std::string name_;
+        std::unique_ptr<ITrackQualityScorer> mva_;
+      };
+      return std::make_unique<DualUnionScorer>(std::string(name), std::move(mva));
     }
     std::lock_guard<std::mutex> lk(st.mu);
     const auto it = st.factories.find(std::string(name));
@@ -333,12 +409,283 @@ std::vector<std::string> TrackQualityScorerRegistry::ListNames() const {
   auto& st = RegistryState();
   std::lock_guard<std::mutex> lk(st.mu);
   std::vector<std::string> out;
-  out.reserve(st.factories.size());
+  out.reserve(st.factories.size() + 3U);
   for (const auto& kv : st.factories) {
     out.push_back(kv.first);
   }
+  out.emplace_back("dual_working_points");
+  out.emplace_back("gbdt_phys_guarded");
   std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
   return out;
+}
+
+bool TrackWorkingPointEvaluator::Configure(const TrackWorkingPointConfig& cfg,
+                                           std::string& error_out) {
+  cfg_ = cfg;
+  ResetGuardState();
+  tier1_scorer_.reset();
+  mva_scorer_.reset();
+  single_is_off_ = false;
+  single_is_mva_ = false;
+
+  const std::string& p = cfg_.policy_or_scorer;
+  if (p == "dual_working_points" || p == "dual") {
+    policy_ = TrackWorkingPointPolicy::kDualWorkingPoints;
+    tier1_scorer_ = TrackQualityScorerRegistry::Instance().Create("analytic_baseline");
+    const std::string mva_name = cfg_.mva_scorer.empty() ? std::string("gbdt_phys") : cfg_.mva_scorer;
+    mva_scorer_ = TrackQualityScorerRegistry::Instance().Create(mva_name);
+    if (!tier1_scorer_ || !mva_scorer_) {
+      error_out = "unknown MVA scorer '" + mva_name +
+                  "' for dual_working_points (requires libmuon_mva_recon_plugin.so)";
+      return false;
+    }
+    return true;
+  }
+
+  if (p == "gbdt_phys_guarded" || p == "mlp_phys_guarded" || p == "svd_qda_guarded" ||
+      p == "guarded_mva") {
+    policy_ = TrackWorkingPointPolicy::kGuardedMva;
+    tier1_scorer_ = TrackQualityScorerRegistry::Instance().Create("analytic_baseline");
+    std::string mva_name = cfg_.mva_scorer.empty() ? std::string("gbdt_phys") : cfg_.mva_scorer;
+    if (p == "gbdt_phys_guarded") mva_name = "gbdt_phys";
+    if (p == "mlp_phys_guarded") mva_name = "mlp_phys";
+    if (p == "svd_qda_guarded") mva_name = "svd_qda";
+    mva_scorer_ = TrackQualityScorerRegistry::Instance().Create(mva_name);
+    if (!tier1_scorer_ || !mva_scorer_) {
+      error_out = "unknown MVA scorer '" + mva_name +
+                  "' for guarded MVA policy '" + p + "'";
+      return false;
+    }
+    return true;
+  }
+
+  policy_ = TrackWorkingPointPolicy::kSingleScorer;
+  if (p == "off") {
+    single_is_off_ = true;
+    tier1_scorer_ = TrackQualityScorerRegistry::Instance().Create("off");
+    return tier1_scorer_ != nullptr;
+  }
+  if (p == "analytic_baseline" || p == "box_cut") {
+    tier1_scorer_ = TrackQualityScorerRegistry::Instance().Create(p);
+    if (!tier1_scorer_) {
+      error_out = "unknown Tier-1 quality_scorer '" + p + "'";
+      return false;
+    }
+    return true;
+  }
+
+  // Standalone MVA or custom registered plugin scorer: also instantiate AnalyticBaselineScorer so
+  // working-point bitmasks (`kTrackPassTier1Tight` vs `kTrackPassTier2Mva`) stay self-describing.
+  tier1_scorer_ = TrackQualityScorerRegistry::Instance().Create("analytic_baseline");
+  mva_scorer_ = TrackQualityScorerRegistry::Instance().Create(p);
+  if (!mva_scorer_) {
+    error_out = "unknown quality_scorer '" + p +
+                "' (load libmuon_mva_recon_plugin.so for gbdt_phys/mlp_phys/svd_qda)";
+    return false;
+  }
+  single_is_mva_ = true;
+  return true;
+}
+
+bool TrackWorkingPointEvaluator::ConfigureFromStage(
+    const muon::pipeline::StageConfig& cfg,
+    const muon::pipeline::ConditionsBundle& conds,
+    std::string& error_out) {
+  TrackWorkingPointConfig wcfg{};
+  std::string default_scorer = "analytic_baseline";
+  if (conds.layer_tuning && !conds.layer_tuning->scorer_mode.empty()) {
+    default_scorer = conds.layer_tuning->scorer_mode;
+  }
+  if (cfg.params.Has("tier2_policy")) {
+    default_scorer = cfg.params.GetString("tier2_policy", default_scorer);
+  }
+  wcfg.policy_or_scorer = cfg.params.GetString("quality_scorer", default_scorer);
+  wcfg.mva_scorer = cfg.params.GetString("mva_scorer", "gbdt_phys");
+  wcfg.scorer_threshold = std::numeric_limits<double>::quiet_NaN();
+  if (cfg.params.Has("quality_scorer_threshold")) {
+    wcfg.scorer_threshold = cfg.params.GetDouble("quality_scorer_threshold", 0.0);
+  } else if (conds.layer_tuning && conds.layer_tuning->has_scorer_threshold) {
+    wcfg.scorer_threshold = conds.layer_tuning->scorer_threshold;
+  }
+  wcfg.guard_max_1d_plane_mult = static_cast<std::uint32_t>(
+      std::max<std::int64_t>(1, cfg.params.GetInt("guard_max_1d_plane_mult", 6)));
+  wcfg.guard_max_event_plane_mult = static_cast<std::uint32_t>(
+      std::max<std::int64_t>(1, cfg.params.GetInt("guard_max_event_plane_mult", 16)));
+  wcfg.guard_max_2d_anchors_per_layer = static_cast<std::size_t>(
+      std::max<std::int64_t>(2, cfg.params.GetInt("guard_max_2d_anchors_per_layer", 16)));
+  wcfg.guard_min_six_plane_fraction =
+      cfg.params.GetDouble("guard_min_six_plane_fraction", 0.75);
+  wcfg.guard_recover_six_plane_fraction = std::max(
+      wcfg.guard_min_six_plane_fraction,
+      cfg.params.GetDouble("guard_recover_six_plane_fraction", 0.78));
+  wcfg.guard_window_tracks = static_cast<std::size_t>(
+      std::max<std::int64_t>(16, cfg.params.GetInt("guard_window_tracks", 128)));
+  wcfg.guard_min_window_tracks = static_cast<std::size_t>(
+      std::max<std::int64_t>(6, cfg.params.GetInt("guard_min_window_tracks", 20)));
+  return Configure(wcfg, error_out);
+}
+
+TrackWorkingPointDecision TrackWorkingPointEvaluator::EvaluateCandidate(
+    const Track& track,
+    const SpacePoint* const* pts,
+    std::size_t n_pts,
+    const muon::conditions::DetectorGeometry* geom,
+    const EventOccupancyContext& ev_occ) const noexcept {
+  TrackWorkingPointDecision out{};
+  out.base_quality_flags = static_cast<std::uint8_t>(track.quality_flags & kTrackMissingPlane);
+
+  if (single_is_off_) {
+    out.candidate_accepted = true;
+    out.passes_tier1 = true;
+    out.passes_tier2 = true;
+    out.passes_event_occupancy = true;
+    out.score = 1.0;
+    out.reason = "SCORER_OFF";
+    return out;
+  }
+
+  const TrackQualityFeatures feat = ExtractTrackQualityFeatures(track, pts, n_pts, geom);
+
+  // Gate A: Per-event combinatorial occupancy guard (full-plane 6-of-6 tracks always pass;
+  // single-missing-plane 5-of-6 rescue candidates require bounded 1D plane and event occupancy).
+  const std::size_t max_2d_anchors =
+      cfg_.guard_max_2d_anchors_per_layer * std::max<std::size_t>(2U, ev_occ.min_layers);
+  out.passes_event_occupancy =
+      feat.is_full_plane ||
+      (feat.plane_mult_1d <= cfg_.guard_max_1d_plane_mult &&
+       ev_occ.max_plane_mult <= cfg_.guard_max_event_plane_mult &&
+       ev_occ.n_2d_anchors <= max_2d_anchors);
+
+  const TrackQualityDecision d1 =
+      tier1_scorer_ ? tier1_scorer_->Evaluate(feat, 0.0) : TrackQualityDecision{};
+  out.passes_tier1 = d1.accepted;
+  if (out.passes_tier1) {
+    out.base_quality_flags =
+        static_cast<std::uint8_t>(out.base_quality_flags | kTrackPassTier1Tight);
+  }
+
+  if (mva_scorer_) {
+    const TrackQualityDecision d2 = mva_scorer_->Evaluate(feat, cfg_.scorer_threshold);
+    out.passes_tier2 = d2.accepted;
+    out.score = d2.score;
+    out.reason = d2.reason;
+    if (out.passes_tier2) {
+      out.base_quality_flags =
+          static_cast<std::uint8_t>(out.base_quality_flags | kTrackPassTier2Mva);
+    }
+  } else {
+    // Policy 2 ("analytic_baseline" / "box_cut"): Tier-1 only; every Tier-1 track also belongs to
+    // the inclusive MVA superset on full-plane tracks, while we keep kTrackPassTier2Mva unset so
+    // downstream telemetry knows only Tier-1 was evaluated.
+    out.passes_tier2 = false;
+    out.score = d1.score;
+    out.reason = d1.reason;
+  }
+
+  switch (policy_) {
+    case TrackWorkingPointPolicy::kSingleScorer:
+      out.candidate_accepted = single_is_mva_ ? out.passes_tier2 : out.passes_tier1;
+      break;
+    case TrackWorkingPointPolicy::kGuardedMva:
+      // Candidate enters batch staging if it passes Tier-1 OR passes (Tier-2 && event occupancy);
+      // batch-level sliding regime guard is checked in FinalizeTrack().
+      out.candidate_accepted =
+          out.passes_tier1 || (out.passes_tier2 && out.passes_event_occupancy);
+      break;
+    case TrackWorkingPointPolicy::kDualWorkingPoints:
+      out.candidate_accepted = out.passes_tier1 || out.passes_tier2;
+      break;
+  }
+  return out;
+}
+
+bool TrackWorkingPointEvaluator::UpdateAndCheckRegimeGuard(
+    std::uint64_t batch_mva_full,
+    std::uint64_t batch_mva_total) const {
+  if (!mva_scorer_) {
+    return true;
+  }
+  std::lock_guard<std::mutex> lk(guard_mu_);
+  if (batch_mva_total > 0U) {
+    mva_window_.push_back(BatchMvaWindowSample{batch_mva_full, batch_mva_total});
+    win_full_sum_ += batch_mva_full;
+    win_total_sum_ += batch_mva_total;
+    while (mva_window_.size() > 1U &&
+           (win_total_sum_ - mva_window_.front().total) >= cfg_.guard_window_tracks) {
+      win_full_sum_ -= mva_window_.front().full;
+      win_total_sum_ -= mva_window_.front().total;
+      mva_window_.pop_front();
+    }
+  }
+  if (win_total_sum_ > 0U) {
+    last_open_loop_6p_frac_ =
+        static_cast<double>(win_full_sum_) / static_cast<double>(win_total_sum_);
+  }
+
+  if (win_total_sum_ >= cfg_.guard_min_window_tracks) {
+    if (!guard_tripped_) {
+      if (last_open_loop_6p_frac_ < cfg_.guard_min_six_plane_fraction) {
+        guard_tripped_ = true;
+      }
+    } else {
+      if (last_open_loop_6p_frac_ >= cfg_.guard_recover_six_plane_fraction) {
+        guard_tripped_ = false;
+      }
+    }
+  } else if (win_total_sum_ >= 6U) {
+    // Immediate first-batch protection against sudden noise/shaker storms before full window fills.
+    const double startup_floor = std::max(0.50, cfg_.guard_min_six_plane_fraction - 0.03);
+    if (last_open_loop_6p_frac_ < startup_floor) {
+      guard_tripped_ = true;
+    }
+  }
+  return !guard_tripped_;
+}
+
+bool TrackWorkingPointEvaluator::FinalizeTrack(Track& track,
+                                               const TrackWorkingPointDecision& dec,
+                                               bool regime_guard_ok) const noexcept {
+  if (single_is_off_) {
+    track.quality_flags = dec.base_quality_flags;
+    return dec.candidate_accepted;
+  }
+  const bool is_full = IsTrackFullPlane(dec.base_quality_flags);
+  const bool pass_guard = dec.passes_event_occupancy && (is_full || regime_guard_ok);
+  std::uint8_t qf = dec.base_quality_flags;
+  if (pass_guard) {
+    qf = static_cast<std::uint8_t>(qf | kTrackPassStabilityGuard);
+  }
+  track.quality_flags = qf;
+
+  switch (policy_) {
+    case TrackWorkingPointPolicy::kSingleScorer:
+      return single_is_mva_ ? dec.passes_tier2 : dec.passes_tier1;
+    case TrackWorkingPointPolicy::kGuardedMva:
+      return dec.passes_tier1 || (dec.passes_tier2 && pass_guard);
+    case TrackWorkingPointPolicy::kDualWorkingPoints:
+      return dec.passes_tier1 || dec.passes_tier2;
+  }
+  return false;
+}
+
+double TrackWorkingPointEvaluator::LastOpenLoopSixPlaneFraction() const noexcept {
+  std::lock_guard<std::mutex> lk(guard_mu_);
+  return last_open_loop_6p_frac_;
+}
+
+bool TrackWorkingPointEvaluator::IsGuardTripped() const noexcept {
+  std::lock_guard<std::mutex> lk(guard_mu_);
+  return guard_tripped_;
+}
+
+void TrackWorkingPointEvaluator::ResetGuardState() noexcept {
+  std::lock_guard<std::mutex> lk(guard_mu_);
+  mva_window_.clear();
+  win_full_sum_ = 0U;
+  win_total_sum_ = 0U;
+  guard_tripped_ = false;
+  last_open_loop_6p_frac_ = 1.0;
 }
 
 }  // namespace muon::recon

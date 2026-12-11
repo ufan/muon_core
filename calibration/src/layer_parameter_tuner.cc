@@ -211,7 +211,7 @@ class TuningCollectorSink final : public IDataSink {
     }
 
     for (const auto& tr : tr_tbl.rows()) {
-      if (tr.quality_flags != 0U) continue;
+      if (!IsTrackFullPlane(tr.quality_flags)) continue;
       if (tr.frame_id != kTrackFrameDetector) continue;
       const auto it = by_ev.find(tr.event_key);
       const bool has_dut = geom_ && geom_->HasDutLayers();

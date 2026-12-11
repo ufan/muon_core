@@ -3,14 +3,18 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "muon/conditions/detector_geometry.hh"
 #include "muon/edm/canonical_tracks.hh"
+#include "muon/pipeline/stage.hh"
 
 namespace muon::recon {
 
@@ -86,6 +90,104 @@ class TrackQualityScorerRegistry {
 
  private:
   TrackQualityScorerRegistry();
+};
+
+// User-selectable Tier-1 / Tier-2 deployment policies:
+//  - Policy 1 (`kDualWorkingPoints`: "dual_working_points" | "dual"):
+//      Evaluates Tier-1 (`analytic_baseline`) and Tier-2 (`gbdt_phys`) in parallel in one pass,
+//      stamps working-point bitmasks (`kTrackPassTier1Tight`, `kTrackPassTier2Mva`,
+//      `kTrackPassStabilityGuard`) onto `Track::quality_flags`, and enables dual-category online
+//      StateBus publishing (`pipeline/tracks/tight` + `pipeline/tracks/mva`).
+//  - Policy 2 (`kSingleScorer` with "analytic_baseline"):
+//      Conservative, explainable Tier-1 analytical baseline only.
+//  - Policy 3 (`kGuardedMva`: "gbdt_phys_guarded" | "mlp_phys_guarded" | "svd_qda_guarded"):
+//      Single-stream Tier-2 MVA protected by per-event combinatorial occupancy and open-loop
+//      sliding-window `six_plane_fraction` hysteresis fallback to `analytic_baseline`.
+enum class TrackWorkingPointPolicy : std::uint8_t {
+  kSingleScorer = 0,
+  kGuardedMva = 1,
+  kDualWorkingPoints = 2,
+};
+
+struct EventOccupancyContext {
+  std::size_t min_layers{3U};
+  std::uint32_t max_plane_mult{1U};
+  std::size_t n_2d_anchors{0U};
+};
+
+struct TrackWorkingPointConfig {
+  std::string policy_or_scorer{"analytic_baseline"};
+  std::string mva_scorer{"gbdt_phys"};
+  double scorer_threshold{std::numeric_limits<double>::quiet_NaN()};
+  std::uint32_t guard_max_1d_plane_mult{6U};
+  std::uint32_t guard_max_event_plane_mult{16U};
+  std::size_t guard_max_2d_anchors_per_layer{16U};
+  double guard_min_six_plane_fraction{0.75};
+  double guard_recover_six_plane_fraction{0.78};
+  std::size_t guard_window_tracks{128U};
+  std::size_t guard_min_window_tracks{20U};
+};
+
+struct TrackWorkingPointDecision {
+  bool candidate_accepted{false};  // Accepted prior to batch-level sliding guard check
+  bool passes_tier1{false};
+  bool passes_tier2{false};
+  bool passes_event_occupancy{true};
+  std::uint8_t base_quality_flags{0U};
+  double score{0.0};
+  const char* reason{"REJECT"};
+};
+
+class TrackWorkingPointEvaluator {
+ public:
+  TrackWorkingPointEvaluator() = default;
+
+  [[nodiscard]] bool Configure(const TrackWorkingPointConfig& cfg, std::string& error_out);
+  [[nodiscard]] bool ConfigureFromStage(const muon::pipeline::StageConfig& cfg,
+                                        const muon::pipeline::ConditionsBundle& conds,
+                                        std::string& error_out);
+
+  [[nodiscard]] TrackWorkingPointPolicy policy() const noexcept { return policy_; }
+  [[nodiscard]] const std::string& policy_name() const noexcept { return cfg_.policy_or_scorer; }
+  [[nodiscard]] bool evaluates_mva() const noexcept { return mva_scorer_ != nullptr; }
+
+  [[nodiscard]] TrackWorkingPointDecision EvaluateCandidate(
+      const muon::edm::Track& track,
+      const muon::edm::SpacePoint* const* pts,
+      std::size_t n_pts,
+      const muon::conditions::DetectorGeometry* geom,
+      const EventOccupancyContext& ev_occ) const noexcept;
+
+  [[nodiscard]] bool UpdateAndCheckRegimeGuard(std::uint64_t batch_mva_full,
+                                               std::uint64_t batch_mva_total) const;
+
+  [[nodiscard]] bool FinalizeTrack(muon::edm::Track& track,
+                                   const TrackWorkingPointDecision& dec,
+                                   bool regime_guard_ok) const noexcept;
+
+  [[nodiscard]] double LastOpenLoopSixPlaneFraction() const noexcept;
+  [[nodiscard]] bool IsGuardTripped() const noexcept;
+  void ResetGuardState() noexcept;
+
+ private:
+  struct BatchMvaWindowSample {
+    std::uint64_t full{0U};
+    std::uint64_t total{0U};
+  };
+
+  TrackWorkingPointConfig cfg_{};
+  TrackWorkingPointPolicy policy_{TrackWorkingPointPolicy::kSingleScorer};
+  bool single_is_off_{false};
+  bool single_is_mva_{false};
+  std::unique_ptr<ITrackQualityScorer> tier1_scorer_{};
+  std::unique_ptr<ITrackQualityScorer> mva_scorer_{};
+
+  mutable std::mutex guard_mu_{};
+  mutable std::deque<BatchMvaWindowSample> mva_window_{};
+  mutable std::uint64_t win_full_sum_{0U};
+  mutable std::uint64_t win_total_sum_{0U};
+  mutable bool guard_tripped_{false};
+  mutable double last_open_loop_6p_frac_{1.0};
 };
 
 }  // namespace muon::recon

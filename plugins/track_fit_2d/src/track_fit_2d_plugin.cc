@@ -78,20 +78,8 @@ class Decoupled2dLinearTrackFitter final : public IStage {
     fiducial_half_width_mm_ =
         cfg.params.GetDouble("fiducial_half_width_mm", DefaultFiducialHalfWidth(conds));
     geom_ = conds.geometry;
-    std::string def_sc = "analytic_baseline";
-    if (conds.layer_tuning && !conds.layer_tuning->scorer_mode.empty()) {
-      def_sc = conds.layer_tuning->scorer_mode;
-    }
-    const std::string sc_name = cfg.params.GetString("quality_scorer", def_sc);
-    scorer_threshold_ = std::numeric_limits<double>::quiet_NaN();
-    if (cfg.params.Has("quality_scorer_threshold")) {
-      scorer_threshold_ = cfg.params.GetDouble("quality_scorer_threshold", 0.0);
-    } else if (conds.layer_tuning && conds.layer_tuning->has_scorer_threshold) {
-      scorer_threshold_ = conds.layer_tuning->scorer_threshold;
-    }
-    scorer_ = TrackQualityScorerRegistry::Instance().Create(sc_name);
-    if (!scorer_) {
-      error_out = "Decoupled2dLinearTrackFitter unknown quality_scorer '" + sc_name + "'";
+    if (!wp_eval_.ConfigureFromStage(cfg, conds, error_out)) {
+      error_out = "Decoupled2dLinearTrackFitter " + error_out;
       return false;
     }
     return sp_slot_ != kInvalidSlotId && tracks_slot_ != kInvalidSlotId;
@@ -121,6 +109,14 @@ class Decoupled2dLinearTrackFitter final : public IStage {
     TrackFitOptions rescue_opts = full_opts;
     rescue_opts.allow_single_missing_plane = allow_single_missing_plane_;
 
+    struct Staged2d {
+      Track tr{};
+      TrackWorkingPointDecision dec{};
+    };
+    std::vector<Staged2d> staged_tracks;
+    std::uint64_t batch_mva_full = 0U;
+    std::uint64_t batch_mva_total = 0U;
+
     const std::size_t n_ev = sp_tbl.EventCount();
     for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
       const auto slice = sp_tbl.event_slice(ev_i);
@@ -128,10 +124,18 @@ class Decoupled2dLinearTrackFitter final : public IStage {
 
       std::map<std::int8_t, std::vector<const SpacePoint*>> per_layer;
       const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
+      std::uint32_t ev_max_plane_mult = 1U;
+      std::size_t ev_n_2d_anchors = 0U;
       for (const auto& sp : slice) {
         if (filter_dut && sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
             geom_->IsDutLayer(sp.layer)) {
           continue;
+        }
+        ev_max_plane_mult = std::max<std::uint32_t>(
+            ev_max_plane_mult, std::max<std::uint16_t>(1U, sp.plane_cluster_mult));
+        if ((sp.quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY)) == 0U &&
+            sp.cov_xx < 1e4f && sp.cov_yy < 1e4f) {
+          ++ev_n_2d_anchors;
         }
         per_layer[sp.layer].push_back(&sp);
       }
@@ -164,8 +168,13 @@ class Decoupled2dLinearTrackFitter final : public IStage {
       std::sort(buckets.begin(), buckets.end(),
                 [](const LayerBucket& a, const LayerBucket& b) { return a.z_mm > b.z_mm; });
 
+      EventOccupancyContext ev_occ{min_layers_, ev_max_plane_mult, ev_n_2d_anchors};
+      bool ev_has_mva_any = false;
+      bool ev_has_mva_full = false;
+
       auto fit_independent_views = [&](const TrackFitOptions& opts,
                                        Track& best_out,
+                                       TrackWorkingPointDecision& best_dec_out,
                                        double& best_rmse_out) -> bool {
         struct Cand1D {
           double rmse{0.0};
@@ -306,16 +315,22 @@ class Decoupled2dLinearTrackFitter final : public IStage {
 
             Track cand{};
             if (FitDecoupled2dTrackFromPoints(combined, opts, cand)) {
-              if (scorer_) {
-                const auto feat = ExtractTrackQualityFeatures(
-                    cand, combined.data(), combined.size(), geom_.get());
-                if (!scorer_->Evaluate(feat, scorer_threshold_).accepted) continue;
+              const auto wdec = wp_eval_.EvaluateCandidate(
+                  cand, combined.data(), combined.size(), geom_.get(), ev_occ);
+              if (wdec.passes_tier2) {
+                ev_has_mva_any = true;
+                if (IsTrackFullPlane(wdec.base_quality_flags)) ev_has_mva_full = true;
               }
+              if (!wdec.candidate_accepted) continue;
+              cand.quality_flags = wdec.base_quality_flags;
               const double tot = std::hypot(cand.rmse_x_mm, cand.rmse_y_mm);
-              if (!found || tot < best_rmse_out) {
+              if (!found || (wdec.passes_tier1 != best_dec_out.passes_tier1
+                                 ? wdec.passes_tier1
+                                 : (tot < best_rmse_out))) {
                 found = true;
                 best_rmse_out = tot;
                 best_out = cand;
+                best_dec_out = wdec;
               }
             }
           }
@@ -324,19 +339,30 @@ class Decoupled2dLinearTrackFitter final : public IStage {
       };
 
       Track best_tr{};
+      TrackWorkingPointDecision best_dec{};
       double best_rmse = 0.0;
-      bool ok = fit_independent_views(full_opts, best_tr, best_rmse);
+      bool ok = fit_independent_views(full_opts, best_tr, best_dec, best_rmse);
       if (!ok && allow_single_missing_plane_ && min_layers_ >= 3U) {
-        ok = fit_independent_views(rescue_opts, best_tr, best_rmse);
+        ok = fit_independent_views(rescue_opts, best_tr, best_dec, best_rmse);
+      }
+      if (ev_has_mva_any) {
+        ++batch_mva_total;
+        if (ev_has_mva_full) ++batch_mva_full;
       }
       if (ok) {
         if (events != nullptr && ev_i < events->size()) {
           best_tr.t0_ns = (*events)[ev_i].t0_ns;
         }
-        tracks_out.push_back(best_tr);
-        if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
-          ctx.metrics->ObservePhysics("track_theta_deg", best_tr.theta_deg, 0.0, 90.0, 45U);
-        }
+        staged_tracks.push_back(Staged2d{best_tr, best_dec});
+      }
+    }
+    const bool regime_guard_ok =
+        wp_eval_.UpdateAndCheckRegimeGuard(batch_mva_full, batch_mva_total);
+    for (auto& st : staged_tracks) {
+      if (!wp_eval_.FinalizeTrack(st.tr, st.dec, regime_guard_ok)) continue;
+      tracks_out.push_back(st.tr);
+      if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
+        ctx.metrics->ObservePhysics("track_theta_deg", st.tr.theta_deg, 0.0, 90.0, 45U);
       }
     }
     return true;
@@ -352,9 +378,8 @@ class Decoupled2dLinearTrackFitter final : public IStage {
   bool allow_single_missing_plane_{true};
   double max_rmse_mm_{10.0};
   double fiducial_half_width_mm_{215.0};
-  double scorer_threshold_{0.0};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
-  std::unique_ptr<ITrackQualityScorer> scorer_{};
+  TrackWorkingPointEvaluator wp_eval_{};
   bool exclude_dut_layers_{true};
 };
 
@@ -395,20 +420,8 @@ class Decoupled2dRansacTrackFitter final : public IStage {
     exclude_dut_layers_ = cfg.params.GetBool("exclude_dut_layers", true);
     seed_ = static_cast<std::uint64_t>(cfg.params.GetInt("seed", 12345));
     geom_ = conds.geometry;
-    std::string def_sc = "analytic_baseline";
-    if (conds.layer_tuning && !conds.layer_tuning->scorer_mode.empty()) {
-      def_sc = conds.layer_tuning->scorer_mode;
-    }
-    const std::string sc_name = cfg.params.GetString("quality_scorer", def_sc);
-    scorer_threshold_ = std::numeric_limits<double>::quiet_NaN();
-    if (cfg.params.Has("quality_scorer_threshold")) {
-      scorer_threshold_ = cfg.params.GetDouble("quality_scorer_threshold", 0.0);
-    } else if (conds.layer_tuning && conds.layer_tuning->has_scorer_threshold) {
-      scorer_threshold_ = conds.layer_tuning->scorer_threshold;
-    }
-    scorer_ = TrackQualityScorerRegistry::Instance().Create(sc_name);
-    if (!scorer_) {
-      error_out = "Decoupled2dRansacTrackFitter unknown quality_scorer '" + sc_name + "'";
+    if (!wp_eval_.ConfigureFromStage(cfg, conds, error_out)) {
+      error_out = "Decoupled2dRansacTrackFitter " + error_out;
       return false;
     }
     return sp_slot_ != kInvalidSlotId && tracks_slot_ != kInvalidSlotId;
@@ -450,6 +463,13 @@ class Decoupled2dRansacTrackFitter final : public IStage {
     std::vector<std::pair<const SpacePoint*, const SpacePoint*>> pairs;
     std::vector<LayerSel> sels;
     std::vector<const SpacePoint*> consensus;
+    struct Staged2dRansac {
+      Track tr{};
+      TrackWorkingPointDecision dec{};
+    };
+    std::vector<Staged2dRansac> staged_tracks;
+    std::uint64_t batch_mva_full = 0U;
+    std::uint64_t batch_mva_total = 0U;
 
     const std::size_t n_ev = sp_tbl.EventCount();
     for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
@@ -459,17 +479,21 @@ class Decoupled2dRansacTrackFitter final : public IStage {
       anchors.clear();
       all_pts.clear();
       const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
+      std::uint32_t ev_max_plane_mult = 1U;
       for (const auto& sp : slice) {
         if (filter_dut && sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
             geom_->IsDutLayer(sp.layer)) {
           continue;
         }
+        ev_max_plane_mult = std::max<std::uint32_t>(
+            ev_max_plane_mult, std::max<std::uint16_t>(1U, sp.plane_cluster_mult));
         all_pts.push_back(&sp);
         if ((sp.quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY)) == 0U &&
             sp.cov_xx < 1e4f && sp.cov_yy < 1e4f) {
           anchors.push_back(&sp);
         }
       }
+      const std::size_t ev_n_2d_anchors = anchors.size();
       if (anchors.size() < 2U) anchors = all_pts;
 
       pairs.clear();
@@ -491,11 +515,15 @@ class Decoupled2dRansacTrackFitter final : public IStage {
       });
       if (pairs.size() > max_iterations_) pairs.resize(max_iterations_);
 
+      EventOccupancyContext ev_occ{min_layers_, ev_max_plane_mult, ev_n_2d_anchors};
       bool found_best = false;
       Track best_track{};
+      TrackWorkingPointDecision best_dec{};
       std::size_t best_planes = 0U;
       std::size_t best_inliers = 0U;
       double best_score = std::numeric_limits<double>::max();
+      bool ev_has_mva_any = false;
+      bool ev_has_mva_full = false;
 
       for (const auto& [pa, pb] : pairs) {
         const double dz = pb->z_mm - pa->z_mm;
@@ -553,35 +581,60 @@ class Decoupled2dRansacTrackFitter final : public IStage {
 
         Track refit{};
         if (!FitDecoupled2dTrackFromPoints(consensus, fit_opts, refit)) continue;
-        if (scorer_) {
-          const auto feat = ExtractTrackQualityFeatures(
-              refit, consensus.data(), consensus.size(), geom_.get());
-          if (!scorer_->Evaluate(feat, scorer_threshold_).accepted) continue;
+        const auto wdec = wp_eval_.EvaluateCandidate(
+            refit, consensus.data(), consensus.size(), geom_.get(), ev_occ);
+        if (wdec.passes_tier2) {
+          ev_has_mva_any = true;
+          if (IsTrackFullPlane(wdec.base_quality_flags)) ev_has_mva_full = true;
         }
+        if (!wdec.candidate_accepted) continue;
+        refit.quality_flags = wdec.base_quality_flags;
         const std::size_t n_planes =
             static_cast<std::size_t>(refit.n_layers_x) + static_cast<std::size_t>(refit.n_layers_y);
         const double rmse_tot = std::hypot(refit.rmse_x_mm, refit.rmse_y_mm);
-        const bool better = !found_best || n_planes > best_planes ||
-                            (n_planes == best_planes && sels.size() > best_inliers) ||
-                            (n_planes == best_planes && sels.size() == best_inliers &&
-                             rmse_tot < best_score);
+        bool better = !found_best;
+        if (!better) {
+          if (n_planes != best_planes) {
+            better = (n_planes > best_planes);
+          } else if (wdec.passes_tier1 != best_dec.passes_tier1) {
+            better = wdec.passes_tier1;
+          } else if (wdec.passes_event_occupancy != best_dec.passes_event_occupancy) {
+            better = wdec.passes_event_occupancy;
+          } else if (sels.size() != best_inliers) {
+            better = (sels.size() > best_inliers);
+          } else {
+            better = (rmse_tot < best_score);
+          }
+        }
         if (better) {
           found_best = true;
           best_planes = n_planes;
           best_inliers = sels.size();
           best_score = rmse_tot;
           best_track = refit;
+          best_dec = wdec;
         }
+      }
+
+      if (ev_has_mva_any) {
+        ++batch_mva_total;
+        if (ev_has_mva_full) ++batch_mva_full;
       }
 
       if (found_best) {
         if (events != nullptr && ev_i < events->size()) {
           best_track.t0_ns = (*events)[ev_i].t0_ns;
         }
-        tracks_out.push_back(best_track);
-        if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
-          ctx.metrics->ObservePhysics("track_theta_deg", best_track.theta_deg, 0.0, 90.0, 45U);
-        }
+        staged_tracks.push_back(Staged2dRansac{best_track, best_dec});
+      }
+    }
+    const bool regime_guard_ok =
+        wp_eval_.UpdateAndCheckRegimeGuard(batch_mva_full, batch_mva_total);
+    for (auto& st : staged_tracks) {
+      if (!wp_eval_.FinalizeTrack(st.tr, st.dec, regime_guard_ok)) continue;
+      tracks_out.push_back(st.tr);
+      if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
+        ctx.metrics->ObservePhysics("track_theta_deg", st.tr.theta_deg, 0.0, 90.0, 45U);
       }
     }
     return true;
@@ -598,9 +651,8 @@ class Decoupled2dRansacTrackFitter final : public IStage {
   double fiducial_half_width_mm_{215.0};
   bool allow_single_missing_plane_{true};
   std::uint64_t seed_{12345ULL};
-  double scorer_threshold_{0.0};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
-  std::unique_ptr<ITrackQualityScorer> scorer_{};
+  TrackWorkingPointEvaluator wp_eval_{};
   bool exclude_dut_layers_{true};
 };
 

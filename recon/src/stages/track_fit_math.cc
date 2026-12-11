@@ -572,7 +572,7 @@ bool FitCoupled3dTrackFromPoints(const SpacePoint* const* pts,
   out.n_spacepoints = static_cast<std::uint16_t>(valid_pts);
   out.n_layers_x = static_cast<std::uint16_t>(nx);
   out.n_layers_y = static_cast<std::uint16_t>(ny);
-  out.quality_flags = full_pass ? 0U : 1U;
+  out.quality_flags = full_pass ? kTrackQualityFullPlane : kTrackMissingPlane;
   out.frame_id = opts.frame_id;
   return true;
 }
@@ -821,7 +821,7 @@ bool FitDecoupled2dTrackFromPoints(const SpacePoint* const* pts,
   out.n_spacepoints = static_cast<std::uint16_t>(valid_pts);
   out.n_layers_x = static_cast<std::uint16_t>(nx);
   out.n_layers_y = static_cast<std::uint16_t>(ny);
-  out.quality_flags = full_pass ? 0U : 1U;
+  out.quality_flags = full_pass ? kTrackQualityFullPlane : kTrackMissingPlane;
   out.frame_id = opts.frame_id;
   return true;
 }

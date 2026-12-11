@@ -1004,7 +1004,7 @@ bool WriteTracksArrowIpcFile(const std::string& out_path,
                              std::string& err) {
   nanoarrow::UniqueSchema schema;
   ArrowSchemaInit(schema.get());
-  constexpr int64_t kCols = 14;
+  constexpr int64_t kCols = 15;
   if (ArrowSchemaSetTypeStruct(schema.get(), kCols) != NANOARROW_OK) {
     err = "ArrowSchemaSetTypeStruct failed";
     return false;
@@ -1028,6 +1028,7 @@ bool WriteTracksArrowIpcFile(const std::string& out_path,
       {"chi2", NANOARROW_TYPE_DOUBLE},
       {"ndf", NANOARROW_TYPE_UINT16},
       {"n_planes", NANOARROW_TYPE_UINT16},
+      {"quality_flags", NANOARROW_TYPE_UINT8},
   };
   for (int64_t c = 0; c < kCols; ++c) {
     if (ArrowSchemaSetType(schema->children[c], kDefs[c].type) != NANOARROW_OK ||
@@ -1088,6 +1089,7 @@ bool WriteTracksArrowIpcFile(const std::string& out_path,
       rc |= ArrowArrayAppendDouble(array->children[11], t.chi2);
       rc |= ArrowArrayAppendUInt(array->children[12], t.ndf);
       rc |= ArrowArrayAppendUInt(array->children[13], n_planes);
+      rc |= ArrowArrayAppendUInt(array->children[14], t.quality_flags);
       rc |= ArrowArrayFinishElement(array.get());
       if (rc != NANOARROW_OK) {
         err = "ArrowArrayAppend failed";
@@ -1126,12 +1128,19 @@ int HandleExport(const std::string& input_path,
                  const std::string& format_arg,
                  const std::string& site_config_dir,
                  const std::string& detector_model,
-                 const std::string& conditions_db_dir) {
+                 const std::string& conditions_db_dir,
+                 const std::string& working_point = "all") {
   const auto t0 = std::chrono::steady_clock::now();
   const std::string cfg_path = ResolveDefaultTopologyConfig(config_path);
   const auto files = CollectInputFiles(input_path, 0U);
   if (files.empty()) {
     std::cerr << "export error: no input files found at '" << input_path << "'\n";
+    return 1;
+  }
+  if (working_point != "all" && working_point != "tight" && working_point != "mva" &&
+      working_point != "mva_guarded") {
+    std::cerr << "export error: unsupported --working-point '" << working_point
+              << "' (expected all|tight|mva|mva_guarded)\n";
     return 1;
   }
 
@@ -1145,7 +1154,7 @@ int HandleExport(const std::string& input_path,
     return 1;
   }
 
-  std::vector<muon::edm::Track> tracks;
+  std::vector<muon::edm::Track> all_tracks;
   std::string err;
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
@@ -1154,11 +1163,29 @@ int HandleExport(const std::string& input_path,
       std::cerr << "export compile error (" << f << "): " << err << "\n";
       return 1;
     }
-    auto sink = std::make_shared<MemoryTrackExportCollector>(tracks);
+    auto sink = std::make_shared<MemoryTrackExportCollector>(all_tracks);
     if (!pipe->AttachSink("default", sink, err) || !pipe->Run(err)) {
       std::cerr << "export run error (" << f << "): " << err << "\n";
       return 1;
     }
+  }
+
+  std::size_t n_tier1_tight = 0U;
+  std::size_t n_tier2_mva = 0U;
+  std::size_t n_tier2_guarded = 0U;
+  std::vector<muon::edm::Track> tracks;
+  tracks.reserve(all_tracks.size());
+  for (const auto& t : all_tracks) {
+    const bool p_t1 = muon::edm::TrackPassesTier1Tight(t.quality_flags);
+    const bool p_t2 = muon::edm::TrackPassesTier2Mva(t.quality_flags);
+    const bool p_gd = muon::edm::TrackPassesGuardedMva(t.quality_flags);
+    if (p_t1) ++n_tier1_tight;
+    if (p_t2) ++n_tier2_mva;
+    if (p_gd) ++n_tier2_guarded;
+    if (working_point == "tight" && !p_t1) continue;
+    if (working_point == "mva" && !p_t2) continue;
+    if (working_point == "mva_guarded" && !p_gd) continue;
+    tracks.push_back(t);
   }
 
   FineQuantileHist1D td_rmse(4000U, 0.0, 40.0);
@@ -1167,7 +1194,7 @@ int HandleExport(const std::string& input_path,
   for (const auto& t : tracks) {
     td_rmse.update(std::hypot(t.rmse_x_mm, t.rmse_y_mm));
     td_theta.update(t.theta_deg);
-    if (t.n_layers_x >= 3U && t.n_layers_y >= 3U) ++n_6p;
+    if (muon::edm::IsTrackFullPlane(t.quality_flags)) ++n_6p;
   }
 
   const auto parent = std::filesystem::path(output_path).parent_path();
@@ -1183,12 +1210,13 @@ int HandleExport(const std::string& input_path,
       return 1;
     }
     ofs << "event_key,trigger_id,timestamp_ns,ref_z_mm,x0_mm,y0_mm,kx,ky,theta_deg,phi_deg,"
-           "rmse_mm,chi2,ndf,n_planes\n";
+           "rmse_mm,chi2,ndf,n_planes,quality_flags\n";
     for (const auto& t : tracks) {
       ofs << t.event_key << ',' << t.trigger_id << ',' << t.t0_ns << ',' << t.ref_z_mm << ','
           << t.x0_mm << ',' << t.y0_mm << ',' << t.kx << ',' << t.ky << ',' << t.theta_deg << ','
           << t.phi_deg << ',' << std::hypot(t.rmse_x_mm, t.rmse_y_mm) << ',' << t.chi2 << ','
-          << t.ndf << ',' << (t.n_layers_x + t.n_layers_y) << '\n';
+          << t.ndf << ',' << (t.n_layers_x + t.n_layers_y) << ','
+          << static_cast<unsigned>(t.quality_flags) << '\n';
     }
   } else {
     if (!WriteTracksArrowIpcFile(output_path, tracks, err)) {
@@ -1204,11 +1232,15 @@ int HandleExport(const std::string& input_path,
   nlohmann::json j{
       {"ok", true},
       {"format", fmt},
+      {"working_point", working_point},
       {"input", input_path},
       {"files_processed", files.size()},
       {"output", output_path},
       {"rows_exported", tracks.size()},
       {"six_plane_tracks", n_6p},
+      {"tier1_tight_tracks", n_tier1_tight},
+      {"tier2_mva_tracks", n_tier2_mva},
+      {"tier2_guarded_tracks", n_tier2_guarded},
       {"bytes_written", bytes_written},
       {"elapsed_s", elapsed_s},
       {"rmse_p50_mm", tracks.empty() ? 0.0 : td_rmse.get_quantile(0.5)},
@@ -1649,6 +1681,7 @@ int main(int argc, char** argv) {
   std::string export_site;
   std::string export_detector;
   std::string export_cond_db;
+  std::string export_working_point = "all";
   cmd_export->add_option("-i,--input", export_input, "Input .mcap/.dat/.edm or dir")->required();
   cmd_export->add_option("-c,--config", export_config, "Pipeline TOML recipe (default T1_standard_muon.toml)");
   cmd_export->add_option("-o,--output", export_output, "Output .arrow or .csv path")->required();
@@ -1656,6 +1689,9 @@ int main(int argc, char** argv) {
   cmd_export->add_option("--site-config", export_site, "Override detector config directory");
   cmd_export->add_option("--detector", export_detector, "Detector preset (shentie|nankeda)");
   cmd_export->add_option("--conditions-db", export_cond_db, "Conditions store directory");
+  cmd_export->add_option("--working-point", export_working_point,
+                         "Working-point filter (all|tight|mva|mva_guarded)")
+      ->check(CLI::IsMember({"all", "tight", "mva", "mva_guarded"}));
 
   // 8. qc subcommand (Modular Muon::Qc automated soak / run QA scorecard)
   auto* cmd_qc = app.add_subcommand("qc", "Generate modular Muon::Qc QA scorecard over a run dir or MCAP file");
@@ -1763,7 +1799,7 @@ int main(int argc, char** argv) {
                        "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
   cmd_tune->add_option("--profile-id", tune_opts.profile_id, "Profile identifier");
   cmd_tune->add_option("--scorer-mode", tune_opts.scorer_mode,
-                       "Recommended scorer mode (analytic_baseline|gbdt_phys|mlp_phys|svd_qda)");
+                       "Recommended scorer/policy (analytic_baseline|gbdt_phys|gbdt_phys_guarded|dual_working_points|mlp_phys|svd_qda)");
   cmd_tune->add_option("--max-segments", tune_max_segs, "Max segments (0=all)");
   cmd_tune->add_flag("--publish-conditions", tune_opts.publish_conditions,
                      "Publish qualified layer_tuning_profile IOV to --conditions-db");
@@ -1808,7 +1844,7 @@ int main(int argc, char** argv) {
   }
   if (*cmd_export) {
     return HandleExport(export_input, export_config, export_output, export_fmt, export_site,
-                        export_detector, export_cond_db);
+                        export_detector, export_cond_db, export_working_point);
   }
   if (*cmd_qc) {
     return HandleQc(qc_run_dir, qc_config, qc_output, qc_site, qc_detector, qc_cond_db,

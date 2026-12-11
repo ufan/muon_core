@@ -441,3 +441,162 @@ TEST_CASE("AutoRecalibrator input validation & JSON report contract", "[autoreca
   REQUIRE(json.find("\"final_usability_status\": \"SCIENCE_READY\"") != std::string::npos);
   REQUIRE(json.find("\"promoted\": true") != std::string::npos);
 }
+
+TEST_CASE("Three-policy Tier-2 working-point selector, bitmasks, and occupancy/regime stability guard",
+          "[working_points][mva]") {
+  using namespace muon::edm;
+  using namespace muon::recon;
+
+  std::string err;
+  REQUIRE(muon::pipeline::StageRegistry::Instance().LoadPlugin(MUON_MVA_RECON_PLUGIN_PATH, err));
+
+  DetectorGeometry geom = DetectorGeometry::MakeDefaultShentie();
+
+  // Helper building a 5-of-6 single-missing-plane candidate (2 full 2D anchors + 1 1D X rescue).
+  auto make_rescue_candidate = [](float q1_fc, float sn1, std::uint16_t ns1,
+                                  std::uint16_t plane_mult_1d,
+                                  std::array<SpacePoint, 3>& sps_out) -> Track {
+    for (int l = 0; l < 2; ++l) {
+      SpacePoint sp{};
+      sp.event_key = 100U;
+      sp.layer = static_cast<std::int8_t>(l);
+      sp.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
+      sp.x_mm = 10.0;
+      sp.y_mm = -12.0;
+      sp.z_mm = (l == 0) ? 0.0 : 150.0;
+      sp.cov_xx = 0.20f;
+      sp.cov_yy = 0.20f;
+      sp.cov_zz = 0.25f;
+      sp.x_charge_fc = 55.0f;
+      sp.y_charge_fc = 52.0f;
+      sp.charge_fc = 107.0f;
+      sp.x_max_sn = 16.0f;
+      sp.y_max_sn = 15.5f;
+      sp.x_cluster_size = 2U;
+      sp.y_cluster_size = 2U;
+      sp.plane_cluster_mult = 1U;
+      sps_out[static_cast<std::size_t>(l)] = sp;
+    }
+    SpacePoint sp1d{};
+    sp1d.event_key = 100U;
+    sp1d.layer = 2;
+    sp1d.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
+    sp1d.x_mm = 10.0;
+    sp1d.y_mm = 0.0;
+    sp1d.z_mm = 300.0;
+    sp1d.cov_xx = 0.20f;
+    sp1d.cov_yy = 1.0e6f;
+    sp1d.cov_zz = 0.25f;
+    sp1d.meas_sigma_mm = 0.45f;
+    sp1d.meas_angle_rad = 0.0f;
+    sp1d.x_charge_fc = q1_fc;
+    sp1d.charge_fc = q1_fc;
+    sp1d.x_max_sn = sn1;
+    sp1d.x_cluster_size = ns1;
+    sp1d.plane_cluster_mult = plane_mult_1d;
+    sp1d.quality_flags =
+        static_cast<std::uint16_t>(kSpacePointSingleAxisX | kSpacePoint1DProjected);
+    sps_out[2] = sp1d;
+
+    Track tr{};
+    tr.event_key = 100U;
+    tr.x0_mm = 10.0;
+    tr.y0_mm = -12.0;
+    tr.kx = 0.0;
+    tr.ky = 0.0;
+    tr.chi2 = 0.35;
+    tr.ndf = 1U;
+    tr.n_layers_x = 3U;
+    tr.n_layers_y = 2U;
+    tr.n_spacepoints = 3U;
+    tr.quality_flags = kTrackMissingPlane;
+    return tr;
+  };
+
+  // Moderate single-strip avalanche hit: q1 = 23 fC (q1/Q_mpv ~ 0.51 < 0.70 single-strip Tier-1 cut,
+  // S/N = 6.2 < 6.8), so Tier-1 `analytic_baseline` rejects it while Tier-2 `gbdt_phys` rescues it!
+  std::array<SpacePoint, 3> sps_mod{};
+  const Track tr_mod = make_rescue_candidate(23.0f, 6.2f, 1U, 1U, sps_mod);
+  const std::array<const SpacePoint*, 3> pts_mod{&sps_mod[0], &sps_mod[1], &sps_mod[2]};
+
+  EventOccupancyContext clean_occ{3U, 1U, 2U};
+
+  // 1. Policy 2 (`analytic_baseline`): rejects moderate single-strip 5-of-6 rescue.
+  TrackWorkingPointEvaluator eval_p2;
+  TrackWorkingPointConfig cfg_p2{};
+  cfg_p2.policy_or_scorer = "analytic_baseline";
+  REQUIRE(eval_p2.Configure(cfg_p2, err));
+  const auto d_p2 = eval_p2.EvaluateCandidate(tr_mod, pts_mod.data(), 3U, &geom, clean_occ);
+  REQUIRE_FALSE(d_p2.passes_tier1);
+  REQUIRE_FALSE(d_p2.candidate_accepted);
+
+  // 2. Policy 1 (`dual_working_points`): accepts MVA rescue and stamps kTrackPassTier2Mva |
+  //    kTrackPassStabilityGuard (without kTrackPassTier1Tight), while preserving exact Tier-1
+  //    filter parity via TrackPassesTier1Tight().
+  TrackWorkingPointEvaluator eval_p1;
+  TrackWorkingPointConfig cfg_p1{};
+  cfg_p1.policy_or_scorer = "dual_working_points";
+  REQUIRE(eval_p1.Configure(cfg_p1, err));
+  const auto d_p1 = eval_p1.EvaluateCandidate(tr_mod, pts_mod.data(), 3U, &geom, clean_occ);
+  REQUIRE_FALSE(d_p1.passes_tier1);
+  REQUIRE(d_p1.passes_tier2);
+  REQUIRE(d_p1.candidate_accepted);
+  Track fin_p1 = tr_mod;
+  REQUIRE(eval_p1.FinalizeTrack(fin_p1, d_p1, eval_p1.UpdateAndCheckRegimeGuard(90U, 100U)));
+  REQUIRE_FALSE(IsTrackFullPlane(fin_p1.quality_flags));
+  REQUIRE_FALSE(TrackPassesTier1Tight(fin_p1.quality_flags));
+  REQUIRE(TrackPassesTier2Mva(fin_p1.quality_flags));
+  REQUIRE(TrackPassesGuardedMva(fin_p1.quality_flags));
+
+  // Strong 2-strip 1D rescue passes BOTH Tier-1 and Tier-2 in dual mode.
+  std::array<SpacePoint, 3> sps_strong{};
+  const Track tr_strong = make_rescue_candidate(48.0f, 14.0f, 2U, 1U, sps_strong);
+  const std::array<const SpacePoint*, 3> pts_strong{&sps_strong[0], &sps_strong[1], &sps_strong[2]};
+  const auto d_strong = eval_p1.EvaluateCandidate(tr_strong, pts_strong.data(), 3U, &geom, clean_occ);
+  REQUIRE(d_strong.passes_tier1);
+  REQUIRE(d_strong.passes_tier2);
+  Track fin_strong = tr_strong;
+  REQUIRE(eval_p1.FinalizeTrack(fin_strong, d_strong, true));
+  REQUIRE(TrackPassesTier1Tight(fin_strong.quality_flags));
+  REQUIRE(TrackPassesTier2Mva(fin_strong.quality_flags));
+
+  // 3. Policy 3 (`gbdt_phys_guarded`):
+  //    (a) Accepts clean cosmic MVA rescue when occupancy is clean and sliding 6p fraction >= 0.75.
+  //    (b) Vetoes MVA rescue immediately on high-occupancy burst event (max_plane_mult = 6).
+  //    (c) Trips regime guard when open-loop sliding 6p fraction drops to 0.40 (shaker storm)
+  //        while STILL passing Tier-1 `analytic_baseline` tracks, then recovers once 6p >= 0.78!
+  TrackWorkingPointEvaluator eval_p3;
+  TrackWorkingPointConfig cfg_p3{};
+  cfg_p3.policy_or_scorer = "gbdt_phys_guarded";
+  cfg_p3.guard_window_tracks = 50U;
+  cfg_p3.guard_min_window_tracks = 20U;
+  REQUIRE(eval_p3.Configure(cfg_p3, err));
+
+  const auto d_p3_clean = eval_p3.EvaluateCandidate(tr_mod, pts_mod.data(), 3U, &geom, clean_occ);
+  REQUIRE(d_p3_clean.candidate_accepted);
+  Track fin_p3_clean = tr_mod;
+  REQUIRE(eval_p3.FinalizeTrack(fin_p3_clean, d_p3_clean, eval_p3.UpdateAndCheckRegimeGuard(27U, 30U)));
+  REQUIRE_FALSE(eval_p3.IsGuardTripped());
+
+  // (b) High-occupancy coherent chip-burst event vetoed by Gate A even while regime guard is healthy:
+  EventOccupancyContext burst_occ{3U, 24U, 54U};
+  const auto d_p3_burst = eval_p3.EvaluateCandidate(tr_mod, pts_mod.data(), 3U, &geom, burst_occ);
+  REQUIRE_FALSE(d_p3_burst.passes_event_occupancy);
+  REQUIRE_FALSE(d_p3_burst.candidate_accepted);
+
+  // (c) Sustained shaker/fault regime (open-loop 6p drops to 12/45 = 0.27 < 0.75) trips Gate B:
+  const bool regime_after_storm = eval_p3.UpdateAndCheckRegimeGuard(4U, 35U);
+  REQUIRE_FALSE(regime_after_storm);
+  REQUIRE(eval_p3.IsGuardTripped());
+  Track fin_p3_storm = tr_mod;
+  REQUIRE_FALSE(eval_p3.FinalizeTrack(fin_p3_storm, d_p3_clean, regime_after_storm));
+  // Tier-1-passing track still passes during tripped regime guard (fallback to analytic_baseline):
+  const auto d_p3_t1 = eval_p3.EvaluateCandidate(tr_strong, pts_strong.data(), 3U, &geom, clean_occ);
+  Track fin_p3_t1 = tr_strong;
+  REQUIRE(eval_p3.FinalizeTrack(fin_p3_t1, d_p3_t1, regime_after_storm));
+
+  // Recovery hysteresis: healthy batches restore open-loop 6p >= 0.78 -> guard untrips!
+  const bool regime_recovered = eval_p3.UpdateAndCheckRegimeGuard(55U, 60U);
+  REQUIRE(regime_recovered);
+  REQUIRE_FALSE(eval_p3.IsGuardTripped());
+}

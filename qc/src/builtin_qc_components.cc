@@ -1019,6 +1019,9 @@ class TrackingStatisticalQc final : public IQcComponent {
     n_ref_layers_ = has_dut_ ? geom_->TrackerLayerCount() : n_layers_;
     tracks_full_ = 0U;
     tracks_missing_ = 0U;
+    tracks_tier1_tight_ = 0U;
+    tracks_tier2_mva_ = 0U;
+    tracks_tier2_guarded_ = 0U;
     rmse_fine_h_.reset();
     rmse_export_h_.reset();
     chi2_h_.reset();
@@ -1080,6 +1083,15 @@ class TrackingStatisticalQc final : public IQcComponent {
         ++tracks_full_;
       } else {
         ++tracks_missing_;
+      }
+      if (TrackPassesTier1Tight(tr.quality_flags)) {
+        ++tracks_tier1_tight_;
+      }
+      if (TrackPassesTier2Mva(tr.quality_flags)) {
+        ++tracks_tier2_mva_;
+      }
+      if (TrackPassesGuardedMva(tr.quality_flags)) {
+        ++tracks_tier2_guarded_;
       }
       const double rmse = std::hypot(tr.rmse_x_mm, tr.rmse_y_mm);
       rmse_fine_h_(rmse);
@@ -1176,6 +1188,9 @@ class TrackingStatisticalQc final : public IQcComponent {
   void Evaluate(const QcEvalContext& ctx, QcReport& report) const override {
     report.tracks_full_planes = tracks_full_;
     report.tracks_missing_plane = tracks_missing_;
+    report.tracks_tier1_tight = tracks_tier1_tight_;
+    report.tracks_tier2_mva = tracks_tier2_mva_;
+    report.tracks_tier2_guarded = tracks_tier2_guarded_;
     const std::uint64_t n_tr = tracks_full_ + tracks_missing_;
     report.full_plane_fraction =
         (n_tr > 0U) ? static_cast<double>(tracks_full_) / static_cast<double>(n_tr) : 0.0;
@@ -1324,6 +1339,9 @@ class TrackingStatisticalQc final : public IQcComponent {
   bool has_dut_{false};
   std::uint64_t tracks_full_{0U};
   std::uint64_t tracks_missing_{0U};
+  std::uint64_t tracks_tier1_tight_{0U};
+  std::uint64_t tracks_tier2_mva_{0U};
+  std::uint64_t tracks_tier2_guarded_{0U};
   bh::histogram<std::tuple<bh::axis::regular<double>>> rmse_fine_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> rmse_export_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> chi2_h_;
@@ -1955,7 +1973,7 @@ class DutCalibrationQc final : public IQcComponent {
 
     for (const auto& tr : tr_tbl.rows()) {
       if (tr.frame_id != kTrackFrameDetector) continue;
-      if (tr.quality_flags != 0U) continue;
+      if (!IsTrackFullPlane(tr.quality_flags)) continue;
       if (tr.n_layers_x < n_tracker_layers_ || tr.n_layers_y < n_tracker_layers_) continue;
 
       const double sec_theta = std::sqrt(1.0 + tr.kx * tr.kx + tr.ky * tr.ky);
