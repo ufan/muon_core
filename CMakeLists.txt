@@ -106,6 +106,7 @@ install(FILES
 )
 install(DIRECTORY configs/topologies/ DESTINATION ${CMAKE_INSTALL_DATADIR}/muon_core/topologies)
 install(DIRECTORY configs/qc/ DESTINATION ${CMAKE_INSTALL_DATADIR}/muon_core/qc)
+install(DIRECTORY contracts/ DESTINATION ${CMAKE_INSTALL_DATADIR}/muon_core/contracts)
 
 if(BUILD_TESTING)
   add_executable(muon_core_pipeline_integration_test
