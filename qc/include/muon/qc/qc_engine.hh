@@ -41,6 +41,9 @@ class QcEngine {
  private:
   mutable std::mutex mu_{};
   QcProfile profile_{};
+  muon::pipeline::ConditionsBundle conds_{};
+  muon::edm::BatchSchema schema_{};
+  bool configured_{false};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
   std::vector<std::unique_ptr<IQcComponent>> components_{};
   muon::edm::SlotId events_slot_{muon::edm::kInvalidSlotId};

@@ -218,6 +218,18 @@ struct QcReport {
   double chi2_median{0.0};
   double chi2_pvalue_tvd{0.0};
 
+  // On-track cluster charge & ADAS1128 single-strip negative-rail clipping diagnostics:
+  std::uint64_t on_track_charge_entries{0U};
+  std::uint64_t on_track_adc_clip_entries{0U};
+  double on_track_adc_clip_fraction{0.0};
+
+  // Active tracker geometry summary for online acceptance/reference overlays:
+  double detector_aperture_x_mm{0.0};
+  double detector_aperture_y_mm{0.0};
+  double detector_lever_arm_z_mm{0.0};
+  double detector_pitch_tilt_deg{0.0};
+  double adc_clip_charge_fc{0.0};
+
   // Backward-compatible legacy 4 boolean gates:
   bool plane_balance_ok{false};
   bool six_plane_fraction_ok{false};

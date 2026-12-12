@@ -287,6 +287,7 @@ std::string QcReportToJsonString(const QcReport& report, bool include_histograms
       {"angular_tvd_vs_cos2", report.angular_tvd_vs_cos2},
       {"chi2_median", report.chi2_median},
       {"chi2_pvalue_tvd", report.chi2_pvalue_tvd},
+      {"on_track_adc_clip_fraction", report.on_track_adc_clip_fraction},
       {"checks",
        {{"plane_balance_ok", report.plane_balance_ok},
         {"six_plane_fraction_ok", report.six_plane_fraction_ok},

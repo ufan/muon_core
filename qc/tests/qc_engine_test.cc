@@ -1015,6 +1015,55 @@ int main() {
         Expect(!rep_mono.overall_pass,
                "INCONCLUSIVE_LOW_STATS + WARN must have overall_pass == false");
       }
+
+      // (j) On-track cluster_charge_ontrack, cluster_charge_raw_300, geometry summary, and safe Reset().
+      {
+        QcProfile prof_rst{};
+        Expect(LoadQcProfile("tunnel_quiet", prof_rst, err, MUON_QC_CONFIGS_DIR), err);
+        QcEngine eng_rst;
+        Expect(eng_rst.Configure(prof_rst, conds, schema, err), err);
+        eng_rst.SetRunMetadata("run_reset_test", "/tmp/run_reset_test", 1U, 3U);
+        auto fr1 = MakeSyntheticFrame(schema, *geom3, 300U, -1, -1, 0.0);
+        eng_rst.Observe(*fr1);
+        const auto rep1 = eng_rst.BuildReport();
+        Expect(rep1.events_evaluated == 300U, "pre-reset events == 300");
+        Expect(std::fabs(rep1.detector_aperture_x_mm - 409.6) < 1e-3,
+               "detector_aperture_x_mm == 409.6");
+        Expect(std::fabs(rep1.detector_lever_arm_z_mm - 300.0) < 1e-3,
+               "detector_lever_arm_z_mm == 300.0");
+        bool has_ontrack_q = false;
+        bool has_raw_300 = false;
+        for (const auto& h : rep1.histograms_1d) {
+          if (h.id == "cluster_charge_ontrack") {
+            has_ontrack_q = true;
+            Expect(h.axis.n_bins == 60U && std::fabs(h.axis.max_val - 300.0) < 1e-6,
+                   "cluster_charge_ontrack must be 60 bins over [0, 300] fC");
+            Expect(h.entries > 0U, "cluster_charge_ontrack entries > 0");
+          }
+          if (h.id == "cluster_charge_raw_300") {
+            has_raw_300 = true;
+            Expect(h.axis.n_bins == 60U && std::fabs(h.axis.max_val - 300.0) < 1e-6,
+                   "cluster_charge_raw_300 must be 60 bins over [0, 300] fC");
+            Expect(h.entries > 0U, "cluster_charge_raw_300 entries > 0");
+          }
+        }
+        Expect(has_ontrack_q, "expected cluster_charge_ontrack histogram");
+        Expect(has_raw_300, "expected cluster_charge_raw_300 histogram");
+
+        eng_rst.Reset();
+        const auto rep_zero = eng_rst.BuildReport();
+        Expect(rep_zero.events_evaluated == 0U && rep_zero.tracks_total == 0U,
+               "post-reset counts must be zero");
+        Expect(rep_zero.run_id == "run_reset_test" && rep_zero.geometry_epoch_id == 3U,
+               "post-reset must preserve run metadata");
+        Expect(!rep_zero.findings.empty(),
+               "post-reset QcEngine must keep components active (not cleared)");
+
+        eng_rst.Observe(*fr1);
+        const auto rep2 = eng_rst.BuildReport();
+        Expect(rep2.events_evaluated == 300U && rep2.usability_status == UsabilityStatus::kScienceReady,
+               "re-observed post-reset QcEngine must recover SCIENCE_READY");
+      }
     }
   }
 

@@ -1,6 +1,7 @@
 #include "muon/qc/qc_engine.hh"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <mutex>
 
@@ -119,6 +120,9 @@ bool QcEngine::Configure(const QcProfile& profile,
   RegisterBuiltinQcComponents();
   std::lock_guard<std::mutex> lk(mu_);
   profile_ = profile;
+  conds_ = conds;
+  schema_ = schema;
+  configured_ = false;
   geom_ = conds.geometry;
   events_slot_ = schema.FindSlot("events");
   clusters_slot_ = schema.FindSlot("event.clusters");
@@ -149,6 +153,7 @@ bool QcEngine::Configure(const QcProfile& profile,
     }
     components_.push_back(std::move(comp));
   }
+  configured_ = true;
   return true;
 }
 
@@ -191,6 +196,30 @@ QcReport QcEngine::BuildReport() const {
   report.clusters_evaluated = total_clusters_;
   report.tracks_total = total_tracks_;
 
+  if (geom_ && geom_->layer_count() > 0U) {
+    const bool has_dut = geom_->HasDutLayers();
+    double min_wx = std::numeric_limits<double>::max();
+    double min_wy = std::numeric_limits<double>::max();
+    double min_z = std::numeric_limits<double>::max();
+    double max_z = std::numeric_limits<double>::lowest();
+    double fc_per_adc = 0.0;
+    for (const auto& lg : geom_->layers()) {
+      if (has_dut && lg.role == muon::conditions::LayerRole::kDut) continue;
+      if (lg.size_x_mm > 0.0) min_wx = std::min(min_wx, lg.size_x_mm);
+      if (lg.size_y_mm > 0.0) min_wy = std::min(min_wy, lg.size_y_mm);
+      const double z_eff = lg.z_mm + lg.alignment_params[2];
+      min_z = std::min(min_z, z_eff);
+      max_z = std::max(max_z, z_eff);
+      if (fc_per_adc <= 0.0 && lg.x_plane.fc_per_adc() > 0.0) {
+        fc_per_adc = lg.x_plane.fc_per_adc();
+      }
+    }
+    if (min_wx < std::numeric_limits<double>::max()) report.detector_aperture_x_mm = min_wx;
+    if (min_wy < std::numeric_limits<double>::max()) report.detector_aperture_y_mm = min_wy;
+    if (max_z > min_z) report.detector_lever_arm_z_mm = max_z - min_z;
+    if (fc_per_adc > 0.0) report.adc_clip_charge_fc = 16384.0 * fc_per_adc;
+  }
+
   QcEvalContext ctx{};
   ctx.profile = &profile_;
   ctx.geometry = geom_.get();
@@ -214,6 +243,20 @@ void QcEngine::Reset() {
   total_clusters_ = 0U;
   total_tracks_ = 0U;
   components_.clear();
+  if (!configured_) {
+    return;
+  }
+  std::vector<std::string> ids = profile_.enabled_components;
+  if (ids.empty()) {
+    ids = QcComponentRegistry::Instance().ListIds();
+  }
+  std::string err_ignored;
+  for (const auto& id : ids) {
+    auto comp = QcComponentRegistry::Instance().Create(id);
+    if (comp && comp->Configure(profile_, conds_, schema_, err_ignored)) {
+      components_.push_back(std::move(comp));
+    }
+  }
 }
 
 QcCollectorSink::QcCollectorSink(std::shared_ptr<QcEngine> engine,

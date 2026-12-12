@@ -535,6 +535,7 @@ class PlaneClusterQc final : public IQcComponent {
  public:
   PlaneClusterQc()
       : charge_h_(bh::make_histogram(bh::axis::regular<double>(60, 0.0, 1200.0))),
+        charge_300_h_(bh::make_histogram(bh::axis::regular<double>(60, 0.0, 300.0))),
         width_h_(bh::make_histogram(bh::axis::regular<double>(16, 0.5, 16.5))) {}
 
   std::string_view Id() const noexcept override { return "plane_cluster_qc"; }
@@ -556,6 +557,7 @@ class PlaneClusterQc final : public IQcComponent {
       plane_counts_["L" + std::to_string(l) + "Y"] = 0U;
     }
     charge_h_.reset();
+    charge_300_h_.reset();
     width_h_.reset();
     charge_sum_ = charge_sum2_ = 0.0;
     width_sum_ = width_sum2_ = 0.0;
@@ -574,6 +576,7 @@ class PlaneClusterQc final : public IQcComponent {
       const double q = static_cast<double>(c.total_charge_fc);
       const double w = static_cast<double>(c.hit_count);
       charge_h_(q);
+      charge_300_h_(q);
       width_h_(w);
       charge_sum_ += q;
       charge_sum2_ += q * q;
@@ -655,6 +658,9 @@ class PlaneClusterQc final : public IQcComponent {
         ExportRegular1D(charge_h_, "cluster_charge", "fC", "Cluster Charge",
                         charge_sum_, charge_sum2_, entries_));
     report.histograms_1d.push_back(
+        ExportRegular1D(charge_300_h_, "cluster_charge_raw_300", "fC", "Raw All-Cluster Charge",
+                        charge_sum_, charge_sum2_, entries_));
+    report.histograms_1d.push_back(
         ExportRegular1D(width_h_, "cluster_width", "strips", "Cluster Width",
                         width_sum_, width_sum2_, entries_));
 
@@ -676,6 +682,7 @@ class PlaneClusterQc final : public IQcComponent {
   std::size_t n_layers_{3U};
   std::unordered_map<std::string, std::uint64_t> plane_counts_{};
   bh::histogram<std::tuple<bh::axis::regular<double>>> charge_h_;
+  bh::histogram<std::tuple<bh::axis::regular<double>>> charge_300_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> width_h_;
   double charge_sum_{0.0};
   double charge_sum2_{0.0};
@@ -997,6 +1004,7 @@ class TrackingStatisticalQc final : public IQcComponent {
   TrackingStatisticalQc()
       : rmse_fine_h_(bh::make_histogram(bh::axis::regular<double>(500, 0.0, 10.0))),
         rmse_export_h_(bh::make_histogram(bh::axis::regular<double>(50, 0.0, 5.0))),
+        ontrack_charge_h_(bh::make_histogram(bh::axis::regular<double>(60, 0.0, 300.0))),
         chi2_h_(bh::make_histogram(bh::axis::regular<double>(200, 0.0, 20.0))),
         chi2_full_h_(bh::make_histogram(bh::axis::regular<double>(200, 0.0, 20.0))),
         pval_h_(bh::make_histogram(bh::axis::regular<double>(10, 0.0, 1.0))) {}
@@ -1024,11 +1032,15 @@ class TrackingStatisticalQc final : public IQcComponent {
     tracks_tier2_guarded_ = 0U;
     rmse_fine_h_.reset();
     rmse_export_h_.reset();
+    ontrack_charge_h_.reset();
     chi2_h_.reset();
     chi2_full_h_.reset();
     pval_h_.reset();
     rmse_sum_ = rmse_sum2_ = 0.0;
     rmse_entries_ = 0U;
+    ontrack_q_sum_ = ontrack_q_sum2_ = 0.0;
+    ontrack_q_entries_ = 0U;
+    ontrack_adc_clip_entries_ = 0U;
     chi2_full_entries_ = 0U;
     pval_entries_ = 0U;
     pulls_x_.assign(n_layers_, PullRingBuffer{});
@@ -1056,8 +1068,7 @@ class TrackingStatisticalQc final : public IQcComponent {
     bool need_sp_index = false;
     if (sp_tbl != nullptr && !sp_tbl->empty()) {
       for (const auto& tr : tr_tbl.rows()) {
-        if (tr.frame_id == kTrackFrameDetector &&
-            tr.n_layers_x >= n_ref_layers_ && tr.n_layers_y >= n_ref_layers_) {
+        if (tr.frame_id == kTrackFrameDetector) {
           need_sp_index = true;
           break;
         }
@@ -1111,10 +1122,10 @@ class TrackingStatisticalQc final : public IQcComponent {
         ++pval_entries_;
       }
 
-      // Compute algebraic studentized pulls on the exact 1-per-layer closest 2D inlier SpacePoint
-      // for full-plane tracks (matching RansacWeightedTrackFitter's best_2d selection) into
-      // independent per-(layer, axis) sliding ring buffers.
-      if (is_full && need_sp_index && tr.frame_id == kTrackFrameDetector) {
+      // Match closest 2D inlier SpacePoint per layer for detector-frame tracks to populate
+      // on-track path-length-normalized cluster charge dQ*cos(theta), ADAS1128 rail-clipping
+      // statistics, and (for full-plane tracks) algebraic studentized pulls.
+      if (need_sp_index && tr.frame_id == kTrackFrameDetector) {
         const auto it = sp_by_ev.find(tr.event_key);
         if (it == sp_by_ev.end()) continue;
         std::fill(best_sp_scratch_.begin(), best_sp_scratch_.end(), nullptr);
@@ -1130,6 +1141,44 @@ class TrackingStatisticalQc final : public IQcComponent {
             best_sp_scratch_[l] = sp;
           }
         }
+
+        const double cos_theta = 1.0 / std::sqrt(1.0 + tr.kx * tr.kx + tr.ky * tr.ky);
+        for (std::size_t l = 0U; l < n_layers_; ++l) {
+          if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
+          const SpacePoint* sp = best_sp_scratch_[l];
+          if (sp == nullptr) continue;
+          double qx_raw = static_cast<double>(sp->x_charge_fc);
+          double qy_raw = static_cast<double>(sp->y_charge_fc);
+          if (qx_raw <= 0.0 && qy_raw <= 0.0 && sp->charge_fc > 0.0f) {
+            qx_raw = 0.5 * static_cast<double>(sp->charge_fc);
+            qy_raw = 0.5 * static_cast<double>(sp->charge_fc);
+          }
+          auto record_ontrack_q = [&](double q_raw, char axis) {
+            if (!(q_raw > 0.0) || !std::isfinite(q_raw)) return;
+            const double dq_norm = q_raw * cos_theta;
+            ontrack_charge_h_(dq_norm);
+            ontrack_q_sum_ += dq_norm;
+            ontrack_q_sum2_ += dq_norm * dq_norm;
+            ++ontrack_q_entries_;
+            double fc_per_adc = 0.00475914;
+            if (geom_) {
+              if (const auto* pg = geom_->Plane(sp->layer, axis);
+                  pg != nullptr && pg->fc_per_adc() > 0.0) {
+                fc_per_adc = pg->fc_per_adc();
+              }
+            }
+            const double q_rail = 16384.0 * fc_per_adc;
+            if (q_rail > 5.0 &&
+                (std::fabs(q_raw - q_rail) <= 0.04 * q_rail ||
+                 std::fabs(q_raw - 2.0 * q_rail) <= 0.03 * q_rail)) {
+              ++ontrack_adc_clip_entries_;
+            }
+          };
+          record_ontrack_q(qx_raw, 'X');
+          record_ontrack_q(qy_raw, 'Y');
+        }
+
+        if (!is_full) continue;
         bool all_found = true;
         for (std::size_t l = 0U; l < n_layers_; ++l) {
           if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
@@ -1325,9 +1374,21 @@ class TrackingStatisticalQc final : public IQcComponent {
       report.findings.push_back(std::move(ps));
     }
 
+    report.on_track_charge_entries = ontrack_q_entries_;
+    report.on_track_adc_clip_entries = ontrack_adc_clip_entries_;
+    report.on_track_adc_clip_fraction =
+        (ontrack_q_entries_ > 0U)
+            ? static_cast<double>(ontrack_adc_clip_entries_) /
+                  static_cast<double>(ontrack_q_entries_)
+            : 0.0;
+
     report.histograms_1d.push_back(
         ExportRegular1D(rmse_export_h_, "rmse", "mm", "Track RMSE",
                         rmse_sum_, rmse_sum2_, rmse_entries_));
+    report.histograms_1d.push_back(
+        ExportRegular1D(ontrack_charge_h_, "cluster_charge_ontrack", "fC",
+                        "On-Track Muon Cluster dQ*cos(theta)",
+                        ontrack_q_sum_, ontrack_q_sum2_, ontrack_q_entries_));
   }
 
  private:
@@ -1344,12 +1405,17 @@ class TrackingStatisticalQc final : public IQcComponent {
   std::uint64_t tracks_tier2_guarded_{0U};
   bh::histogram<std::tuple<bh::axis::regular<double>>> rmse_fine_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> rmse_export_h_;
+  bh::histogram<std::tuple<bh::axis::regular<double>>> ontrack_charge_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> chi2_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> chi2_full_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> pval_h_;
   double rmse_sum_{0.0};
   double rmse_sum2_{0.0};
   std::uint64_t rmse_entries_{0U};
+  double ontrack_q_sum_{0.0};
+  double ontrack_q_sum2_{0.0};
+  std::uint64_t ontrack_q_entries_{0U};
+  std::uint64_t ontrack_adc_clip_entries_{0U};
   std::uint64_t chi2_full_entries_{0U};
   std::uint64_t pval_entries_{0U};
   std::vector<PullRingBuffer> pulls_x_{};
