@@ -1005,6 +1005,8 @@ class TrackingStatisticalQc final : public IQcComponent {
       : rmse_fine_h_(bh::make_histogram(bh::axis::regular<double>(500, 0.0, 10.0))),
         rmse_export_h_(bh::make_histogram(bh::axis::regular<double>(50, 0.0, 5.0))),
         ontrack_charge_h_(bh::make_histogram(bh::axis::regular<double>(60, 0.0, 300.0))),
+        ontrack_1d_charge_h_(bh::make_histogram(bh::axis::regular<double>(60, 0.0, 300.0))),
+        pull_export_h_(bh::make_histogram(bh::axis::regular<double>(60, -6.0, 6.0))),
         chi2_h_(bh::make_histogram(bh::axis::regular<double>(200, 0.0, 20.0))),
         chi2_full_h_(bh::make_histogram(bh::axis::regular<double>(200, 0.0, 20.0))),
         pval_h_(bh::make_histogram(bh::axis::regular<double>(10, 0.0, 1.0))) {}
@@ -1033,6 +1035,8 @@ class TrackingStatisticalQc final : public IQcComponent {
     rmse_fine_h_.reset();
     rmse_export_h_.reset();
     ontrack_charge_h_.reset();
+    ontrack_1d_charge_h_.reset();
+    pull_export_h_.reset();
     chi2_h_.reset();
     chi2_full_h_.reset();
     pval_h_.reset();
@@ -1040,7 +1044,11 @@ class TrackingStatisticalQc final : public IQcComponent {
     rmse_entries_ = 0U;
     ontrack_q_sum_ = ontrack_q_sum2_ = 0.0;
     ontrack_q_entries_ = 0U;
+    ontrack_1d_q_sum_ = ontrack_1d_q_sum2_ = 0.0;
+    ontrack_1d_q_entries_ = 0U;
     ontrack_adc_clip_entries_ = 0U;
+    pull_export_sum_ = pull_export_sum2_ = 0.0;
+    pull_export_entries_ = 0U;
     chi2_full_entries_ = 0U;
     pval_entries_ = 0U;
     pulls_x_.assign(n_layers_, PullRingBuffer{});
@@ -1142,24 +1150,56 @@ class TrackingStatisticalQc final : public IQcComponent {
           }
         }
 
+        if (!is_full) continue;
+        bool all_found = true;
+        for (std::size_t l = 0U; l < n_layers_; ++l) {
+          if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
+          if (best_sp_scratch_[l] == nullptr) {
+            all_found = false;
+            break;
+          }
+        }
+        if (!all_found) continue;
         const double cos_theta = 1.0 / std::sqrt(1.0 + tr.kx * tr.kx + tr.ky * tr.ky);
         for (std::size_t l = 0U; l < n_layers_; ++l) {
           if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
           const SpacePoint* sp = best_sp_scratch_[l];
-          if (sp == nullptr) continue;
+          // Restrict on-track 2D avalanche MIP charge & pulls strictly to full-plane tracks inside
+          // calib_core_box_mm (matching CosmicTrackAligner & LayerParameterTuner T2/T3) so perimeter
+          // drift-field distortion, 5-of-6 noise rescues, and edge crosstalk never contaminate QC.
+          if (geom_) {
+            double lx = sp->x_mm;
+            double ly = sp->y_mm;
+            geom_->GlobalToLocalMm(sp->layer, sp->x_mm, sp->y_mm, lx, ly);
+            if (!geom_->WithinCalibCoreBox(sp->layer, lx, ly)) continue;
+          }
+
           double qx_raw = static_cast<double>(sp->x_charge_fc);
           double qy_raw = static_cast<double>(sp->y_charge_fc);
           if (qx_raw <= 0.0 && qy_raw <= 0.0 && sp->charge_fc > 0.0f) {
             qx_raw = 0.5 * static_cast<double>(sp->charge_fc);
             qy_raw = 0.5 * static_cast<double>(sp->charge_fc);
           }
-          auto record_ontrack_q = [&](double q_raw, char axis) {
+          if (std::isfinite(qx_raw) && std::isfinite(qy_raw) && qx_raw > 0.0 && qy_raw > 0.0) {
+            const double min_axis_q = ((qx_raw + qy_raw) > 12.0) ? 5.0 : 0.0;
+            if (qx_raw > min_axis_q && qy_raw > min_axis_q) {
+              // 2D SpacePoint per-plane-equivalent avalanche charge 0.5*(Qx+Qy)*cos(theta):
+              // cancels orthogonal X/Y strip-pad geometric charge-sharing anti-correlation
+              // (f_X + f_Y = 1) identically, yielding a clean unimodal Landau/Moyal MIP curve.
+              const double dq_2d_mean = 0.5 * (qx_raw + qy_raw) * cos_theta;
+              ontrack_charge_h_(dq_2d_mean);
+              ontrack_q_sum_ += dq_2d_mean;
+              ontrack_q_sum2_ += dq_2d_mean * dq_2d_mean;
+              ++ontrack_q_entries_;
+            }
+          }
+          auto record_1d_plane_q = [&](double q_raw, char axis) {
             if (!(q_raw > 0.0) || !std::isfinite(q_raw)) return;
-            const double dq_norm = q_raw * cos_theta;
-            ontrack_charge_h_(dq_norm);
-            ontrack_q_sum_ += dq_norm;
-            ontrack_q_sum2_ += dq_norm * dq_norm;
-            ++ontrack_q_entries_;
+            const double dq_1d = q_raw * cos_theta;
+            ontrack_1d_charge_h_(dq_1d);
+            ontrack_1d_q_sum_ += dq_1d;
+            ontrack_1d_q_sum2_ += dq_1d * dq_1d;
+            ++ontrack_1d_q_entries_;
             double fc_per_adc = 0.00475914;
             if (geom_) {
               if (const auto* pg = geom_->Plane(sp->layer, axis);
@@ -1174,31 +1214,9 @@ class TrackingStatisticalQc final : public IQcComponent {
               ++ontrack_adc_clip_entries_;
             }
           };
-          record_ontrack_q(qx_raw, 'X');
-          record_ontrack_q(qy_raw, 'Y');
-        }
+          record_1d_plane_q(qx_raw, 'X');
+          record_1d_plane_q(qy_raw, 'Y');
 
-        if (!is_full) continue;
-        bool all_found = true;
-        for (std::size_t l = 0U; l < n_layers_; ++l) {
-          if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
-          if (best_sp_scratch_[l] == nullptr) {
-            all_found = false;
-            break;
-          }
-        }
-        if (!all_found) continue;
-        for (std::size_t l = 0U; l < n_layers_; ++l) {
-          if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
-          const SpacePoint* sp = best_sp_scratch_[l];
-          // Restrict pulls to calib_core_box_mm (matching CosmicTrackAligner & LayerParameterTuner)
-          // so perimeter drift-field distortion and edge hot-strips never bias pull statistics.
-          if (geom_) {
-            double lx = sp->x_mm;
-            double ly = sp->y_mm;
-            geom_->GlobalToLocalMm(sp->layer, sp->x_mm, sp->y_mm, lx, ly);
-            if (!geom_->WithinCalibCoreBox(sp->layer, lx, ly)) continue;
-          }
           const double dz = sp->z_mm - tr.ref_z_mm;
           const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
           const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);
@@ -1227,8 +1245,22 @@ class TrackingStatisticalQc final : public IQcComponent {
               2.0 * tr.ky * static_cast<double>(sp->cov_yz);
           const double v_res_x = eff_var_x - var_fit_x;
           const double v_res_y = eff_var_y - var_fit_y;
-          if (v_res_x > 1e-4) pulls_x_[l].Push(rx / std::sqrt(v_res_x));
-          if (v_res_y > 1e-4) pulls_y_[l].Push(ry / std::sqrt(v_res_y));
+          if (v_res_x > 1e-4) {
+            const double px = rx / std::sqrt(v_res_x);
+            pulls_x_[l].Push(px);
+            pull_export_h_(px);
+            pull_export_sum_ += px;
+            pull_export_sum2_ += px * px;
+            ++pull_export_entries_;
+          }
+          if (v_res_y > 1e-4) {
+            const double py = ry / std::sqrt(v_res_y);
+            pulls_y_[l].Push(py);
+            pull_export_h_(py);
+            pull_export_sum_ += py;
+            pull_export_sum2_ += py * py;
+            ++pull_export_entries_;
+          }
         }
       }
     }
@@ -1374,21 +1406,78 @@ class TrackingStatisticalQc final : public IQcComponent {
       report.findings.push_back(std::move(ps));
     }
 
-    report.on_track_charge_entries = ontrack_q_entries_;
+    report.on_track_charge_entries = ontrack_1d_q_entries_;
     report.on_track_adc_clip_entries = ontrack_adc_clip_entries_;
     report.on_track_adc_clip_fraction =
-        (ontrack_q_entries_ > 0U)
+        (ontrack_1d_q_entries_ > 0U)
             ? static_cast<double>(ontrack_adc_clip_entries_) /
-                  static_cast<double>(ontrack_q_entries_)
+                  static_cast<double>(ontrack_1d_q_entries_)
             : 0.0;
+
+    // Estimate 2D gas-avalanche Landau MPV from smoothed histogram mode (or quantile fallback).
+    double est_mpv_fc = 0.0;
+    if (ontrack_q_entries_ > 0U) {
+      const auto& qax = ontrack_charge_h_.axis(0);
+      const int nqb = qax.size();
+      int best_bi = -1;
+      double best_sm = 0.0;
+      for (int bi = 1; bi + 1 < nqb; ++bi) {
+        const double sm = 0.25 * static_cast<double>(ontrack_charge_h_.at(bi - 1)) +
+                          0.50 * static_cast<double>(ontrack_charge_h_.at(bi)) +
+                          0.25 * static_cast<double>(ontrack_charge_h_.at(bi + 1));
+        if (sm > best_sm) {
+          best_sm = sm;
+          best_bi = bi;
+        }
+      }
+      if (ontrack_q_entries_ >= 60U && best_bi >= 1 && best_sm >= 5.0) {
+        const double bw = qax.bin(best_bi).upper() - qax.bin(best_bi).lower();
+        const double yl = static_cast<double>(ontrack_charge_h_.at(best_bi - 1));
+        const double yc = static_cast<double>(ontrack_charge_h_.at(best_bi));
+        const double yr = static_cast<double>(ontrack_charge_h_.at(best_bi + 1));
+        const double denom = yl - 2.0 * yc + yr;
+        const double shift =
+            (std::fabs(denom) > 1e-6 && denom < 0.0)
+                ? std::clamp(0.5 * (yl - yr) / denom, -0.5, 0.5)
+                : 0.0;
+        est_mpv_fc = 0.5 * (qax.bin(best_bi).lower() + qax.bin(best_bi).upper()) + shift * bw;
+      } else {
+        est_mpv_fc = 0.82 * HistQuantile(ontrack_charge_h_, 0.50);
+      }
+    }
+    report.on_track_charge_mpv_fc = est_mpv_fc;
+
+    if (n_tr >= ctx.profile->min_tracks_qc && ontrack_q_entries_ >= ctx.profile->min_tracks_qc &&
+        ctx.profile->min_ontrack_charge_mpv_fc > 0.0) {
+      QcCheckFinding qf{};
+      qf.component_id = std::string(Id());
+      qf.check_id = "on_track_charge_mpv_fc";
+      qf.observed_value = est_mpv_fc;
+      qf.threshold_expr = "[" + std::to_string(ctx.profile->min_ontrack_charge_mpv_fc) + ", " +
+                          std::to_string(ctx.profile->max_ontrack_charge_mpv_fc) + "] fC";
+      const bool mpv_ok = (est_mpv_fc >= ctx.profile->min_ontrack_charge_mpv_fc &&
+                           est_mpv_fc <= ctx.profile->max_ontrack_charge_mpv_fc);
+      qf.severity = mpv_ok ? QcSeverity::kPass : QcSeverity::kWarn;
+      qf.message = mpv_ok ? "2D gas-avalanche MIP charge MPV within nominal gain window"
+                          : "2D gas-avalanche MIP charge MPV outside nominal gain window";
+      report.findings.push_back(std::move(qf));
+    }
 
     report.histograms_1d.push_back(
         ExportRegular1D(rmse_export_h_, "rmse", "mm", "Track RMSE",
                         rmse_sum_, rmse_sum2_, rmse_entries_));
     report.histograms_1d.push_back(
         ExportRegular1D(ontrack_charge_h_, "cluster_charge_ontrack", "fC",
-                        "On-Track Muon Cluster dQ*cos(theta)",
+                        "On-Track 2D Avalanche 0.5(Qx+Qy)*cos(theta)",
                         ontrack_q_sum_, ontrack_q_sum2_, ontrack_q_entries_));
+    report.histograms_1d.push_back(
+        ExportRegular1D(ontrack_1d_charge_h_, "cluster_charge_1d_ontrack", "fC",
+                        "On-Track 1D Plane dQ*cos(theta)",
+                        ontrack_1d_q_sum_, ontrack_1d_q_sum2_, ontrack_1d_q_entries_));
+    report.histograms_1d.push_back(
+        ExportRegular1D(pull_export_h_, "track_pull", "sigma",
+                        "Studentized Track Residual Pull",
+                        pull_export_sum_, pull_export_sum2_, pull_export_entries_));
   }
 
  private:
@@ -1406,6 +1495,8 @@ class TrackingStatisticalQc final : public IQcComponent {
   bh::histogram<std::tuple<bh::axis::regular<double>>> rmse_fine_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> rmse_export_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> ontrack_charge_h_;
+  bh::histogram<std::tuple<bh::axis::regular<double>>> ontrack_1d_charge_h_;
+  bh::histogram<std::tuple<bh::axis::regular<double>>> pull_export_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> chi2_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> chi2_full_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> pval_h_;
@@ -1415,7 +1506,13 @@ class TrackingStatisticalQc final : public IQcComponent {
   double ontrack_q_sum_{0.0};
   double ontrack_q_sum2_{0.0};
   std::uint64_t ontrack_q_entries_{0U};
+  double ontrack_1d_q_sum_{0.0};
+  double ontrack_1d_q_sum2_{0.0};
+  std::uint64_t ontrack_1d_q_entries_{0U};
   std::uint64_t ontrack_adc_clip_entries_{0U};
+  double pull_export_sum_{0.0};
+  double pull_export_sum2_{0.0};
+  std::uint64_t pull_export_entries_{0U};
   std::uint64_t chi2_full_entries_{0U};
   std::uint64_t pval_entries_{0U};
   std::vector<PullRingBuffer> pulls_x_{};

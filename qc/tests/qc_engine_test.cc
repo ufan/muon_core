@@ -184,9 +184,10 @@ int main() {
   const auto ids = QcComponentRegistry::Instance().ListIds();
   Expect(ids.size() == 9U, "expected 9 built-in QC components, got " + std::to_string(ids.size()));
 
-  // Verify all 5 TOML profiles load cleanly.
+  // Verify all 7 TOML profiles load cleanly.
   for (const char* name :
-       {"open_sky_bench", "tunnel_quiet", "tunnel_excavating", "canary_fast", "mixed_testbench"}) {
+       {"field_target", "open_sky_bench", "tunnel_quiet", "tunnel_excavating", "canary_fast",
+        "mixed_testbench", "dut_calibration_bench"}) {
     QcProfile p{};
     std::string err;
     Expect(LoadQcProfile(name, p, err, MUON_QC_CONFIGS_DIR),
@@ -1032,7 +1033,9 @@ int main() {
         Expect(std::fabs(rep1.detector_lever_arm_z_mm - 300.0) < 1e-3,
                "detector_lever_arm_z_mm == 300.0");
         bool has_ontrack_q = false;
+        bool has_ontrack_1d_q = false;
         bool has_raw_300 = false;
+        bool has_track_pull = false;
         for (const auto& h : rep1.histograms_1d) {
           if (h.id == "cluster_charge_ontrack") {
             has_ontrack_q = true;
@@ -1040,15 +1043,50 @@ int main() {
                    "cluster_charge_ontrack must be 60 bins over [0, 300] fC");
             Expect(h.entries > 0U, "cluster_charge_ontrack entries > 0");
           }
+          if (h.id == "cluster_charge_1d_ontrack") {
+            has_ontrack_1d_q = true;
+            Expect(h.axis.n_bins == 60U && std::fabs(h.axis.max_val - 300.0) < 1e-6,
+                   "cluster_charge_1d_ontrack must be 60 bins over [0, 300] fC");
+            Expect(h.entries > 0U, "cluster_charge_1d_ontrack entries > 0");
+          }
           if (h.id == "cluster_charge_raw_300") {
             has_raw_300 = true;
             Expect(h.axis.n_bins == 60U && std::fabs(h.axis.max_val - 300.0) < 1e-6,
                    "cluster_charge_raw_300 must be 60 bins over [0, 300] fC");
             Expect(h.entries > 0U, "cluster_charge_raw_300 entries > 0");
           }
+          if (h.id == "track_pull") {
+            has_track_pull = true;
+            Expect(h.axis.n_bins == 60U && std::fabs(h.axis.min_val + 6.0) < 1e-6 &&
+                       std::fabs(h.axis.max_val - 6.0) < 1e-6,
+                   "track_pull must be 60 bins over [-6, +6] sigma");
+            Expect(h.entries > 0U, "track_pull entries > 0");
+          }
         }
         Expect(has_ontrack_q, "expected cluster_charge_ontrack histogram");
+        Expect(has_ontrack_1d_q, "expected cluster_charge_1d_ontrack histogram");
         Expect(has_raw_300, "expected cluster_charge_raw_300 histogram");
+        Expect(has_track_pull, "expected track_pull histogram");
+
+        // Verify runtime SetProfile() hot-swap between open_sky_bench (rejecting target shadow)
+        // and universal field_target (preserving accumulated tracks & recovering SCIENCE_READY).
+        QcProfile prof_os{};
+        Expect(LoadQcProfile("open_sky_bench", prof_os, err, MUON_QC_CONFIGS_DIR), err);
+        prof_os.max_angular_tvd_vs_cos2 = 0.001;
+        prof_os.reject_angular_tvd_vs_cos2 = 0.002;
+        eng_rst.SetProfile(prof_os);
+        const auto rep_os = eng_rst.BuildReport();
+        Expect(rep_os.events_evaluated == 300U &&
+                   rep_os.usability_status == UsabilityStatus::kRejectUnusable,
+               "open_sky_bench must flag severe target angular shadow when forced");
+
+        QcProfile prof_ft{};
+        Expect(LoadQcProfile("field_target", prof_ft, err, MUON_QC_CONFIGS_DIR), err);
+        eng_rst.SetProfile(prof_ft);
+        const auto rep_ft = eng_rst.BuildReport();
+        Expect(rep_ft.profile_id == "field_target" && rep_ft.events_evaluated == 300U &&
+                   rep_ft.usability_status == UsabilityStatus::kScienceReady,
+               "field_target hot-swap must preserve 300 events and recover SCIENCE_READY");
 
         eng_rst.Reset();
         const auto rep_zero = eng_rst.BuildReport();

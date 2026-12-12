@@ -152,10 +152,12 @@ struct QcProfile {
   double max_top_strip_occupancy{0.15};
   double max_ped_fallback_fraction{0.01};
 
-  // Full-plane fraction & tracking bounds:
+  // Full-plane fraction, MIP charge & tracking bounds:
   double min_full_plane_fraction{0.65};
   double reject_full_plane_fraction{0.35};
   double max_rmse_p90_mm{2.5};
+  double min_ontrack_charge_mpv_fc{15.0};
+  double max_ontrack_charge_mpv_fc{220.0};
 
   // Unbiased Tag-and-Probe efficiency bounds:
   bool enable_tag_and_probe{true};
@@ -222,6 +224,7 @@ struct QcReport {
   std::uint64_t on_track_charge_entries{0U};
   std::uint64_t on_track_adc_clip_entries{0U};
   double on_track_adc_clip_fraction{0.0};
+  double on_track_charge_mpv_fc{0.0};
 
   // Active tracker geometry summary for online acceptance/reference overlays:
   double detector_aperture_x_mm{0.0};
@@ -245,7 +248,8 @@ struct QcReport {
 };
 
 // Loads a declarative QC profile from a TOML file or built-in preset name
-// ("open_sky_bench" | "tunnel_quiet" | "tunnel_excavating" | "canary_fast" | "mixed_testbench").
+// ("field_target" | "open_sky_bench" | "tunnel_quiet" | "tunnel_excavating" | "canary_fast" |
+//  "mixed_testbench" | "dut_calibration_bench").
 [[nodiscard]] bool LoadQcProfile(std::string_view name_or_path,
                                  QcProfile& out,
                                  std::string& error_out,

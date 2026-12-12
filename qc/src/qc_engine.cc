@@ -1,6 +1,7 @@
 #include "muon/qc/qc_engine.hh"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -184,6 +185,31 @@ void QcEngine::SetRunMetadata(std::string run_id,
   geometry_epoch_id_ = geometry_epoch_id;
 }
 
+void QcEngine::SetProfile(const QcProfile& profile) {
+  std::lock_guard<std::mutex> lk(mu_);
+  const bool same_components = (profile.enabled_components == profile_.enabled_components);
+  profile_ = profile;
+  if (configured_ && !same_components) {
+    components_.clear();
+    std::vector<std::string> ids = profile_.enabled_components;
+    if (ids.empty()) {
+      ids = QcComponentRegistry::Instance().ListIds();
+    }
+    std::string err_ignored;
+    for (const auto& id : ids) {
+      auto comp = QcComponentRegistry::Instance().Create(id);
+      if (comp && comp->Configure(profile_, conds_, schema_, err_ignored)) {
+        components_.push_back(std::move(comp));
+      }
+    }
+  }
+}
+
+QcProfile QcEngine::ActiveProfile() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return profile_;
+}
+
 QcReport QcEngine::BuildReport() const {
   std::lock_guard<std::mutex> lk(mu_);
   QcReport report{};
@@ -218,6 +244,12 @@ QcReport QcEngine::BuildReport() const {
     if (min_wy < std::numeric_limits<double>::max()) report.detector_aperture_y_mm = min_wy;
     if (max_z > min_z) report.detector_lever_arm_z_mm = max_z - min_z;
     if (fc_per_adc > 0.0) report.adc_clip_charge_fc = 16384.0 * fc_per_adc;
+    const auto rot = geom_->site_rotation_deg();
+    // Net polar tilt from zenith cos(tilt) = cos(roll)*cos(pitch)
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    const double cos_tilt =
+        std::clamp(std::cos(rot[0] * kDegToRad) * std::cos(rot[1] * kDegToRad), -1.0, 1.0);
+    report.detector_pitch_tilt_deg = std::acos(std::fabs(cos_tilt)) / kDegToRad;
   }
 
   QcEvalContext ctx{};

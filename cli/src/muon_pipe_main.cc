@@ -1722,7 +1722,7 @@ int main(int argc, char** argv) {
   cmd_qc->add_option("--mount-rotation", qc_mount_rot,
                      "Physical mount Euler rotation 'roll,pitch,yaw' in deg (overrides system.json; station_extrinsics IOV takes precedence)");
   cmd_qc->add_option("--profile", qc_profile,
-                     "QC profile preset or TOML path (open_sky_bench|tunnel_quiet|tunnel_excavating|canary_fast|mixed_testbench|dut_calibration_bench)");
+                     "QC profile preset or TOML path (field_target|open_sky_bench|tunnel_quiet|tunnel_excavating|canary_fast|mixed_testbench|dut_calibration_bench)");
   cmd_qc->add_flag("--include-histograms", qc_include_hist,
                    "Include exported 1D/2D Boost.Histogram arrays in JSON output");
   cmd_qc->add_flag("--list-qc-components", qc_list_components,

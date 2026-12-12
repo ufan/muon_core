@@ -12,7 +12,21 @@ namespace {
 QcProfile MakePreset(std::string_view name) {
   QcProfile p{};
   p.profile_id = std::string(name);
-  if (name == "tunnel_quiet") {
+  if (name == "field_target" || name == "universal_field" ||
+      name == "telescope_6plane_default") {
+    p.profile_id = (name == "field_target" || name == "universal_field")
+                       ? std::string("field_target")
+                       : std::string(name);
+    p.description =
+        "Universal field-deployment QC profile with target object in view (target-invariant gates; open-sky cos^2 TVD disabled)";
+    p.min_events_qc = 200U;
+    p.min_tracks_qc = 80U;
+    p.min_tags_efficiency = 25U;
+    p.enable_angular_tvd_check = false;
+    p.max_angular_tvd_vs_cos2 = 1.0;
+    p.reject_angular_tvd_vs_cos2 = 1.0;
+  } else if (name == "tunnel_quiet" || name == "underground_science_6p") {
+    p.profile_id = std::string(name);
     p.description = "Underground tunnel quiet-operations QC profile (overburden angular spectrum)";
     p.min_events_qc = 100U;
     p.min_tracks_qc = 40U;
@@ -98,6 +112,8 @@ void ApplyTomlTable(const toml::table& tbl, QcProfile& out) {
     read_dbl(t, "min_full_plane_fraction", out.min_full_plane_fraction);
     read_dbl(t, "reject_full_plane_fraction", out.reject_full_plane_fraction);
     read_dbl(t, "max_rmse_p90_mm", out.max_rmse_p90_mm);
+    read_dbl(t, "min_ontrack_charge_mpv_fc", out.min_ontrack_charge_mpv_fc);
+    read_dbl(t, "max_ontrack_charge_mpv_fc", out.max_ontrack_charge_mpv_fc);
     read_bool(t, "enable_tag_and_probe", out.enable_tag_and_probe);
     read_dbl(t, "min_eff_2d_science", out.min_eff_2d_science);
     read_dbl(t, "min_eff_2d_degraded", out.min_eff_2d_degraded);
@@ -194,10 +210,16 @@ bool LoadQcProfile(std::string_view name_or_path,
     }
   }
 
-  if (name_or_path == "open_sky_bench" || name_or_path == "tunnel_quiet" ||
-      name_or_path == "tunnel_excavating" || name_or_path == "canary_fast" ||
-      name_or_path == "mixed_testbench" || name_or_path == "dut_calibration_bench") {
+  if (name_or_path == "field_target" || name_or_path == "universal_field" ||
+      name_or_path == "open_sky_bench" || name_or_path == "lab_3sigma_default" ||
+      name_or_path == "telescope_6plane_default" || name_or_path == "underground_science_6p" ||
+      name_or_path == "tunnel_quiet" || name_or_path == "tunnel_excavating" ||
+      name_or_path == "canary_fast" || name_or_path == "mixed_testbench" ||
+      name_or_path == "dut_calibration_bench") {
     out = MakePreset(name_or_path);
+    if (name_or_path == "lab_3sigma_default") {
+      out.profile_id = "lab_3sigma_default";
+    }
     return true;
   }
 
@@ -288,6 +310,7 @@ std::string QcReportToJsonString(const QcReport& report, bool include_histograms
       {"chi2_median", report.chi2_median},
       {"chi2_pvalue_tvd", report.chi2_pvalue_tvd},
       {"on_track_adc_clip_fraction", report.on_track_adc_clip_fraction},
+      {"on_track_charge_mpv_fc", report.on_track_charge_mpv_fc},
       {"checks",
        {{"plane_balance_ok", report.plane_balance_ok},
         {"six_plane_fraction_ok", report.six_plane_fraction_ok},

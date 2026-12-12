@@ -34,6 +34,12 @@ class QcEngine {
                       std::size_t segments_checked,
                       std::uint64_t geometry_epoch_id);
 
+  // Hot-swaps the active evaluation profile (e.g. field_target <-> open_sky_bench) while
+  // preserving accumulated histograms and counters when component sets match.
+  void SetProfile(const QcProfile& profile);
+
+  [[nodiscard]] QcProfile ActiveProfile() const;
+
   [[nodiscard]] QcReport BuildReport() const;
 
   void Reset();
