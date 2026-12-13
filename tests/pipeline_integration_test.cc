@@ -864,4 +864,54 @@ TEST_CASE("PIPE-006: Post-Phase-5 audit fixes (40-bin p99, per-stage rows_out, l
   fs::remove_all(scratch);
 }
 
+TEST_CASE("PIPE-009: Concurrent NodeMetrics Snapshot during worker thread initialization",
+          "[pipeline][metrics][PIPE-009]") {
+  constexpr int kRounds = 64;
+  constexpr int kThreadsPerRound = 4;
+  constexpr int kCallsPerThread = 25;
+
+  for (int round = 0; round < kRounds; ++round) {
+    muon::pipeline::NodeMetrics metrics("st", "TestStage", muon::pipeline::MetricsMode::kPhysicsHist);
+    std::atomic<bool> start{false};
+    std::atomic<bool> stop_reader{false};
+
+    std::thread reader([&]() {
+      while (!stop_reader.load(std::memory_order_acquire)) {
+        const auto snap = metrics.Snapshot();
+        (void)snap.frames_in;
+        (void)metrics.PercentileExecUs(0.95);
+      }
+    });
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreadsPerRound);
+    for (int t = 0; t < kThreadsPerRound; ++t) {
+      workers.emplace_back([&, t]() {
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        for (int c = 0; c < kCallsPerThread; ++c) {
+          metrics.RecordCall(1U, 1U, static_cast<std::uint64_t>(100 + t + c), true);
+          metrics.ObservePhysics("charge", 12.5 + static_cast<double>(c), 0.0, 100.0, 20U);
+          if ((c % 5) == 0) {
+            metrics.RecordFlush(1U, 1U, 50U, true);
+          }
+        }
+      });
+    }
+
+    start.store(true, std::memory_order_release);
+    for (auto& w : workers) {
+      w.join();
+    }
+    stop_reader.store(true, std::memory_order_release);
+    reader.join();
+
+    const auto final_snap = metrics.Snapshot();
+    REQUIRE(final_snap.frames_in == static_cast<std::uint64_t>(kThreadsPerRound * kCallsPerThread));
+    REQUIRE(final_snap.physics_hists.size() == 1U);
+    REQUIRE(final_snap.physics_hists[0].entries ==
+            static_cast<std::uint64_t>(kThreadsPerRound * kCallsPerThread));
+  }
+}
+
 }  // namespace

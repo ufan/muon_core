@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -199,7 +200,12 @@ struct NodeMetrics::Impl {
   std::string stage_id;
   std::string stage_type;
   std::atomic<MetricsMode> mode{MetricsMode::kBasic};
-  mutable tbb::enumerable_thread_specific<WorkerStats> workers;
+  mutable std::mutex workers_mu;
+  mutable std::vector<std::shared_ptr<WorkerStats>> registered_workers{};
+  // Store raw pointers in TLS; WorkerStats is fully constructed before publication
+  // into registered_workers so concurrent Snapshot() never observes half-built ETS slots.
+  mutable tbb::enumerable_thread_specific<WorkerStats*> worker_tls{
+      static_cast<WorkerStats*>(nullptr)};
   std::vector<std::pair<std::string, std::string>> output_col_defs{};
   std::atomic<std::uint64_t> tap_received{0};
   std::atomic<std::uint64_t> tap_delivered{0};
@@ -209,6 +215,25 @@ struct NodeMetrics::Impl {
 
   Impl(std::string id, std::string type, MetricsMode m)
       : stage_id(std::move(id)), stage_type(std::move(type)), mode(m) {}
+
+  WorkerStats& LocalWorker() const {
+    WorkerStats*& slot = worker_tls.local();
+    if (slot == nullptr) {
+      auto ws = std::make_shared<WorkerStats>();
+      WorkerStats* raw = ws.get();
+      {
+        std::lock_guard<std::mutex> lk(workers_mu);
+        registered_workers.push_back(std::move(ws));
+      }
+      slot = raw;
+    }
+    return *slot;
+  }
+
+  std::vector<std::shared_ptr<WorkerStats>> CopyRegisteredWorkers() const {
+    std::lock_guard<std::mutex> lk(workers_mu);
+    return registered_workers;
+  }
 };
 
 NodeMetrics::NodeMetrics(std::string stage_id, std::string stage_type, MetricsMode mode)
@@ -231,7 +256,7 @@ void NodeMetrics::RecordCall(std::uint64_t rows_in,
   if (impl_->mode.load(std::memory_order_relaxed) == MetricsMode::kOff) {
     return;
   }
-  auto& ws = impl_->workers.local();
+  auto& ws = impl_->LocalWorker();
   ws.frames_in.fetch_add(1U, std::memory_order_relaxed);
   if (ok) {
     ws.frames_out.fetch_add(1U, std::memory_order_relaxed);
@@ -259,7 +284,7 @@ void NodeMetrics::RecordFlush(std::uint64_t frames_out,
   if (impl_->mode.load(std::memory_order_relaxed) == MetricsMode::kOff) {
     return;
   }
-  auto& ws = impl_->workers.local();
+  auto& ws = impl_->LocalWorker();
   if (ok) {
     ws.frames_out.fetch_add(frames_out, std::memory_order_relaxed);
   } else {
@@ -324,7 +349,7 @@ void NodeMetrics::ObservePhysicsBatch(std::string_view hist_name,
       impl_->mode.load(std::memory_order_relaxed) != MetricsMode::kPhysicsHist) {
     return;
   }
-  ObservePhysicsBatchImpl(impl_->workers.local(), hist_name, values, count, min_val, max_val,
+  ObservePhysicsBatchImpl(impl_->LocalWorker(), hist_name, values, count, min_val, max_val,
                           n_bins);
 }
 
@@ -338,7 +363,7 @@ void NodeMetrics::ObservePhysicsBatch(std::string_view hist_name,
       impl_->mode.load(std::memory_order_relaxed) != MetricsMode::kPhysicsHist) {
     return;
   }
-  ObservePhysicsBatchImpl(impl_->workers.local(), hist_name, values, count, min_val, max_val,
+  ObservePhysicsBatchImpl(impl_->LocalWorker(), hist_name, values, count, min_val, max_val,
                           n_bins);
 }
 
@@ -351,7 +376,7 @@ void NodeMetrics::RecordOutputColumnRows(std::size_t col_idx, std::uint64_t rows
       col_idx >= kMaxTrackedOutputCols) {
     return;
   }
-  auto& ws = impl_->workers.local();
+  auto& ws = impl_->LocalWorker();
   ws.output_col_rows[col_idx].fetch_add(rows, std::memory_order_relaxed);
 }
 
@@ -395,7 +420,9 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
   LatencyHist merged_lat = MakeLatencyHist();
   std::unordered_map<std::string, WorkerPhysicsHistEntry> merged_hists;
 
-  for (auto& ws : impl_->workers) {
+  const auto workers = impl_->CopyRegisteredWorkers();
+  for (const auto& ws_ptr : workers) {
+    auto& ws = *ws_ptr;
     snap.frames_in += ws.frames_in.load(std::memory_order_relaxed);
     snap.frames_out += ws.frames_out.load(std::memory_order_relaxed);
     snap.rows_in += ws.rows_in.load(std::memory_order_relaxed);
@@ -478,7 +505,9 @@ StageMetricsSnapshot NodeMetrics::Snapshot() const {
 double NodeMetrics::PercentileExecUs(double quantile) const {
   LatencyHist merged_lat = MakeLatencyHist();
   std::uint64_t max_ns = 0U;
-  for (auto& ws : impl_->workers) {
+  const auto workers = impl_->CopyRegisteredWorkers();
+  for (const auto& ws_ptr : workers) {
+    auto& ws = *ws_ptr;
     max_ns = std::max(max_ns, ws.latency_ns_max.load(std::memory_order_relaxed));
     std::lock_guard<std::mutex> lock(ws.hist_mu);
     merged_lat += ws.latency_hist;
