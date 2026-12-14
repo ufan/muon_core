@@ -5,8 +5,23 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace muon::component {
+namespace {
+
+bool IsCompatibleCoreVersion(std::string_view got, std::string_view expected) noexcept {
+  if (got.empty()) return false;
+  // Compare major.minor prefix (e.g. "0.3.") so patch bumps stay compatible while major/minor mismatches fail.
+  const auto dot1_e = expected.find('.');
+  const auto dot2_e = (dot1_e == std::string_view::npos) ? std::string_view::npos
+                                                         : expected.find('.', dot1_e + 1U);
+  const std::string_view prefix =
+      (dot2_e == std::string_view::npos) ? expected : expected.substr(0U, dot2_e + 1U);
+  return got.compare(0U, prefix.size(), prefix) == 0;
+}
+
+}  // namespace
 
 std::string ResolvePluginPath(const std::string& raw_path) {
   if (raw_path.empty()) {
@@ -106,7 +121,6 @@ bool OpenVerifiedPlugin(const std::string& so_path,
     auto info_fn = reinterpret_cast<MuonGetPluginInfoFn>(info_sym);
     const MuonPluginInfo* info = info_fn();
     if (info == nullptr) {
-      ::dlclose(handle);
       error_out = Diagnostic{
           DiagnosticSeverity::kError,
           "PLUGIN_ABI_MISMATCH",
@@ -118,9 +132,22 @@ bool OpenVerifiedPlugin(const std::string& so_path,
       };
       return false;
     }
+    if (info->struct_size < sizeof(MuonPluginInfo)) {
+      const std::uint32_t got_sz = info->struct_size;
+      error_out = Diagnostic{
+          DiagnosticSeverity::kError,
+          "PLUGIN_ABI_MISMATCH",
+          "Plugin '" + resolved_path + "' MuonPluginInfo struct_size too small: expected >=" +
+              std::to_string(sizeof(MuonPluginInfo)) + ", got " + std::to_string(got_sz),
+          resolved_path,
+          "struct_size",
+          0U,
+          0U,
+      };
+      return false;
+    }
     if (info->abi_version != kMuonPluginAbiVersion) {
       const std::uint32_t got_abi = info->abi_version;
-      ::dlclose(handle);
       error_out = Diagnostic{
           DiagnosticSeverity::kError,
           "PLUGIN_ABI_MISMATCH",
@@ -133,10 +160,51 @@ bool OpenVerifiedPlugin(const std::string& so_path,
       };
       return false;
     }
+    if (info->core_version == nullptr ||
+        !IsCompatibleCoreVersion(info->core_version, kMuonCoreVersionString)) {
+      const std::string got_ver = info->core_version != nullptr ? info->core_version : "<null>";
+      error_out = Diagnostic{
+          DiagnosticSeverity::kError,
+          "PLUGIN_ABI_MISMATCH",
+          "Plugin '" + resolved_path + "' core_version mismatch: expected compatible with " +
+              std::string(kMuonCoreVersionString) + ", got " + got_ver,
+          resolved_path,
+          "core_version",
+          0U,
+          0U,
+      };
+      return false;
+    }
+    if (info->plugin_id == nullptr || *info->plugin_id == '\0') {
+      error_out = Diagnostic{
+          DiagnosticSeverity::kError,
+          "PLUGIN_ABI_MISMATCH",
+          "Plugin '" + resolved_path + "' has empty or null plugin_id",
+          resolved_path,
+          "plugin_id",
+          0U,
+          0U,
+      };
+      return false;
+    }
+    if (info->cxx_abi_tag == nullptr ||
+        std::string_view(info->cxx_abi_tag) != std::string_view(kMuonCxxAbiTag)) {
+      const std::string got_tag = info->cxx_abi_tag != nullptr ? info->cxx_abi_tag : "<null>";
+      error_out = Diagnostic{
+          DiagnosticSeverity::kError,
+          "PLUGIN_ABI_MISMATCH",
+          "Plugin '" + resolved_path + "' C++ ABI tag mismatch: expected " +
+              std::string(kMuonCxxAbiTag) + ", got " + got_tag,
+          resolved_path,
+          "cxx_abi_tag",
+          0U,
+          0U,
+      };
+      return false;
+    }
     if (expected_kind != ComponentKind::kUnspecified && info->component_kind != 0U &&
         info->component_kind != static_cast<std::uint32_t>(expected_kind)) {
       const std::uint32_t got_kind = info->component_kind;
-      ::dlclose(handle);
       error_out = Diagnostic{
           DiagnosticSeverity::kError,
           "PLUGIN_KIND_MISMATCH",
@@ -151,10 +219,9 @@ bool OpenVerifiedPlugin(const std::string& so_path,
       return false;
     }
     meta_handle.abi_version = info->abi_version;
-    meta_handle.core_version = info->core_version != nullptr ? info->core_version : "";
-    meta_handle.plugin_id = info->plugin_id != nullptr ? info->plugin_id : "";
+    meta_handle.core_version = info->core_version;
+    meta_handle.plugin_id = info->plugin_id;
   } else if (!allow_legacy_without_info) {
-    ::dlclose(handle);
     error_out = Diagnostic{
         DiagnosticSeverity::kError,
         "PLUGIN_INFO_MISSING",
@@ -182,7 +249,6 @@ bool OpenVerifiedPlugin(const std::string& so_path,
           0U,
           0U,
       };
-      ::dlclose(handle);
       return false;
     }
     symbol_out = sym;

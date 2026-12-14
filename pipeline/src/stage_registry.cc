@@ -169,11 +169,17 @@ void StageRegistry::Register(std::string type_name, StageFactory factory) {
         meta.type_id = desc.type;
         meta.display_name = desc.type;
       }
+      meta.category = NodeKindName(desc.kind);
       meta.description = desc.description;
       meta.param_schema = desc.param_schema;
+      meta.ports.reserve(desc.ports.size());
+      for (const auto& p : desc.ports) {
+        meta.ports.push_back(muon::component::ComponentPortMeta{
+            p.port, p.type_name, p.is_output ? "out" : "in", p.required});
+      }
     }
   }
-  registry_.Register(std::move(meta), std::move(factory));
+  (void)registry_.Register(std::move(meta), std::move(factory));
 }
 
 bool StageRegistry::HasStage(std::string_view type_name) const {
@@ -213,7 +219,7 @@ bool StageRegistry::LoadPlugin(const std::string& so_path, std::string& error_ou
   const bool ok = registry_.LoadPlugin(
       so_path,
       "MuonRegisterStages",
-      /*allow_legacy_without_info=*/true,
+      /*allow_legacy_without_info=*/false,
       [this](void* sym) {
         auto reg_fn = reinterpret_cast<PluginRegisterFn>(sym);
         reg_fn(this);

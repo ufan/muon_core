@@ -63,7 +63,7 @@ using PluginRegisterFn = void (*)(StageRegistry*);
 #define MUON_DEFINE_PLUGIN_REGISTRAR(FnName)                                       \
   MUON_DEFINE_PLUGIN_INFO(::muon::component::ComponentKind::kPipelineStage,        \
                           #FnName)                                                 \
-  extern "C" __attribute__((visibility("default"))) void                           \
+  extern "C" MUON_PLUGIN_EXPORT void                                               \
   MuonRegisterStages(muon::pipeline::StageRegistry* registry) {                    \
     if (registry != nullptr) {                                                     \
       FnName(*registry);                                                           \

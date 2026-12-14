@@ -66,6 +66,26 @@ foreach(_cli_target IN ITEMS muon_calib muon_dqm muon_preprocess)
   endif()
 endforeach()
 
+# Stamp SONAME ABI versioning consistently across all exported MuonCore shared libraries.
+foreach(_core_shlib IN ITEMS
+    muon_core_component
+    muon_core_edm
+    muon_core_conditions
+    muon_core_pipeline
+    muon_core_preprocess
+    muon_core_recon
+    muon_core_qc
+    muon_core_calibration
+    muon_core_monitoring
+    muon_core_io)
+  if(TARGET ${_core_shlib})
+    set_target_properties(${_core_shlib} PROPERTIES
+      VERSION ${PROJECT_VERSION}
+      SOVERSION 0
+    )
+  endif()
+endforeach()
+
 add_library(muon_core_umbrella INTERFACE)
 add_library(Muon::Core ALIAS muon_core_umbrella)
 set_target_properties(muon_core_umbrella PROPERTIES EXPORT_NAME Core)

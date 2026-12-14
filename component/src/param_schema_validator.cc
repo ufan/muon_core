@@ -214,12 +214,24 @@ bool ValidateJsonParams(std::string_view json_schema,
                         std::string_view instance_json,
                         std::string_view subject_id,
                         std::vector<Diagnostic>& diagnostics_out) {
-  if (json_schema.empty()) {
-    return true;
-  }
   try {
     const std::string_view eff = instance_json.empty() ? std::string_view("{}") : instance_json;
     const jsoncons::json instance = jsoncons::json::parse(eff);
+    if (!instance.is_object()) {
+      diagnostics_out.push_back(Diagnostic{
+          DiagnosticSeverity::kError,
+          "PARAM_JSON_NOT_OBJECT",
+          "Component parameter JSON root must be a JSON object",
+          std::string(subject_id),
+          "/",
+          0U,
+          0U,
+      });
+      return false;
+    }
+    if (json_schema.empty()) {
+      return true;
+    }
     return ValidateParsedJson(json_schema, instance, subject_id, diagnostics_out);
   } catch (const std::exception& ex) {
     diagnostics_out.push_back(Diagnostic{

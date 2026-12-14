@@ -38,7 +38,7 @@ target_link_libraries(muon_core_conditions
   PUBLIC
     Muon::Edm
   PRIVATE
-    SQLiteCpp
+    $<BUILD_INTERFACE:SQLiteCpp>
     ${_muon_sqlite3_target}
     Muon::Zstd
     nlohmann_json::nlohmann_json
@@ -47,6 +47,9 @@ target_link_libraries(muon_core_conditions
     Muon::TomlPlusPlus
     Threads::Threads
 )
+if(UNIX AND NOT APPLE)
+  target_link_options(muon_core_conditions PRIVATE "LINKER:--exclude-libs,libSQLiteCpp.a")
+endif()
 
 install(TARGETS muon_core_conditions
   EXPORT MuonCoreTargets

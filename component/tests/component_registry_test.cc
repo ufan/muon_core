@@ -20,7 +20,11 @@ class IDummyStep {
 
 class SampleStep final : public IDummyStep {
  public:
-  std::string Name() const override { return "sample"; }
+  explicit SampleStep(std::string tag = "sample") : tag_(std::move(tag)) {}
+  std::string Name() const override { return tag_; }
+
+ private:
+  std::string tag_;
 };
 
 }  // namespace
@@ -100,12 +104,48 @@ TEST_CASE("OpenVerifiedPlugin enforces MuonPluginInfo ABI handshake and kind che
       MUON_GOOD_COMPONENT_PLUGIN_PATH,
       "MuonTestPluginGreeting",
       false,
-      [&greeted](void* sym) {
+      [&greeted, &reg](void* sym) {
         using Fn = const char* (*)();
         greeted = reinterpret_cast<Fn>(sym)();
+        muon::component::ComponentMeta dyn_meta{};
+        dyn_meta.type_id = "dyn_plugin_step";
+        dyn_meta.display_name = "Dynamic Step";
+        REQUIRE(reg.Register(dyn_meta, []() { return std::make_unique<SampleStep>("dyn"); }));
       },
       err));
   CHECK(greeted == "good-plugin-v1");
+  const auto dyn_found = reg.FindMeta("dyn_plugin_step");
+  REQUIRE(dyn_found.has_value());
+  CHECK(dyn_found->is_dynamic_plugin);
+  CHECK(dyn_found->plugin_id == "test.good_recipe_plugin");
+  CHECK(dyn_found->abi_version == muon::component::kMuonPluginAbiVersion);
+
+  // Built-in component cannot be hijacked by dynamic plugin registration, and parameterized
+  // factories + non-object JSON validation work cleanly.
+  {
+    muon::component::ComponentRegistry<IDummyStep, int> arg_reg(
+        muon::component::ComponentKind::kBoardAdapter);
+    muon::component::ComponentMeta bm{};
+    bm.type_id = "fx3_builtin";
+    REQUIRE(arg_reg.Register(bm, [](int ch) {
+      return std::make_unique<SampleStep>("fx3-" + std::to_string(ch));
+    }));
+    auto created = arg_reg.Create("fx3_builtin", 6);
+    REQUIRE(created != nullptr);
+    CHECK(created->Name() == "fx3-6");
+
+    muon::component::ComponentMeta hijack = bm;
+    hijack.is_dynamic_plugin = true;
+    CHECK_FALSE(arg_reg.Register(hijack, [](int) {
+      return std::make_unique<SampleStep>("hijacked");
+    }));
+    CHECK(arg_reg.Create("fx3_builtin", 6)->Name() == "fx3-6");
+
+    std::vector<muon::component::Diagnostic> jdiags;
+    CHECK_FALSE(muon::component::ValidateJsonParams("", "[1, 2, 3]", "arr", jdiags));
+    REQUIRE_FALSE(jdiags.empty());
+    CHECK(jdiags[0].code == "PARAM_JSON_NOT_OBJECT");
+  }
 
   muon::component::Diagnostic bad_err{};
   REQUIRE_FALSE(reg.LoadPlugin(
