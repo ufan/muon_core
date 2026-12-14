@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "muon/component/types.hh"
 #include "muon/conditions/campaign_config.hh"
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/conditions_store.hh"
@@ -68,6 +69,7 @@ struct StageDescriptor {
   StageConcurrency concurrency{StageConcurrency::kParallel};
   std::string description{};
   std::vector<StagePortSpec> ports{};
+  muon::component::ParamSchemaSpec param_schema{};
 };
 
 class StageParamMap {

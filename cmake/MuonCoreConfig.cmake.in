@@ -55,6 +55,7 @@ endif()
 include("${CMAKE_CURRENT_LIST_DIR}/MuonCoreTargets.cmake")
 
 set(_muon_core_supported
+  Component
   Edm
   Conditions
   Pipeline

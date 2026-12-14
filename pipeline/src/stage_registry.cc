@@ -1,12 +1,8 @@
 #include "muon/pipeline/stage.hh"
 #include "muon/pipeline/stage_registry.hh"
 
-#include <dlfcn.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cstdlib>
-#include <filesystem>
 #include <mutex>
 #include <string>
 
@@ -161,43 +157,39 @@ StageRegistry& StageRegistry::Instance() {
 }
 
 void StageRegistry::Register(std::string type_name, StageFactory factory) {
-  std::lock_guard<std::mutex> lock(mu_);
-  factories_[std::move(type_name)] = std::move(factory);
+  muon::component::ComponentMeta meta{};
+  meta.kind = muon::component::ComponentKind::kPipelineStage;
+  meta.type_id = type_name;
+  meta.display_name = type_name;
+  if (factory) {
+    auto probe = factory();
+    if (probe) {
+      const auto desc = probe->Describe();
+      if (meta.type_id.empty() && !desc.type.empty()) {
+        meta.type_id = desc.type;
+        meta.display_name = desc.type;
+      }
+      meta.description = desc.description;
+      meta.param_schema = desc.param_schema;
+    }
+  }
+  registry_.Register(std::move(meta), std::move(factory));
 }
 
 bool StageRegistry::HasStage(std::string_view type_name) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return factories_.find(std::string(type_name)) != factories_.end();
+  return registry_.Has(type_name);
 }
 
 std::unique_ptr<IStage> StageRegistry::Create(std::string_view type_name) const {
-  StageFactory fn;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    const auto it = factories_.find(std::string(type_name));
-    if (it == factories_.end() || !it->second) {
-      return nullptr;
-    }
-    fn = it->second;
-  }
-  return fn();
+  return registry_.Create(type_name);
 }
 
 std::vector<StageDescriptor> StageRegistry::ListDescriptors() const {
-  std::vector<StageFactory> fns;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    fns.reserve(factories_.size());
-    for (const auto& kv : factories_) {
-      if (kv.second) {
-        fns.push_back(kv.second);
-      }
-    }
-  }
+  const auto metas = registry_.ListMetadata();
   std::vector<StageDescriptor> out;
-  out.reserve(fns.size());
-  for (const auto& fn : fns) {
-    auto s = fn();
+  out.reserve(metas.size());
+  for (const auto& m : metas) {
+    auto s = registry_.Create(m.type_id);
     if (s) {
       out.push_back(s->Describe());
     }
@@ -208,85 +200,29 @@ std::vector<StageDescriptor> StageRegistry::ListDescriptors() const {
   return out;
 }
 
+bool StageRegistry::ValidateStageParams(
+    std::string_view type_name,
+    const StageParamMap& params,
+    std::string_view subject_id,
+    std::vector<muon::component::Diagnostic>& diagnostics_out) const {
+  return registry_.ValidateStringMapParams(type_name, params.raw(), subject_id, diagnostics_out);
+}
+
 bool StageRegistry::LoadPlugin(const std::string& so_path, std::string& error_out) {
-  if (so_path.empty()) {
-    error_out = "Empty plugin path";
-    return false;
+  muon::component::Diagnostic diag{};
+  const bool ok = registry_.LoadPlugin(
+      so_path,
+      "MuonRegisterStages",
+      /*allow_legacy_without_info=*/true,
+      [this](void* sym) {
+        auto reg_fn = reinterpret_cast<PluginRegisterFn>(sym);
+        reg_fn(this);
+      },
+      diag);
+  if (!ok) {
+    error_out = diag.message;
   }
-  namespace fs = std::filesystem;
-  auto resolve_plugin = [](const std::string& raw) -> std::string {
-    if (fs::exists(raw)) return raw;
-    char exe_buf[4096]{};
-    const ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
-    if (n > 0) {
-      const fs::path exe_dir = fs::path(std::string(exe_buf, static_cast<std::size_t>(n))).parent_path();
-      const std::string name = fs::path(raw).filename().string();
-      for (const fs::path& cand : {
-               exe_dir / name,
-               exe_dir / raw,
-               exe_dir / "plugins" / name,
-               exe_dir / "../lib" / name,
-               exe_dir / "../../lib" / name,
-           }) {
-        if (fs::exists(cand)) {
-          return cand.lexically_normal().string();
-        }
-      }
-      for (const fs::path& plugins_root :
-           {exe_dir / "plugins", exe_dir / "../plugins", exe_dir / "../../plugins"}) {
-        std::error_code ec;
-        if (!fs::is_directory(plugins_root, ec)) {
-          continue;
-        }
-        for (const auto& entry : fs::directory_iterator(plugins_root, ec)) {
-          if (!entry.is_directory(ec)) {
-            continue;
-          }
-          const fs::path cand = entry.path() / name;
-          if (fs::exists(cand, ec)) {
-            return cand.lexically_normal().string();
-          }
-        }
-      }
-    }
-    return raw;
-  };
-  const std::string resolved_path = resolve_plugin(so_path);
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (std::find(loaded_paths_.begin(), loaded_paths_.end(), resolved_path) !=
-        loaded_paths_.end()) {
-      return true;
-    }
-  }
-
-  ::dlerror();
-  void* handle = ::dlopen(resolved_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (handle == nullptr) {
-    const char* err = ::dlerror();
-    error_out = "dlopen('" + resolved_path + "') failed: " + (err != nullptr ? err : "unknown error");
-    return false;
-  }
-
-  ::dlerror();
-  void* sym = ::dlsym(handle, "MuonRegisterStages");
-  const char* sym_err = ::dlerror();
-  if (sym == nullptr || sym_err != nullptr) {
-    error_out = "Plugin '" + resolved_path + "' missing symbol 'MuonRegisterStages': " +
-                (sym_err != nullptr ? sym_err : "null");
-    ::dlclose(handle);
-    return false;
-  }
-
-  auto reg_fn = reinterpret_cast<PluginRegisterFn>(sym);
-  reg_fn(this);
-
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    plugin_handles_.push_back(handle);
-    loaded_paths_.push_back(resolved_path);
-  }
-  return true;
+  return ok;
 }
 
 }  // namespace muon::pipeline

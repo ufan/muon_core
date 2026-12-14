@@ -1964,6 +1964,17 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
     }
     all_descs[i] = inst->Describe();
     all_instances[i] = std::move(inst);
+    if (!all_descs[i].param_schema.json_schema.empty()) {
+      std::vector<muon::component::Diagnostic> diags;
+      if (!reg.ValidateStageParams(cfg.stages[i].type, cfg.stages[i].params, cfg.stages[i].id, diags)) {
+        error_out = "Invalid parameters on stage '" + cfg.stages[i].id + "' (" +
+                    cfg.stages[i].type + ")";
+        if (!diags.empty()) {
+          error_out += " [" + diags.front().field_path + "]: " + diags.front().message;
+        }
+        return false;
+      }
+    }
   }
 
   // Apply `--until`, `--from`, `--keep` DAG slicing.

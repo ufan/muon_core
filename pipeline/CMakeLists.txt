@@ -20,16 +20,16 @@ target_include_directories(muon_core_pipeline
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
-# oneTBB, TomlPlusPlus, and dlopen stay PRIVATE behind pImpl so Muon::Pipeline has clean exports.
+# oneTBB and TomlPlusPlus stay PRIVATE behind pImpl so Muon::Pipeline has clean exports.
 target_link_libraries(muon_core_pipeline
   PUBLIC
+    Muon::Component
     Muon::Edm
     Muon::Conditions
   PRIVATE
     TBB::tbb
     Muon::TomlPlusPlus
     $<BUILD_INTERFACE:Muon::BoostHistogram>
-    ${CMAKE_DL_LIBS}
     Threads::Threads
 )
 

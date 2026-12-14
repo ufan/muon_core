@@ -17,6 +17,7 @@ file(MAKE_DIRECTORY "${area}/consumer")
 
 file(WRITE "${area}/consumer/main.cc" [=[
 #include <iostream>
+#include "muon/component/component_registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/column_schema.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
@@ -24,6 +25,10 @@ file(WRITE "${area}/consumer/main.cc" [=[
 #include "muon/preprocess/preprocess_stages.hh"
 #include "muon/recon/recon_stages.hh"
 #include "muon/io/data_sources.hh"
+
+#if defined(JSONCONS_JSON_HPP) || defined(TOML_HPP) || defined(NLOHMANN_JSON_VERSION_MAJOR)
+#error "Public MuonCore headers leaked internal jsoncons/toml/nlohmann_json headers!"
+#endif
 
 int main() {
   muon::edm::RegisterBuiltinEdmColumns();
@@ -45,7 +50,7 @@ cmake_minimum_required(VERSION 3.20)
 project(rnd_fusion_consumer LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-find_package(MuonCore REQUIRED COMPONENTS Edm Conditions Pipeline Preprocess Recon Io Core)
+find_package(MuonCore REQUIRED COMPONENTS Component Edm Conditions Pipeline Preprocess Recon Io Core)
 if(NOT TARGET TBB::tbb)
   message(FATAL_ERROR "WS-004: TBB::tbb target missing after find_package(MuonCore)")
 endif()

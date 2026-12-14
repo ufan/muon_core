@@ -41,6 +41,7 @@ muon_provide_catch2()
 muon_provide_nlohmann_json()
 
 add_subdirectory(edm)
+add_subdirectory(component)
 add_subdirectory(conditions)
 add_subdirectory(pipeline)
 add_subdirectory(preprocess)
@@ -70,6 +71,7 @@ add_library(Muon::Core ALIAS muon_core_umbrella)
 set_target_properties(muon_core_umbrella PROPERTIES EXPORT_NAME Core)
 target_link_libraries(muon_core_umbrella
   INTERFACE
+    Muon::Component
     Muon::Edm
     Muon::Conditions
     Muon::Pipeline
