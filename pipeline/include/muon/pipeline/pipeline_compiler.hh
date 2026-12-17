@@ -126,6 +126,10 @@ class CompiledPipeline {
 
   void SetTelemetrySink(ITelemetrySink* sink);
 
+  // Lazily opens conditions.db read-only if absent at startup, refreshes layer_tuning_profile,
+  // and notifies all stages to invalidate cached IOV windows immediately.
+  [[nodiscard]] bool ReloadConditions(std::string& error_out);
+
   // Executes the oneTBB flow::graph inside configured task_arena with deterministic EOF flush.
   [[nodiscard]] bool Run(std::string& error_out);
 

@@ -159,6 +159,9 @@ class IStage {
                                        const muon::edm::BatchSchema& schema,
                                        std::string& error_out) = 0;
 
+  // Optional live conditions refresh hook invoked by CompiledPipeline::ReloadConditions().
+  virtual void OnConditionsReloaded(const ConditionsBundle& conds) { (void)conds; }
+
   // Executed for kParallelTransform stages (single input -> single output frame, 0 string lookups).
   [[nodiscard]] virtual bool Process(muon::edm::BatchFrame& frame,
                                      StageExecContext& ctx,

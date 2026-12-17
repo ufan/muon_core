@@ -30,6 +30,14 @@ class PlanarSpacePointBuilder final : public muon::pipeline::IStage {
                              muon::pipeline::StageExecContext& ctx,
                              std::string& error_out) override;
 
+  void OnConditionsReloaded(const muon::pipeline::ConditionsBundle& conds) override {
+    if (conds.conditions_store && !align_iov_resolver_.enabled()) {
+      align_iov_resolver_.SetStore(conds.conditions_store);
+    } else {
+      align_iov_resolver_.Invalidate();
+    }
+  }
+
   [[nodiscard]] std::uint64_t iov_store_queries() const noexcept {
     return align_iov_resolver_.store_queries();
   }

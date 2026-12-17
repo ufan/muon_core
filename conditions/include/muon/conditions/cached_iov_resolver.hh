@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -65,6 +66,7 @@ class CachedIovResolver {
     has_cached_window_ = false;
     cached_from_ns_ = 0;
     cached_to_ns_ = 0;
+    has_wall_expiry_ = false;
     cached_payload_.reset();
     cached_iov_.reset();
     blob_cache_.clear();
@@ -89,6 +91,7 @@ class CachedIovResolver {
     has_cached_window_ = false;
     cached_from_ns_ = 0;
     cached_to_ns_ = 0;
+    has_wall_expiry_ = false;
     cached_payload_.reset();
     cached_iov_.reset();
     blob_cache_.clear();
@@ -96,9 +99,24 @@ class CachedIovResolver {
     blob_parses_.store(0U, std::memory_order_relaxed);
   }
 
+  void SetLiveRefreshTtl(std::chrono::nanoseconds ttl) noexcept {
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    live_refresh_ttl_ = ttl;
+  }
+
+  void SetStore(std::shared_ptr<IConditionsStore> store) noexcept {
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    store_ = std::move(store);
+    has_cached_window_ = false;
+    has_wall_expiry_ = false;
+    cached_payload_.reset();
+    cached_iov_.reset();
+  }
+
   void Invalidate() noexcept {
     std::unique_lock<std::shared_mutex> lock(mu_);
     has_cached_window_ = false;
+    has_wall_expiry_ = false;
     cached_payload_.reset();
     cached_iov_.reset();
   }
@@ -126,7 +144,11 @@ class CachedIovResolver {
       if (!store_ || !store_->IsOpen() || !parser_) {
         return true;
       }
-      if (has_cached_window_ && query_ts >= cached_from_ns_ && query_ts < cached_to_ns_) {
+      const bool wall_valid =
+          !has_wall_expiry_ || live_refresh_ttl_.count() <= 0 ||
+          std::chrono::steady_clock::now() < cache_expires_mono_;
+      if (has_cached_window_ && wall_valid && query_ts >= cached_from_ns_ &&
+          query_ts < cached_to_ns_) {
         payload_out = cached_payload_;
         if (iov_out != nullptr && cached_iov_.has_value()) {
           *iov_out = *cached_iov_;
@@ -139,7 +161,11 @@ class CachedIovResolver {
     if (!store_ || !store_->IsOpen() || !parser_) {
       return true;
     }
-    if (has_cached_window_ && query_ts >= cached_from_ns_ && query_ts < cached_to_ns_) {
+    const bool wall_valid_w =
+        !has_wall_expiry_ || live_refresh_ttl_.count() <= 0 ||
+        std::chrono::steady_clock::now() < cache_expires_mono_;
+    if (has_cached_window_ && wall_valid_w && query_ts >= cached_from_ns_ &&
+        query_ts < cached_to_ns_) {
       payload_out = cached_payload_;
       if (iov_out != nullptr && cached_iov_.has_value()) {
         *iov_out = *cached_iov_;
@@ -185,6 +211,10 @@ class CachedIovResolver {
       cached_payload_.reset();
       cached_iov_.reset();
       has_cached_window_ = true;
+      has_wall_expiry_ = (live_refresh_ttl_.count() > 0);
+      if (has_wall_expiry_) {
+        cache_expires_mono_ = std::chrono::steady_clock::now() + live_refresh_ttl_;
+      }
       return true;
     }
 
@@ -212,6 +242,7 @@ class CachedIovResolver {
     if (used_non_utc_fallback) {
       cached_from_ns_ = 0;
       cached_to_ns_ = kMinUtcEpochNs;
+      has_wall_expiry_ = (live_refresh_ttl_.count() > 0);
     } else {
       cached_from_ns_ = before->valid_from_ns;
       std::int64_t upper = before->valid_to_ns.value_or(kOpenEndedIovEndNs);
@@ -221,6 +252,13 @@ class CachedIovResolver {
         upper = after->valid_from_ns;
       }
       cached_to_ns_ = std::max(cached_from_ns_ + 1, upper);
+      // Open-ended online IOVs with no known successor refresh periodically on wall-clock TTL
+      // so newly published pedestals/alignments/gain IOVs take effect without restarting.
+      const bool open_ended = !before->valid_to_ns.has_value() && !after.has_value();
+      has_wall_expiry_ = (open_ended && live_refresh_ttl_.count() > 0);
+    }
+    if (has_wall_expiry_) {
+      cache_expires_mono_ = std::chrono::steady_clock::now() + live_refresh_ttl_;
     }
 
     cached_payload_ = std::move(decoded);
@@ -243,8 +281,11 @@ class CachedIovResolver {
   IovResolutionMode mode_{IovResolutionMode::kReconciledHighestRevision};
   bool allow_non_utc_latest_fallback_{true};
   std::int64_t negative_cache_ttl_ns_{1000000000LL};
+  std::chrono::nanoseconds live_refresh_ttl_{std::chrono::seconds(5)};
 
   mutable bool has_cached_window_{false};
+  mutable bool has_wall_expiry_{false};
+  mutable std::chrono::steady_clock::time_point cache_expires_mono_{};
   mutable std::int64_t cached_from_ns_{0};
   mutable std::int64_t cached_to_ns_{0};
   mutable std::shared_ptr<const Payload> cached_payload_{};

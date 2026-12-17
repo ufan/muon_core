@@ -205,6 +205,13 @@ void QcEngine::SetProfile(const QcProfile& profile) {
   }
 }
 
+void QcEngine::SetLiveTiltOverrideDeg(std::optional<double> roll_deg,
+                                      std::optional<double> pitch_deg) {
+  std::lock_guard<std::mutex> lk(mu_);
+  live_roll_override_deg_ = roll_deg;
+  live_pitch_override_deg_ = pitch_deg;
+}
+
 QcProfile QcEngine::ActiveProfile() const {
   std::lock_guard<std::mutex> lk(mu_);
   return profile_;
@@ -245,10 +252,12 @@ QcReport QcEngine::BuildReport() const {
     if (max_z > min_z) report.detector_lever_arm_z_mm = max_z - min_z;
     if (fc_per_adc > 0.0) report.adc_clip_charge_fc = 16384.0 * fc_per_adc;
     const auto rot = geom_->site_rotation_deg();
+    const double eff_roll = live_roll_override_deg_.value_or(rot[0]);
+    const double eff_pitch = live_pitch_override_deg_.value_or(rot[1]);
     // Net polar tilt from zenith cos(tilt) = cos(roll)*cos(pitch)
     constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
     const double cos_tilt =
-        std::clamp(std::cos(rot[0] * kDegToRad) * std::cos(rot[1] * kDegToRad), -1.0, 1.0);
+        std::clamp(std::cos(eff_roll * kDegToRad) * std::cos(eff_pitch * kDegToRad), -1.0, 1.0);
     report.detector_pitch_tilt_deg = std::acos(std::fabs(cos_tilt)) / kDegToRad;
   }
 

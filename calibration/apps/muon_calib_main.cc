@@ -944,10 +944,39 @@ int main(int argc, char** argv) {
         if (ext == ".mcap") mcaps.push_back(entry.path().string());
         else if (ext == ".dat") dats.push_back(entry.path().string());
       }
+      // If no files directly under `input`, scan `run-*` cosmic subdirectories (skipping baseline runs).
+      if (mcaps.empty() && dats.empty()) {
+        std::vector<fs::path> subdirs;
+        for (const auto& entry : fs::directory_iterator(input, ec)) {
+          if (entry.is_directory()) subdirs.push_back(entry.path());
+        }
+        std::sort(subdirs.begin(), subdirs.end());
+        for (const auto& sub : subdirs) {
+          bool is_baseline = false;
+          const fs::path manifest = sub / "run_manifest.json";
+          if (fs::is_regular_file(manifest, ec)) {
+            std::ifstream mfs(manifest);
+            std::string txt((std::istreambuf_iterator<char>(mfs)), std::istreambuf_iterator<char>());
+            if (txt.find("\"baseline\"") != std::string::npos &&
+                (txt.find("\"work_mode\"") != std::string::npos ||
+                 txt.find("\"run_type\"") != std::string::npos)) {
+              is_baseline = true;
+            }
+          }
+          if (is_baseline) continue;
+          for (const auto& f : fs::directory_iterator(sub, ec)) {
+            if (!f.is_regular_file()) continue;
+            const auto ext = f.path().extension().string();
+            if (ext == ".mcap") mcaps.push_back(f.path().string());
+            else if (ext == ".dat") dats.push_back(f.path().string());
+          }
+        }
+      }
       out = !mcaps.empty() ? std::move(mcaps) : std::move(dats);
       std::sort(out.begin(), out.end());
       if (max_segments > 0U && out.size() > max_segments) {
-        out.resize(max_segments);
+        // Keep the most recent `max_segments` segments.
+        out.erase(out.begin(), out.end() - static_cast<std::ptrdiff_t>(max_segments));
       }
     } else if (!input.empty()) {
       out.push_back(input);
@@ -956,16 +985,28 @@ int main(int argc, char** argv) {
   };
 
   auto default_topology_path = []() -> std::string {
+    namespace fs = std::filesystem;
+    std::error_code ec;
 #ifdef MUON_DEFAULT_TOPOLOGIES_DIR
-    return std::string(MUON_DEFAULT_TOPOLOGIES_DIR) + "/T1_standard_muon.toml";
-#else
-    return "core/configs/topologies/T1_standard_muon.toml";
+    const fs::path compiled = fs::path(MUON_DEFAULT_TOPOLOGIES_DIR) / "T1_standard_muon.toml";
+    if (fs::is_regular_file(compiled, ec)) return compiled.string();
 #endif
+    const fs::path self_exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec && !self_exe.empty()) {
+      const fs::path bin_dir = self_exe.parent_path();
+      for (const auto& rel : {fs::path("../topologies/T1_standard_muon.toml"),
+                              fs::path("../share/muon_core/configs/topologies/T1_standard_muon.toml")}) {
+        const fs::path cand = fs::weakly_canonical(bin_dir / rel, ec);
+        if (!ec && fs::is_regular_file(cand, ec)) return cand.string();
+      }
+    }
+    return "core/configs/topologies/T1_standard_muon.toml";
   };
 
   std::string align_input;
   std::string align_config = default_topology_path();
   std::string align_output;
+  std::string align_report_json;
   std::string align_site_config;
   std::string align_detector;
   std::string align_conditions_db;
@@ -985,6 +1026,8 @@ int main(int argc, char** argv) {
       ->required();
   cmd_align->add_option("-c,--config", align_config, "Pipeline TOML recipe");
   cmd_align->add_option("-o,--output", align_output, "Output alignment JSON file");
+  cmd_align->add_option("--report-json", align_report_json,
+                        "Optional structured execution envelope JSON output path");
   cmd_align->add_option("--site-config", align_site_config, "Site config directory");
   cmd_align->add_option("--detector", align_detector, "Detector preset (shentie|nankeda)");
   cmd_align->add_option("--conditions-db", align_conditions_db, "Conditions SQLite store dir");
@@ -1006,6 +1049,7 @@ int main(int argc, char** argv) {
   std::string tune_neg_input;
   std::string tune_config = default_topology_path();
   std::string tune_output;
+  std::string tune_report_json;
   std::string tune_site_config;
   std::string tune_detector;
   std::string tune_conditions_db;
@@ -1028,6 +1072,8 @@ int main(int argc, char** argv) {
                        "Optional HV-off / baseline negative-control file or directory");
   cmd_tune->add_option("-c,--config", tune_config, "Pipeline TOML recipe");
   cmd_tune->add_option("-o,--output", tune_output, "Output layer_tuning_profile JSON path");
+  cmd_tune->add_option("--report-json", tune_report_json,
+                       "Optional structured execution envelope JSON output path");
   cmd_tune->add_option("--site-config", tune_site_config, "Site config directory");
   cmd_tune->add_option("--detector", tune_detector, "Detector preset");
   cmd_tune->add_option("--conditions-db", tune_conditions_db, "Conditions SQLite store dir");
@@ -1184,6 +1230,19 @@ int main(int argc, char** argv) {
       std::ofstream ofs(align_output, std::ios::out | std::ios::trunc);
       ofs << rep.payload_json << "\n";
     }
+    if (!align_report_json.empty()) {
+      const nlohmann::json rj = {
+          {"ok", rep.ok},
+          {"shadow_canary_passed", rep.shadow_canary_passed},
+          {"published", rep.published},
+          {"geometry_epoch_id", rep.geometry_epoch_id},
+          {"blob_sha256", rep.blob_sha256},
+          {"iov_id", rep.iov_id},
+          {"error", rep.error},
+      };
+      std::ofstream rfs(align_report_json, std::ios::out | std::ios::trunc);
+      rfs << rj.dump(2) << "\n";
+    }
     if (!rep.ok) {
       PrintErrorJson("align", rep.error);
       return kExitFail;
@@ -1257,6 +1316,18 @@ int main(int argc, char** argv) {
     if (!tune_output.empty() && !rep.payload_json.empty()) {
       std::ofstream ofs(tune_output, std::ios::out | std::ios::trunc);
       ofs << rep.payload_json << "\n";
+    }
+    if (!tune_report_json.empty()) {
+      const nlohmann::json rj = {
+          {"ok", rep.ok},
+          {"qualified", rep.qualified},
+          {"published", rep.published},
+          {"blob_sha256", rep.blob_sha256},
+          {"iov_id", rep.iov_id},
+          {"error", rep.error},
+      };
+      std::ofstream rfs(tune_report_json, std::ios::out | std::ios::trunc);
+      rfs << rj.dump(2) << "\n";
     }
     if (!rep.ok) {
       PrintErrorJson("tune", rep.error);

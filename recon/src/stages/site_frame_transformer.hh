@@ -34,6 +34,14 @@ class SiteFrameTransformer final : public muon::pipeline::IStage {
                              muon::pipeline::StageExecContext& ctx,
                              std::string& error_out) override;
 
+  void OnConditionsReloaded(const muon::pipeline::ConditionsBundle& conds) override {
+    if (conds.conditions_store && !pose_iov_resolver_.enabled()) {
+      pose_iov_resolver_.SetStore(conds.conditions_store);
+    } else {
+      pose_iov_resolver_.Invalidate();
+    }
+  }
+
   [[nodiscard]] std::uint64_t iov_store_queries() const noexcept {
     return pose_iov_resolver_.store_queries();
   }

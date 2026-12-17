@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,10 @@ class QcEngine {
   // preserving accumulated histograms and counters when component sets match.
   void SetProfile(const QcProfile& profile);
 
+  // Optional live detector attitude override [roll_deg, pitch_deg] from active
+  // station_extrinsics IOV (supersedes static DetectorGeometry site_rotation_deg).
+  void SetLiveTiltOverrideDeg(std::optional<double> roll_deg, std::optional<double> pitch_deg);
+
   [[nodiscard]] QcProfile ActiveProfile() const;
 
   [[nodiscard]] QcReport BuildReport() const;
@@ -62,6 +67,8 @@ class QcEngine {
   std::string run_dir_{};
   std::size_t segments_checked_{0U};
   std::uint64_t geometry_epoch_id_{1U};
+  std::optional<double> live_roll_override_deg_{};
+  std::optional<double> live_pitch_override_deg_{};
 };
 
 // IDataSink adapter feeding pipeline BatchFrames directly into a QcEngine.

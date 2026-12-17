@@ -258,13 +258,16 @@ bool ResolveConditions(const PipelineConfig& cfg,
     }
   }
 
-  if (!out.conditions_store && !out.conditions_db_path.empty() &&
-      fs::exists(out.conditions_db_path)) {
-    auto store = std::make_shared<muon::conditions::SqliteConditionsStore>();
-    if (!store->Open(out.conditions_db_path, error_out)) {
-      return false;
+  if (!out.conditions_store && !out.conditions_db_path.empty()) {
+    const fs::path cpath(out.conditions_db_path);
+    const fs::path db_file = fs::is_directory(cpath) ? (cpath / "conditions.db") : cpath;
+    if (fs::is_regular_file(db_file)) {
+      auto store = std::make_shared<muon::conditions::SqliteConditionsStore>();
+      if (!store->OpenReadOnly(out.conditions_db_path, error_out)) {
+        return false;
+      }
+      out.conditions_store = store;
     }
-    out.conditions_store = store;
   }
 
   if (!out.layer_tuning && !out.layer_tuning_json_path.empty()) {
@@ -426,6 +429,49 @@ bool CompiledPipeline::DisableTap(std::string_view stage_id) {
 
 void CompiledPipeline::SetTelemetrySink(ITelemetrySink* sink) {
   impl_->telemetry_sink = sink;
+}
+
+bool CompiledPipeline::ReloadConditions(std::string& error_out) {
+  error_out.clear();
+  auto& conds = impl_->conditions;
+  if ((!conds.conditions_store || !conds.conditions_store->IsOpen()) &&
+      !conds.conditions_db_path.empty()) {
+    const fs::path cpath(conds.conditions_db_path);
+    const fs::path db_file = fs::is_directory(cpath) ? (cpath / "conditions.db") : cpath;
+    if (fs::is_regular_file(db_file)) {
+      auto store = std::make_shared<muon::conditions::SqliteConditionsStore>();
+      if (!store->OpenReadOnly(conds.conditions_db_path, error_out)) {
+        return false;
+      }
+      conds.conditions_store = std::move(store);
+    }
+  }
+  if (conds.conditions_store && conds.conditions_store->IsOpen() &&
+      conds.layer_tuning_json_path.empty()) {
+    std::optional<muon::conditions::IovRecord> iov;
+    std::string qerr;
+    if (conds.conditions_store->ResolveIovAt(
+            muon::conditions::kLayerTuningSubsystem, muon::conditions::kLayerTuningDefaultTag,
+            std::numeric_limits<std::int64_t>::max() / 2, iov, qerr) &&
+        iov.has_value()) {
+      muon::conditions::BlobRecord blob;
+      auto lt = std::make_shared<muon::conditions::LayerTuningProfilePayload>();
+      if (conds.conditions_store->GetBlob(iov->blob_sha256, blob, qerr) &&
+          muon::conditions::ParseLayerTuningProfileJson(blob.bytes, *lt, qerr)) {
+        conds.layer_tuning = std::move(lt);
+        if (conds.geometry) {
+          conds.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
+              conds.geometry->WithLayerTuning(*conds.layer_tuning));
+        }
+      }
+    }
+  }
+  for (const auto& cs_ptr : impl_->stages) {
+    if (cs_ptr && cs_ptr->stage) {
+      cs_ptr->stage->OnConditionsReloaded(conds);
+    }
+  }
+  return true;
 }
 
 std::vector<StageMetricsSnapshot> CompiledPipeline::MetricsSnapshots() const {
