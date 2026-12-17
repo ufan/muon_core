@@ -59,12 +59,17 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
       std::max<std::int64_t>(0, cfg.params.GetInt("burst_min_saturated_planes", 3)));
   burst_total_cluster_threshold_ = static_cast<std::size_t>(
       std::max<std::int64_t>(0, cfg.params.GetInt("burst_total_cluster_threshold", 192)));
+  max_open_dwell_ns_ = static_cast<std::uint64_t>(
+      std::max<std::int64_t>(0, cfg.params.GetInt("max_open_dwell_ms", 500))) *
+      1'000'000ULL;
   open_events_.clear();
   open_order_.clear();
   retired_set_.clear();
   retired_fifo_.clear();
   buffered_events_.clear();
   emitted_batches_ = 0U;
+  last_input_timestamp_ns_ = 0U;
+  last_emit_wall_ns_ = 0U;
   last_run_id_.clear();
   return in_slot_ != kInvalidSlotId && events_slot_ != kInvalidSlotId &&
          ev_clusters_slot_ != kInvalidSlotId;
@@ -96,12 +101,16 @@ bool TriggerEventBuilder::ProcessWindowed(const FrameLease& in_lease,
     }
     retired_set_.clear();
     retired_fifo_.clear();
+    last_emit_wall_ns_ = 0U;
   }
   if (!in_lease->run_id().empty()) {
     last_run_id_ = in_lease->run_id();
   }
-  if (in_lease->timestamp_ns() > 0U) {
-    last_input_timestamp_ns_ = in_lease->timestamp_ns();
+  constexpr std::uint64_t kMinUtcEpochNs = 946'684'800'000'000'000ULL;  // 2000-01-01T00:00:00Z
+  const std::uint64_t wall_ns = in_lease->timestamp_ns();
+  const bool is_utc_online = (wall_ns >= kMinUtcEpochNs) && (max_open_dwell_ns_ > 0U);
+  if (wall_ns > 0U) {
+    last_input_timestamp_ns_ = wall_ns;
   }
   const auto& in_clusters = in_lease->ConstColumn<Cluster1D>(in_slot_);
   for (const auto& c : in_clusters.rows()) {
@@ -117,6 +126,7 @@ bool TriggerEventBuilder::ProcessWindowed(const FrameLease& in_lease,
                      ? static_cast<std::uint64_t>(
                            std::llround(static_cast<double>(c.unwrapped_ticks) * tick_ns_))
                      : 0U;
+      oe.first_seen_wall_ns = is_utc_online ? wall_ns : 0U;
       it = open_events_.emplace(c.event_key, std::move(oe)).first;
       open_order_.push_back(c.event_key);
     }
@@ -131,20 +141,38 @@ bool TriggerEventBuilder::ProcessWindowed(const FrameLease& in_lease,
     oe.clusters.push_back(c);
   }
 
-  if (open_order_.size() > window_triggers_) {
-    std::vector<OpenEvent> ready;
-    while (open_order_.size() > window_triggers_) {
-      const std::uint64_t key = open_order_.front();
-      open_order_.pop_front();
-      MarkRetired(key);
-      auto it = open_events_.find(key);
-      if (it != open_events_.end()) {
-        ready.push_back(std::move(it->second));
-        open_events_.erase(it);
+  std::vector<OpenEvent> ready;
+  while (!open_order_.empty()) {
+    bool should_pop = (open_order_.size() > window_triggers_);
+    if (!should_pop && is_utc_online) {
+      auto front_it = open_events_.find(open_order_.front());
+      if (front_it != open_events_.end() && front_it->second.first_seen_wall_ns > 0U &&
+          wall_ns >= front_it->second.first_seen_wall_ns + max_open_dwell_ns_) {
+        should_pop = true;
       }
     }
-    if (!EmitEventBatches(ready, /*flush_partial=*/false, out_leases, ctx, error_out)) {
+    if (!should_pop) {
+      break;
+    }
+    const std::uint64_t key = open_order_.front();
+    open_order_.pop_front();
+    MarkRetired(key);
+    auto it = open_events_.find(key);
+    if (it != open_events_.end()) {
+      ready.push_back(std::move(it->second));
+      open_events_.erase(it);
+    }
+  }
+  const bool time_flush =
+      is_utc_online && (!ready.empty() || !buffered_events_.empty()) &&
+      (last_emit_wall_ns_ == 0U || wall_ns >= last_emit_wall_ns_ + max_open_dwell_ns_);
+  if (!ready.empty() || time_flush) {
+    const std::uint64_t before_emitted = emitted_batches_;
+    if (!EmitEventBatches(ready, /*flush_partial=*/time_flush, out_leases, ctx, error_out)) {
       return false;
+    }
+    if (is_utc_online && emitted_batches_ > before_emitted) {
+      last_emit_wall_ns_ = wall_ns;
     }
   }
   return true;

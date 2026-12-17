@@ -151,17 +151,24 @@ bool PlanarSpacePointBuilder::Configure(const StageConfig& cfg,
       effective_base_geom_ = std::make_shared<muon::conditions::DetectorGeometry>(
           base_geom_->WithInternalAlignment(payload, include_rot));
     }
-  } else if (overlay_dynamic_align && base_geom_ && conds.conditions_store &&
-             conds.conditions_store->IsOpen()) {
-    const auto bg = base_geom_;
+  } else if (overlay_dynamic_align && base_geom_) {
     const std::string align_tag =
         cfg.params.GetString("alignment_tag", muon::conditions::kDetectorAlignmentDefaultTag);
     align_iov_resolver_.Configure(
         conds.conditions_store, muon::conditions::kDetectorAlignmentSubsystem, align_tag,
-        [bg, include_rot](const muon::conditions::BlobRecord& blob,
-                          const muon::conditions::IovRecord& /*iov*/,
-                          muon::conditions::DetectorGeometry& geom_out,
-                          std::string& perr) -> bool {
+        [this, include_rot](const muon::conditions::BlobRecord& blob,
+                            const muon::conditions::IovRecord& /*iov*/,
+                            muon::conditions::DetectorGeometry& geom_out,
+                            std::string& perr) -> bool {
+          std::shared_ptr<const muon::conditions::DetectorGeometry> bg;
+          {
+            std::shared_lock<std::shared_mutex> lk(geom_mu_);
+            bg = base_geom_;
+          }
+          if (!bg) {
+            perr = "PlanarSpacePointBuilder missing base geometry";
+            return false;
+          }
           muon::conditions::DetectorAlignmentPayload payload;
           if (!muon::conditions::ParseDetectorAlignmentJson(blob.bytes, payload, perr)) {
             return false;
@@ -181,7 +188,12 @@ bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
   auto& sp_out = frame.MutableColumn<SpacePoint>(sp_slot_);
   sp_out.clear_keep_capacity();
 
-  const muon::conditions::DetectorGeometry* active_geom = effective_base_geom_.get();
+  std::shared_ptr<const muon::conditions::DetectorGeometry> local_base_geom;
+  {
+    std::shared_lock<std::shared_mutex> lk(geom_mu_);
+    local_base_geom = effective_base_geom_;
+  }
+  const muon::conditions::DetectorGeometry* active_geom = local_base_geom.get();
   std::shared_ptr<const muon::conditions::DetectorGeometry> iov_geom;
   if (align_iov_resolver_.enabled()) {
     std::int64_t query_ts = static_cast<std::int64_t>(frame.timestamp_ns());

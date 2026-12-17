@@ -193,7 +193,7 @@ bool GasGainNormalizer::Configure(const StageConfig& cfg,
           geom_ ? std::min(geom_->layer_count(), static_townsend_.layer_factors.size())
                 : static_townsend_.layer_factors.size();
       has_static_env_override_ = true;
-    } else if (conds.conditions_store != nullptr && conds.conditions_store->IsOpen()) {
+    } else {
       const double rt = ref_temperature_c_;
       const double rp = ref_pressure_kpa_;
       const double rv = ref_mesh_hv_v_;

@@ -38,6 +38,7 @@ class TriggerEventBuilder final : public muon::pipeline::IStage {
     std::uint64_t event_key{0};
     std::uint32_t trigger_id{0};
     std::uint64_t t0_ns{0};
+    std::uint64_t first_seen_wall_ns{0};
     std::vector<muon::edm::Cluster1D> clusters{};
   };
 
@@ -69,6 +70,8 @@ class TriggerEventBuilder final : public muon::pipeline::IStage {
   std::deque<OpenEvent> buffered_events_{};
   std::uint64_t emitted_batches_{0U};
   std::uint64_t last_input_timestamp_ns_{0U};
+  std::uint64_t max_open_dwell_ns_{500'000'000ULL};
+  std::uint64_t last_emit_wall_ns_{0U};
   std::string last_run_id_{};
 };
 

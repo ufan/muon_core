@@ -94,16 +94,14 @@ bool SiteFrameTransformer::Configure(const StageConfig& cfg,
   extrinsics_tag_ = cfg.params.GetString("extrinsics_tag", "default");
   transform_spacepoints_ = cfg.params.GetBool("transform_spacepoints", true);
   pose_iov_resolver_.Reset();
-  if (conds.conditions_store != nullptr && conds.conditions_store->IsOpen()) {
-    pose_iov_resolver_.Configure(
-        conds.conditions_store, extrinsics_subsystem_, extrinsics_tag_,
-        [](const muon::conditions::BlobRecord& blob,
-           const muon::conditions::IovRecord& /*iov*/,
-           SitePose6Dof& parsed_out,
-           std::string& perr) -> bool {
-          return ParseExtrinsicsPoseJson(blob.bytes, parsed_out, perr);
-        });
-  }
+  pose_iov_resolver_.Configure(
+      conds.conditions_store, extrinsics_subsystem_, extrinsics_tag_,
+      [](const muon::conditions::BlobRecord& blob,
+         const muon::conditions::IovRecord& /*iov*/,
+         SitePose6Dof& parsed_out,
+         std::string& perr) -> bool {
+        return ParseExtrinsicsPoseJson(blob.bytes, parsed_out, perr);
+      });
   return tracks_in_slot_ != kInvalidSlotId && tracks_out_slot_ != kInvalidSlotId;
 }
 
@@ -111,9 +109,14 @@ bool SiteFrameTransformer::ResolveSitePoseAt(std::uint64_t t0_ns,
                                              std::array<double, 3>& origin_mm_out,
                                              std::array<double, 3>& rot_deg_out,
                                              std::string& error_out) const {
-  if (geom_) {
-    origin_mm_out = geom_->site_origin_mm();
-    rot_deg_out = geom_->site_rotation_deg();
+  std::shared_ptr<const muon::conditions::DetectorGeometry> local_geom;
+  {
+    std::shared_lock<std::shared_mutex> lk(geom_mu_);
+    local_geom = geom_;
+  }
+  if (local_geom) {
+    origin_mm_out = local_geom->site_origin_mm();
+    rot_deg_out = local_geom->site_rotation_deg();
   } else {
     origin_mm_out = {0.0, 0.0, 0.0};
     rot_deg_out = {0.0, 0.0, 0.0};

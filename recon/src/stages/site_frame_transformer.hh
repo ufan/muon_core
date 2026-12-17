@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 
 #include "muon/conditions/cached_iov_resolver.hh"
@@ -35,6 +36,10 @@ class SiteFrameTransformer final : public muon::pipeline::IStage {
                              std::string& error_out) override;
 
   void OnConditionsReloaded(const muon::pipeline::ConditionsBundle& conds) override {
+    if (conds.geometry) {
+      std::unique_lock<std::shared_mutex> lk(geom_mu_);
+      geom_ = conds.geometry;
+    }
     if (conds.conditions_store && !pose_iov_resolver_.enabled()) {
       pose_iov_resolver_.SetStore(conds.conditions_store);
     } else {
@@ -56,6 +61,7 @@ class SiteFrameTransformer final : public muon::pipeline::IStage {
   muon::edm::SlotId tracks_in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId sp_out_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId tracks_out_slot_{muon::edm::kInvalidSlotId};
+  mutable std::shared_mutex geom_mu_{};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
   muon::conditions::CachedIovResolver<SitePose6Dof> pose_iov_resolver_{};
   std::string extrinsics_subsystem_{"station_extrinsics"};

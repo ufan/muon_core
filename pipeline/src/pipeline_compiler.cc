@@ -351,6 +351,7 @@ struct CompiledPipeline::Impl {
   std::unordered_map<std::string, std::shared_ptr<IDataSink>> sinks{};
   ITelemetrySink* telemetry_sink{nullptr};
   mutable std::mutex depot_mu{};
+  mutable std::mutex reload_mu{};
   std::vector<const muon::edm::FrameDepot*> active_readout_depots{};
   std::vector<const muon::edm::FrameDepot*> active_event_depots{};
   DepotStatsSnapshot last_depot_stats{};
@@ -432,6 +433,7 @@ void CompiledPipeline::SetTelemetrySink(ITelemetrySink* sink) {
 }
 
 bool CompiledPipeline::ReloadConditions(std::string& error_out) {
+  std::lock_guard<std::mutex> rlk(impl_->reload_mu);
   error_out.clear();
   auto& conds = impl_->conditions;
   if ((!conds.conditions_store || !conds.conditions_store->IsOpen()) &&
@@ -1057,7 +1059,9 @@ bool CompiledPipeline::Run(std::string& error_out) {
               lease->set_batch_id(bid);
               lease->set_seq_no(seq);
               lease->set_event_key(ekey);
-              lease->set_run_id(impl_->conditions.run_id);
+              if (!impl_->conditions.run_id.empty()) {
+                lease->set_run_id(impl_->conditions.run_id);
+              }
               CommitAllStagedSlots(*lease);
               lease->FreezeHeader();
               if (!sr_raw->loop) {

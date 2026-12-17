@@ -5,6 +5,10 @@ include(CTest)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
+if(UNIX AND NOT APPLE)
+  set(CMAKE_INSTALL_RPATH "$ORIGIN;$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+endif()
+
 find_package(Git QUIET)
 set(MUON_CORE_GIT_SHA "dev0000")
 if(Git_FOUND)

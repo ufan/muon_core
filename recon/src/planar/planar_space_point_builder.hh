@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 
 #include "muon/conditions/cached_iov_resolver.hh"
@@ -31,6 +32,11 @@ class PlanarSpacePointBuilder final : public muon::pipeline::IStage {
                              std::string& error_out) override;
 
   void OnConditionsReloaded(const muon::pipeline::ConditionsBundle& conds) override {
+    if (conds.geometry) {
+      std::unique_lock<std::shared_mutex> lk(geom_mu_);
+      base_geom_ = conds.geometry;
+      effective_base_geom_ = conds.geometry;
+    }
     if (conds.conditions_store && !align_iov_resolver_.enabled()) {
       align_iov_resolver_.SetStore(conds.conditions_store);
     } else {
@@ -46,6 +52,7 @@ class PlanarSpacePointBuilder final : public muon::pipeline::IStage {
   muon::edm::SlotId events_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId clusters_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId sp_slot_{muon::edm::kInvalidSlotId};
+  mutable std::shared_mutex geom_mu_{};
   std::shared_ptr<const muon::conditions::DetectorGeometry> base_geom_{};
   std::shared_ptr<const muon::conditions::DetectorGeometry> effective_base_geom_{};
   muon::conditions::CachedIovResolver<muon::conditions::DetectorGeometry> align_iov_resolver_{};

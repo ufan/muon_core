@@ -72,7 +72,7 @@ bool PedestalSubtractor::Configure(const StageConfig& cfg,
       return false;
     }
     use_static_csv_ = true;
-  } else if (conds.conditions_store != nullptr && conds.conditions_store->IsOpen()) {
+  } else {
     const float def_m = default_mean_;
     const float def_s = default_sigma_;
     const std::string ped_tag = cfg.params.GetString("pedestal_tag", "default");

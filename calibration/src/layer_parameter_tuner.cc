@@ -694,7 +694,13 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
       rep.ok = false;
       return rep;
     }
-    const std::int64_t valid_from = (opts.valid_from_utc_ns >= 0) ? opts.valid_from_utc_ns : 0;
+    const std::int64_t valid_from =
+        (opts.valid_from_utc_ns > 0)
+            ? opts.valid_from_utc_ns
+            : static_cast<std::int64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count());
     auto pub_payload = rep.payload;
     pub_payload.tuning_epoch_id = 0U;
     if (!muon::conditions::PublishLayerTuningProfileIov(

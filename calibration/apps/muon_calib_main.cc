@@ -879,6 +879,8 @@ int main(int argc, char** argv) {
       ->envname("MUON_CALIB_DEVICE_ID");
   cmd_extract->add_option("--campaign-id", extract_opt.cfg.campaign_id, "Campaign ID")
       ->envname("MUON_CALIB_CAMPAIGN_ID");
+  cmd_extract->add_option("--run-id", extract_opt.cfg.source_baseline_run_id_override,
+                          "Source baseline run ID");
   cmd_extract->add_option("--snapshot-id", extract_opt.cfg.snapshot_id, "Snapshot ID")
       ->envname("MUON_CALIB_SNAPSHOT_ID");
   cmd_extract->add_option("--threads", extract_opt.threads, "Worker thread count [1..64]")
@@ -1394,16 +1396,23 @@ int main(int argc, char** argv) {
         {"site_rotation_deg", {rot_deg[0], rot_deg[1], rot_deg[2]}},
     };
     const std::string payload_str = payload.dump(2);
+    const std::int64_t eff_valid_from =
+        (pose_valid_from > 0)
+            ? pose_valid_from
+            : static_cast<std::int64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count());
     std::string sha256;
     if (!store.PutBlob("station_extrinsics", payload_str, "{}", sha256, perr, "json",
-                       pose_valid_from)) {
+                       eff_valid_from)) {
       PrintErrorJson("publish-pose", "PutBlob failed: " + perr);
       return kExitFail;
     }
     muon::conditions::IovRecord iov{};
     iov.subsystem = "station_extrinsics";
     iov.tag = pose_iov_tag;
-    iov.valid_from_ns = pose_valid_from;
+    iov.valid_from_ns = eff_valid_from;
     if (pose_valid_to > 0) {
       iov.valid_to_ns = pose_valid_to;
     }
@@ -1421,7 +1430,7 @@ int main(int argc, char** argv) {
         {"tag", pose_iov_tag},
         {"iov_id", iov_id},
         {"blob_sha256", sha256},
-        {"valid_from_ns", pose_valid_from},
+        {"valid_from_ns", eff_valid_from},
         {"valid_to_ns", pose_valid_to},
         {"site_pose_6dof", payload["site_pose_6dof"]},
     };
