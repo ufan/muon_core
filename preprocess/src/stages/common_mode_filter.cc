@@ -129,7 +129,7 @@ bool CommonModeFilter::Process(BatchFrame& frame,
     }
 
     const std::size_t occ = end - pos;
-    const bool has_dut = geom_ && geom_->HasDutLayers();
+    const bool has_non_tracker = geom_ && (geom_->HasDutLayers() || geom_->HasDisabledLayers());
     bool is_dut_chip = false;
     bool has_calibrated_ped = false;
     std::size_t high_sn_count = 0U;
@@ -138,12 +138,12 @@ bool CommonModeFilter::Process(BatchFrame& frame,
       if ((d.flags & kCalibFlagPedFallback) == 0U) {
         has_calibrated_ped = true;
       }
-      if (has_dut && !is_dut_chip && cmap_) {
+      if (has_non_tracker && !is_dut_chip && cmap_) {
         const std::uint32_t eid =
             (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
         if (const auto* entry = cmap_->LookupByElecId(eid);
             entry != nullptr && entry->connected && entry->layer >= 0 &&
-            geom_->IsDutLayer(entry->layer)) {
+            (geom_->IsDutLayer(entry->layer) || geom_->IsDisabledLayer(entry->layer))) {
           is_dut_chip = true;
         }
       }

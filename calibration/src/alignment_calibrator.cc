@@ -212,6 +212,18 @@ bool CollectAlignmentSamplesForPass(
     if (!opts.dut_layers.empty()) {
       cfg.conditions.dut_layers = opts.dut_layers;
     }
+    if (!opts.disabled_layers.empty()) {
+      cfg.conditions.disabled_layers = opts.disabled_layers;
+    }
+    if (!opts.hot_mask_spec.empty()) {
+      cfg.conditions.hot_mask_spec = opts.hot_mask_spec;
+    }
+    if (opts.hot_strip_occupancy_limit > 0.0) {
+      cfg.conditions.hot_strip_occupancy_limit = opts.hot_strip_occupancy_limit;
+    }
+    if (!opts.clip_box.empty()) {
+      cfg.conditions.clip_box = opts.clip_box;
+    }
     if (opts.has_mount_rotation_deg) {
       cfg.conditions.has_mount_rotation_deg = true;
       cfg.conditions.mount_rotation_deg = opts.mount_rotation_deg;

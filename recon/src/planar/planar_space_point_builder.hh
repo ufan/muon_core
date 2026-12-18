@@ -59,6 +59,7 @@ class PlanarSpacePointBuilder final : public muon::pipeline::IStage {
   std::string alignment_mode_{"full_3d"};  // "full_3d" | "offset_only_2d" | "off"
   std::size_t max_pairs_per_layer_{64U};
   bool enforce_hitrange_{true};
+  std::string clip_box_{"readout"};  // "readout" | "fiducial" | "calib_core"
   bool emit_single_axis_points_{true};
   bool emit_single_axis_with_2d_{true};
   bool veto_coherent_bursts_{true};

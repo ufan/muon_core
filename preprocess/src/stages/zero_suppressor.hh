@@ -84,7 +84,10 @@ class ZeroSuppressor final : public muon::pipeline::IStage {
   bool passthrough_sparse_fallback_{true};
   double hot_strip_occupancy_limit_{0.0};
   std::size_t hot_strip_window_events_{1000U};
+  std::size_t hot_strip_min_events_{100U};
   std::size_t coherent_burst_seed_threshold_{48U};
+  std::unordered_set<std::uint32_t> static_masked_eids_{};
+  std::unordered_set<std::uint32_t> static_masked_dids_{};
   mutable std::mutex hot_mu_{};
   std::uint64_t hot_window_events_{0};
   std::unordered_map<std::uint32_t, std::uint64_t> hot_seed_counts_{};

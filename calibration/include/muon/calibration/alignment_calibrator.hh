@@ -25,6 +25,10 @@ struct AlignmentCalibrationOptions {
   std::string conditions_db_dir{};
   std::string contracts_dir{};
   std::vector<std::int8_t> dut_layers{};
+  std::vector<std::int8_t> disabled_layers{};
+  std::string hot_mask_spec{};
+  double hot_strip_occupancy_limit{0.0};
+  std::string clip_box{};
   bool has_mount_rotation_deg{false};
   std::array<double, 3> mount_rotation_deg{{0.0, 0.0, 0.0}};
   std::string trigger_reason{"manual_calibration"};

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -17,6 +18,8 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <unordered_map>
 #include <vector>
 
 #include <boost/histogram.hpp>
@@ -42,6 +45,7 @@
 #include "muon/io/data_sources.hh"
 #include "muon/io/edm_io.hh"
 #include "muon/io/mcap_io.hh"
+#include "muon/io/raw_stream_framer.hh"
 #include "muon/monitoring/monitoring_stages.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/pipeline/stage_registry.hh"
@@ -263,6 +267,21 @@ bool ParseMountRotationCsv(const std::string& csv,
   return true;
 }
 
+struct PipelineOverrides {
+  std::vector<std::int8_t> dut_layers{};
+  std::vector<std::int8_t> disabled_layers{};
+  bool has_mount_rot{false};
+  std::array<double, 3> mount_rot{{0.0, 0.0, 0.0}};
+  std::string hot_mask_spec{};
+  double hot_strip_occ_limit{0.0};
+  std::string clip_box{};
+
+  [[nodiscard]] bool Any() const noexcept {
+    return !dut_layers.empty() || !disabled_layers.empty() || has_mount_rot ||
+           !hot_mask_spec.empty() || hot_strip_occ_limit > 0.0 || !clip_box.empty();
+  }
+};
+
 int HandleRun(const std::string& config_path,
               const std::string& input_path,
               const std::string& input_aux_path,
@@ -277,7 +296,11 @@ int HandleRun(const std::string& config_path,
               const std::string& site_config_dir,
               const std::string& detector_model,
               const std::string& dut_layers_csv,
+              const std::string& disabled_layers_csv,
               const std::string& mount_rotation_csv,
+              const std::string& hot_mask_spec,
+              double hot_strip_occ_limit,
+              const std::string& clip_box,
               std::uint32_t workers,
               const std::vector<std::string>& cli_taps) {
   std::string err;
@@ -333,6 +356,7 @@ int HandleRun(const std::string& config_path,
     opts.override_metrics = m;
   }
   const auto parsed_dut = ParseDutLayersCsv(dut_layers_csv);
+  const auto parsed_disabled = ParseDutLayersCsv(disabled_layers_csv);
   bool has_mount_rot = false;
   std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
   if (!ParseMountRotationCsv(mount_rotation_csv, has_mount_rot, mount_rot, err)) {
@@ -340,7 +364,8 @@ int HandleRun(const std::string& config_path,
     return 1;
   }
   if (!site_config_dir.empty() || !detector_model.empty() || !parsed_dut.empty() ||
-      has_mount_rot) {
+      !parsed_disabled.empty() || has_mount_rot || !hot_mask_spec.empty() ||
+      hot_strip_occ_limit > 0.0 || !clip_box.empty()) {
     auto cb = cfg.conditions;
     if (!site_config_dir.empty()) {
       cb.site_config_dir = site_config_dir;
@@ -359,10 +384,23 @@ int HandleRun(const std::string& config_path,
       cb.dut_layers = parsed_dut;
       cb.geometry.reset();
     }
+    if (!parsed_disabled.empty()) {
+      cb.disabled_layers = parsed_disabled;
+      cb.geometry.reset();
+    }
     if (has_mount_rot) {
       cb.has_mount_rotation_deg = true;
       cb.mount_rotation_deg = mount_rot;
       cb.geometry.reset();
+    }
+    if (!hot_mask_spec.empty()) {
+      cb.hot_mask_spec = hot_mask_spec;
+    }
+    if (hot_strip_occ_limit > 0.0) {
+      cb.hot_strip_occupancy_limit = hot_strip_occ_limit;
+    }
+    if (!clip_box.empty()) {
+      cb.clip_box = clip_box;
     }
     opts.override_conditions = cb;
   }
@@ -757,9 +795,7 @@ bool CompileSingleFilePipeline(const std::string& config_path,
                                std::unique_ptr<muon::pipeline::CompiledPipeline>& pipe_out,
                                std::string& err_out,
                                bool for_alignment = false,
-                               const std::vector<std::int8_t>& dut_layers = {},
-                               bool has_mount_rot = false,
-                               const std::array<double, 3>& mount_rot = {{0.0, 0.0, 0.0}}) {
+                               const PipelineOverrides& ov = {}) {
   muon::pipeline::PipelineConfig cfg;
   if (!muon::pipeline::LoadPipelineConfigFromToml(config_path, cfg, err_out)) {
     return false;
@@ -797,7 +833,7 @@ bool CompileSingleFilePipeline(const std::string& config_path,
   muon::pipeline::CompileOptions opts;
   opts.until_stage = until_stage;
   if (!site_config_dir.empty() || !detector_model.empty() || !conditions_db_dir.empty() ||
-      !dut_layers.empty() || has_mount_rot) {
+      ov.Any()) {
     auto cb = cfg.conditions;
     if (!site_config_dir.empty()) {
       cb.site_config_dir = site_config_dir;
@@ -816,14 +852,27 @@ bool CompileSingleFilePipeline(const std::string& config_path,
       cb.conditions_db_path = conditions_db_dir;
       cb.conditions_store.reset();
     }
-    if (!dut_layers.empty()) {
-      cb.dut_layers = dut_layers;
+    if (!ov.dut_layers.empty()) {
+      cb.dut_layers = ov.dut_layers;
       cb.geometry.reset();
     }
-    if (has_mount_rot) {
-      cb.has_mount_rotation_deg = true;
-      cb.mount_rotation_deg = mount_rot;
+    if (!ov.disabled_layers.empty()) {
+      cb.disabled_layers = ov.disabled_layers;
       cb.geometry.reset();
+    }
+    if (ov.has_mount_rot) {
+      cb.has_mount_rotation_deg = true;
+      cb.mount_rotation_deg = ov.mount_rot;
+      cb.geometry.reset();
+    }
+    if (!ov.hot_mask_spec.empty()) {
+      cb.hot_mask_spec = ov.hot_mask_spec;
+    }
+    if (ov.hot_strip_occ_limit > 0.0) {
+      cb.hot_strip_occupancy_limit = ov.hot_strip_occ_limit;
+    }
+    if (!ov.clip_box.empty()) {
+      cb.clip_box = ov.clip_box;
     }
     opts.override_conditions = cb;
   }
@@ -847,7 +896,11 @@ int HandleAlign(const std::string& input_path,
                 const std::string& detector_model,
                 const std::string& conditions_db_dir,
                 const std::string& dut_layers_csv,
+                const std::string& disabled_layers_csv,
                 const std::string& mount_rotation_csv,
+                const std::string& hot_mask_spec,
+                double hot_strip_occ_limit,
+                const std::string& clip_box,
                 bool publish_conditions,
                 bool force_publish,
                 const std::string& trigger_reason,
@@ -860,6 +913,7 @@ int HandleAlign(const std::string& input_path,
     return 1;
   }
   const auto dut_layers = ParseDutLayersCsv(dut_layers_csv);
+  const auto disabled_layers = ParseDutLayersCsv(disabled_layers_csv);
   bool has_mount_rot = false;
   std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
   std::string err;
@@ -875,6 +929,10 @@ int HandleAlign(const std::string& input_path,
   opts.detector_model = detector_model;
   opts.conditions_db_dir = conditions_db_dir;
   opts.dut_layers = dut_layers;
+  opts.disabled_layers = disabled_layers;
+  opts.hot_mask_spec = hot_mask_spec;
+  opts.hot_strip_occupancy_limit = hot_strip_occ_limit;
+  opts.clip_box = clip_box;
   opts.has_mount_rotation_deg = has_mount_rot;
   opts.mount_rotation_deg = mount_rot;
   opts.trigger_reason = trigger_reason.empty() ? "manual_calibration" : trigger_reason;
@@ -999,12 +1057,153 @@ class MemoryTrackExportCollector final : public muon::pipeline::IDataSink {
   muon::edm::SlotId tr_slot_{muon::edm::kInvalidSlotId};
 };
 
+struct ExportTrackRow {
+  muon::edm::Track track{};
+  std::uint32_t file_index{0U};
+  std::string source_file{};
+  std::uint64_t utc_timestamp_ns{0U};
+  std::string timestamp_quality{"file_mtime_utc"};
+};
+
+std::string CsvEscape(std::string_view sv) {
+  if (sv.find_first_of(",\"\r\n") == std::string_view::npos) {
+    return std::string(sv);
+  }
+  std::string out;
+  out.reserve(sv.size() + 2U);
+  out.push_back('"');
+  for (char c : sv) {
+    if (c == '"') out.push_back('"');
+    out.push_back(c);
+  }
+  out.push_back('"');
+  return out;
+}
+
+std::uint64_t GetFileMtimeUtcNs(const std::string& path) noexcept {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) {
+    return 0U;
+  }
+  if (st.st_mtim.tv_sec < 0) return 0U;
+  return static_cast<std::uint64_t>(st.st_mtim.tv_sec) * 1000000000ULL +
+         static_cast<std::uint64_t>(std::max<long>(0L, st.st_mtim.tv_nsec));
+}
+
+bool ParseIso8601UtcNs(std::string_view sv, std::uint64_t& out_ns) noexcept {
+  // Supports YYYY-MM-DDTHH:MM:SS[Z] or YYYY-MM-DD HH:MM:SS[Z]
+  if (sv.size() < 19U) return false;
+  int yr = 0, mo = 0, dy = 0, hh = 0, mm = 0, ss = 0;
+  char sep = 0;
+  if (std::sscanf(std::string(sv.substr(0, 19)).c_str(), "%4d-%2d-%2d%c%2d:%2d:%2d", &yr, &mo,
+                  &dy, &sep, &hh, &mm, &ss) != 7) {
+    return false;
+  }
+  if (sep != 'T' && sep != 't' && sep != ' ') return false;
+  std::tm tm_val{};
+  tm_val.tm_year = yr - 1900;
+  tm_val.tm_mon = mo - 1;
+  tm_val.tm_mday = dy;
+  tm_val.tm_hour = hh;
+  tm_val.tm_min = mm;
+  tm_val.tm_sec = ss;
+  const std::time_t epoch_s = ::timegm(&tm_val);
+  if (epoch_s <= 0) return false;
+  out_ns = static_cast<std::uint64_t>(epoch_s) * 1000000000ULL;
+  return true;
+}
+
+bool LoadTimeManifestCsv(const std::string& path,
+                         std::unordered_map<std::string, std::uint64_t>& out_map,
+                         std::string& err) {
+  out_map.clear();
+  if (path.empty()) return true;
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) {
+    err = "failed to open --time-manifest file: " + path;
+    return false;
+  }
+  auto trim = [](std::string s) {
+    std::size_t b = 0U;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    std::size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1U]))) --e;
+    s = s.substr(b, e - b);
+    if (s.size() >= 2U && s.front() == '"' && s.back() == '"') {
+      s = s.substr(1U, s.size() - 2U);
+    }
+    return s;
+  };
+  auto split_csv = [&](const std::string& line) {
+    std::vector<std::string> cols;
+    std::stringstream ss(line);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+      cols.push_back(trim(item));
+    }
+    return cols;
+  };
+
+  std::string line;
+  int file_col = 0;
+  int ts_col = 1;
+  bool parsed_header = false;
+  while (std::getline(ifs, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    auto cols = split_csv(line);
+    if (cols.size() < 2U) continue;
+    if (!parsed_header) {
+      parsed_header = true;
+      bool is_header = false;
+      for (std::size_t i = 0U; i < cols.size(); ++i) {
+        std::string lo = cols[i];
+        std::transform(lo.begin(), lo.end(), lo.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lo == "source_file" || lo == "rel_path" || lo == "file" || lo == "filename" ||
+            lo == "path") {
+          file_col = static_cast<int>(i);
+          is_header = true;
+        } else if (lo == "start_utc_ns" || lo == "utc_timestamp_ns" || lo == "mtime_utc_ns" ||
+                   lo == "utc_ns" || lo == "start_utc" || lo == "mtime_utc" ||
+                   lo == "timestamp_utc_ns") {
+          ts_col = static_cast<int>(i);
+          is_header = true;
+        }
+      }
+      if (is_header) continue;
+    }
+    if (file_col >= static_cast<int>(cols.size()) || ts_col >= static_cast<int>(cols.size())) {
+      continue;
+    }
+    const std::string& key = cols[static_cast<std::size_t>(file_col)];
+    const std::string& val = cols[static_cast<std::size_t>(ts_col)];
+    if (key.empty() || val.empty()) continue;
+    std::uint64_t ts_ns = 0U;
+    if (!ParseIso8601UtcNs(val, ts_ns)) {
+      try {
+        ts_ns = std::stoull(val);
+        // Heuristic: if seconds (~1e9) or ms (~1e12), normalize to ns.
+        if (ts_ns > 1000000000ULL && ts_ns < 100000000000ULL) {
+          ts_ns *= 1000000000ULL;
+        } else if (ts_ns >= 1000000000000ULL && ts_ns < 1000000000000000ULL) {
+          ts_ns *= 1000000ULL;
+        }
+      } catch (...) {
+        err = "invalid timestamp '" + val + "' for '" + key + "' in --time-manifest";
+        return false;
+      }
+    }
+    out_map[key] = ts_ns;
+  }
+  return true;
+}
+
 bool WriteTracksArrowIpcFile(const std::string& out_path,
-                             const std::vector<muon::edm::Track>& tracks,
+                             const std::vector<ExportTrackRow>& rows,
                              std::string& err) {
   nanoarrow::UniqueSchema schema;
   ArrowSchemaInit(schema.get());
-  constexpr int64_t kCols = 15;
+  constexpr int64_t kCols = 19;
   if (ArrowSchemaSetTypeStruct(schema.get(), kCols) != NANOARROW_OK) {
     err = "ArrowSchemaSetTypeStruct failed";
     return false;
@@ -1029,6 +1228,10 @@ bool WriteTracksArrowIpcFile(const std::string& out_path,
       {"ndf", NANOARROW_TYPE_UINT16},
       {"n_planes", NANOARROW_TYPE_UINT16},
       {"quality_flags", NANOARROW_TYPE_UINT8},
+      {"file_index", NANOARROW_TYPE_UINT32},
+      {"source_file", NANOARROW_TYPE_STRING},
+      {"utc_timestamp_ns", NANOARROW_TYPE_UINT64},
+      {"timestamp_quality", NANOARROW_TYPE_STRING},
   };
   for (int64_t c = 0; c < kCols; ++c) {
     if (ArrowSchemaSetType(schema->children[c], kDefs[c].type) != NANOARROW_OK ||
@@ -1062,8 +1265,8 @@ bool WriteTracksArrowIpcFile(const std::string& out_path,
   }
 
   constexpr std::size_t kBatchSize = 65536U;
-  for (std::size_t start = 0; start < tracks.size(); start += kBatchSize) {
-    const std::size_t end = std::min(tracks.size(), start + kBatchSize);
+  for (std::size_t start = 0; start < rows.size(); start += kBatchSize) {
+    const std::size_t end = std::min(rows.size(), start + kBatchSize);
     nanoarrow::UniqueArray array;
     if (ArrowArrayInitFromSchema(array.get(), schema.get(), &aerr) != NANOARROW_OK ||
         ArrowArrayStartAppending(array.get()) != NANOARROW_OK) {
@@ -1071,7 +1274,8 @@ bool WriteTracksArrowIpcFile(const std::string& out_path,
       return false;
     }
     for (std::size_t i = start; i < end; ++i) {
-      const auto& t = tracks[i];
+      const auto& row = rows[i];
+      const auto& t = row.track;
       const double rmse_tot = std::hypot(t.rmse_x_mm, t.rmse_y_mm);
       const std::uint64_t n_planes =
           static_cast<std::uint64_t>(t.n_layers_x) + static_cast<std::uint64_t>(t.n_layers_y);
@@ -1090,6 +1294,15 @@ bool WriteTracksArrowIpcFile(const std::string& out_path,
       rc |= ArrowArrayAppendUInt(array->children[12], t.ndf);
       rc |= ArrowArrayAppendUInt(array->children[13], n_planes);
       rc |= ArrowArrayAppendUInt(array->children[14], t.quality_flags);
+      rc |= ArrowArrayAppendUInt(array->children[15], row.file_index);
+      rc |= ArrowArrayAppendString(
+          array->children[16],
+          ArrowStringView{row.source_file.data(), static_cast<int64_t>(row.source_file.size())});
+      rc |= ArrowArrayAppendUInt(array->children[17], row.utc_timestamp_ns);
+      rc |= ArrowArrayAppendString(
+          array->children[18],
+          ArrowStringView{row.timestamp_quality.data(),
+                          static_cast<int64_t>(row.timestamp_quality.size())});
       rc |= ArrowArrayFinishElement(array.get());
       if (rc != NANOARROW_OK) {
         err = "ArrowArrayAppend failed";
@@ -1129,7 +1342,15 @@ int HandleExport(const std::string& input_path,
                  const std::string& site_config_dir,
                  const std::string& detector_model,
                  const std::string& conditions_db_dir,
-                 const std::string& working_point = "all") {
+                 const std::string& working_point = "all",
+                 const std::string& dut_layers_csv = {},
+                 const std::string& disabled_layers_csv = {},
+                 const std::string& mount_rotation_csv = {},
+                 const std::string& hot_mask_spec = {},
+                 double hot_strip_occ_limit = 0.0,
+                 const std::string& clip_box = {},
+                 const std::string& time_manifest_csv = {},
+                 double tz_offset_hours = 0.0) {
   const auto t0 = std::chrono::steady_clock::now();
   const std::string cfg_path = ResolveDefaultTopologyConfig(config_path);
   const auto files = CollectInputFiles(input_path, 0U);
@@ -1154,28 +1375,138 @@ int HandleExport(const std::string& input_path,
     return 1;
   }
 
-  std::vector<muon::edm::Track> all_tracks;
   std::string err;
-  for (const auto& f : files) {
+  PipelineOverrides ov{};
+  ov.dut_layers = ParseDutLayersCsv(dut_layers_csv);
+  ov.disabled_layers = ParseDutLayersCsv(disabled_layers_csv);
+  if (!ParseMountRotationCsv(mount_rotation_csv, ov.has_mount_rot, ov.mount_rot, err)) {
+    std::cerr << "export error: " << err << "\n";
+    return 1;
+  }
+  ov.hot_mask_spec = hot_mask_spec;
+  ov.hot_strip_occ_limit = hot_strip_occ_limit;
+  ov.clip_box = clip_box;
+
+  std::unordered_map<std::string, std::uint64_t> time_manifest;
+  if (!LoadTimeManifestCsv(time_manifest_csv, time_manifest, err)) {
+    std::cerr << "export error: " << err << "\n";
+    return 1;
+  }
+
+  std::error_code rel_ec;
+  const std::filesystem::path base_in(input_path);
+  const bool input_is_dir = std::filesystem::is_directory(base_in, rel_ec);
+  const std::int64_t tz_offset_ns =
+      static_cast<std::int64_t>(std::llround(tz_offset_hours * 3600.0)) * 1000000000LL;
+  constexpr std::uint64_t kUtcEpochFloorNs = 1000000000000000000ULL;  // ~2001-09-09 UTC
+
+  std::vector<ExportTrackRow> all_rows;
+  nlohmann::json file_manifest_arr = nlohmann::json::array();
+  for (std::size_t fi = 0U; fi < files.size(); ++fi) {
+    const auto& f = files[fi];
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
     if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, conditions_db_dir,
-                                   "", pipe, err)) {
+                                   "", pipe, err, /*for_alignment=*/false, ov)) {
       std::cerr << "export compile error (" << f << "): " << err << "\n";
       return 1;
     }
-    auto sink = std::make_shared<MemoryTrackExportCollector>(all_tracks);
+    std::vector<muon::edm::Track> file_tracks;
+    auto sink = std::make_shared<MemoryTrackExportCollector>(file_tracks);
     if (!pipe->AttachSink("default", sink, err) || !pipe->Run(err)) {
       std::cerr << "export run error (" << f << "): " << err << "\n";
       return 1;
     }
+
+    const std::filesystem::path fp(f);
+    std::string rel_name = fp.filename().string();
+    if (input_is_dir) {
+      const auto r = std::filesystem::relative(fp, base_in, rel_ec);
+      if (!rel_ec && !r.empty()) {
+        rel_name = r.generic_string();
+      }
+    }
+    const std::string ext = fp.extension().string();
+    const bool is_native_container = (ext == ".mcap" || ext == ".edm");
+
+    // Determine per-file UTC anchor & quality precedence:
+    //   native_utc > manifest_utc > path_utc > file_mtime_utc
+    std::uint64_t manifest_base_ns = 0U;
+    bool has_manifest = false;
+    if (!time_manifest.empty()) {
+      if (auto it = time_manifest.find(rel_name); it != time_manifest.end()) {
+        manifest_base_ns = it->second;
+        has_manifest = true;
+      } else if (auto it2 = time_manifest.find(fp.filename().string()); it2 != time_manifest.end()) {
+        manifest_base_ns = it2->second;
+        has_manifest = true;
+      } else if (auto it3 = time_manifest.find(f); it3 != time_manifest.end()) {
+        manifest_base_ns = it3->second;
+        has_manifest = true;
+      }
+    }
+    const std::uint64_t path_raw_ns = muon::io::ParseRunStartUtcNsFromPath(f);
+    std::uint64_t path_utc_ns = 0U;
+    if (path_raw_ns > 0U) {
+      const std::int64_t adj = static_cast<std::int64_t>(path_raw_ns) - tz_offset_ns;
+      path_utc_ns = (adj > 0) ? static_cast<std::uint64_t>(adj) : 0U;
+    }
+    const std::uint64_t mtime_utc_ns = GetFileMtimeUtcNs(f);
+
+    std::uint64_t first_t0 = 0U;
+    bool has_first_t0 = false;
+    for (const auto& t : file_tracks) {
+      if (!has_first_t0 || t.t0_ns < first_t0) {
+        first_t0 = t.t0_ns;
+        has_first_t0 = true;
+      }
+    }
+
+    std::string file_quality = "file_mtime_utc";
+    std::uint64_t file_base_utc_ns = mtime_utc_ns;
+    if (is_native_container && has_first_t0 && first_t0 >= kUtcEpochFloorNs) {
+      file_quality = "native_utc";
+      file_base_utc_ns = first_t0;
+    } else if (has_manifest) {
+      file_quality = "manifest_utc";
+      file_base_utc_ns = manifest_base_ns;
+    } else if (path_utc_ns > 0U) {
+      file_quality = "path_utc";
+      file_base_utc_ns = path_utc_ns;
+    }
+
+    all_rows.reserve(all_rows.size() + file_tracks.size());
+    for (const auto& t : file_tracks) {
+      ExportTrackRow row{};
+      row.track = t;
+      row.file_index = static_cast<std::uint32_t>(fi);
+      row.source_file = rel_name;
+      if (is_native_container && t.t0_ns >= kUtcEpochFloorNs) {
+        row.utc_timestamp_ns = t.t0_ns;
+        row.timestamp_quality = "native_utc";
+      } else {
+        const std::uint64_t rel_ns =
+            (has_first_t0 && t.t0_ns >= first_t0) ? (t.t0_ns - first_t0) : 0U;
+        row.utc_timestamp_ns = file_base_utc_ns + rel_ns;
+        row.timestamp_quality = file_quality;
+      }
+      all_rows.push_back(std::move(row));
+    }
+    file_manifest_arr.push_back({
+        {"file_index", fi},
+        {"source_file", rel_name},
+        {"tracks_total", file_tracks.size()},
+        {"timestamp_quality", file_quality},
+        {"base_utc_ns", file_base_utc_ns},
+    });
   }
 
   std::size_t n_tier1_tight = 0U;
   std::size_t n_tier2_mva = 0U;
   std::size_t n_tier2_guarded = 0U;
-  std::vector<muon::edm::Track> tracks;
-  tracks.reserve(all_tracks.size());
-  for (const auto& t : all_tracks) {
+  std::vector<ExportTrackRow> rows;
+  rows.reserve(all_rows.size());
+  for (auto& r : all_rows) {
+    const auto& t = r.track;
     const bool p_t1 = muon::edm::TrackPassesTier1Tight(t.quality_flags);
     const bool p_t2 = muon::edm::TrackPassesTier2Mva(t.quality_flags);
     const bool p_gd = muon::edm::TrackPassesGuardedMva(t.quality_flags);
@@ -1185,13 +1516,14 @@ int HandleExport(const std::string& input_path,
     if (working_point == "tight" && !p_t1) continue;
     if (working_point == "mva" && !p_t2) continue;
     if (working_point == "mva_guarded" && !p_gd) continue;
-    tracks.push_back(t);
+    rows.push_back(std::move(r));
   }
 
   FineQuantileHist1D td_rmse(4000U, 0.0, 40.0);
   FineQuantileHist1D td_theta(1800U, 0.0, 90.0);
   std::size_t n_6p = 0U;
-  for (const auto& t : tracks) {
+  for (const auto& r : rows) {
+    const auto& t = r.track;
     td_rmse.update(std::hypot(t.rmse_x_mm, t.rmse_y_mm));
     td_theta.update(t.theta_deg);
     if (muon::edm::IsTrackFullPlane(t.quality_flags)) ++n_6p;
@@ -1210,16 +1542,20 @@ int HandleExport(const std::string& input_path,
       return 1;
     }
     ofs << "event_key,trigger_id,timestamp_ns,ref_z_mm,x0_mm,y0_mm,kx,ky,theta_deg,phi_deg,"
-           "rmse_mm,chi2,ndf,n_planes,quality_flags\n";
-    for (const auto& t : tracks) {
+           "rmse_mm,chi2,ndf,n_planes,quality_flags,file_index,source_file,utc_timestamp_ns,"
+           "timestamp_quality\n";
+    for (const auto& r : rows) {
+      const auto& t = r.track;
       ofs << t.event_key << ',' << t.trigger_id << ',' << t.t0_ns << ',' << t.ref_z_mm << ','
           << t.x0_mm << ',' << t.y0_mm << ',' << t.kx << ',' << t.ky << ',' << t.theta_deg << ','
           << t.phi_deg << ',' << std::hypot(t.rmse_x_mm, t.rmse_y_mm) << ',' << t.chi2 << ','
           << t.ndf << ',' << (t.n_layers_x + t.n_layers_y) << ','
-          << static_cast<unsigned>(t.quality_flags) << '\n';
+          << static_cast<unsigned>(t.quality_flags) << ',' << r.file_index << ','
+          << CsvEscape(r.source_file) << ',' << r.utc_timestamp_ns << ','
+          << r.timestamp_quality << '\n';
     }
   } else {
-    if (!WriteTracksArrowIpcFile(output_path, tracks, err)) {
+    if (!WriteTracksArrowIpcFile(output_path, rows, err)) {
       std::cerr << "export error: " << err << "\n";
       return 1;
     }
@@ -1236,16 +1572,17 @@ int HandleExport(const std::string& input_path,
       {"input", input_path},
       {"files_processed", files.size()},
       {"output", output_path},
-      {"rows_exported", tracks.size()},
+      {"rows_exported", rows.size()},
       {"six_plane_tracks", n_6p},
       {"tier1_tight_tracks", n_tier1_tight},
       {"tier2_mva_tracks", n_tier2_mva},
       {"tier2_guarded_tracks", n_tier2_guarded},
       {"bytes_written", bytes_written},
       {"elapsed_s", elapsed_s},
-      {"rmse_p50_mm", tracks.empty() ? 0.0 : td_rmse.get_quantile(0.5)},
-      {"rmse_p90_mm", tracks.empty() ? 0.0 : td_rmse.get_quantile(0.9)},
-      {"theta_p50_deg", tracks.empty() ? 0.0 : td_theta.get_quantile(0.5)},
+      {"rmse_p50_mm", rows.empty() ? 0.0 : td_rmse.get_quantile(0.5)},
+      {"rmse_p90_mm", rows.empty() ? 0.0 : td_rmse.get_quantile(0.9)},
+      {"theta_p50_deg", rows.empty() ? 0.0 : td_theta.get_quantile(0.5)},
+      {"files", std::move(file_manifest_arr)},
   };
   std::cout << j.dump(2) << '\n';
   return 0;
@@ -1343,7 +1680,12 @@ int HandleQc(const std::string& run_dir,
              const std::string& detector_model,
              const std::string& conditions_db_dir,
              const std::string& dut_layers_csv,
+             const std::string& disabled_layers_csv,
              const std::string& mount_rotation_csv,
+             const std::string& hot_mask_spec,
+             double hot_strip_occ_limit,
+             const std::string& clip_box,
+             const std::string& emit_hot_mask_csv,
              const std::string& qc_profile_name,
              bool include_histograms,
              bool list_components,
@@ -1468,20 +1810,22 @@ int HandleQc(const std::string& run_dir,
     return 1;
   }
 
-  const auto dut_layers = ParseDutLayersCsv(dut_layers_csv);
-  bool has_mount_rot = false;
-  std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
-  if (!ParseMountRotationCsv(mount_rotation_csv, has_mount_rot, mount_rot, err)) {
+  PipelineOverrides ov{};
+  ov.dut_layers = ParseDutLayersCsv(dut_layers_csv);
+  ov.disabled_layers = ParseDutLayersCsv(disabled_layers_csv);
+  if (!ParseMountRotationCsv(mount_rotation_csv, ov.has_mount_rot, ov.mount_rot, err)) {
     std::cerr << "qc error: " << err << "\n";
     return 1;
   }
+  ov.hot_mask_spec = hot_mask_spec;
+  ov.hot_strip_occ_limit = hot_strip_occ_limit;
+  ov.clip_box = clip_box;
   auto engine = std::make_shared<muon::qc::QcEngine>();
   bool engine_configured = false;
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
     if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, conditions_db_dir,
-                                   "", pipe, err, /*for_alignment=*/false, dut_layers,
-                                   has_mount_rot, mount_rot)) {
+                                   "", pipe, err, /*for_alignment=*/false, ov)) {
       std::cerr << "qc compile error (" << f << "): " << err << "\n";
       return 1;
     }
@@ -1530,6 +1874,24 @@ int HandleQc(const std::string& run_dir,
 
   engine->SetRunMetadata(manifest_run_id, run_dir, files.size(), 1U);
   const auto report = engine->BuildReport();
+  if (!emit_hot_mask_csv.empty()) {
+    const auto p_dir = std::filesystem::path(emit_hot_mask_csv).parent_path();
+    if (!p_dir.empty()) {
+      std::error_code mk_ec;
+      std::filesystem::create_directories(p_dir, mk_ec);
+    }
+    std::ofstream mfs(emit_hot_mask_csv, std::ios::out | std::ios::trunc);
+    if (!mfs.is_open()) {
+      std::cerr << "qc error: failed to open --emit-hot-mask '" << emit_hot_mask_csv << "'\n";
+      return 1;
+    }
+    mfs << "layer,axis,strip,occupancy,count,adm,chip,ch\n";
+    for (const auto& hs : report.hot_strips) {
+      mfs << static_cast<int>(hs.layer) << ',' << hs.axis << ',' << hs.strip << ','
+          << hs.occupancy << ',' << hs.count << ',' << hs.adm << ',' << hs.chip << ',' << hs.ch
+          << '\n';
+    }
+  }
   const std::string dumped = muon::qc::QcReportToJsonString(report, include_histograms);
   if (!output_json.empty()) {
     std::ofstream ofs(output_json, std::ios::out | std::ios::trunc);
@@ -1571,7 +1933,11 @@ int main(int argc, char** argv) {
   std::string run_site_config;
   std::string run_detector_model;
   std::string run_dut_layers;
+  std::string run_disabled_layers;
   std::string run_mount_rot;
+  std::string run_hot_mask;
+  double run_hot_occ_limit = 0.0;
+  std::string run_clip_box;
   std::uint32_t run_workers = 0U;
   std::vector<std::string> run_taps;
   cmd_run->add_option("--config", run_config, "Pipeline TOML recipe")
@@ -1599,8 +1965,17 @@ int main(int argc, char** argv) {
       ->envname("MUON_PIPE_DETECTOR");
   cmd_run->add_option("--dut-layers", run_dut_layers,
                       "Comma-separated DUT layer indices excluded from reference tracking (e.g. 3)");
+  cmd_run->add_option("--disable-layers", run_disabled_layers,
+                      "Comma-separated disabled/HV-off layer indices excluded from tracking and QC (e.g. 0)");
   cmd_run->add_option("--mount-rotation", run_mount_rot,
                       "Physical mount Euler rotation 'roll,pitch,yaw' in deg (overrides system.json; station_extrinsics IOV takes precedence)");
+  cmd_run->add_option("--hot-mask", run_hot_mask,
+                      "Explicit hot-strip mask CSV path or inline spec (layer:X|Y:strip[-strip] or adm:chip:ch)");
+  cmd_run->add_option("--hot-strip-occ-limit", run_hot_occ_limit,
+                      "Enable dynamic ZeroSuppressor hot-strip quarantine above occupancy limit (0=off, e.g. 0.05)");
+  cmd_run->add_option("--clip-box", run_clip_box,
+                      "Spatial clipping box in PlanarSpacePointBuilder (readout|fiducial|calib_core)")
+      ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
   cmd_run->add_option("--workers,-j", run_workers, "TBB worker threads (0=auto)")
       ->envname("MUON_PIPE_WORKERS");
   cmd_run->add_option("--tap", run_taps, "Intermediate tap spec `stage[:rate_hz[:out.jsonl]]`");
@@ -1647,7 +2022,11 @@ int main(int argc, char** argv) {
   std::string align_detector;
   std::string align_cond_db;
   std::string align_dut_layers;
+  std::string align_disabled_layers;
   std::string align_mount_rot;
+  std::string align_hot_mask;
+  double align_hot_occ_limit = 0.0;
+  std::string align_clip_box;
   std::string align_trigger_reason = "manual_calibration";
   bool align_publish = false;
   bool align_force_publish = false;
@@ -1661,8 +2040,17 @@ int main(int argc, char** argv) {
   cmd_align->add_option("--conditions-db", align_cond_db, "Conditions store directory for IOV publication");
   cmd_align->add_option("--dut-layers", align_dut_layers,
                         "Comma-separated DUT layer indices (pins all tracker layers to solve DUT pose)");
+  cmd_align->add_option("--disable-layers", align_disabled_layers,
+                        "Comma-separated disabled/HV-off layer indices excluded from alignment");
   cmd_align->add_option("--mount-rotation", align_mount_rot,
                         "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
+  cmd_align->add_option("--hot-mask", align_hot_mask,
+                        "Explicit hot-strip mask CSV path or inline spec");
+  cmd_align->add_option("--hot-strip-occ-limit", align_hot_occ_limit,
+                        "Dynamic hot-strip quarantine occupancy limit (0=off)");
+  cmd_align->add_option("--clip-box", align_clip_box,
+                        "Spatial clipping box (readout|fiducial|calib_core)")
+      ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
   cmd_align->add_flag("--publish-conditions", align_publish,
                       "Publish Shadow-Canary-qualified detector_alignment IOV to --conditions-db");
   cmd_align->add_flag("--force-publish", align_force_publish,
@@ -1682,6 +2070,14 @@ int main(int argc, char** argv) {
   std::string export_detector;
   std::string export_cond_db;
   std::string export_working_point = "all";
+  std::string export_dut_layers;
+  std::string export_disabled_layers;
+  std::string export_mount_rot;
+  std::string export_hot_mask;
+  double export_hot_occ_limit = 0.0;
+  std::string export_clip_box;
+  std::string export_time_manifest;
+  double export_tz_offset_hours = 0.0;
   cmd_export->add_option("-i,--input", export_input, "Input .mcap/.dat/.edm or dir")->required();
   cmd_export->add_option("-c,--config", export_config, "Pipeline TOML recipe (default T1_standard_muon.toml)");
   cmd_export->add_option("-o,--output", export_output, "Output .arrow or .csv path")->required();
@@ -1692,6 +2088,23 @@ int main(int argc, char** argv) {
   cmd_export->add_option("--working-point", export_working_point,
                          "Working-point filter (all|tight|mva|mva_guarded)")
       ->check(CLI::IsMember({"all", "tight", "mva", "mva_guarded"}));
+  cmd_export->add_option("--dut-layers", export_dut_layers,
+                         "Comma-separated DUT layer indices excluded from tracker fit");
+  cmd_export->add_option("--disable-layers", export_disabled_layers,
+                         "Comma-separated disabled/HV-off layer indices (enables degraded N-1 tracking)");
+  cmd_export->add_option("--mount-rotation", export_mount_rot,
+                         "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
+  cmd_export->add_option("--hot-mask", export_hot_mask,
+                         "Explicit hot-strip mask CSV path or inline spec");
+  cmd_export->add_option("--hot-strip-occ-limit", export_hot_occ_limit,
+                         "Dynamic hot-strip quarantine occupancy limit (0=off)");
+  cmd_export->add_option("--clip-box", export_clip_box,
+                         "Spatial clipping box (readout|fiducial|calib_core)")
+      ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
+  cmd_export->add_option("--time-manifest", export_time_manifest,
+                         "Optional CSV mapping source_file -> start_utc_ns/ISO-8601 UTC for legacy .dat archives");
+  cmd_export->add_option("--tz-offset-hours", export_tz_offset_hours,
+                         "Timezone offset in hours for path YYYYMMDD_HHMM fallback (e.g. 8 for UTC+8)");
 
   // 8. qc subcommand (Modular Muon::Qc automated soak / run QA scorecard)
   auto* cmd_qc = app.add_subcommand("qc", "Generate modular Muon::Qc QA scorecard over a run dir or MCAP file");
@@ -1702,7 +2115,12 @@ int main(int argc, char** argv) {
   std::string qc_detector;
   std::string qc_cond_db;
   std::string qc_dut_layers;
+  std::string qc_disabled_layers;
   std::string qc_mount_rot;
+  std::string qc_hot_mask;
+  double qc_hot_occ_limit = 0.0;
+  std::string qc_clip_box;
+  std::string qc_emit_hot_mask;
   std::string qc_profile = "open_sky_bench";
   bool qc_include_hist = false;
   bool qc_list_components = false;
@@ -1719,8 +2137,19 @@ int main(int argc, char** argv) {
   cmd_qc->add_option("--conditions-db", qc_cond_db, "Conditions store directory");
   cmd_qc->add_option("--dut-layers", qc_dut_layers,
                      "Comma-separated DUT layer indices for DutCalibrationQc (e.g. 3)");
+  cmd_qc->add_option("--disable-layers", qc_disabled_layers,
+                     "Comma-separated disabled/HV-off layer indices excluded from tracking and QC");
   cmd_qc->add_option("--mount-rotation", qc_mount_rot,
                      "Physical mount Euler rotation 'roll,pitch,yaw' in deg (overrides system.json; station_extrinsics IOV takes precedence)");
+  cmd_qc->add_option("--hot-mask", qc_hot_mask,
+                     "Explicit hot-strip mask CSV path or inline spec");
+  cmd_qc->add_option("--hot-strip-occ-limit", qc_hot_occ_limit,
+                     "Dynamic hot-strip quarantine occupancy limit (0=off)");
+  cmd_qc->add_option("--clip-box", qc_clip_box,
+                     "Spatial clipping box (readout|fiducial|calib_core)")
+      ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
+  cmd_qc->add_option("--emit-hot-mask", qc_emit_hot_mask,
+                     "Write detected hot strips above profile threshold to CSV for --hot-mask reuse");
   cmd_qc->add_option("--profile", qc_profile,
                      "QC profile preset or TOML path (field_target|open_sky_bench|tunnel_quiet|tunnel_excavating|canary_fast|mixed_testbench|dut_calibration_bench)");
   cmd_qc->add_flag("--include-histograms", qc_include_hist,
@@ -1782,6 +2211,7 @@ int main(int argc, char** argv) {
   std::string tune_neg_input;
   std::string tune_output;
   std::string tune_dut_layers;
+  std::string tune_disabled_layers;
   std::string tune_mount_rot;
   std::size_t tune_max_segs = 0U;
   muon::calib::LayerTuningOptions tune_opts{};
@@ -1795,8 +2225,23 @@ int main(int argc, char** argv) {
   cmd_tune->add_option("--conditions-db", tune_opts.conditions_db_dir, "Conditions store directory");
   cmd_tune->add_option("--dut-layers", tune_dut_layers,
                        "Comma-separated DUT layer indices (protects DUT from T1 aperture trimming)");
+  cmd_tune->add_option("--disable-layers", tune_disabled_layers,
+                       "Comma-separated disabled/HV-off layer indices excluded from tuning");
   cmd_tune->add_option("--mount-rotation", tune_mount_rot,
                        "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
+  cmd_tune->add_option("--hot-mask", tune_opts.hot_mask_spec,
+                       "Explicit hot-strip mask CSV path or inline spec");
+  cmd_tune->add_option("--hot-strip-occ-limit", tune_opts.hot_strip_occupancy_limit,
+                       "Dynamic hot-strip quarantine occupancy limit (0=off)");
+  cmd_tune->add_option("--clip-box", tune_opts.clip_box,
+                       "Spatial clipping box (readout|fiducial|calib_core)")
+      ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
+  cmd_tune->add_option("--max-top-strip-occ", tune_opts.max_top_strip_occupancy,
+                       "T5 gate max top-strip occupancy (default 0.15; <=0 disables)");
+  cmd_tune->add_option("--min-tag-probe-eff", tune_opts.min_tag_probe_eff,
+                       "T5 gate min tracker-layer Tag-and-Probe efficiency (default 0.50; <=0 disables)");
+  cmd_tune->add_option("--max-vertical-spike-frac", tune_opts.max_vertical_spike_fraction,
+                       "T5 gate max vertical-spike fraction theta<2deg (default 0.15; <=0 disables)");
   cmd_tune->add_option("--profile-id", tune_opts.profile_id, "Profile identifier");
   cmd_tune->add_option("--scorer-mode", tune_opts.scorer_mode,
                        "Recommended scorer/policy (analytic_baseline|gbdt_phys|gbdt_phys_guarded|dual_working_points|mlp_phys|svd_qda)");
@@ -1811,8 +2256,9 @@ int main(int argc, char** argv) {
   if (*cmd_run) {
     return HandleRun(run_config, run_input, run_input_aux, run_output, run_output_dir, run_until,
                      run_from, run_keep, run_plugins, run_metrics_out, run_metrics_mode,
-                     run_site_config, run_detector_model, run_dut_layers, run_mount_rot,
-                     run_workers, run_taps);
+                     run_site_config, run_detector_model, run_dut_layers, run_disabled_layers,
+                     run_mount_rot, run_hot_mask, run_hot_occ_limit, run_clip_box, run_workers,
+                     run_taps);
   }
   if (*cmd_cal) {
     return HandleCalibrate(cal_input, cal_output, cal_site_dir);
@@ -1839,18 +2285,23 @@ int main(int argc, char** argv) {
   }
   if (*cmd_align) {
     return HandleAlign(align_input, align_config, align_output, align_site, align_detector,
-                       align_cond_db, align_dut_layers, align_mount_rot, align_publish,
+                       align_cond_db, align_dut_layers, align_disabled_layers, align_mount_rot,
+                       align_hot_mask, align_hot_occ_limit, align_clip_box, align_publish,
                        align_force_publish, align_trigger_reason, align_iters, align_max_segs);
   }
   if (*cmd_export) {
     return HandleExport(export_input, export_config, export_output, export_fmt, export_site,
-                        export_detector, export_cond_db, export_working_point);
+                        export_detector, export_cond_db, export_working_point, export_dut_layers,
+                        export_disabled_layers, export_mount_rot, export_hot_mask,
+                        export_hot_occ_limit, export_clip_box, export_time_manifest,
+                        export_tz_offset_hours);
   }
   if (*cmd_qc) {
     return HandleQc(qc_run_dir, qc_config, qc_output, qc_site, qc_detector, qc_cond_db,
-                    qc_dut_layers, qc_mount_rot, qc_profile, qc_include_hist, qc_list_components,
-                    qc_max_segs, qc_auto_recalibrate, qc_calib_search_dirs, qc_max_calib_segs,
-                    qc_min_calib_tracks);
+                    qc_dut_layers, qc_disabled_layers, qc_mount_rot, qc_hot_mask,
+                    qc_hot_occ_limit, qc_clip_box, qc_emit_hot_mask, qc_profile, qc_include_hist,
+                    qc_list_components, qc_max_segs, qc_auto_recalibrate, qc_calib_search_dirs,
+                    qc_max_calib_segs, qc_min_calib_tracks);
   }
   if (*cmd_recal) {
     muon::qc::RegisterBuiltinQcComponents();
@@ -1898,6 +2349,7 @@ int main(int argc, char** argv) {
     tune_opts.config_path = ResolveDefaultTopologyConfig(tune_opts.config_path);
     tune_opts.input_files = CollectInputFiles(tune_input, tune_max_segs);
     tune_opts.dut_layers = ParseDutLayersCsv(tune_dut_layers);
+    tune_opts.disabled_layers = ParseDutLayersCsv(tune_disabled_layers);
     std::string m_err;
     if (!ParseMountRotationCsv(tune_mount_rot, tune_opts.has_mount_rotation_deg,
                                tune_opts.mount_rotation_deg, m_err)) {

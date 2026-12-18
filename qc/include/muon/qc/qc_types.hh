@@ -136,6 +136,17 @@ struct DutCalibrationSummary {
   std::uint32_t hot_strips_y{0U};
 };
 
+struct HotStripEntry {
+  std::int8_t layer{-1};
+  char axis{'-'};
+  std::int32_t strip{-1};
+  std::uint64_t count{0U};
+  double occupancy{0.0};
+  std::int16_t adm{-1};
+  std::int16_t chip{-1};
+  std::int16_t ch{-1};
+};
+
 struct QcProfile {
   std::string profile_id{"open_sky_bench"};
   std::string description{"Default open-sky / lab bench QC profile"};
@@ -242,6 +253,7 @@ struct QcReport {
   std::vector<PlaneEfficiencySummary> plane_efficiencies{};
   std::vector<LayerPullSummary> layer_pulls{};
   std::vector<DutCalibrationSummary> dut_calibrations{};
+  std::vector<HotStripEntry> hot_strips{};
   std::vector<QcCheckFinding> findings{};
   std::vector<muon::pipeline::ExportedHist1D> histograms_1d{};
   std::vector<muon::pipeline::ExportedHist2D> histograms_2d{};

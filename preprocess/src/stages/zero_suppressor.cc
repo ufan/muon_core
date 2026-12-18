@@ -1,7 +1,13 @@
 #include "stages/zero_suppressor.hh"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
 
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/flat_table.hh"
@@ -11,6 +17,149 @@
 #include "muon/pipeline/stage_registry.hh"
 
 namespace muon::preprocess {
+namespace {
+
+std::string TrimCopy(std::string_view sv) {
+  std::size_t b = 0U;
+  while (b < sv.size() && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+  std::size_t e = sv.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1U]))) --e;
+  return std::string(sv.substr(b, e - b));
+}
+
+bool ParseIntStrict(std::string_view sv, int& out) noexcept {
+  if (sv.empty()) return false;
+  int v = 0;
+  for (char c : sv) {
+    if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    v = v * 10 + (c - '0');
+  }
+  out = v;
+  return true;
+}
+
+bool ParseHotMaskToken(std::string_view raw_token,
+                       std::unordered_set<std::uint32_t>& eids,
+                       std::unordered_set<std::uint32_t>& dids,
+                       std::string& error_out) {
+  const std::string token = TrimCopy(raw_token);
+  if (token.empty()) return true;
+  const std::size_t c1 = token.find(':');
+  const std::size_t c2 = (c1 == std::string::npos) ? c1 : token.find(':', c1 + 1U);
+  if (c1 == std::string::npos || c2 == std::string::npos ||
+      token.find(':', c2 + 1U) != std::string::npos) {
+    error_out = "ZeroSuppressor invalid hot_mask entry '" + token +
+                "' (expected layer:X|Y:strip[-strip] or adm:chip:ch)";
+    return false;
+  }
+  const std::string p0 = TrimCopy(token.substr(0U, c1));
+  const std::string p1 = TrimCopy(token.substr(c1 + 1U, c2 - c1 - 1U));
+  const std::string p2 = TrimCopy(token.substr(c2 + 1U));
+  if (p1.size() == 1U && (p1[0] == 'X' || p1[0] == 'x' || p1[0] == 'Y' || p1[0] == 'y')) {
+    int layer = -1;
+    if (!ParseIntStrict(p0, layer) || layer < 0 || layer > 15) {
+      error_out = "ZeroSuppressor out-of-range hot_mask layer in '" + token + "'";
+      return false;
+    }
+    const char axis = (p1[0] == 'X' || p1[0] == 'x') ? 'X' : 'Y';
+    const std::size_t dash = p2.find('-');
+    int s0 = -1;
+    int s1 = -1;
+    if (dash == std::string::npos) {
+      if (!ParseIntStrict(p2, s0) || s0 < 0 || s0 > 4095) {
+        error_out = "ZeroSuppressor out-of-range hot_mask strip in '" + token + "'";
+        return false;
+      }
+      s1 = s0;
+    } else {
+      if (!ParseIntStrict(TrimCopy(p2.substr(0U, dash)), s0) ||
+          !ParseIntStrict(TrimCopy(p2.substr(dash + 1U)), s1) ||
+          s0 < 0 || s1 < s0 || s1 > 4095) {
+        error_out = "ZeroSuppressor invalid hot_mask strip range in '" + token + "'";
+        return false;
+      }
+    }
+    for (int s = s0; s <= s1; ++s) {
+      dids.insert(muon::edm::MakeDetId32(layer, axis, s));
+    }
+    return true;
+  }
+
+  int adm = -1, chip = -1, ch = -1;
+  if (!ParseIntStrict(p0, adm) || !ParseIntStrict(p1, chip) || !ParseIntStrict(p2, ch) ||
+      adm < 0 || adm > 7 || chip < 0 || chip > 23 || ch < 0 || ch > 127) {
+    error_out = "ZeroSuppressor out-of-range hot_mask adm:chip:ch in '" + token + "'";
+    return false;
+  }
+  eids.insert(muon::edm::MakeFx3ElecId(static_cast<std::uint8_t>(adm),
+                                       static_cast<std::uint8_t>(chip),
+                                       static_cast<std::uint8_t>(ch)));
+  return true;
+}
+
+bool LoadHotMaskSpec(const std::string& spec,
+                     std::unordered_set<std::uint32_t>& eids,
+                     std::unordered_set<std::uint32_t>& dids,
+                     std::string& error_out) {
+  const std::string trimmed = TrimCopy(spec);
+  if (trimmed.empty()) return true;
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(trimmed, ec)) {
+    std::ifstream ifs(trimmed);
+    if (!ifs.is_open()) {
+      error_out = "ZeroSuppressor failed to open hot_mask file: " + trimmed;
+      return false;
+    }
+    std::string line;
+    bool header_checked = false;
+    while (std::getline(ifs, line)) {
+      const std::size_t hash = line.find('#');
+      if (hash != std::string::npos) line.resize(hash);
+      const std::string t = TrimCopy(line);
+      if (t.empty()) continue;
+      if (!header_checked) {
+        header_checked = true;
+        std::string lower = t;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower.find("layer") != std::string::npos || lower.find("adm") != std::string::npos) {
+          continue;
+        }
+      }
+      if (t.find(':') != std::string::npos) {
+        if (!ParseHotMaskToken(t, eids, dids, error_out)) return false;
+      } else {
+        std::vector<std::string> cols;
+        std::stringstream ss(t);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+          cols.push_back(TrimCopy(item));
+        }
+        if (cols.size() < 3U) {
+          error_out = "ZeroSuppressor invalid hot_mask CSV row: '" + t + "'";
+          return false;
+        }
+        const std::string tok = cols[0] + ":" + cols[1] + ":" + cols[2];
+        if (!ParseHotMaskToken(tok, eids, dids, error_out)) return false;
+      }
+    }
+    return true;
+  }
+
+  std::size_t pos = 0U;
+  while (pos < trimmed.size()) {
+    const std::size_t comma = trimmed.find(',', pos);
+    const std::string_view tok = (comma == std::string::npos)
+                                     ? std::string_view(trimmed).substr(pos)
+                                     : std::string_view(trimmed).substr(pos, comma - pos);
+    if (!ParseHotMaskToken(tok, eids, dids, error_out)) return false;
+    if (comma == std::string::npos) break;
+    pos = comma + 1U;
+  }
+  return true;
+}
+
+}  // namespace
 
 using namespace muon::edm;
 using namespace muon::pipeline;
@@ -63,12 +212,21 @@ bool ZeroSuppressor::Configure(const StageConfig& cfg,
   dense_chip_occupancy_ = static_cast<std::size_t>(
       std::max<std::int64_t>(16, cfg.params.GetInt("dense_chip_occupancy", 96)));
   passthrough_sparse_fallback_ = cfg.params.GetBool("passthrough_sparse_fallback", true);
-  hot_strip_occupancy_limit_ =
-      std::max(0.0, cfg.params.GetDouble("hot_strip_occupancy_limit", 0.0));
+  hot_strip_occupancy_limit_ = std::max(
+      0.0, cfg.params.GetDouble("hot_strip_occupancy_limit", conds.hot_strip_occupancy_limit));
   hot_strip_window_events_ = static_cast<std::size_t>(
       std::max<std::int64_t>(100, cfg.params.GetInt("hot_strip_window_events", 1000)));
+  hot_strip_min_events_ = static_cast<std::size_t>(
+      std::max<std::int64_t>(20, cfg.params.GetInt("hot_strip_min_events", 100)));
   coherent_burst_seed_threshold_ = static_cast<std::size_t>(
       std::max<std::int64_t>(16, cfg.params.GetInt("coherent_burst_seed_threshold", 48)));
+  static_masked_eids_.clear();
+  static_masked_dids_.clear();
+  const std::string hot_mask_spec = cfg.params.GetString("hot_mask", conds.hot_mask_spec);
+  if (!hot_mask_spec.empty() &&
+      !LoadHotMaskSpec(hot_mask_spec, static_masked_eids_, static_masked_dids_, error_out)) {
+    return false;
+  }
   {
     std::lock_guard<std::mutex> lk(hot_mu_);
     hot_window_events_ = 0;
@@ -137,6 +295,21 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
     return LayerThresholds{seed_sn_, neighbor_sn_, min_signal_adc_};
   };
 
+  auto is_static_masked = [&](std::uint32_t eid,
+                              const muon::conditions::ChannelMappingEntry* entry) noexcept -> bool {
+    if (!static_masked_eids_.empty() && static_masked_eids_.count(eid) > 0U) {
+      return true;
+    }
+    if (!static_masked_dids_.empty() && entry != nullptr && entry->connected &&
+        entry->layer >= 0 && entry->strip >= 0) {
+      const std::uint32_t did = MakeDetId32(entry->layer, entry->axis, entry->strip);
+      if (static_masked_dids_.count(did) > 0U) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   std::unordered_set<std::uint32_t> local_quarantined;
   if (hot_strip_occupancy_limit_ > 0.0) {
     scratch.event_keys.clear();
@@ -149,12 +322,16 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       const std::uint32_t eid =
           (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
       LayerThresholds th{seed_sn_, neighbor_sn_, min_signal_adc_};
+      const muon::conditions::ChannelMappingEntry* entry = nullptr;
       if (cmap_) {
-        const auto* entry = cmap_->LookupByElecId(eid);
+        entry = cmap_->LookupByElecId(eid);
         if (entry == nullptr || !entry->connected) {
           continue;
         }
         th = thresholds_for_layer(entry->layer);
+      }
+      if (is_static_masked(eid, entry)) {
+        continue;
       }
       const bool sparse_fb = is_sparse_hw_zs_fallback(d, eid);
       const float eff_seed_sn = sparse_fb ? std::min(th.seed_sn, 2.5f) : th.seed_sn;
@@ -191,7 +368,7 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
         }
         p = q;
       }
-      if (hot_window_events_ >= 100U) {
+      if (hot_window_events_ >= hot_strip_min_events_) {
         const double denom = static_cast<double>(hot_window_events_);
         for (const auto& kv : hot_seed_counts_) {
           if (static_cast<double>(kv.second) / denom >= hot_strip_occupancy_limit_) {
@@ -239,6 +416,9 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       if (entry == nullptr || !entry->connected || entry->layer < 0 || entry->strip < 0) {
         continue;
       }
+      if (is_static_masked(eid, entry)) {
+        continue;
+      }
       const auto th = thresholds_for_layer(entry->layer);
       const float eff_seed_sn = sparse_fb ? std::min(th.seed_sn, 2.5f) : th.seed_sn;
       if (d.signal_adc < th.min_signal_adc || d.sn_ratio < eff_seed_sn) {
@@ -247,6 +427,9 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       const std::uint32_t did = MakeDetId32(entry->layer, entry->axis, entry->strip);
       scratch.det_seeds.push_back(SeedKey{d.event_key, did});
     } else {
+      if (is_static_masked(eid, nullptr)) {
+        continue;
+      }
       const float eff_seed_sn = sparse_fb ? std::min(seed_sn_, 2.5f) : seed_sn_;
       if (d.signal_adc < min_signal_adc_ || d.sn_ratio < eff_seed_sn) {
         continue;
@@ -296,7 +479,12 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       if (entry == nullptr || !entry->connected || entry->layer < 0 || entry->strip < 0) {
         continue;
       }
+      if (is_static_masked(eid, entry)) {
+        continue;
+      }
       th = thresholds_for_layer(entry->layer);
+    } else if (is_static_masked(eid, nullptr)) {
+      continue;
     }
     const bool sparse_fb = is_sparse_hw_zs_fallback(d, eid);
     const float eff_seed_sn = sparse_fb ? std::min(th.seed_sn, 2.5f) : th.seed_sn;

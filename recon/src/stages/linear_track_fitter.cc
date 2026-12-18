@@ -115,11 +115,13 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
     // Group SpacePoints by layer sorted by layer Z descending.
     std::map<std::int8_t, std::vector<const SpacePoint*>> per_layer;
     const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
+    const bool filter_disabled = geom_ && geom_->HasDisabledLayers();
     std::uint32_t ev_max_plane_mult = 1U;
     std::size_t ev_n_2d_anchors = 0U;
     for (const auto& sp : slice) {
-      if (filter_dut && sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
-          geom_->IsDutLayer(sp.layer)) {
+      if (sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
+          ((filter_dut && geom_->IsDutLayer(sp.layer)) ||
+           (filter_disabled && geom_->IsDisabledLayer(sp.layer)))) {
         continue;
       }
       ev_max_plane_mult =

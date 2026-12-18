@@ -458,16 +458,16 @@ class StripHealthQc final : public IQcComponent {
     clusters_slot_ = schema.FindSlot("event.clusters");
     if (clusters_slot_ == kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
     geom_ = conds.geometry;
+    cmap_ = conds.channel_map;
     strip_counts_.clear();
     return true;
   }
 
   void Observe(const BatchFrame& frame) override {
-    const bool has_dut = geom_ && geom_->HasDutLayers();
     if (hits_slot_ != kInvalidSlotId && frame.SlotWritten(hits_slot_)) {
       const auto& hits = frame.ConstColumn<StripHit>(hits_slot_);
       for (const auto& h : hits.rows()) {
-        if (has_dut && geom_->IsDutLayer(h.layer)) continue;
+        if (geom_ && !geom_->IsTrackerLayer(h.layer)) continue;
         const std::uint64_t key =
             (static_cast<std::uint64_t>(static_cast<std::uint8_t>(h.layer)) << 24U) |
             (static_cast<std::uint64_t>(static_cast<std::uint8_t>(h.axis)) << 16U) |
@@ -479,7 +479,7 @@ class StripHealthQc final : public IQcComponent {
     if (clusters_slot_ != kInvalidSlotId && frame.SlotWritten(clusters_slot_)) {
       const auto& cls = frame.ConstColumn<Cluster1D>(clusters_slot_);
       for (const auto& c : cls.rows()) {
-        if (has_dut && geom_->IsDutLayer(c.layer)) continue;
+        if (geom_ && !geom_->IsTrackerLayer(c.layer)) continue;
         const int strip = std::max(0, static_cast<int>(std::lround(c.centroid_strip)));
         const std::uint64_t key =
             (static_cast<std::uint64_t>(static_cast<std::uint8_t>(c.layer)) << 24U) |
@@ -492,10 +492,42 @@ class StripHealthQc final : public IQcComponent {
 
   void Evaluate(const QcEvalContext& ctx, QcReport& report) const override {
     std::uint64_t max_c = 0U;
-    for (const auto& [_, cnt] : strip_counts_) {
-      if (cnt > max_c) max_c = cnt;
-    }
     const double denom = static_cast<double>(std::max<std::uint64_t>(1U, ctx.total_events));
+    std::vector<HotStripEntry> hot_list;
+    for (const auto& [key, cnt] : strip_counts_) {
+      if (cnt > max_c) max_c = cnt;
+      const double occ = static_cast<double>(cnt) / denom;
+      if (occ > ctx.profile->max_top_strip_occupancy) {
+        HotStripEntry e{};
+        e.layer = static_cast<std::int8_t>((key >> 24U) & 0xFFU);
+        e.axis = static_cast<char>((key >> 16U) & 0xFFU);
+        e.strip = static_cast<std::int32_t>(key & 0xFFFFU);
+        e.count = cnt;
+        e.occupancy = occ;
+        if (cmap_) {
+          for (const auto& cm : cmap_->PlaneChannels(e.layer, e.axis)) {
+            if (cm.strip == e.strip) {
+              e.adm = cm.adm;
+              e.chip = cm.chip;
+              e.ch = cm.ch;
+              break;
+            }
+          }
+        }
+        hot_list.push_back(e);
+      }
+    }
+    std::sort(hot_list.begin(), hot_list.end(),
+              [](const HotStripEntry& a, const HotStripEntry& b) noexcept {
+                if (a.occupancy != b.occupancy) return a.occupancy > b.occupancy;
+                if (a.layer != b.layer) return a.layer < b.layer;
+                if (a.axis != b.axis) return a.axis < b.axis;
+                return a.strip < b.strip;
+              });
+    if (hot_list.size() > 256U) {
+      hot_list.resize(256U);
+    }
+    report.hot_strips = std::move(hot_list);
     const double top_occ = static_cast<double>(max_c) / denom;
     report.top_strip_occupancy = top_occ;
     report.hot_strip_ok = (top_occ <= ctx.profile->max_top_strip_occupancy);
@@ -525,6 +557,7 @@ class StripHealthQc final : public IQcComponent {
   SlotId hits_slot_{kInvalidSlotId};
   SlotId clusters_slot_{kInvalidSlotId};
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::shared_ptr<const muon::conditions::ChannelMap> cmap_{};
   std::unordered_map<std::uint64_t, std::uint64_t> strip_counts_{};
 };
 
@@ -594,18 +627,17 @@ class PlaneClusterQc final : public IQcComponent {
     std::vector<double> occ_bins;
     occ_bins.reserve(n_layers_ * 2U);
 
-    const bool has_dut = geom_ && geom_->HasDutLayers();
     double min_area_cm2 = std::numeric_limits<double>::max();
     if (ctx.profile->area_normalize_plane_balance && geom_ && geom_->layer_count() > 0U) {
       for (const auto& lg : geom_->layers()) {
-        if (has_dut && lg.role == muon::conditions::LayerRole::kDut) continue;
+        if (lg.role != muon::conditions::LayerRole::kTracker) continue;
         const double a = (lg.size_x_mm * lg.size_y_mm) / 100.0;
         if (a > 1.0) min_area_cm2 = std::min(min_area_cm2, a);
       }
     }
 
     for (std::size_t l = 0U; l < n_layers_; ++l) {
-      const bool is_dut = has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l));
+      const bool is_dut = geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l));
       double area_scale = 1.0;
       if (ctx.profile->area_normalize_plane_balance && geom_ && l < geom_->layer_count()) {
         const auto& lg = geom_->layers()[l];
@@ -756,16 +788,15 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
       const std::vector<const Cluster1D*>* ev_cls =
           (cl_it != cl_by_ev.end()) ? &cl_it->second : nullptr;
 
-      const bool has_dut = geom_ && geom_->HasDutLayers();
       for (std::size_t probe = 0U; probe < n_layers_; ++probe) {
+        if (geom_ && geom_->IsDisabledLayer(static_cast<std::int8_t>(probe))) continue;
         std::vector<const SpacePoint*> tag_pts;
         tag_pts.reserve(n_layers_ - 1U);
         bool clean_tag = true;
         for (std::size_t l = 0U; l < n_layers_; ++l) {
           if (l == probe) continue;
-          // When DUT layers exist, tag strictly on tracker layers so DUT HV-off/misalignment
-          // never suppresses tracker Tag-and-Probe tags.
-          if (has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
+          // Tag strictly on active tracker layers (exclude DUT and disabled layers).
+          if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
           const SpacePoint* tag = SelectCleanTagPoint(by_l[l], geom_.get(), l);
           if (tag == nullptr) {
             clean_tag = false;
@@ -897,9 +928,9 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
     std::uint64_t min_tags = std::numeric_limits<std::uint64_t>::max();
     std::size_t evaluated_layers = 0U;
 
-    const bool has_dut = geom_ && geom_->HasDutLayers();
     for (std::size_t l = 0U; l < n_layers_; ++l) {
-      const bool is_dut = has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l));
+      if (geom_ && geom_->IsDisabledLayer(static_cast<std::int8_t>(l))) continue;
+      const bool is_dut = geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l));
       const auto& acc = stats_[l];
       if (!is_dut) {
         min_tags = std::min(min_tags, acc.tags_2d);
@@ -1153,7 +1184,7 @@ class TrackingStatisticalQc final : public IQcComponent {
         if (!is_full) continue;
         bool all_found = true;
         for (std::size_t l = 0U; l < n_layers_; ++l) {
-          if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
+          if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
           if (best_sp_scratch_[l] == nullptr) {
             all_found = false;
             break;
@@ -1162,7 +1193,7 @@ class TrackingStatisticalQc final : public IQcComponent {
         if (!all_found) continue;
         const double cos_theta = 1.0 / std::sqrt(1.0 + tr.kx * tr.kx + tr.ky * tr.ky);
         for (std::size_t l = 0U; l < n_layers_; ++l) {
-          if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
+          if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
           const SpacePoint* sp = best_sp_scratch_[l];
           // Restrict on-track 2D avalanche MIP charge & pulls strictly to full-plane tracks inside
           // calib_core_box_mm (matching CosmicTrackAligner & LayerParameterTuner T2/T3) so perimeter
@@ -1350,7 +1381,7 @@ class TrackingStatisticalQc final : public IQcComponent {
     double worst_pull_sigma = 1.0;
     std::uint64_t min_pull_n = std::numeric_limits<std::uint64_t>::max();
     for (std::size_t l = 0U; l < n_layers_; ++l) {
-      if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
+      if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
       auto& lp = report.layer_pulls[l];
       lp.entries_x = pulls_x_[l].size();
       lp.entries_y = pulls_y_[l].size();
@@ -1613,7 +1644,7 @@ class AlignmentResidualQc final : public IQcComponent {
       }
       bool all_found = true;
       for (std::size_t l = 0U; l < n_layers_; ++l) {
-        if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
+        if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
         if (best_sp[l] == nullptr) {
           all_found = false;
           break;
@@ -1621,7 +1652,7 @@ class AlignmentResidualQc final : public IQcComponent {
       }
       if (!all_found) continue;
       for (std::size_t l = 0U; l < n_layers_; ++l) {
-        if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
+        if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
         const SpacePoint* sp = best_sp[l];
         if (geom_) {
           double lx = sp->x_mm;
@@ -1653,7 +1684,7 @@ class AlignmentResidualQc final : public IQcComponent {
     double max_abs_res = 0.0;
     std::uint64_t min_cnt = std::numeric_limits<std::uint64_t>::max();
     for (std::size_t l = 0U; l < n_layers_; ++l) {
-      if (has_dut_ && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
+      if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
       const auto& lp = profiles_[l];
       const std::uint64_t n = static_cast<std::uint64_t>(lp.res_x_mean.count());
       min_cnt = std::min(min_cnt, n);
@@ -1817,13 +1848,12 @@ class AngularExposureQc final : public IQcComponent {
     double wy = 400.0;
     double height_mm = 300.0;
     if (geom_ && geom_->layer_count() >= 2U) {
-      const bool has_dut = geom_->HasDutLayers();
       double z_min = std::numeric_limits<double>::max();
       double z_max = std::numeric_limits<double>::lowest();
       double min_sx = std::numeric_limits<double>::max();
       double min_sy = std::numeric_limits<double>::max();
       for (const auto& lg : geom_->layers()) {
-        if (has_dut && lg.role == muon::conditions::LayerRole::kDut) continue;
+        if (lg.role != muon::conditions::LayerRole::kTracker) continue;
         z_min = std::min(z_min, lg.z_mm);
         z_max = std::max(z_max, lg.z_mm);
         min_sx = std::min(min_sx, lg.size_x_mm);

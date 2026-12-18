@@ -48,8 +48,9 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
   max_retired_keys_ = std::max<std::size_t>(4096U, window_triggers_ * 8U);
   geom_ = conds.geometry;
   expected_layers_ = conds.geometry
-                         ? (conds.geometry->HasDutLayers() ? conds.geometry->TrackerLayerCount()
-                                                           : conds.geometry->layer_count())
+                         ? ((conds.geometry->HasDutLayers() || conds.geometry->HasDisabledLayers())
+                                ? conds.geometry->TrackerLayerCount()
+                                : conds.geometry->layer_count())
                          : 3U;
   burst_plane_cluster_threshold_ = static_cast<std::size_t>(
       std::max<std::int64_t>(0, cfg.params.GetInt("burst_plane_cluster_threshold", 20)));
@@ -296,7 +297,7 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
         status |= kEventStatusPartialWindow;
       }
 
-      const bool has_dut = geom_ && geom_->HasDutLayers();
+      const bool has_non_tracker = geom_ && (geom_->HasDutLayers() || geom_->HasDisabledLayers());
       const std::size_t eff_cl_thr =
           has_ped_fallback ? (burst_plane_cluster_threshold_ * 2U) : burst_plane_cluster_threshold_;
       const std::size_t eff_st_thr =
@@ -304,7 +305,9 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
       std::size_t saturated_planes = 0U;
       std::size_t tracker_clusters = 0U;
       for (std::size_t l = 0U; l < 16U; ++l) {
-        if (has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l))) {
+        if (has_non_tracker &&
+            (geom_->IsDutLayer(static_cast<std::int8_t>(l)) ||
+             geom_->IsDisabledLayer(static_cast<std::int8_t>(l)))) {
           continue;
         }
         tracker_clusters += plane_clusters[l][0] + plane_clusters[l][1];

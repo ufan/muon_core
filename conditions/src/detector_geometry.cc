@@ -738,6 +738,11 @@ bool DetectorGeometry::IsDutLayer(std::int8_t layer) const noexcept {
   return lg != nullptr && lg->role == LayerRole::kDut;
 }
 
+bool DetectorGeometry::IsDisabledLayer(std::int8_t layer) const noexcept {
+  const auto* lg = Layer(layer);
+  return lg != nullptr && lg->role == LayerRole::kDisabled;
+}
+
 bool DetectorGeometry::IsTrackerLayer(std::int8_t layer) const noexcept {
   const auto* lg = Layer(layer);
   return lg != nullptr && lg->role == LayerRole::kTracker;
@@ -746,6 +751,13 @@ bool DetectorGeometry::IsTrackerLayer(std::int8_t layer) const noexcept {
 bool DetectorGeometry::HasDutLayers() const noexcept {
   for (const auto& lg : layers_) {
     if (lg.role == LayerRole::kDut) return true;
+  }
+  return false;
+}
+
+bool DetectorGeometry::HasDisabledLayers() const noexcept {
+  for (const auto& lg : layers_) {
+    if (lg.role == LayerRole::kDisabled) return true;
   }
   return false;
 }
@@ -775,10 +787,19 @@ std::vector<std::int8_t> DetectorGeometry::DutLayerIndices() const {
   return out;
 }
 
+std::vector<std::int8_t> DetectorGeometry::DisabledLayerIndices() const {
+  std::vector<std::int8_t> out;
+  for (const auto& lg : layers_) {
+    if (lg.role == LayerRole::kDisabled) out.push_back(lg.layer);
+  }
+  return out;
+}
+
 DetectorGeometry DetectorGeometry::WithLayerRoles(
-    const std::vector<std::int8_t>& dut_layers) const {
+    const std::vector<std::int8_t>& dut_layers,
+    const std::vector<std::int8_t>& disabled_layers) const {
   DetectorGeometry out = *this;
-  if (dut_layers.empty()) {
+  if (dut_layers.empty() && disabled_layers.empty()) {
     return out;
   }
   for (auto& lg : out.layers_) {
@@ -787,6 +808,11 @@ DetectorGeometry DetectorGeometry::WithLayerRoles(
   for (std::int8_t dl : dut_layers) {
     if (dl >= 0 && static_cast<std::size_t>(dl) < out.layers_.size()) {
       out.layers_[static_cast<std::size_t>(dl)].role = LayerRole::kDut;
+    }
+  }
+  for (std::int8_t dis : disabled_layers) {
+    if (dis >= 0 && static_cast<std::size_t>(dis) < out.layers_.size()) {
+      out.layers_[static_cast<std::size_t>(dis)].role = LayerRole::kDisabled;
     }
   }
   return out;

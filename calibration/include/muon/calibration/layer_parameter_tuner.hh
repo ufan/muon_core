@@ -25,6 +25,10 @@ struct LayerTuningOptions {
   std::string conditions_db_dir{};
   std::string contracts_dir{};
   std::vector<std::int8_t> dut_layers{};
+  std::vector<std::int8_t> disabled_layers{};
+  std::string hot_mask_spec{};
+  double hot_strip_occupancy_limit{0.0};
+  std::string clip_box{};
   bool has_mount_rotation_deg{false};
   std::array<double, 3> mount_rotation_deg{{0.0, 0.0, 0.0}};
   std::string profile_id{"tuned-profile"};
@@ -32,6 +36,11 @@ struct LayerTuningOptions {
   std::string iov_tag{muon::conditions::kLayerTuningDefaultTag};
   std::int64_t valid_from_utc_ns{0};
   std::uint64_t min_tracks_for_qualification{100U};
+  // T5 intrinsic data-health qualification gates (set <= 0.0 to disable an individual gate):
+  double max_top_strip_occupancy{0.15};
+  double min_tag_probe_eff{0.50};
+  std::uint64_t min_tag_probe_tags{20U};
+  double max_vertical_spike_fraction{0.15};
   bool publish_conditions{false};
   bool force_publish{false};
   std::function<std::shared_ptr<muon::pipeline::IDataSource>(
@@ -48,6 +57,9 @@ struct LayerTuningReport {
   std::string blob_sha256{};
   std::uint64_t neg_control_events{0U};
   std::uint64_t neg_control_fake_tracks{0U};
+  double top_strip_occupancy{0.0};
+  double min_tracker_tag_probe_eff{1.0};
+  double vertical_spike_fraction{0.0};
   std::string error{};
   muon::conditions::LayerTuningProfilePayload payload{};
   std::string payload_json{};

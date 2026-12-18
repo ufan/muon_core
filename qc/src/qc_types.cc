@@ -365,6 +365,26 @@ std::string QcReportToJsonString(const QcReport& report, bool include_histograms
     j["dut_calibrations"] = std::move(dut_arr);
   }
 
+  if (!report.hot_strips.empty()) {
+    nlohmann::json hs_arr = nlohmann::json::array();
+    for (const auto& hs : report.hot_strips) {
+      nlohmann::json item{
+          {"layer", hs.layer},
+          {"axis", std::string(1U, hs.axis)},
+          {"strip", hs.strip},
+          {"count", hs.count},
+          {"occupancy", hs.occupancy},
+      };
+      if (hs.adm >= 0 && hs.chip >= 0 && hs.ch >= 0) {
+        item["adm"] = hs.adm;
+        item["chip"] = hs.chip;
+        item["ch"] = hs.ch;
+      }
+      hs_arr.push_back(std::move(item));
+    }
+    j["hot_strips"] = std::move(hs_arr);
+  }
+
   if (include_histograms) {
     nlohmann::json h1_arr = nlohmann::json::array();
     for (const auto& h : report.histograms_1d) {

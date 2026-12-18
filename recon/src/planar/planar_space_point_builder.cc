@@ -124,6 +124,12 @@ bool PlanarSpacePointBuilder::Configure(const StageConfig& cfg,
   max_pairs_per_layer_ = static_cast<std::size_t>(
       std::max<std::int64_t>(1, cfg.params.GetInt("max_pairs_per_layer", 64)));
   enforce_hitrange_ = cfg.params.GetBool("enforce_hitrange", true);
+  clip_box_ = cfg.params.GetString("clip_box", conds.clip_box.empty() ? "readout" : conds.clip_box);
+  if (clip_box_ != "readout" && clip_box_ != "fiducial" && clip_box_ != "calib_core") {
+    error_out = "PlanarSpacePointBuilder invalid clip_box '" + clip_box_ +
+                "' (expected readout|fiducial|calib_core)";
+    return false;
+  }
   emit_single_axis_points_ = cfg.params.GetBool("emit_single_axis_points", true);
   emit_single_axis_with_2d_ = cfg.params.GetBool("emit_single_axis_with_2d", true);
   veto_coherent_bursts_ = cfg.params.GetBool("veto_coherent_bursts", true);
@@ -305,10 +311,13 @@ bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
       const double lx = is_x ? static_cast<double>(c.ptr->pos_local_mm) : 0.0;
       const double ly = is_x ? 0.0 : static_cast<double>(c.ptr->pos_local_mm);
       if (enforce_hitrange_ && active_geom != nullptr && lg != nullptr) {
-        const auto& rb = lg->readout_box_mm;
         if (lg->has_zones) {
-          if (is_x && (lx < rb.min_x_mm || lx > rb.max_x_mm)) return;
-          if (!is_x && (ly < rb.min_y_mm || ly > rb.max_y_mm)) return;
+          const auto& box = (clip_box_ == "calib_core")
+                                ? lg->calib_core_box_mm
+                                : ((clip_box_ == "fiducial") ? lg->fiducial_box_mm
+                                                             : lg->readout_box_mm);
+          if (is_x && (lx < box.min_x_mm || lx > box.max_x_mm)) return;
+          if (!is_x && (ly < box.min_y_mm || ly > box.max_y_mm)) return;
         } else if (lg->has_hitrange) {
           if (is_x && (lx < lg->hit_min_x_mm || lx > lg->hit_max_x_mm)) return;
           if (!is_x && (ly < lg->hit_min_y_mm || ly > lg->hit_max_y_mm)) return;
@@ -368,6 +377,9 @@ bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
         continue;
       }
       const auto layer = static_cast<std::int8_t>(l_idx);
+      if (active_geom != nullptr && active_geom->IsDisabledLayer(layer)) {
+        continue;
+      }
       auto& lb = by_layer[l_idx];
       sort_desc(lb.x);
       sort_desc(lb.y);
@@ -422,9 +434,15 @@ bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
         const auto& yc = lb.y[cp.iy];
         const double lx = static_cast<double>(xc.ptr->pos_local_mm);
         const double ly = static_cast<double>(yc.ptr->pos_local_mm);
-        if (enforce_hitrange_ && active_geom != nullptr &&
-            !active_geom->WithinReadoutBox(layer, lx, ly)) {
-          continue;
+        if (enforce_hitrange_ && active_geom != nullptr) {
+          const bool in_box =
+              (clip_box_ == "calib_core")
+                  ? active_geom->WithinCalibCoreBox(layer, lx, ly)
+                  : ((clip_box_ == "fiducial") ? active_geom->WithinFiducialHitRange(layer, lx, ly)
+                                               : active_geom->WithinReadoutBox(layer, lx, ly));
+          if (!in_box) {
+            continue;
+          }
         }
         const double sx =
             (xc.ptr->pos_sigma_mm > 0.0f) ? static_cast<double>(xc.ptr->pos_sigma_mm) : 0.46;

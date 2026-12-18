@@ -53,10 +53,19 @@ struct Box2dMm {
 enum class LayerRole : std::uint8_t {
   kTracker = 0,
   kDut = 1,
+  kDisabled = 2,
 };
 
 [[nodiscard]] inline const char* ToString(LayerRole role) noexcept {
-  return (role == LayerRole::kDut) ? "dut" : "tracker";
+  switch (role) {
+    case LayerRole::kDut:
+      return "dut";
+    case LayerRole::kDisabled:
+      return "disabled";
+    case LayerRole::kTracker:
+    default:
+      return "tracker";
+  }
 }
 
 [[nodiscard]] inline bool ParseLayerRole(std::string_view text, LayerRole& out) noexcept {
@@ -66,6 +75,10 @@ enum class LayerRole : std::uint8_t {
   }
   if (text == "dut") {
     out = LayerRole::kDut;
+    return true;
+  }
+  if (text == "disabled") {
+    out = LayerRole::kDisabled;
     return true;
   }
   return false;
@@ -145,15 +158,21 @@ class DetectorGeometry {
   [[nodiscard]] const std::vector<LayerGeom>& layers() const noexcept { return layers_; }
 
   [[nodiscard]] bool IsDutLayer(std::int8_t layer) const noexcept;
+  [[nodiscard]] bool IsDisabledLayer(std::int8_t layer) const noexcept;
   [[nodiscard]] bool IsTrackerLayer(std::int8_t layer) const noexcept;
   [[nodiscard]] bool HasDutLayers() const noexcept;
+  [[nodiscard]] bool HasDisabledLayers() const noexcept;
   [[nodiscard]] std::size_t TrackerLayerCount() const noexcept;
   [[nodiscard]] std::vector<std::int8_t> TrackerLayerIndices() const;
   [[nodiscard]] std::vector<std::int8_t> DutLayerIndices() const;
+  [[nodiscard]] std::vector<std::int8_t> DisabledLayerIndices() const;
 
   // Returns a copy of this DetectorGeometry with the specified layer indices assigned role="dut"
-  // and all remaining layers assigned role="tracker" (no-op copy if dut_layers is empty).
-  [[nodiscard]] DetectorGeometry WithLayerRoles(const std::vector<std::int8_t>& dut_layers) const;
+  // or role="disabled", and all remaining layers assigned role="tracker" (no-op copy if both are
+  // empty). Disabled takes precedence if a layer appears in both lists.
+  [[nodiscard]] DetectorGeometry WithLayerRoles(
+      const std::vector<std::int8_t>& dut_layers,
+      const std::vector<std::int8_t>& disabled_layers = {}) const;
 
   // Computes the geometric bounding box on `target_layer` (in local mm) illuminated by rays
   // traversing the fiducial_box_mm of the extremal tracker layers, intersected with `target_layer`

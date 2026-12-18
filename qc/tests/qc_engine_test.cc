@@ -1105,6 +1105,73 @@ int main() {
     }
   }
 
+  // 8. F1/F3 regression: StripHealthQc forensic hot_strips list & LayerRole::kDisabled exclusion.
+  {
+    std::string err;
+    auto base_geom = std::make_shared<muon::conditions::DetectorGeometry>(
+        muon::conditions::DetectorGeometry::MakeDefaultShentie());
+    auto dis_geom = std::make_shared<muon::conditions::DetectorGeometry>(
+        base_geom->WithLayerRoles({}, {0}));
+    Expect(dis_geom->HasDisabledLayers() && dis_geom->IsDisabledLayer(0) &&
+               !dis_geom->IsDutLayer(0) && !dis_geom->IsTrackerLayer(0) &&
+               dis_geom->TrackerLayerCount() == 2U,
+           "WithLayerRoles({}, {0}) must mark layer 0 disabled and leave 2 tracker layers");
+
+    BatchSchema s;
+    const auto ev_slot = s.DeclareColumn("events", EventHeader::kTypeName);
+    const auto hit_slot = s.DeclareColumn("hits", StripHit::kTypeName);
+    BatchFrame bf(s);
+    auto& evs = bf.MutableColumn<EventHeader>(ev_slot);
+    auto& hits = bf.MutableColumn<StripHit>(hit_slot);
+    for (std::uint64_t i = 1; i <= 250; ++i) {
+      EventHeader eh{};
+      eh.event_key = i;
+      eh.t0_ns = i * 1000000ULL;
+      evs.push_back(eh);
+      if (i <= 125) {
+        StripHit h{};
+        h.event_key = i;
+        h.layer = 0;
+        h.axis = 'X';
+        h.strip = 0;
+        hits.push_back(h);
+      }
+    }
+    bf.MarkSlotWritten(ev_slot);
+    bf.MarkSlotWritten(hit_slot);
+
+    QcProfile p{};
+    p.enabled_components = {"strip_health_qc"};
+    p.max_top_strip_occupancy = 0.15;
+    p.min_events_qc = 100;
+
+    // With Layer 0 active: hot_strips must report (0, 'X', 0) at 50% occupancy.
+    muon::pipeline::ConditionsBundle cb_all{};
+    cb_all.geometry = base_geom;
+    QcEngine eng_all;
+    Expect(eng_all.Configure(p, cb_all, s, err), err);
+    eng_all.Observe(bf);
+    const auto rep_all = eng_all.BuildReport();
+    Expect(!rep_all.hot_strip_ok && rep_all.hot_strips.size() == 1U &&
+               rep_all.hot_strips[0].layer == 0 && rep_all.hot_strips[0].axis == 'X' &&
+               rep_all.hot_strips[0].strip == 0 && rep_all.hot_strips[0].occupancy >= 0.49,
+           "StripHealthQc must list offending hot strip (0, X, 0) in report.hot_strips");
+    const std::string j_all = QcReportToJsonString(rep_all, false);
+    Expect(j_all.find("\"hot_strips\"") != std::string::npos,
+           "QcReport JSON must serialize hot_strips array");
+
+    // With Layer 0 disabled: StripHealthQc must ignore Layer 0 hot strips.
+    muon::pipeline::ConditionsBundle cb_dis{};
+    cb_dis.geometry = dis_geom;
+    QcEngine eng_dis;
+    Expect(eng_dis.Configure(p, cb_dis, s, err), err);
+    eng_dis.Observe(bf);
+    const auto rep_dis = eng_dis.BuildReport();
+    Expect(rep_dis.hot_strip_ok && rep_dis.hot_strips.empty() &&
+               rep_dis.top_strip_occupancy == 0.0,
+           "Disabled Layer 0 must be ignored by StripHealthQc");
+  }
+
   if (g_failures > 0) {
     std::cerr << g_failures << " test failure(s)\n";
     return EXIT_FAILURE;

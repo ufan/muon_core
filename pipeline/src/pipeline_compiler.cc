@@ -195,9 +195,9 @@ bool ResolveConditions(const PipelineConfig& cfg,
     }
   }
 
-  if (out.geometry && !out.dut_layers.empty()) {
+  if (out.geometry && (!out.dut_layers.empty() || !out.disabled_layers.empty())) {
     out.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
-        out.geometry->WithLayerRoles(out.dut_layers));
+        out.geometry->WithLayerRoles(out.dut_layers, out.disabled_layers));
   }
   if (out.geometry && out.has_mount_rotation_deg) {
     auto mounted = std::make_shared<muon::conditions::DetectorGeometry>(*out.geometry);
@@ -1750,6 +1750,21 @@ bool LoadPipelineConfigFromTomlString(std::string_view toml_text,
           }
         }
       }
+      if (const auto* dis = (*cond)["disabled_layers"].as_array()) {
+        c.disabled_layers.clear();
+        for (const auto& elem : *dis) {
+          if (auto iv = elem.value<std::int64_t>()) {
+            if (*iv >= 0 && *iv < 16) {
+              c.disabled_layers.push_back(static_cast<std::int8_t>(*iv));
+            }
+          }
+        }
+      }
+      if (auto v = (*cond)["hot_mask"].value<std::string>()) c.hot_mask_spec = *v;
+      if (auto v = (*cond)["hot_strip_occupancy_limit"].value<double>()) {
+        c.hot_strip_occupancy_limit = std::max(0.0, *v);
+      }
+      if (auto v = (*cond)["clip_box"].value<std::string>()) c.clip_box = *v;
       if (const auto* mr = (*cond)["mount_rotation_deg"].as_array()) {
         if (mr->size() != 3U) {
           error_out = "conditions.mount_rotation_deg must have exactly 3 numeric elements [roll, pitch, yaw]";

@@ -117,6 +117,11 @@ class TuningCollectorSink final : public IDataSink {
       tracks_slot_ = schema.FindSlot("tracks.world");
     }
     events_slot_ = schema.FindSlot("events");
+    hits_slot_ = schema.FindSlot("hits");
+    clusters_slot_ = schema.FindSlot("event.clusters");
+    if (clusters_slot_ == kInvalidSlotId) {
+      clusters_slot_ = schema.FindSlot("clusters");
+    }
     if (sp_slot_ == kInvalidSlotId || tracks_slot_ == kInvalidSlotId) {
       error_out = "TuningCollectorSink requires 'spacepoints' and 'tracks' columns";
       return false;
@@ -127,6 +132,28 @@ class TuningCollectorSink final : public IDataSink {
   bool Consume(const BatchFrame& frame, std::string& /*error_out*/) override {
     if (events_slot_ != kInvalidSlotId && frame.SlotWritten(events_slot_)) {
       events_seen += frame.ConstColumn<EventHeader>(events_slot_).size();
+    }
+    if (hits_slot_ != kInvalidSlotId && frame.SlotWritten(hits_slot_)) {
+      const auto& hits = frame.ConstColumn<StripHit>(hits_slot_);
+      for (const auto& h : hits.rows()) {
+        if (geom_ && !geom_->IsTrackerLayer(h.layer)) continue;
+        const std::uint64_t key =
+            (static_cast<std::uint64_t>(static_cast<std::uint8_t>(h.layer)) << 24U) |
+            (static_cast<std::uint64_t>(static_cast<std::uint8_t>(h.axis)) << 16U) |
+            static_cast<std::uint64_t>(static_cast<std::uint16_t>(std::max<int>(0, h.strip)));
+        ++strip_counts[key];
+      }
+    } else if (clusters_slot_ != kInvalidSlotId && frame.SlotWritten(clusters_slot_)) {
+      const auto& cls = frame.ConstColumn<Cluster1D>(clusters_slot_);
+      for (const auto& c : cls.rows()) {
+        if (geom_ && !geom_->IsTrackerLayer(c.layer)) continue;
+        const int strip = std::max(0, static_cast<int>(std::lround(c.centroid_strip)));
+        const std::uint64_t key =
+            (static_cast<std::uint64_t>(static_cast<std::uint8_t>(c.layer)) << 24U) |
+            (static_cast<std::uint64_t>(static_cast<std::uint8_t>(c.axis)) << 16U) |
+            static_cast<std::uint64_t>(static_cast<std::uint16_t>(strip));
+        ++strip_counts[key];
+      }
     }
     if (!frame.SlotWritten(sp_slot_) || !frame.SlotWritten(tracks_slot_)) {
       return true;
@@ -155,14 +182,14 @@ class TuningCollectorSink final : public IDataSink {
         for (const SpacePoint* p : sps) {
           by_l[static_cast<std::size_t>(p->layer)].push_back(p);
         }
-        const bool has_dut = geom_ && geom_->HasDutLayers();
         for (std::size_t probe = 0U; probe < nl; ++probe) {
+          if (geom_ && geom_->IsDisabledLayer(static_cast<std::int8_t>(probe))) continue;
           std::vector<const SpacePoint*> tag_pts;
           bool clean = true;
           for (std::size_t l = 0U; l < nl; ++l) {
             if (l == probe) continue;
-            // When DUT layers exist, tag strictly on tracker layers (never require DUT to tag tracker).
-            if (has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
+            // Tag strictly on active tracker layers (never require DUT or disabled layer).
+            if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
             const SpacePoint* tag = SelectCleanTagPoint(by_l[l], geom_.get(), l);
             if (tag == nullptr) {
               clean = false;
@@ -214,8 +241,9 @@ class TuningCollectorSink final : public IDataSink {
       if (!IsTrackFullPlane(tr.quality_flags)) continue;
       if (tr.frame_id != kTrackFrameDetector) continue;
       const auto it = by_ev.find(tr.event_key);
-      const bool has_dut = geom_ && geom_->HasDutLayers();
-      const std::size_t min_pts = has_dut ? geom_->TrackerLayerCount() : nl;
+      const bool has_non_tracker =
+          geom_ && (geom_->HasDutLayers() || geom_->HasDisabledLayers());
+      const std::size_t min_pts = has_non_tracker ? geom_->TrackerLayerCount() : nl;
       if (it == by_ev.end() || it->second.size() < min_pts) continue;
 
       // Strictly select the single closest 2D SpacePoint inlier per layer (matching track fitter).
@@ -223,7 +251,8 @@ class TuningCollectorSink final : public IDataSink {
       std::vector<double> best_d2(nl, 25.0);
       for (const SpacePoint* sp : it->second) {
         const auto l = static_cast<std::size_t>(sp->layer);
-        const bool is_dut = has_dut && geom_->IsDutLayer(sp->layer);
+        if (geom_ && geom_->IsDisabledLayer(sp->layer)) continue;
+        const bool is_dut = geom_ && geom_->IsDutLayer(sp->layer);
         const double dz = sp->z_mm - tr.ref_z_mm;
         const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
         const double ry = sp->y_mm - (tr.y0_mm + tr.ky * dz);
@@ -236,7 +265,7 @@ class TuningCollectorSink final : public IDataSink {
       }
       bool complete = true;
       for (std::size_t l = 0U; l < nl; ++l) {
-        if (has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l))) continue;
+        if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
         if (chosen[l] == nullptr) {
           complete = false;
           break;
@@ -244,11 +273,14 @@ class TuningCollectorSink final : public IDataSink {
       }
       if (!complete) continue;
       ++full_tracks_seen;
+      if (tr.theta_deg < 2.0) {
+        ++vertical_tracks_seen;
+      }
 
       for (std::size_t l = 0U; l < nl; ++l) {
         const SpacePoint* sp = chosen[l];
         if (sp == nullptr) continue;
-        const bool is_dut = has_dut && geom_->IsDutLayer(static_cast<std::int8_t>(l));
+        const bool is_dut = geom_ && geom_->IsDutLayer(static_cast<std::int8_t>(l));
         const double dz = sp->z_mm - tr.ref_z_mm;
         const double px = tr.x0_mm + tr.kx * dz;
         const double py = tr.y0_mm + tr.ky * dz;
@@ -325,6 +357,8 @@ class TuningCollectorSink final : public IDataSink {
   std::uint64_t events_seen{0U};
   std::uint64_t tracks_seen{0U};
   std::uint64_t full_tracks_seen{0U};
+  std::uint64_t vertical_tracks_seen{0U};
+  std::unordered_map<std::uint64_t, std::uint64_t> strip_counts{};
   std::vector<double> layer_x_min{};
   std::vector<double> layer_x_max{};
   std::vector<double> layer_y_min{};
@@ -339,6 +373,8 @@ class TuningCollectorSink final : public IDataSink {
  private:
   std::shared_ptr<const muon::conditions::DetectorGeometry> geom_;
   SlotId events_slot_{kInvalidSlotId};
+  SlotId hits_slot_{kInvalidSlotId};
+  SlotId clusters_slot_{kInvalidSlotId};
   SlotId sp_slot_{kInvalidSlotId};
   SlotId tracks_slot_{kInvalidSlotId};
 };
@@ -384,6 +420,12 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
     }
     if (!opts.conditions_db_dir.empty()) cfg.conditions.conditions_db_path = opts.conditions_db_dir;
     if (!opts.dut_layers.empty()) cfg.conditions.dut_layers = opts.dut_layers;
+    if (!opts.disabled_layers.empty()) cfg.conditions.disabled_layers = opts.disabled_layers;
+    if (!opts.hot_mask_spec.empty()) cfg.conditions.hot_mask_spec = opts.hot_mask_spec;
+    if (opts.hot_strip_occupancy_limit > 0.0) {
+      cfg.conditions.hot_strip_occupancy_limit = opts.hot_strip_occupancy_limit;
+    }
+    if (!opts.clip_box.empty()) cfg.conditions.clip_box = opts.clip_box;
     if (opts.has_mount_rotation_deg) {
       cfg.conditions.has_mount_rotation_deg = true;
       cfg.conditions.mount_rotation_deg = opts.mount_rotation_deg;
@@ -563,6 +605,12 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
       }
       if (!opts.conditions_db_dir.empty()) rcfg.conditions.conditions_db_path = opts.conditions_db_dir;
       if (!opts.dut_layers.empty()) rcfg.conditions.dut_layers = opts.dut_layers;
+      if (!opts.disabled_layers.empty()) rcfg.conditions.disabled_layers = opts.disabled_layers;
+      if (!opts.hot_mask_spec.empty()) rcfg.conditions.hot_mask_spec = opts.hot_mask_spec;
+      if (opts.hot_strip_occupancy_limit > 0.0) {
+        rcfg.conditions.hot_strip_occupancy_limit = opts.hot_strip_occupancy_limit;
+      }
+      if (!opts.clip_box.empty()) rcfg.conditions.clip_box = opts.clip_box;
       if (opts.has_mount_rotation_deg) {
         rcfg.conditions.has_mount_rotation_deg = true;
         rcfg.conditions.mount_rotation_deg = opts.mount_rotation_deg;
@@ -632,6 +680,12 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
       }
       if (!opts.conditions_db_dir.empty()) ncfg.conditions.conditions_db_path = opts.conditions_db_dir;
       if (!opts.dut_layers.empty()) ncfg.conditions.dut_layers = opts.dut_layers;
+      if (!opts.disabled_layers.empty()) ncfg.conditions.disabled_layers = opts.disabled_layers;
+      if (!opts.hot_mask_spec.empty()) ncfg.conditions.hot_mask_spec = opts.hot_mask_spec;
+      if (opts.hot_strip_occupancy_limit > 0.0) {
+        ncfg.conditions.hot_strip_occupancy_limit = opts.hot_strip_occupancy_limit;
+      }
+      if (!opts.clip_box.empty()) ncfg.conditions.clip_box = opts.clip_box;
       if (opts.has_mount_rotation_deg) {
         ncfg.conditions.has_mount_rotation_deg = true;
         ncfg.conditions.mount_rotation_deg = opts.mount_rotation_deg;
@@ -657,17 +711,63 @@ LayerTuningReport RunOfflineLayerParameterTuning(const LayerTuningOptions& opts)
     rep.neg_control_fake_tracks = neg_collector->tracks_seen;
   }
 
-  // T5: Qualification gate (< 0.005 fake tracks/event on single-layer-HV-off negative control)
+  // T5: Intrinsic data-health & negative-control qualification gate
+  std::uint64_t max_strip_cnt = 0U;
+  for (const auto& [_, cnt] : collector->strip_counts) {
+    if (cnt > max_strip_cnt) max_strip_cnt = cnt;
+  }
+  rep.top_strip_occupancy =
+      (collector->events_seen > 0U)
+          ? (static_cast<double>(max_strip_cnt) / static_cast<double>(collector->events_seen))
+          : 0.0;
+  rep.vertical_spike_fraction =
+      (collector->full_tracks_seen > 0U)
+          ? (static_cast<double>(collector->vertical_tracks_seen) /
+             static_cast<double>(collector->full_tracks_seen))
+          : 0.0;
+
+  double min_tracker_eff = 1.0;
+  bool has_tracker_eff = false;
+  for (std::size_t l = 0U; l < rep.payload.layers.size(); ++l) {
+    const auto& e = rep.payload.layers[l];
+    if (!geom->IsTrackerLayer(e.layer)) continue;
+    if (l < collector->tp_tags_2d.size() && collector->tp_tags_2d[l] >= opts.min_tag_probe_tags) {
+      has_tracker_eff = true;
+      min_tracker_eff = std::min(min_tracker_eff, e.tag_probe_eff_x);
+    }
+  }
+  rep.min_tracker_tag_probe_eff = has_tracker_eff ? min_tracker_eff : 1.0;
+
   const bool stats_ok = (collector->full_tracks_seen >= opts.min_tracks_for_qualification);
   const bool neg_ok = (rep.neg_control_events == 0U) ||
                       (static_cast<double>(rep.neg_control_fake_tracks) /
                            static_cast<double>(std::max<std::uint64_t>(1U, rep.neg_control_events)) <
                        0.005);
-  rep.qualified = stats_ok && neg_ok;
+  const bool hot_strip_ok =
+      (opts.max_top_strip_occupancy <= 0.0) || (collector->events_seen < 50U) ||
+      (rep.top_strip_occupancy <= opts.max_top_strip_occupancy);
+  const bool eff_ok =
+      (opts.min_tag_probe_eff <= 0.0) || !has_tracker_eff ||
+      (rep.min_tracker_tag_probe_eff >= opts.min_tag_probe_eff);
+  const bool angular_ok =
+      (opts.max_vertical_spike_fraction <= 0.0) || (collector->full_tracks_seen < 30U) ||
+      (rep.vertical_spike_fraction <= opts.max_vertical_spike_fraction);
+
+  rep.qualified = stats_ok && neg_ok && hot_strip_ok && eff_ok && angular_ok;
   rep.payload.qualified = rep.qualified;
-  rep.payload.qualification_reason =
-      rep.qualified ? "QUALIFIED_PASS"
-                    : (!stats_ok ? "INSUFFICIENT_TUNING_TRACKS" : "NEGATIVE_CONTROL_CONTAMINATION");
+  if (rep.qualified) {
+    rep.payload.qualification_reason = "QUALIFIED_PASS";
+  } else if (!stats_ok) {
+    rep.payload.qualification_reason = "INSUFFICIENT_TUNING_TRACKS";
+  } else if (!hot_strip_ok) {
+    rep.payload.qualification_reason = "HOT_STRIP_CONTAMINATION";
+  } else if (!eff_ok) {
+    rep.payload.qualification_reason = "LOW_TRACKER_EFFICIENCY";
+  } else if (!angular_ok) {
+    rep.payload.qualification_reason = "VERTICAL_SPIKE_CONTAMINATION";
+  } else {
+    rep.payload.qualification_reason = "NEGATIVE_CONTROL_CONTAMINATION";
+  }
   rep.ok = true;
 
   if (!muon::conditions::SerializeLayerTuningProfileJson(

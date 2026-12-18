@@ -110,6 +110,16 @@ struct ConditionsBundle {
   std::string geometry_json_path{};
   std::string run_id{"offline-run"};
   std::vector<std::int8_t> dut_layers{};
+  std::vector<std::int8_t> disabled_layers{};
+  // Optional explicit hot-strip mask (CSV file path or inline comma-separated
+  // `layer:axis:strip`, `layer:axis:s0-s1`, or `adm:chip:ch` entries).
+  std::string hot_mask_spec{};
+  // Dynamic hot-strip occupancy quarantine limit (0.0 = disabled by default for
+  // deterministic offline/forensic runs; >0.0 e.g. 0.05 for 24x7 headless operation).
+  double hot_strip_occupancy_limit{0.0};
+  // Optional spatial clipping box override for PlanarSpacePointBuilder
+  // ("readout" | "fiducial" | "calib_core"; empty uses stage default "readout").
+  std::string clip_box{};
   // Optional physical mounting rotation override [roll_deg, pitch_deg, yaw_deg]
   // overriding legacy system.json [0,0,0]; station_extrinsics IOV still takes highest precedence.
   bool has_mount_rotation_deg{false};
