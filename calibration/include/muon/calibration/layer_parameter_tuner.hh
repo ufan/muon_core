@@ -34,7 +34,7 @@ struct LayerTuningOptions {
   std::string profile_id{"tuned-profile"};
   std::string scorer_mode{"analytic_baseline"};
   std::string iov_tag{muon::conditions::kLayerTuningDefaultTag};
-  std::int64_t valid_from_utc_ns{0};
+  std::int64_t valid_from_utc_ns{-1};  // <0 defaults to now(); >=0 (including 0) honored literally
   std::uint64_t min_tracks_for_qualification{100U};
   // T5 intrinsic data-health qualification gates (set <= 0.0 to disable an individual gate):
   double max_top_strip_occupancy{0.15};

@@ -33,8 +33,9 @@ struct AlignmentCalibrationOptions {
   std::array<double, 3> mount_rotation_deg{{0.0, 0.0, 0.0}};
   std::string trigger_reason{"manual_calibration"};
   std::string iov_tag{muon::conditions::kDetectorAlignmentDefaultTag};
-  std::int64_t valid_from_utc_ns{0};
+  std::int64_t valid_from_utc_ns{-1};  // <0 defaults to now(); >=0 (including 0) honored literally
   std::size_t max_iterations{10U};
+  std::size_t target_tracks{0U};  // 0 = process all input_files; >0 = stop early once reached
   bool publish_conditions{false};
   bool force_publish{false};
   bool restrict_to_calib_core{true};
@@ -54,6 +55,8 @@ struct AlignmentCalibrationReport {
   std::uint64_t geometry_epoch_id{1U};
   std::int64_t iov_id{0};
   std::string blob_sha256{};
+  std::size_t files_processed{0U};
+  std::string stop_reason{"all_files_processed"};
   std::string error{};
   muon::recon::CosmicAlignmentSolution solution{};
   std::string payload_json{};

@@ -6,10 +6,12 @@ muon_provide_threads()
 
 add_executable(muon-pipe
   src/muon_pipe_main.cc
+  src/calib_commands.cc
 )
 muon_apply_compile_options(muon-pipe)
 target_compile_definitions(muon-pipe
   PRIVATE
+    MUON_DEFAULT_CONTRACTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../contracts"
     MUON_DEFAULT_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../configs/topologies"
     MUON_DEFAULT_QC_CONFIGS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../configs/qc"
 )

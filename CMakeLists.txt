@@ -62,7 +62,7 @@ add_subdirectory(cli)
 
 # Allow hardware-free calibration/dqm/preprocess CLIs to consume .mcap inputs via Muon::Io
 # without introducing a cyclic shared-library dependency in libmuon_core_{calibration,monitoring,preprocess}.
-foreach(_cli_target IN ITEMS muon_calib muon_dqm muon_preprocess)
+foreach(_cli_target IN ITEMS muon_dqm muon_preprocess)
   if(TARGET ${_cli_target})
     target_link_libraries(${_cli_target} PRIVATE Muon::Io)
     target_include_directories(${_cli_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/io/include")
@@ -182,7 +182,6 @@ if(BUILD_TESTING)
       MUON_CORE_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/topologies"
       MUON_LEGACY_SHENTIE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../legacy/config/shentie"
       MUON_PIPE_BIN="$<TARGET_FILE:muon-pipe>"
-      MUON_CALIB_BIN="$<TARGET_FILE:muon_calib>"
       MUON_DQM_BIN="$<TARGET_FILE:muon_dqm>"
       MUON_PREPROCESS_BIN="$<TARGET_FILE:muon_preprocess>"
   )

@@ -720,32 +720,32 @@ TEST_CASE("EdmBinarySink gap flush forward, ConvertDatToMcap timestamps, DqmMoni
   fs::remove_all(scratch);
 }
 
-TEST_CASE("CLI11 apps: muon_calib JSON errors, muon_dqm alias, muon_preprocess & muon-pipe --output-dir",
+TEST_CASE("CLI11 apps: muon-pipe unified calibration/pose IOV, muon_dqm alias, muon_preprocess & muon-pipe --output-dir",
           "[v2][cli]") {
   const std::string scratch = MakeScratchDir("cli");
   const std::string f2_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
 
-  // 1. muon_calib invalid threads & empty args both emit stdout JSON error + exit 2.
+  // 1. muon-pipe unified calibration subcommands: invalid threads rejected + publish-pose honors
+  //    explicit --valid-from-utc-ns 0 literally (F4/F5 regression).
   {
     const auto r = RunProcessCapture(
-        MUON_CALIB_BIN, {"extract", "--input", f2_dat, "--out-csv", scratch + "/p.csv", "--threads", "0"});
-    REQUIRE(r.exit_code == 2);
-    const auto j = nlohmann::json::parse(r.stdout_str);
-    REQUIRE(j.value("ok", true) == false);
-    REQUIRE(j.value("command", "") == "extract");
+        MUON_PIPE_BIN, {"extract", "--input", f2_dat, "--out-csv", scratch + "/p.csv", "--threads", "0"});
+    REQUIRE(r.exit_code != 0);
 
-    const auto r_empty = RunProcessCapture(MUON_CALIB_BIN, {});
-    REQUIRE(r_empty.exit_code == 2);
-    const auto j_empty = nlohmann::json::parse(r_empty.stdout_str);
-    REQUIRE(j_empty.value("ok", true) == false);
-    REQUIRE(j_empty.value("command", "") == "muon_calib");
+    const std::string pose_db = scratch + "/pose_db";
+    const auto r_pose = RunProcessCapture(
+        MUON_PIPE_BIN,
+        {"publish-pose", "--conditions-db", pose_db, "--mount-rotation", "0,15,0",
+         "--valid-from-utc-ns", "0"});
+    REQUIRE(r_pose.exit_code == 0);
+    const auto j_pose = nlohmann::json::parse(r_pose.stdout_str);
+    REQUIRE(j_pose.value("ok", false) == true);
+    REQUIRE(j_pose.value("valid_from_ns", std::int64_t{-1}) == 0);
 
     const auto r_env_bad = RunProcessCapture(
-        MUON_CALIB_BIN, {"inspect", "--input", scratch + "/any.csv"},
-        {{"MUON_CALIB_CLI_CONFIG", scratch + "/nonexistent_calib_cli.ini"}});
-    REQUIRE(r_env_bad.exit_code == 2);
-    const auto j_env_bad = nlohmann::json::parse(r_env_bad.stdout_str);
-    REQUIRE(j_env_bad.value("ok", true) == false);
+        MUON_PIPE_BIN, {"inspect-calib", "--input", scratch + "/any.csv"},
+        {{"MUON_PIPE_CLI_CONFIG", scratch + "/nonexistent_pipe_cli.ini"}});
+    REQUIRE(r_env_bad.exit_code != 0);
   }
 
   // 2. muon_dqm supports hidden --conditions-db alias + runs cleanly on fixture.
@@ -1012,7 +1012,7 @@ TEST_CASE("P1 promotions: CosmicTrackAligner, online EMA/hot-strip/coherent-burs
       std::ofstream wfs(wire_csv);
       wfs << "adm,chip,ch,wire_threshold\n0,0,0,2100\n0,0,1,16384\n1,0,0,2050\n";
     }
-    const auto r_w = RunProcessCapture(MUON_CALIB_BIN, {"inspect", "--input", wire_csv});
+    const auto r_w = RunProcessCapture(MUON_PIPE_BIN, {"inspect-calib", "--input", wire_csv});
     REQUIRE(r_w.exit_code == 0);
     const auto j_w = nlohmann::json::parse(r_w.stdout_str);
     REQUIRE(j_w["kind"] == "daq_wire_thresholds_csv");

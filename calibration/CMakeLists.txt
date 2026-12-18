@@ -39,23 +39,6 @@ target_link_libraries(muon_core_calibration
     Threads::Threads
 )
 
-add_executable(muon_calib
-  apps/muon_calib_main.cc
-)
-muon_apply_compile_options(muon_calib)
-target_compile_definitions(muon_calib
-  PRIVATE
-    MUON_DEFAULT_CONTRACTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../contracts"
-    MUON_DEFAULT_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../configs/topologies"
-)
-target_link_libraries(muon_calib
-  PRIVATE
-    Muon::Calibration
-    CLI11::CLI11
-    nlohmann_json::nlohmann_json
-    Threads::Threads
-)
-
 if(BUILD_TESTING)
   add_executable(muon_calibration_test
     tests/calibration_test.cc
@@ -83,9 +66,6 @@ install(TARGETS muon_core_calibration
   EXPORT MuonCoreTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
-install(TARGETS muon_calib
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

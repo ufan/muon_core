@@ -182,8 +182,12 @@ bool CollectAlignmentSamplesForPass(
     bool fine_closest_inlier,
     std::shared_ptr<const muon::conditions::DetectorGeometry>& geom_out,
     std::vector<muon::recon::AlignmentTrackSample>& samples_out,
-    std::string& error_out) {
+    std::string& error_out,
+    std::size_t* files_processed_out = nullptr,
+    std::string* stop_reason_out = nullptr) {
   samples_out.clear();
+  std::size_t processed = 0U;
+  std::string stop_reason = "all_files_processed";
   for (const auto& fpath : opts.input_files) {
     PipelineConfig cfg = pass_base_cfg;
     if (!cfg.sources.empty()) {
@@ -260,7 +264,14 @@ bool CollectAlignmentSamplesForPass(
     samples_out.insert(samples_out.end(),
                        std::make_move_iterator(collector->samples.begin()),
                        std::make_move_iterator(collector->samples.end()));
+    ++processed;
+    if (opts.target_tracks > 0U && samples_out.size() >= opts.target_tracks) {
+      stop_reason = "target_tracks_reached";
+      break;
+    }
   }
+  if (files_processed_out != nullptr) *files_processed_out = processed;
+  if (stop_reason_out != nullptr) *stop_reason_out = stop_reason;
   return true;
 }
 
@@ -406,7 +417,8 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
   } else {
     std::vector<muon::recon::AlignmentTrackSample> pass1_samples;
     if (!CollectAlignmentSamplesForPass(pass1_cfg, opts, /*fine_closest_inlier=*/false, base_geom,
-                                        pass1_samples, err)) {
+                                        pass1_samples, err, &rep.files_processed,
+                                        &rep.stop_reason)) {
       rep.error = err;
       return rep;
     }
@@ -539,7 +551,7 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       return rep;
     }
     const std::int64_t valid_from =
-        (opts.valid_from_utc_ns > 0)
+        (opts.valid_from_utc_ns >= 0)
             ? opts.valid_from_utc_ns
             : static_cast<std::int64_t>(
                   std::chrono::duration_cast<std::chrono::nanoseconds>(

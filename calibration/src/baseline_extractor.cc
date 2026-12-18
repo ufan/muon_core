@@ -755,10 +755,10 @@ bool PublishPedestalCalibrationIov(const PedestalCalibrationSnapshot& snapshot,
     error_out = "PublishPedestalCalibrationIov requires a 64-hex blob sha256";
     return false;
   }
-  const std::int64_t vfrom = (valid_from_utc_ns > 0)
+  const std::int64_t vfrom = (valid_from_utc_ns >= 0)
                                  ? valid_from_utc_ns
                                  : static_cast<std::int64_t>(snapshot.meta.created_at.utc_ns);
-  if (vfrom <= 0) {
+  if (vfrom < 0) {
     error_out = "PublishPedestalCalibrationIov: no valid_from timestamp available";
     return false;
   }
