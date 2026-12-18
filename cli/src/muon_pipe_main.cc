@@ -303,7 +303,11 @@ nlohmann::json ResolveIovProvenanceJson(const muon::pipeline::ConditionsBundle& 
     if (conds.conditions_store) {
       std::optional<muon::conditions::IovRecord> iov_opt;
       std::string err;
-      if (conds.conditions_store->ResolveIovAt(sub, "default", qts, iov_opt, err) &&
+      const char* tag =
+          (std::string_view(sub) == muon::conditions::kDetectorAlignmentSubsystem)
+              ? muon::conditions::kDetectorAlignmentDefaultTag
+              : "default";
+      if (conds.conditions_store->ResolveIovAt(sub, tag, qts, iov_opt, err) &&
           iov_opt.has_value() && iov_opt->id > 0) {
         const auto& iov = *iov_opt;
         out[sub] = {
