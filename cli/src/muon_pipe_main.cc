@@ -1482,12 +1482,27 @@ int HandleExport(const std::string& input_path,
     }
     if (!iov_captured) {
       const auto& rc = pipe->resolved_conditions();
-      resolved_iovs = ResolveIovProvenanceJson(rc, 0);
+      // Resolve IOV provenance at manifest timestamp if available, else 0.
+      std::int64_t iov_query_ts = 0;
+      const std::filesystem::path fp_q(f);
+      const std::string q_base = fp_q.filename().string();
+      if (auto it = time_manifest.find(q_base); it != time_manifest.end()) {
+        iov_query_ts = static_cast<std::int64_t>(it->second);
+      }
+      resolved_iovs = ResolveIovProvenanceJson(rc, iov_query_ts);
       if (rc.geometry) {
         resolved_mount_rot = rc.geometry->site_rotation_deg();
       }
-      if (resolved_iovs.contains("station_extrinsics") &&
-          resolved_iovs["station_extrinsics"].value("source", "") == "conditions_db") {
+      if (ov.has_mount_rot) {
+        resolved_mount_rot = ov.mount_rot;
+        const bool is_zero = std::fabs(ov.mount_rot[0]) <= 1e-6 &&
+                             std::fabs(ov.mount_rot[1]) <= 1e-6 &&
+                             std::fabs(ov.mount_rot[2]) <= 1e-6;
+        pose_source = is_zero ? "identity" : "cli_mount_rotation";
+        resolved_iovs["station_extrinsics"] = {{"source", pose_source},
+                                               {"mount_rotation_deg", resolved_mount_rot}};
+      } else if (resolved_iovs.contains("station_extrinsics") &&
+                 resolved_iovs["station_extrinsics"].value("source", "") == "conditions_db") {
         pose_source = "station_extrinsics_iov";
         if (rc.conditions_store) {
           muon::conditions::BlobRecord blob{};
@@ -1507,8 +1522,6 @@ int HandleExport(const std::string& input_path,
             }
           }
         }
-      } else if (ov.has_mount_rot) {
-        pose_source = "cli_mount_rotation";
       } else if (std::fabs(resolved_mount_rot[0]) > 1e-6 ||
                  std::fabs(resolved_mount_rot[1]) > 1e-6 ||
                  std::fabs(resolved_mount_rot[2]) > 1e-6) {

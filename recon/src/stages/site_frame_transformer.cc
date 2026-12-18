@@ -94,14 +94,16 @@ bool SiteFrameTransformer::Configure(const StageConfig& cfg,
   extrinsics_tag_ = cfg.params.GetString("extrinsics_tag", "default");
   transform_spacepoints_ = cfg.params.GetBool("transform_spacepoints", true);
   pose_iov_resolver_.Reset();
-  pose_iov_resolver_.Configure(
-      conds.conditions_store, extrinsics_subsystem_, extrinsics_tag_,
-      [](const muon::conditions::BlobRecord& blob,
-         const muon::conditions::IovRecord& /*iov*/,
-         SitePose6Dof& parsed_out,
-         std::string& perr) -> bool {
-        return ParseExtrinsicsPoseJson(blob.bytes, parsed_out, perr);
-      });
+  if (!conds.has_mount_rotation_deg) {
+    pose_iov_resolver_.Configure(
+        conds.conditions_store, extrinsics_subsystem_, extrinsics_tag_,
+        [](const muon::conditions::BlobRecord& blob,
+           const muon::conditions::IovRecord& /*iov*/,
+           SitePose6Dof& parsed_out,
+           std::string& perr) -> bool {
+          return ParseExtrinsicsPoseJson(blob.bytes, parsed_out, perr);
+        });
+  }
   return tracks_in_slot_ != kInvalidSlotId && tracks_out_slot_ != kInvalidSlotId;
 }
 
