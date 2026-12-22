@@ -1,7 +1,5 @@
 #include "muon/conditions/v3/provider.hh"
 
-#include <dlfcn.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -84,150 +82,15 @@ bool TomlToOjson(const toml::node& node, jsoncons::ojson& out, std::string& erro
   return false;
 }
 
-// Dynamic late-binding bridge to S1-W1 (store.cc) and S1-W3 (baseline_generator.cc) inside
-// libmuon_core_conditions.so so S1-W2 builds and tests cleanly both standalone and merged.
-struct StoreRuntimeBridge {
-  using OpenReadOnlyFn = bool (*)(const std::string&,
-                                  std::unique_ptr<SqliteConditionsStoreV3>&,
-                                  std::string&,
-                                  bool);
-  using OpenInMemoryFromZstdFn = bool (*)(std::string_view,
-                                          std::unique_ptr<SqliteConditionsStoreV3>&,
-                                          std::string&);
-  using CreateInMemoryWriterFn = bool (*)(const StationMetaRecord&,
-                                          std::unique_ptr<SqliteConditionsStoreV3>&,
-                                          std::string&);
-  using EnsureTypeRegisteredFn = bool (*)(SqliteConditionsStoreV3*,
-                                          const ConditionTypeTraits&,
-                                          std::string_view,
-                                          std::int64_t,
-                                          std::string&);
-  using EnsureTimelineFn = bool (*)(SqliteConditionsStoreV3*,
-                                    const TimelineRecord&,
-                                    std::string&);
-  using PutPayloadFn = bool (*)(SqliteConditionsStoreV3*,
-                                const ConditionDocument&,
-                                PayloadFormat,
-                                std::int64_t,
-                                std::string&,
-                                std::string&);
-  using InsertWindowFn = bool (*)(SqliteConditionsStoreV3*,
-                                  const WindowInsertSpec&,
-                                  std::uint64_t&,
-                                  std::uint64_t&,
-                                  std::string&);
-  using UpsertConditionSetFn = bool (*)(SqliteConditionsStoreV3*,
-                                        const ConditionSetRecord&,
-                                        bool,
-                                        std::string&);
-  using ExpandPlanarPackageFn = bool (*)(const std::string&,
-                                         std::vector<ConditionDocument>&,
-                                         std::string&);
-
-  OpenReadOnlyFn open_read_only{nullptr};
-  OpenInMemoryFromZstdFn open_in_memory_from_zstd{nullptr};
-  CreateInMemoryWriterFn create_in_memory_writer{nullptr};
-  EnsureTypeRegisteredFn ensure_type_registered{nullptr};
-  EnsureTimelineFn ensure_timeline{nullptr};
-  PutPayloadFn put_payload{nullptr};
-  InsertWindowFn insert_window{nullptr};
-  UpsertConditionSetFn upsert_condition_set{nullptr};
-  ExpandPlanarPackageFn expand_planar_package{nullptr};
-
-  static const StoreRuntimeBridge& Get() {
-    static const StoreRuntimeBridge inst = Init();
-    return inst;
-  }
-
- private:
-  static StoreRuntimeBridge Init() {
-    StoreRuntimeBridge b{};
-    void* handle = nullptr;
-    Dl_info dl_info{};
-    if (::dladdr(reinterpret_cast<const void*>(&StoreRuntimeBridge::Get), &dl_info) != 0 &&
-        dl_info.dli_fname != nullptr) {
-      handle = ::dlopen(dl_info.dli_fname, RTLD_NOLOAD | RTLD_LAZY);
-    }
-    if (handle == nullptr) {
-      handle = ::dlopen(nullptr, RTLD_LAZY);
-    }
-    if (handle == nullptr) {
-      return b;
-    }
-
-    auto resolve = [&](const char* sym) -> void* {
-      void* p = ::dlsym(handle, sym);
-      if (p == nullptr) {
-        p = ::dlsym(RTLD_DEFAULT, sym);
-      }
-      return p;
-    };
-
-    b.open_read_only = reinterpret_cast<OpenReadOnlyFn>(resolve(
-        "_ZN4muon10conditions2v323SqliteConditionsStoreV312OpenReadOnlyERKNSt7__cxx1112basic_"
-        "stringIcSt11char_traitsIcESaIcEEERSt10unique_ptrIS2_St14default_deleteIS2_EERS8_b"));
-    b.open_in_memory_from_zstd = reinterpret_cast<OpenInMemoryFromZstdFn>(resolve(
-        "_ZN4muon10conditions2v323SqliteConditionsStoreV320OpenInMemoryFromZstdESt17basic_"
-        "string_viewIcSt11char_traitsIcEERSt10unique_ptrIS2_St14default_deleteIS2_EERNSt7__cxx1112"
-        "basic_stringIcS5_SaIcEEE"));
-    b.create_in_memory_writer = reinterpret_cast<CreateInMemoryWriterFn>(resolve(
-        "_ZN4muon10conditions2v323SqliteConditionsStoreV320CreateInMemoryWriterERKNS1_"
-        "17StationMetaRecordERSt10unique_ptrIS2_St14default_deleteIS2_EERNSt7__cxx1112basic_"
-        "stringIcSt11char_traitsIcESaIcEEE"));
-    b.ensure_type_registered = reinterpret_cast<EnsureTypeRegisteredFn>(resolve(
-        "_ZN4muon10conditions2v323SqliteConditionsStoreV320EnsureTypeRegisteredERKNS1_"
-        "19ConditionTypeTraitsESt17basic_string_viewIcSt11char_traitsIcEElRNSt7__cxx1112basic_"
-        "stringIcS8_SaIcEEE"));
-    b.ensure_timeline = reinterpret_cast<EnsureTimelineFn>(resolve(
-        "_ZN4muon10conditions2v323SqliteConditionsStoreV314EnsureTimelineERKNS1_14TimelineRecordE"
-        "RNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"));
-    b.put_payload = reinterpret_cast<PutPayloadFn>(resolve(
-        "_ZN4muon10conditions2v323SqliteConditionsStoreV310PutPayloadERKNS1_17ConditionDocumentENS1_"
-        "13PayloadFormatElRNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESD_"));
-    b.insert_window = reinterpret_cast<InsertWindowFn>(resolve(
-        "_ZN4muon10conditions2v323SqliteConditionsStoreV312InsertWindowERKNS1_16WindowInsertSpecE"
-        "RmS6_RNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"));
-    b.upsert_condition_set = reinterpret_cast<UpsertConditionSetFn>(resolve(
-        "_ZN4muon10conditions2v323SqliteConditionsStoreV318UpsertConditionSetERKNS1_"
-        "18ConditionSetRecordEbRNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"));
-    b.expand_planar_package = reinterpret_cast<ExpandPlanarPackageFn>(resolve(
-        "_ZN4muon10conditions2v317BaselineGenerator19ExpandPlanarPackageERKNSt7__cxx1112basic_"
-        "stringIcSt11char_traitsIcESaIcEEERSt6vectorINS1_17ConditionDocumentESaISC_EERS8_"));
-
-    // Balance RTLD_NOLOAD refcount cleanly; the library remains mapped via link dependency.
-    ::dlclose(handle);
-    return b;
-  }
-};
-
-struct RawSqliteStoreHolder {
-  alignas(std::unique_ptr<SqliteConditionsStoreV3>)
-      unsigned char storage[sizeof(std::unique_ptr<SqliteConditionsStoreV3>)]{};
-
-  std::unique_ptr<SqliteConditionsStoreV3>& AsUniquePtr() noexcept {
-    return *reinterpret_cast<std::unique_ptr<SqliteConditionsStoreV3>*>(storage);
-  }
-
-  std::shared_ptr<const IConditionsStore> ReleaseAsSharedBase() noexcept {
-    SqliteConditionsStoreV3* raw = AsUniquePtr().release();
-    return std::shared_ptr<const IConditionsStore>(static_cast<IConditionsStore*>(raw));
-  }
-};
-
 bool OpenSqliteReadOnly(const std::string& path,
                         std::shared_ptr<const IConditionsStore>& out,
                         std::string& error_out) {
   out.reset();
-  const auto& br = StoreRuntimeBridge::Get();
-  if (br.open_read_only == nullptr) {
-    error_out = "SqliteConditionsStoreV3::OpenReadOnly symbol not available in this build";
+  std::unique_ptr<SqliteConditionsStoreV3> store;
+  if (!SqliteConditionsStoreV3::OpenReadOnly(path, store, error_out, false)) {
     return false;
   }
-  RawSqliteStoreHolder holder{};
-  if (!br.open_read_only(path, holder.AsUniquePtr(), error_out, false)) {
-    return false;
-  }
-  out = holder.ReleaseAsSharedBase();
+  out = std::shared_ptr<const IConditionsStore>(std::move(store));
   return out != nullptr;
 }
 
@@ -235,17 +98,11 @@ bool OpenSqliteInMemoryFromZstd(std::string_view zstd_bytes,
                                 std::shared_ptr<const IConditionsStore>& out,
                                 std::string& error_out) {
   out.reset();
-  const auto& br = StoreRuntimeBridge::Get();
-  if (br.open_in_memory_from_zstd == nullptr) {
-    error_out =
-        "SqliteConditionsStoreV3::OpenInMemoryFromZstd symbol not available in this build";
+  std::unique_ptr<SqliteConditionsStoreV3> store;
+  if (!SqliteConditionsStoreV3::OpenInMemoryFromZstd(zstd_bytes, store, error_out)) {
     return false;
   }
-  RawSqliteStoreHolder holder{};
-  if (!br.open_in_memory_from_zstd(zstd_bytes, holder.AsUniquePtr(), error_out)) {
-    return false;
-  }
-  out = holder.ReleaseAsSharedBase();
+  out = std::shared_ptr<const IConditionsStore>(std::move(store));
   return out != nullptr;
 }
 
@@ -254,17 +111,8 @@ bool OpenPackageAsInMemoryStore(const std::string& package_dir,
                                 std::shared_ptr<const IConditionsStore>& out,
                                 std::string& error_out) {
   out.reset();
-  const auto& br = StoreRuntimeBridge::Get();
-  if (br.expand_planar_package == nullptr || br.create_in_memory_writer == nullptr ||
-      br.ensure_type_registered == nullptr || br.ensure_timeline == nullptr ||
-      br.put_payload == nullptr || br.insert_window == nullptr ||
-      br.upsert_condition_set == nullptr) {
-    error_out =
-        "BaselineGenerator / SqliteConditionsStoreV3 symbols not available in this build";
-    return false;
-  }
   std::vector<ConditionDocument> docs;
-  if (!br.expand_planar_package(package_dir, docs, error_out)) {
+  if (!BaselineGenerator::ExpandPlanarPackage(package_dir, docs, error_out)) {
     return false;
   }
 
@@ -274,11 +122,10 @@ bool OpenPackageAsInMemoryStore(const std::string& package_dir,
   sm.deployment_tier = "standalone";
   sm.created_utc_ns = 1;
 
-  RawSqliteStoreHolder holder{};
-  if (!br.create_in_memory_writer(sm, holder.AsUniquePtr(), error_out)) {
+  std::unique_ptr<SqliteConditionsStoreV3> store;
+  if (!SqliteConditionsStoreV3::CreateInMemoryWriter(sm, store, error_out)) {
     return false;
   }
-  SqliteConditionsStoreV3* raw = holder.AsUniquePtr().get();
 
   ConditionSetRecord cs_live{};
   cs_live.condition_set = kConditionSetLiveOnline;
@@ -293,12 +140,9 @@ bool OpenPackageAsInMemoryStore(const std::string& package_dir,
     const auto codec = ConditionTypeRegistry::Instance().FindCodec(doc.condition_type());
     if (!codec) {
       error_out = "package contains unregistered condition_type '" + doc.condition_type() + "'";
-      delete static_cast<IConditionsStore*>(holder.AsUniquePtr().release());
       return false;
     }
-    if (!br.ensure_type_registered(raw, codec->Traits(), codec->Traits().schema_json, 1,
-                                   error_out)) {
-      delete static_cast<IConditionsStore*>(holder.AsUniquePtr().release());
+    if (!store->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, 1, error_out)) {
       return false;
     }
     TimelineRecord tl{};
@@ -306,16 +150,14 @@ bool OpenPackageAsInMemoryStore(const std::string& package_dir,
     tl.timeline = kTimelineOnline;
     tl.timeline_policy = "since_stream";
     tl.created_utc_ns = 1;
-    if (!br.ensure_timeline(raw, tl, error_out)) {
-      delete static_cast<IConditionsStore*>(holder.AsUniquePtr().release());
+    if (!store->EnsureTimeline(tl, error_out)) {
       return false;
     }
     const PayloadFormat fmt = (doc.repr_kind() == ConditionReprKind::kArrowTable)
                                   ? PayloadFormat::kArrowZst
                                   : PayloadFormat::kJsonZst;
     std::string sha;
-    if (!br.put_payload(raw, doc, fmt, 1, sha, error_out)) {
-      delete static_cast<IConditionsStore*>(holder.AsUniquePtr().release());
+    if (!store->PutPayload(doc, fmt, 1, sha, error_out)) {
       return false;
     }
     WindowInsertSpec ws{};
@@ -327,8 +169,7 @@ bool OpenPackageAsInMemoryStore(const std::string& package_dir,
     ws.committed_utc_ns = 1;
     ws.author = doc.meta().author;
     std::uint64_t oseq = 0U, lseq = 0U;
-    if (!br.insert_window(raw, ws, oseq, lseq, error_out)) {
-      delete static_cast<IConditionsStore*>(holder.AsUniquePtr().release());
+    if (!store->InsertWindow(ws, oseq, lseq, error_out)) {
       return false;
     }
     cs_live.members[doc.condition_type()] = kTimelineOnline;
@@ -336,14 +177,13 @@ bool OpenPackageAsInMemoryStore(const std::string& package_dir,
   }
 
   if (!cs_live.members.empty()) {
-    if (!br.upsert_condition_set(raw, cs_live, false, error_out) ||
-        !br.upsert_condition_set(raw, cs_rec, false, error_out)) {
-      delete static_cast<IConditionsStore*>(holder.AsUniquePtr().release());
+    if (!store->UpsertConditionSet(cs_live, false, error_out) ||
+        !store->UpsertConditionSet(cs_rec, false, error_out)) {
       return false;
     }
   }
 
-  out = holder.ReleaseAsSharedBase();
+  out = std::shared_ptr<const IConditionsStore>(std::move(store));
   return true;
 }
 

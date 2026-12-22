@@ -202,8 +202,13 @@ if(BUILD_TESTING)
         muon_provide_tbb()
         target_link_libraries(${_exe_name} PRIVATE TBB::tbb)
       endif()
+      if(_exe_name STREQUAL "muon_v3_resource_sla_test" OR
+         _exe_name STREQUAL "muon_v3_sqlite_fault_test")
+        target_link_libraries(${_exe_name} PRIVATE ${_muon_sqlite3_target})
+      endif()
       if(_exe_name STREQUAL "muon_v3_legacy_convert_parity_test" AND
          EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/legacy_convert/CMakeLists.txt")
+        add_dependencies(${_exe_name} muon-legacy-convert)
         target_compile_definitions(${_exe_name}
           PRIVATE MUON_LEGACY_CONVERT_BIN="$<TARGET_FILE:muon-legacy-convert>"
         )

@@ -11,6 +11,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "muon/conditions/v3/builtin_types.hh"
@@ -18,6 +19,34 @@
 #include "muon/conditions/v3/provider.hh"
 #include "muon/conditions/v3/registry.hh"
 #include "muon/conditions/v3/store.hh"
+
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+struct ArrowSchema {
+  const char* format;
+  const char* name;
+  const char* metadata;
+  int64_t flags;
+  int64_t n_children;
+  struct ArrowSchema** children;
+  struct ArrowSchema* dictionary;
+  void (*release)(struct ArrowSchema*);
+  void* private_data;
+};
+
+struct ArrowArray {
+  int64_t length;
+  int64_t null_count;
+  int64_t offset;
+  int64_t n_buffers;
+  int64_t n_children;
+  const void** buffers;
+  struct ArrowArray** children;
+  struct ArrowArray* dictionary;
+  void (*release)(struct ArrowArray*);
+  void* private_data;
+};
+#endif
 
 using namespace muon::conditions::v3;
 using Catch::Matchers::WithinAbs;
@@ -444,4 +473,123 @@ TEST_CASE("Three-tier precedence P3 > P2 > P1, 4-epoch LRU, ProbeNow, and TBB co
   REQUIRE(live_prov->ProbeNow(err));
   REQUIRE(live_prov->AcquireSlice(10LL * 1000000000LL, s_live, err));
   CHECK(s_live->Get<StationContext>(ctx_slot)->regime_label == "ONLINE_2");
+}
+
+TEST_CASE("Std::thread 4-thread concurrent AcquireSlice, ProbeNow, ExplainReceipt, and Arrow capsule",
+          "[v3][provider][stdthread]") {
+  RegisterBuiltinConditionTypes();
+  auto& reg = ConditionTypeRegistry::Instance();
+  const auto gas_codec = reg.FindCodec(GasOperatingState::kTypeId);
+  const auto ped_codec = reg.FindCodec(PlanarPedestal::kTypeId);
+  REQUIRE(gas_codec != nullptr);
+  REQUIRE(ped_codec != nullptr);
+
+  auto store = std::make_shared<MockConditionsStore>();
+  for (int i = 0; i < 6; ++i) {
+    GasOperatingState g{};
+    g.box_temp_c = 20.0 + static_cast<double>(i);
+    g.ambient_baro_kpa = 101.325;
+    g.chamber_mesh_hv_v = {530.0};
+    g.chamber_mesh_current_na = {10.0};
+    g.hv_state = "on";
+    ConditionDocument gdoc;
+    std::string err;
+    REQUIRE(gas_codec->Decompile(&g, MakeMeta(), gdoc, err));
+    const std::int64_t t0 = static_cast<std::int64_t>(i) * 100LL * 1000000000LL;
+    const std::int64_t t1 = (i < 5) ? (t0 + 100LL * 1000000000LL) : kOpenEndedValidToNs;
+    store->AddWindow(GasOperatingState::kTypeId, kTimelineOnline, t0, t1, std::nullopt, gdoc, 1U);
+  }
+
+  PlanarPedestal ped{};
+  ped.entries.push_back(PlanarPedestalEntry{0, 0, 0, 512.25, 3.5, "ok"});
+  ped.entries.push_back(PlanarPedestalEntry{0, 0, 1, 520.75, 4.0, "ok"});
+  ConditionDocument ped_doc;
+  std::string err;
+  REQUIRE(ped_codec->Decompile(&ped, MakeMeta(), ped_doc, err));
+  store->AddWindow(PlanarPedestal::kTypeId, kTimelineOnline, 0, kOpenEndedValidToNs,
+                   kOpenEndedValidToNs, ped_doc, 1U);
+
+  ConditionsBindingConfig cfg{};
+  cfg.station_id = "tsan-station";
+  cfg.run_id = "tsan-run";
+  cfg.mode = ConditionsRuntimeMode::kLiveWalWatch;
+  cfg.live_lock_to_online = true;
+  cfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+
+  std::unique_ptr<ConditionsProvider> prov;
+  REQUIRE(ConditionsProvider::OpenFromStores(cfg, store, nullptr, prov, err));
+  const auto gas_slot = prov->ResolveSlot(GasOperatingState::kTypeId);
+  const auto ped_slot = prov->ResolveSlot(PlanarPedestal::kTypeId);
+
+  constexpr int kThreads = 4;
+  constexpr int kIters = 100;
+  std::atomic<bool> all_ok{true};
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+
+  for (int tid = 0; tid < kThreads; ++tid) {
+    threads.emplace_back([&, tid]() {
+      for (int it = 0; it < kIters; ++it) {
+        const std::int64_t ts =
+            (static_cast<std::int64_t>((tid * 37 + it) % 6) * 100LL + 10LL) * 1000000000LL;
+        std::string terr;
+        std::shared_ptr<const ConditionsSlice> slice;
+        if (!prov->AcquireSlice(ts, slice, terr) || !slice) {
+          all_ok.store(false, std::memory_order_relaxed);
+          return;
+        }
+        const auto g = slice->Get<GasOperatingState>(gas_slot);
+        const auto p = slice->Get<PlanarPedestal>(ped_slot);
+        if (!g || g->box_temp_c < 20.0 || !p || p->entries.size() != 2U) {
+          all_ok.store(false, std::memory_order_relaxed);
+          return;
+        }
+
+        if ((it % 10) == 0) {
+          if (tid == 0) {
+            store->BumpDataVersion();
+          }
+          if (!prov->ProbeNow(terr)) {
+            all_ok.store(false, std::memory_order_relaxed);
+            return;
+          }
+        }
+
+        ConditionsReceipt receipt{};
+        if (!prov->ExplainReceipt(ts, receipt, terr) || receipt.entries.size() < 2U) {
+          all_ok.store(false, std::memory_order_relaxed);
+          return;
+        }
+
+        ArrowSchema exp_schema{};
+        ArrowArray exp_array{};
+        {
+          ConditionDocument local_copy = ped_doc;
+          if (!local_copy.ExportArrowCData(&exp_schema, &exp_array, terr)) {
+            all_ok.store(false, std::memory_order_relaxed);
+            return;
+          }
+        }
+        if (exp_schema.release == nullptr || exp_array.release == nullptr ||
+            exp_array.length != 2 || exp_array.n_children < 4 ||
+            exp_array.children[3] == nullptr || exp_array.children[3]->buffers[1] == nullptr) {
+          if (exp_array.release) exp_array.release(&exp_array);
+          if (exp_schema.release) exp_schema.release(&exp_schema);
+          all_ok.store(false, std::memory_order_relaxed);
+          return;
+        }
+        const auto* means = static_cast<const double*>(exp_array.children[3]->buffers[1]);
+        if (means[0] != 512.25 || means[1] != 520.75) {
+          all_ok.store(false, std::memory_order_relaxed);
+        }
+        exp_array.release(&exp_array);
+        exp_schema.release(&exp_schema);
+      }
+    });
+  }
+
+  for (auto& th : threads) {
+    th.join();
+  }
+  REQUIRE(all_ok.load(std::memory_order_acquire));
 }

@@ -740,13 +740,17 @@ bool LoadAndValidatePatchEdits(const IConditionsStore& ref_store,
       if (codec != nullptr) {
         std::optional<EffectiveWindow> prev_w;
         std::string rerr;
-        if ((ref_store.Resolve(ed.condition_type, ed.timeline, false, le.valid_from_ns, prev_w,
-                               rerr) ||
-             ref_store.Resolve(ed.condition_type, kTimelineReconciled, false, le.valid_from_ns,
-                               prev_w, rerr) ||
-             ref_store.Resolve(ed.condition_type, kTimelineOnline, false, le.valid_from_ns, prev_w,
-                               rerr)) &&
-            prev_w.has_value()) {
+        const bool found_prev =
+            (ref_store.Resolve(ed.condition_type, ed.timeline, false, le.valid_from_ns, prev_w,
+                               rerr) &&
+             prev_w.has_value()) ||
+            (ref_store.Resolve(ed.condition_type, kTimelineReconciled, false, le.valid_from_ns,
+                               prev_w, rerr) &&
+             prev_w.has_value()) ||
+            (ref_store.Resolve(ed.condition_type, kTimelineOnline, false, le.valid_from_ns, prev_w,
+                               rerr) &&
+             prev_w.has_value());
+        if (found_prev) {
           ConditionDocument prev_doc;
           if (ref_store.LoadDocument(prev_w->payload_sha256, prev_w->calibration_json, prev_doc,
                                      rerr)) {

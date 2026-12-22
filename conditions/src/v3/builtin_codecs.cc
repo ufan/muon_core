@@ -1079,8 +1079,8 @@ class PlanarGeometryCodec final : public IConditionCodec {
           auto read_box = [&](const char* key, Box2dMm& box) -> bool {
             std::array<double, 4> arr{};
             if (!ReadDoubleArray(ap.at(key), arr, error_out, key)) return false;
-            // Box2D in schema is [min_x, min_y, max_x, max_y]; Box2dMm is {min_x, max_x, min_y, max_y}.
-            box = Box2dMm{arr[0], arr[2], arr[1], arr[3]};
+            // Box2dMm wire array is [min_x, max_x, min_y, max_y] across baseline_generator & legacy_convert.
+            box = Box2dMm{arr[0], arr[1], arr[2], arr[3]};
             return true;
           };
           if (!read_box("readout", ch.apertures.readout) ||
@@ -1129,7 +1129,7 @@ class PlanarGeometryCodec final : public IConditionCodec {
       cj.insert_or_assign("drift_gap_mm", ch.drift_gap_mm);
       if (ch.x_over_x0.has_value()) cj.insert_or_assign("x_over_x0", *ch.x_over_x0);
       auto box_arr = [](const Box2dMm& b) {
-        return ToOjsonArray(std::array<double, 4>{{b.min_x_mm, b.min_y_mm, b.max_x_mm, b.max_y_mm}});
+        return ToOjsonArray(std::array<double, 4>{{b.min_x_mm, b.max_x_mm, b.min_y_mm, b.max_y_mm}});
       };
       jsoncons::ojson ap(jsoncons::json_object_arg);
       ap.insert_or_assign("readout", box_arr(ch.apertures.readout));

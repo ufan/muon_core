@@ -854,6 +854,7 @@ bool SqliteConditionsStoreV3::OpenReadOnly(const std::string& db_path,
   }
 
   sqlite3_busy_timeout(db.get(), 5000);
+  (void)sqlite3_db_config(db.get(), SQLITE_DBCONFIG_LOOKASIDE, nullptr, 0, 0);
   if (!detail::ExecSql(db.get(), "PRAGMA cache_size = -2048;", error_out)) {
     return false;
   }
@@ -2298,6 +2299,12 @@ bool SqliteConditionsStoreV3::EnsureTypeRegistered(const ConditionTypeTraits& tr
     return false;
   }
 
+  const std::string type_prefix = traits.condition_type + ".";
+  const std::string canonical_schema_id =
+      (traits.schema_version.rfind(type_prefix, 0U) == 0U)
+          ? traits.schema_version
+          : (type_prefix + traits.schema_version);
+
   const std::string deps_json = nlohmann::json(traits.epoch_dependencies).dump();
   const std::int64_t reg_ns = (now_utc_ns >= 0) ? now_utc_ns : detail::NowUtcNs();
 
@@ -2333,7 +2340,7 @@ bool SqliteConditionsStoreV3::EnsureTypeRegistered(const ConditionTypeTraits& tr
         !detail::BindText(stmt.get(), 2, ToString(traits.lifecycle_class)) ||
         !detail::BindText(stmt.get(), 3, ToString(traits.upgrade_class)) ||
         !detail::BindText(stmt.get(), 4, ToString(traits.repr_kind)) ||
-        !detail::BindText(stmt.get(), 5, traits.schema_version) ||
+        !detail::BindText(stmt.get(), 5, canonical_schema_id) ||
         !detail::BindText(stmt.get(), 6, ToString(traits.interp_semantics)) ||
         sqlite3_bind_int64(
             stmt.get(), 7, static_cast<sqlite3_int64>(traits.default_max_interp_gap_ns)) !=
@@ -2363,19 +2370,29 @@ bool SqliteConditionsStoreV3::EnsureTypeRegistered(const ConditionTypeTraits& tr
             error_out)) {
       return false;
     }
-    detail::ScopedStmtReset guard(s_stmt.get());
     const std::string_view effective_schema =
         schema_json.empty() ? std::string_view(traits.schema_json) : schema_json;
-    if (!detail::BindText(s_stmt.get(), 1, traits.condition_type) ||
-        !detail::BindText(s_stmt.get(), 2, traits.schema_version) ||
-        !detail::BindText(s_stmt.get(), 3, effective_schema) ||
-        sqlite3_bind_int64(s_stmt.get(), 4, static_cast<sqlite3_int64>(reg_ns)) != SQLITE_OK) {
-      error_out = "failed binding cond_type_schemas";
+    auto insert_schema_row = [&](std::string_view sid) -> bool {
+      detail::ScopedStmtReset guard(s_stmt.get());
+      if (!detail::BindText(s_stmt.get(), 1, traits.condition_type) ||
+          !detail::BindText(s_stmt.get(), 2, sid) ||
+          !detail::BindText(s_stmt.get(), 3, effective_schema) ||
+          sqlite3_bind_int64(s_stmt.get(), 4, static_cast<sqlite3_int64>(reg_ns)) != SQLITE_OK) {
+        error_out = "failed binding cond_type_schemas";
+        return false;
+      }
+      if (sqlite3_step(s_stmt.get()) != SQLITE_DONE) {
+        error_out =
+            std::string("cond_type_schemas insert failed: ") + sqlite3_errmsg(impl_->db.get());
+        return false;
+      }
+      return true;
+    };
+    if (!insert_schema_row(canonical_schema_id)) {
       return false;
     }
-    if (sqlite3_step(s_stmt.get()) != SQLITE_DONE) {
-      error_out =
-          std::string("cond_type_schemas insert failed: ") + sqlite3_errmsg(impl_->db.get());
+    if (traits.schema_version != canonical_schema_id &&
+        !insert_schema_row(traits.schema_version)) {
       return false;
     }
   }
