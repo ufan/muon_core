@@ -1,0 +1,54 @@
+[package]
+package_id = "150fullsys"
+detector_model = "150fullsys"
+author = "muon-legacy-convert"
+description = "Canonical v3 conditions package converted from legacy site config"
+
+[[payloads]]
+condition_type = "planar.geometry"
+file = "planar.geometry.cond.toml"
+epoch_id = 1
+pedigree = "CONVERTED_LEGACY"
+
+[[payloads]]
+condition_type = "planar.channel_map"
+file = "planar.channel_map.cond.ecsv"
+epoch_id = 1
+pedigree = "CONVERTED_LEGACY"
+
+[[payloads]]
+condition_type = "planar.trigger_logic"
+file = "planar.trigger_logic.cond.toml"
+epoch_id = 1
+pedigree = "CONVERTED_LEGACY"
+
+[[payloads]]
+condition_type = "planar.pedestal"
+file = "planar.pedestal.cond.ecsv"
+epoch_id = 1
+pedigree = "CONVERTED_LEGACY"
+
+[[payloads]]
+condition_type = "planar.trigger_threshold"
+file = "planar.trigger_threshold.cond.ecsv"
+epoch_id = 1
+pedigree = "CONVERTED_LEGACY"
+
+[[payloads]]
+condition_type = "planar.alignment"
+file = "planar.alignment.cond.toml"
+epoch_id = 1
+pedigree = "CONVERTED_LEGACY"
+
+[[payloads]]
+condition_type = "planar.chamber_response"
+file = "planar.chamber_response.cond.toml"
+epoch_id = 1
+pedigree = "CONVERTED_LEGACY"
+
+[[payloads]]
+condition_type = "station.imu_mount"
+file = "station.imu_mount.cond.toml"
+epoch_id = 1
+pedigree = "CONVERTED_LEGACY"
+

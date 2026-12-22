@@ -1,0 +1,100 @@
+format = "muon.condition.v1"
+condition_type = "planar.chamber_response"
+schema_id = "planar.chamber_response.v1"
+
+[meta]
+author = "muon-legacy-convert"
+created_utc = "2026-12-22T00:00:00Z"
+detector_model = "150fullsys"
+pedigree = "CONVERTED_LEGACY"
+label = "150fullsys-chamber-response"
+description = "Nominal planar chamber response and Townsend gas gain reference"
+
+[calibration]
+[calibration.inputs]
+source_runs = []
+[calibration.inputs.upstream_conditions]
+
+[calibration.method]
+solver = "LegacyConvert"
+core_git_sha = "legacy-convert"
+[calibration.method.solver_params]
+gas_mixture = "Ar:CO2(93:7)"
+
+[calibration.diagnostics]
+chambers = 4
+quality_grade = "PASS"
+residual_warnings = []
+
+[params]
+[params.gas_gain_model]
+ref_temp_c = 20.0
+ref_abs_pressure_kpa = 101.325
+gas_mixture = "Ar:CO2(93:7)"
+townsend_a = 0.0
+townsend_b = 0.0
+
+[[params.chambers]]
+chamber_id = 0
+enabled = true
+ref_mesh_hv_v = 880.0
+log_w0 = 4.5
+pos_sigma_scale = 1.0
+drift_broadening_mm_per_slope = 0.25
+[[params.chambers.views]]
+view_id = "X"
+eff = 1.0
+sigma_eff = 0.0
+[[params.chambers.views]]
+view_id = "Y"
+eff = 1.0
+sigma_eff = 0.0
+
+[[params.chambers]]
+chamber_id = 1
+enabled = true
+ref_mesh_hv_v = 880.0
+log_w0 = 4.5
+pos_sigma_scale = 1.0
+drift_broadening_mm_per_slope = 0.25
+[[params.chambers.views]]
+view_id = "X"
+eff = 1.0
+sigma_eff = 0.0
+[[params.chambers.views]]
+view_id = "Y"
+eff = 1.0
+sigma_eff = 0.0
+
+[[params.chambers]]
+chamber_id = 2
+enabled = true
+ref_mesh_hv_v = 880.0
+log_w0 = 4.5
+pos_sigma_scale = 1.0
+drift_broadening_mm_per_slope = 0.25
+[[params.chambers.views]]
+view_id = "X"
+eff = 1.0
+sigma_eff = 0.0
+[[params.chambers.views]]
+view_id = "Y"
+eff = 1.0
+sigma_eff = 0.0
+
+[[params.chambers]]
+chamber_id = 3
+enabled = true
+ref_mesh_hv_v = 880.0
+log_w0 = 4.5
+pos_sigma_scale = 1.0
+drift_broadening_mm_per_slope = 0.58
+[[params.chambers.views]]
+view_id = "X"
+eff = 1.0
+sigma_eff = 0.0
+[[params.chambers.views]]
+view_id = "Y"
+eff = 1.0
+sigma_eff = 0.0
+
