@@ -1,0 +1,1453 @@
+#include "muon/conditions/v3/store.hh"
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+#include <sqlite3.h>
+
+namespace muon::conditions::v3 {
+namespace detail {
+
+// Forward declarations from sqlite_helpers.cc
+struct SqliteStmtDeleter {
+  void operator()(sqlite3_stmt* stmt) const noexcept;
+};
+using UniqueSqliteStmt = std::unique_ptr<sqlite3_stmt, SqliteStmtDeleter>;
+
+class ScopedStmtReset {
+ public:
+  explicit ScopedStmtReset(sqlite3_stmt* stmt) noexcept;
+  ~ScopedStmtReset() noexcept;
+  ScopedStmtReset(const ScopedStmtReset&) = delete;
+  ScopedStmtReset& operator=(const ScopedStmtReset&) = delete;
+  [[nodiscard]] sqlite3_stmt* get() const noexcept;
+ private:
+  sqlite3_stmt* stmt_;
+};
+
+bool PrepareStmt(sqlite3* db,
+                 std::string_view sql,
+                 UniqueSqliteStmt& out,
+                 std::string& error_out);
+bool BindText(sqlite3_stmt* stmt, int idx, std::string_view text);
+std::string ColText(sqlite3_stmt* stmt, int col);
+std::optional<std::string> ColOptionalText(sqlite3_stmt* stmt, int col);
+std::optional<std::int64_t> ColOptionalInt64(sqlite3_stmt* stmt, int col);
+bool QueryInt64Pragma(sqlite3* db,
+                      std::string_view pragma_sql,
+                      std::int64_t& value_out,
+                      std::string& error_out);
+bool DecompressZstdBounded(std::string_view zstd_bytes,
+                           std::size_t max_bytes,
+                           std::vector<unsigned char>& out,
+                           std::string& error_out);
+
+struct MonotonicState {
+  std::int64_t data_version{-1};
+  int total_changes{-1};
+  std::int64_t max_commit_seq{0};
+  std::uint64_t max_logical_seq{0U};
+  std::int64_t max_valid_from_ns{-1};
+  bool is_monotonic{false};
+};
+
+struct ChainCacheEntry {
+  std::int64_t data_version{-1};
+  int total_changes{-1};
+  std::vector<std::pair<std::string, std::string>> chain{};
+  std::string cut_set{};
+  bool missing_member{false};
+};
+
+struct ResolverStmtCache {
+  UniqueSqliteStmt stmt_data_version{nullptr};
+  UniqueSqliteStmt stmt_timeline_meta{nullptr};
+  UniqueSqliteStmt stmt_cond_set{nullptr};
+  UniqueSqliteStmt stmt_cond_set_member{nullptr};
+  UniqueSqliteStmt stmt_type_deps{nullptr};
+  UniqueSqliteStmt stmt_payload_blob{nullptr};
+
+  // since_stream O(log N) fast-path statements
+  UniqueSqliteStmt stmt_since_winner{nullptr};
+  UniqueSqliteStmt stmt_since_ceiling{nullptr};
+  UniqueSqliteStmt stmt_since_max_commit{nullptr};
+  UniqueSqliteStmt stmt_since_new_rows{nullptr};
+  UniqueSqliteStmt stmt_since_scan_mono{nullptr};
+
+  // General Lamport uncut statements
+  UniqueSqliteStmt stmt_winner_uncut{nullptr};
+  UniqueSqliteStmt stmt_bounds_uncut{nullptr};
+  UniqueSqliteStmt stmt_empty_floor_uncut{nullptr};
+  UniqueSqliteStmt stmt_empty_ceil_uncut{nullptr};
+
+  // General Lamport vector-cut statements
+  UniqueSqliteStmt stmt_winner_cut{nullptr};
+  UniqueSqliteStmt stmt_bounds_cut{nullptr};
+  UniqueSqliteStmt stmt_empty_floor_cut{nullptr};
+  UniqueSqliteStmt stmt_empty_ceil_cut{nullptr};
+
+  std::unordered_map<std::string, MonotonicState> mono_cache{};
+  std::unordered_map<std::string, ChainCacheEntry> chain_cache{};
+  std::string tmp_key{};
+};
+
+ResolverStmtCache* CreateResolverStmtCache() {
+  return new ResolverStmtCache();
+}
+
+void DestroyResolverStmtCache(ResolverStmtCache* cache) noexcept {
+  delete cache;
+}
+
+namespace {
+
+constexpr std::size_t kMaxPayloadDecompressBytes = 32ULL * 1024ULL * 1024ULL;
+
+struct ResolvedRaw {
+  std::optional<EffectiveWindow> window{};
+  std::int64_t floor_ns{0};
+  std::int64_t ceiling_ns{kOpenEndedValidToNs};
+};
+
+[[nodiscard]] bool EnsurePrepared(sqlite3* db,
+                                  UniqueSqliteStmt& slot,
+                                  std::string_view sql,
+                                  std::string& error_out) {
+  if (slot) {
+    return true;
+  }
+  return PrepareStmt(db, sql, slot, error_out);
+}
+
+[[nodiscard]] EffectiveWindow ReadWinnerRow(sqlite3_stmt* stmt,
+                                            std::string_view condition_type,
+                                            std::string_view timeline) {
+  EffectiveWindow w{};
+  w.condition_type = std::string(condition_type);
+  w.timeline = std::string(timeline);
+  w.origin_db_uuid = ColText(stmt, 0);
+  w.origin_seq = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 1));
+  w.logical_seq = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 2));
+  w.raw_valid_from_ns = static_cast<std::int64_t>(sqlite3_column_int64(stmt, 3));
+  w.raw_valid_to_ns = ColOptionalInt64(stmt, 4);
+  w.from_ns = w.raw_valid_from_ns;
+  w.to_ns = w.raw_valid_to_ns.value_or(kOpenEndedValidToNs);
+  w.is_epoch_promotion = (sqlite3_column_int(stmt, 5) != 0);
+  w.epoch_id = static_cast<std::uint64_t>(sqlite3_column_int64(stmt, 7));
+  w.payload_sha256 = ColText(stmt, 8);
+  w.clock_quality = ColText(stmt, 9);
+  w.committed_utc_ns = static_cast<std::int64_t>(sqlite3_column_int64(stmt, 10));
+  w.source_run_id = ColText(stmt, 11);
+  w.campaign_id = ColText(stmt, 12);
+  w.author = ColText(stmt, 13);
+  w.calibration_json = ColText(stmt, 14);
+  if (w.calibration_json.empty()) {
+    w.calibration_json = "{}";
+  }
+  w.schema_id = ColText(stmt, 15);
+  w.pedigree = ColText(stmt, 16);
+  if (w.pedigree.empty()) {
+    w.pedigree = "CALIBRATED";
+  }
+  return w;
+}
+
+[[nodiscard]] bool QueryTimelineMeta(sqlite3* db,
+                                     ResolverStmtCache& cache,
+                                     std::string_view condition_type,
+                                     std::string_view timeline,
+                                     bool& exists_out,
+                                     std::optional<std::string>& parent_out,
+                                     std::string& policy_out,
+                                     std::string& error_out) {
+  exists_out = false;
+  parent_out = std::nullopt;
+  policy_out.clear();
+  if (!EnsurePrepared(
+          db,
+          cache.stmt_timeline_meta,
+          "SELECT parent_timeline, timeline_policy FROM cond_timelines "
+          "WHERE condition_type = ?1 AND timeline = ?2;",
+          error_out)) {
+    return false;
+  }
+  ScopedStmtReset guard(cache.stmt_timeline_meta.get());
+  if (!BindText(cache.stmt_timeline_meta.get(), 1, condition_type) ||
+      !BindText(cache.stmt_timeline_meta.get(), 2, timeline)) {
+    error_out = "failed binding timeline meta query";
+    return false;
+  }
+  const int rc = sqlite3_step(cache.stmt_timeline_meta.get());
+  if (rc == SQLITE_DONE) {
+    return true;
+  }
+  if (rc != SQLITE_ROW) {
+    error_out = std::string("timeline meta query failed: ") + sqlite3_errmsg(db);
+    return false;
+  }
+  exists_out = true;
+  parent_out = ColOptionalText(cache.stmt_timeline_meta.get(), 0);
+  policy_out = ColText(cache.stmt_timeline_meta.get(), 1);
+  return true;
+}
+
+[[nodiscard]] bool IsSinceStreamCausalMonotonic(sqlite3* db,
+                                                ResolverStmtCache& cache,
+                                                std::string_view condition_type,
+                                                std::string_view timeline,
+                                                bool& is_monotonic_out,
+                                                std::string& error_out) {
+  is_monotonic_out = false;
+  if (!EnsurePrepared(db, cache.stmt_data_version, "PRAGMA data_version;", error_out)) {
+    return false;
+  }
+  std::int64_t dv = 0;
+  {
+    ScopedStmtReset guard(cache.stmt_data_version.get());
+    if (sqlite3_step(cache.stmt_data_version.get()) == SQLITE_ROW) {
+      dv = static_cast<std::int64_t>(sqlite3_column_int64(cache.stmt_data_version.get(), 0));
+    }
+  }
+  const int tc = sqlite3_total_changes(db);
+
+  cache.tmp_key.clear();
+  cache.tmp_key.reserve(condition_type.size() + 1U + timeline.size());
+  cache.tmp_key.append(condition_type);
+  cache.tmp_key.push_back('\0');
+  cache.tmp_key.append(timeline);
+
+  auto it = cache.mono_cache.find(cache.tmp_key);
+  if (it != cache.mono_cache.end() && it->second.data_version == dv &&
+      it->second.total_changes == tc) {
+    is_monotonic_out = it->second.is_monotonic;
+    return true;
+  }
+
+  // Incremental O(1) check when data_version matches (same connection wrote) and existing
+  // prefix was already verified monotonic.
+  if (it != cache.mono_cache.end() && it->second.data_version == dv && it->second.is_monotonic) {
+    if (!EnsurePrepared(
+            db,
+            cache.stmt_since_max_commit,
+            "SELECT COALESCE(MAX(commit_seq), 0) FROM cond_validity_windows "
+            "WHERE condition_type = ?1 AND timeline = ?2;",
+            error_out)) {
+      return false;
+    }
+    std::int64_t new_max_commit = 0;
+    {
+      ScopedStmtReset guard(cache.stmt_since_max_commit.get());
+      if (!BindText(cache.stmt_since_max_commit.get(), 1, condition_type) ||
+          !BindText(cache.stmt_since_max_commit.get(), 2, timeline) ||
+          sqlite3_step(cache.stmt_since_max_commit.get()) != SQLITE_ROW) {
+        error_out = "failed querying max(commit_seq)";
+        return false;
+      }
+      new_max_commit =
+          static_cast<std::int64_t>(sqlite3_column_int64(cache.stmt_since_max_commit.get(), 0));
+    }
+
+    if (new_max_commit == it->second.max_commit_seq) {
+      it->second.total_changes = tc;
+      is_monotonic_out = true;
+      return true;
+    }
+
+    if (new_max_commit > it->second.max_commit_seq) {
+      if (!EnsurePrepared(
+              db,
+              cache.stmt_since_new_rows,
+              "SELECT commit_seq, logical_seq, valid_from_ns FROM cond_validity_windows "
+              "WHERE condition_type = ?1 AND timeline = ?2 AND commit_seq > ?3 "
+              "ORDER BY commit_seq ASC;",
+              error_out)) {
+        return false;
+      }
+      ScopedStmtReset guard(cache.stmt_since_new_rows.get());
+      if (!BindText(cache.stmt_since_new_rows.get(), 1, condition_type) ||
+          !BindText(cache.stmt_since_new_rows.get(), 2, timeline) ||
+          sqlite3_bind_int64(cache.stmt_since_new_rows.get(),
+                             3,
+                             static_cast<sqlite3_int64>(it->second.max_commit_seq)) != SQLITE_OK) {
+        error_out = "failed binding incremental mono check";
+        return false;
+      }
+      bool ok = true;
+      std::uint64_t cur_lsq = it->second.max_logical_seq;
+      std::int64_t cur_vf = it->second.max_valid_from_ns;
+      std::int64_t cur_csq = it->second.max_commit_seq;
+      while (true) {
+        const int rc = sqlite3_step(cache.stmt_since_new_rows.get());
+        if (rc == SQLITE_DONE) {
+          break;
+        }
+        if (rc != SQLITE_ROW) {
+          error_out = "incremental mono check step failed";
+          return false;
+        }
+        const std::int64_t csq =
+            static_cast<std::int64_t>(sqlite3_column_int64(cache.stmt_since_new_rows.get(), 0));
+        const std::uint64_t lsq =
+            static_cast<std::uint64_t>(sqlite3_column_int64(cache.stmt_since_new_rows.get(), 1));
+        const std::int64_t vf =
+            static_cast<std::int64_t>(sqlite3_column_int64(cache.stmt_since_new_rows.get(), 2));
+        if (lsq <= cur_lsq || vf < cur_vf) {
+          ok = false;
+          break;
+        }
+        cur_csq = csq;
+        cur_lsq = lsq;
+        cur_vf = vf;
+      }
+      if (ok) {
+        it->second.total_changes = tc;
+        it->second.max_commit_seq = cur_csq;
+        it->second.max_logical_seq = cur_lsq;
+        it->second.max_valid_from_ns = cur_vf;
+        it->second.is_monotonic = true;
+        is_monotonic_out = true;
+        return true;
+      }
+    }
+  }
+
+  // Full scan verification along precedence order.
+  if (!EnsurePrepared(
+          db,
+          cache.stmt_since_scan_mono,
+          "SELECT commit_seq, logical_seq, valid_from_ns "
+          "FROM cond_validity_windows INDEXED BY idx_cond_windows_prec "
+          "WHERE condition_type = ?1 AND timeline = ?2 "
+          "ORDER BY logical_seq ASC, origin_db_uuid ASC, origin_seq ASC;",
+          error_out)) {
+    return false;
+  }
+  ScopedStmtReset guard(cache.stmt_since_scan_mono.get());
+  if (!BindText(cache.stmt_since_scan_mono.get(), 1, condition_type) ||
+      !BindText(cache.stmt_since_scan_mono.get(), 2, timeline)) {
+    error_out = "failed binding full mono scan";
+    return false;
+  }
+
+  bool mono = true;
+  std::int64_t max_csq = 0;
+  std::uint64_t max_lsq = 0U;
+  std::int64_t max_vf = -1;
+  std::int64_t prev_vf = -1;
+  while (true) {
+    const int rc = sqlite3_step(cache.stmt_since_scan_mono.get());
+    if (rc == SQLITE_DONE) {
+      break;
+    }
+    if (rc != SQLITE_ROW) {
+      error_out = std::string("since_stream mono scan failed: ") + sqlite3_errmsg(db);
+      return false;
+    }
+    const std::int64_t csq =
+        static_cast<std::int64_t>(sqlite3_column_int64(cache.stmt_since_scan_mono.get(), 0));
+    const std::uint64_t lsq =
+        static_cast<std::uint64_t>(sqlite3_column_int64(cache.stmt_since_scan_mono.get(), 1));
+    const std::int64_t vf =
+        static_cast<std::int64_t>(sqlite3_column_int64(cache.stmt_since_scan_mono.get(), 2));
+    if (prev_vf >= 0 && vf < prev_vf) {
+      mono = false;
+      break;
+    }
+    prev_vf = vf;
+    max_csq = std::max(max_csq, csq);
+    max_lsq = std::max(max_lsq, lsq);
+    max_vf = std::max(max_vf, vf);
+  }
+
+  MonotonicState st{};
+  st.data_version = dv;
+  st.total_changes = tc;
+  st.max_commit_seq = max_csq;
+  st.max_logical_seq = max_lsq;
+  st.max_valid_from_ns = max_vf;
+  st.is_monotonic = mono;
+  cache.mono_cache[cache.tmp_key] = st;
+  is_monotonic_out = mono;
+  return true;
+}
+
+[[nodiscard]] bool ResolveSingleLevel(sqlite3* db,
+                                      ResolverStmtCache& cache,
+                                      std::string_view condition_type,
+                                      std::string_view timeline,
+                                      std::string_view timeline_policy,
+                                      std::string_view cut_set,
+                                      std::int64_t utc_ns,
+                                      std::int64_t& floor_ns,
+                                      std::int64_t& ceiling_ns,
+                                      bool& hit_revert_out,
+                                      std::optional<EffectiveWindow>& winner_out,
+                                      std::string& error_out) {
+  hit_revert_out = false;
+  winner_out = std::nullopt;
+
+  // Fast O(log N) path for uncut causal-monotonic since_stream timelines (e.g. `online`).
+  if (cut_set.empty() && timeline_policy == "since_stream") {
+    bool is_mono = false;
+    if (!IsSinceStreamCausalMonotonic(db, cache, condition_type, timeline, is_mono, error_out)) {
+      return false;
+    }
+    if (is_mono) {
+      if (!EnsurePrepared(
+              db,
+              cache.stmt_since_winner,
+              "SELECT w.origin_db_uuid, w.origin_seq, w.logical_seq, w.valid_from_ns, "
+              "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
+              "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
+              "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
+              "COALESCE(p.pedigree, 'CALIBRATED') "
+              "FROM cond_validity_windows w INDEXED BY idx_cond_windows_from "
+              "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
+              "WHERE w.condition_type = ?1 AND w.timeline = ?2 AND w.valid_from_ns <= ?3 "
+              "ORDER BY w.valid_from_ns DESC, w.logical_seq DESC, w.origin_db_uuid DESC, "
+              "w.origin_seq DESC LIMIT 1;",
+              error_out)) {
+        return false;
+      }
+      {
+        ScopedStmtReset guard(cache.stmt_since_winner.get());
+        if (!BindText(cache.stmt_since_winner.get(), 1, condition_type) ||
+            !BindText(cache.stmt_since_winner.get(), 2, timeline) ||
+            sqlite3_bind_int64(
+                cache.stmt_since_winner.get(), 3, static_cast<sqlite3_int64>(utc_ns)) !=
+                SQLITE_OK) {
+          error_out = "failed binding since_stream winner query";
+          return false;
+        }
+        const int rc = sqlite3_step(cache.stmt_since_winner.get());
+        if (rc == SQLITE_ROW) {
+          EffectiveWindow w = ReadWinnerRow(cache.stmt_since_winner.get(), condition_type, timeline);
+          floor_ns = std::max(floor_ns, w.raw_valid_from_ns);
+          winner_out = std::move(w);
+        } else if (rc != SQLITE_DONE) {
+          error_out = std::string("since_stream winner step failed: ") + sqlite3_errmsg(db);
+          return false;
+        }
+      }
+
+      if (!EnsurePrepared(
+              db,
+              cache.stmt_since_ceiling,
+              "SELECT MIN(valid_from_ns) "
+              "FROM cond_validity_windows INDEXED BY idx_cond_windows_from "
+              "WHERE condition_type = ?1 AND timeline = ?2 AND valid_from_ns > ?3;",
+              error_out)) {
+        return false;
+      }
+      {
+        ScopedStmtReset guard(cache.stmt_since_ceiling.get());
+        if (!BindText(cache.stmt_since_ceiling.get(), 1, condition_type) ||
+            !BindText(cache.stmt_since_ceiling.get(), 2, timeline) ||
+            sqlite3_bind_int64(
+                cache.stmt_since_ceiling.get(), 3, static_cast<sqlite3_int64>(utc_ns)) !=
+                SQLITE_OK) {
+          error_out = "failed binding since_stream ceiling query";
+          return false;
+        }
+        const int rc = sqlite3_step(cache.stmt_since_ceiling.get());
+        if (rc == SQLITE_ROW && sqlite3_column_type(cache.stmt_since_ceiling.get(), 0) != SQLITE_NULL) {
+          ceiling_ns = std::min(
+              ceiling_ns,
+              static_cast<std::int64_t>(sqlite3_column_int64(cache.stmt_since_ceiling.get(), 0)));
+        } else if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+          error_out = std::string("since_stream ceiling step failed: ") + sqlite3_errmsg(db);
+          return false;
+        }
+      }
+
+      if (winner_out.has_value()) {
+        winner_out->from_ns = floor_ns;
+        winner_out->to_ns = ceiling_ns;
+      }
+      return true;
+    }
+  }
+
+  // General exact Lamport precedence path (uncut vs vector-cut).
+  sqlite3_stmt* win_stmt = nullptr;
+  if (cut_set.empty()) {
+    if (!EnsurePrepared(
+            db,
+            cache.stmt_winner_uncut,
+            "SELECT w.origin_db_uuid, w.origin_seq, w.logical_seq, w.valid_from_ns, "
+            "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
+            "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
+            "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
+            "COALESCE(p.pedigree, 'CALIBRATED') "
+            "FROM cond_validity_windows w INDEXED BY idx_cond_windows_prec "
+            "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
+            "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
+            "  AND w.valid_from_ns <= ?3 "
+            "  AND (w.valid_to_ns IS NULL OR w.valid_to_ns > ?3) "
+            "ORDER BY w.logical_seq DESC, w.origin_db_uuid DESC, w.origin_seq DESC "
+            "LIMIT 1;",
+            error_out)) {
+      return false;
+    }
+    win_stmt = cache.stmt_winner_uncut.get();
+  } else {
+    if (!EnsurePrepared(
+            db,
+            cache.stmt_winner_cut,
+            "SELECT w.origin_db_uuid, w.origin_seq, w.logical_seq, w.valid_from_ns, "
+            "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
+            "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
+            "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
+            "COALESCE(p.pedigree, 'CALIBRATED') "
+            "FROM cond_validity_windows w INDEXED BY idx_cond_windows_prec "
+            "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
+            "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
+            "  AND w.valid_from_ns <= ?3 "
+            "  AND (w.valid_to_ns IS NULL OR w.valid_to_ns > ?3) "
+            "  AND w.origin_seq <= COALESCE("
+            "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
+            "     WHERE c.condition_set = ?4 AND c.origin_db_uuid = w.origin_db_uuid), 0) "
+            "ORDER BY w.logical_seq DESC, w.origin_db_uuid DESC, w.origin_seq DESC "
+            "LIMIT 1;",
+            error_out)) {
+      return false;
+    }
+    win_stmt = cache.stmt_winner_cut.get();
+  }
+
+  bool found = false;
+  bool is_revert = false;
+  EffectiveWindow win{};
+  {
+    ScopedStmtReset guard(win_stmt);
+    if (!BindText(win_stmt, 1, condition_type) || !BindText(win_stmt, 2, timeline) ||
+        sqlite3_bind_int64(win_stmt, 3, static_cast<sqlite3_int64>(utc_ns)) != SQLITE_OK ||
+        (!cut_set.empty() && !BindText(win_stmt, 4, cut_set))) {
+      error_out = "failed binding winner query";
+      return false;
+    }
+    const int rc = sqlite3_step(win_stmt);
+    if (rc == SQLITE_ROW) {
+      found = true;
+      is_revert = (sqlite3_column_int(win_stmt, 6) != 0);
+      win = ReadWinnerRow(win_stmt, condition_type, timeline);
+    } else if (rc != SQLITE_DONE) {
+      error_out = std::string("winner query failed: ") + sqlite3_errmsg(db);
+      return false;
+    }
+  }
+
+  if (found) {
+    floor_ns = std::max(floor_ns, win.raw_valid_from_ns);
+    if (win.raw_valid_to_ns.has_value()) {
+      ceiling_ns = std::min(ceiling_ns, *win.raw_valid_to_ns);
+    }
+
+    sqlite3_stmt* bnd_stmt = nullptr;
+    if (cut_set.empty()) {
+      if (!EnsurePrepared(
+              db,
+              cache.stmt_bounds_uncut,
+              "SELECT "
+              "  MAX(CASE WHEN valid_to_ns IS NOT NULL AND valid_to_ns <= ?6 THEN valid_to_ns END), "
+              "  MIN(CASE WHEN valid_from_ns > ?6 THEN valid_from_ns END) "
+              "FROM cond_validity_windows INDEXED BY idx_cond_windows_prec "
+              "WHERE condition_type = ?1 AND timeline = ?2 "
+              "  AND logical_seq >= ?3 "
+              "  AND (logical_seq > ?3 "
+              "       OR (logical_seq = ?3 AND origin_db_uuid > ?4) "
+              "       OR (logical_seq = ?3 AND origin_db_uuid = ?4 AND origin_seq > ?5));",
+              error_out)) {
+        return false;
+      }
+      bnd_stmt = cache.stmt_bounds_uncut.get();
+    } else {
+      if (!EnsurePrepared(
+              db,
+              cache.stmt_bounds_cut,
+              "SELECT "
+              "  MAX(CASE WHEN w.valid_to_ns IS NOT NULL AND w.valid_to_ns <= ?6 THEN w.valid_to_ns END), "
+              "  MIN(CASE WHEN w.valid_from_ns > ?6 THEN w.valid_from_ns END) "
+              "FROM cond_validity_windows w INDEXED BY idx_cond_windows_prec "
+              "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
+              "  AND w.logical_seq >= ?3 "
+              "  AND (w.logical_seq > ?3 "
+              "       OR (w.logical_seq = ?3 AND w.origin_db_uuid > ?4) "
+              "       OR (w.logical_seq = ?3 AND w.origin_db_uuid = ?4 AND w.origin_seq > ?5)) "
+              "  AND w.origin_seq <= COALESCE("
+              "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
+              "     WHERE c.condition_set = ?7 AND c.origin_db_uuid = w.origin_db_uuid), 0);",
+              error_out)) {
+        return false;
+      }
+      bnd_stmt = cache.stmt_bounds_cut.get();
+    }
+
+    ScopedStmtReset guard(bnd_stmt);
+    if (!BindText(bnd_stmt, 1, condition_type) || !BindText(bnd_stmt, 2, timeline) ||
+        sqlite3_bind_int64(bnd_stmt, 3, static_cast<sqlite3_int64>(win.logical_seq)) !=
+            SQLITE_OK ||
+        !BindText(bnd_stmt, 4, win.origin_db_uuid) ||
+        sqlite3_bind_int64(bnd_stmt, 5, static_cast<sqlite3_int64>(win.origin_seq)) != SQLITE_OK ||
+        sqlite3_bind_int64(bnd_stmt, 6, static_cast<sqlite3_int64>(utc_ns)) != SQLITE_OK ||
+        (!cut_set.empty() && !BindText(bnd_stmt, 7, cut_set))) {
+      error_out = "failed binding bounds query";
+      return false;
+    }
+    const int brc = sqlite3_step(bnd_stmt);
+    if (brc == SQLITE_ROW) {
+      if (sqlite3_column_type(bnd_stmt, 0) != SQLITE_NULL) {
+        floor_ns = std::max(floor_ns, static_cast<std::int64_t>(sqlite3_column_int64(bnd_stmt, 0)));
+      }
+      if (sqlite3_column_type(bnd_stmt, 1) != SQLITE_NULL) {
+        ceiling_ns =
+            std::min(ceiling_ns, static_cast<std::int64_t>(sqlite3_column_int64(bnd_stmt, 1)));
+      }
+    } else if (brc != SQLITE_DONE) {
+      error_out = std::string("bounds query failed: ") + sqlite3_errmsg(db);
+      return false;
+    }
+
+    if (is_revert) {
+      hit_revert_out = true;
+      return true;
+    }
+    win.from_ns = floor_ns;
+    win.to_ns = ceiling_ns;
+    winner_out = std::move(win);
+    return true;
+  }
+
+  // Empty at utc_ns in this timeline: clamp floor and ceiling across all cut-visible rows.
+  sqlite3_stmt* fl_stmt = nullptr;
+  sqlite3_stmt* ce_stmt = nullptr;
+  if (cut_set.empty()) {
+    if (!EnsurePrepared(
+            db,
+            cache.stmt_empty_floor_uncut,
+            "SELECT MAX(valid_to_ns) FROM cond_validity_windows INDEXED BY idx_cond_windows_to "
+            "WHERE condition_type = ?1 AND timeline = ?2 "
+            "  AND valid_to_ns IS NOT NULL AND valid_to_ns <= ?3;",
+            error_out) ||
+        !EnsurePrepared(
+            db,
+            cache.stmt_empty_ceil_uncut,
+            "SELECT MIN(valid_from_ns) FROM cond_validity_windows INDEXED BY idx_cond_windows_from "
+            "WHERE condition_type = ?1 AND timeline = ?2 AND valid_from_ns > ?3;",
+            error_out)) {
+      return false;
+    }
+    fl_stmt = cache.stmt_empty_floor_uncut.get();
+    ce_stmt = cache.stmt_empty_ceil_uncut.get();
+  } else {
+    if (!EnsurePrepared(
+            db,
+            cache.stmt_empty_floor_cut,
+            "SELECT MAX(w.valid_to_ns) FROM cond_validity_windows w INDEXED BY idx_cond_windows_to "
+            "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
+            "  AND w.valid_to_ns IS NOT NULL AND w.valid_to_ns <= ?3 "
+            "  AND w.origin_seq <= COALESCE("
+            "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
+            "     WHERE c.condition_set = ?4 AND c.origin_db_uuid = w.origin_db_uuid), 0);",
+            error_out) ||
+        !EnsurePrepared(
+            db,
+            cache.stmt_empty_ceil_cut,
+            "SELECT MIN(w.valid_from_ns) FROM cond_validity_windows w INDEXED BY idx_cond_windows_from "
+            "WHERE w.condition_type = ?1 AND w.timeline = ?2 AND w.valid_from_ns > ?3 "
+            "  AND w.origin_seq <= COALESCE("
+            "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
+            "     WHERE c.condition_set = ?4 AND c.origin_db_uuid = w.origin_db_uuid), 0);",
+            error_out)) {
+      return false;
+    }
+    fl_stmt = cache.stmt_empty_floor_cut.get();
+    ce_stmt = cache.stmt_empty_ceil_cut.get();
+  }
+
+  {
+    ScopedStmtReset guard(fl_stmt);
+    if (!BindText(fl_stmt, 1, condition_type) || !BindText(fl_stmt, 2, timeline) ||
+        sqlite3_bind_int64(fl_stmt, 3, static_cast<sqlite3_int64>(utc_ns)) != SQLITE_OK ||
+        (!cut_set.empty() && !BindText(fl_stmt, 4, cut_set))) {
+      error_out = "failed binding empty floor query";
+      return false;
+    }
+    const int rc = sqlite3_step(fl_stmt);
+    if (rc == SQLITE_ROW && sqlite3_column_type(fl_stmt, 0) != SQLITE_NULL) {
+      floor_ns = std::max(floor_ns, static_cast<std::int64_t>(sqlite3_column_int64(fl_stmt, 0)));
+    } else if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+      error_out = std::string("empty floor query failed: ") + sqlite3_errmsg(db);
+      return false;
+    }
+  }
+  {
+    ScopedStmtReset guard(ce_stmt);
+    if (!BindText(ce_stmt, 1, condition_type) || !BindText(ce_stmt, 2, timeline) ||
+        sqlite3_bind_int64(ce_stmt, 3, static_cast<sqlite3_int64>(utc_ns)) != SQLITE_OK ||
+        (!cut_set.empty() && !BindText(ce_stmt, 4, cut_set))) {
+      error_out = "failed binding empty ceiling query";
+      return false;
+    }
+    const int rc = sqlite3_step(ce_stmt);
+    if (rc == SQLITE_ROW && sqlite3_column_type(ce_stmt, 0) != SQLITE_NULL) {
+      ceiling_ns =
+          std::min(ceiling_ns, static_cast<std::int64_t>(sqlite3_column_int64(ce_stmt, 0)));
+    } else if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+      error_out = std::string("empty ceiling query failed: ") + sqlite3_errmsg(db);
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool ResolveChainRaw(sqlite3* db,
+                                   ResolverStmtCache& cache,
+                                   std::string_view condition_type,
+                                   const std::vector<std::pair<std::string, std::string>>& chain,
+                                   std::string_view cut_set,
+                                   std::int64_t utc_ns,
+                                   ResolvedRaw& out,
+                                   std::string& error_out) {
+  out = ResolvedRaw{};
+  std::int64_t floor_ns = 0;
+  std::int64_t ceiling_ns = kOpenEndedValidToNs;
+
+  for (const auto& [tl, policy] : chain) {
+    bool hit_revert = false;
+    std::optional<EffectiveWindow> winner;
+    if (!ResolveSingleLevel(db,
+                            cache,
+                            condition_type,
+                            tl,
+                            policy,
+                            cut_set,
+                            utc_ns,
+                            floor_ns,
+                            ceiling_ns,
+                            hit_revert,
+                            winner,
+                            error_out)) {
+      return false;
+    }
+    if (winner.has_value()) {
+      out.window = std::move(winner);
+      out.floor_ns = floor_ns;
+      out.ceiling_ns = ceiling_ns;
+      return true;
+    }
+    // Either empty at utc_ns or hit_revert -> fall through to parent timeline with clamped bounds.
+  }
+
+  out.window = std::nullopt;
+  out.floor_ns = floor_ns;
+  out.ceiling_ns = ceiling_ns;
+  return true;
+}
+
+[[nodiscard]] bool BuildTimelineChain(sqlite3* db,
+                                      ResolverStmtCache& cache,
+                                      std::string_view condition_type,
+                                      std::string_view timeline_or_set,
+                                      bool is_condition_set,
+                                      const ChainCacheEntry*& entry_out,
+                                      std::string& error_out) {
+  entry_out = nullptr;
+
+  if (!EnsurePrepared(db, cache.stmt_data_version, "PRAGMA data_version;", error_out)) {
+    return false;
+  }
+  std::int64_t dv = 0;
+  {
+    ScopedStmtReset guard(cache.stmt_data_version.get());
+    if (sqlite3_step(cache.stmt_data_version.get()) == SQLITE_ROW) {
+      dv = static_cast<std::int64_t>(sqlite3_column_int64(cache.stmt_data_version.get(), 0));
+    }
+  }
+  const int tc = sqlite3_total_changes(db);
+
+  cache.tmp_key.clear();
+  cache.tmp_key.reserve(condition_type.size() + timeline_or_set.size() + 4U);
+  cache.tmp_key.append(condition_type);
+  cache.tmp_key.push_back('\0');
+  cache.tmp_key.append(timeline_or_set);
+  cache.tmp_key.push_back('\0');
+  cache.tmp_key.push_back(is_condition_set ? '1' : '0');
+
+  if (const auto cit = cache.chain_cache.find(cache.tmp_key);
+      cit != cache.chain_cache.end() && cit->second.data_version == dv &&
+      cit->second.total_changes == tc) {
+    entry_out = &cit->second;
+    return true;
+  }
+
+  ChainCacheEntry entry{};
+  entry.data_version = dv;
+  entry.total_changes = tc;
+
+  std::string leaf_tl;
+  bool latest_reconciled_fallback = false;
+
+  if (!is_condition_set) {
+    leaf_tl = std::string(timeline_or_set);
+  } else if (timeline_or_set == kConditionSetLiveOnline) {
+    leaf_tl = kTimelineOnline;
+  } else if (timeline_or_set == kConditionSetLatestReconciled) {
+    leaf_tl = kTimelineReconciled;
+    latest_reconciled_fallback = true;
+  } else {
+    if (!EnsurePrepared(
+            db,
+            cache.stmt_cond_set,
+            "SELECT locked FROM cond_sets WHERE condition_set = ?1;",
+            error_out)) {
+      return false;
+    }
+    bool locked = false;
+    {
+      ScopedStmtReset guard(cache.stmt_cond_set.get());
+      if (!BindText(cache.stmt_cond_set.get(), 1, timeline_or_set)) {
+        error_out = "failed binding condition_set lookup";
+        return false;
+      }
+      const int rc = sqlite3_step(cache.stmt_cond_set.get());
+      if (rc == SQLITE_DONE) {
+        error_out = "unknown condition_set: " + std::string(timeline_or_set);
+        return false;
+      }
+      if (rc != SQLITE_ROW) {
+        error_out = std::string("condition_set lookup failed: ") + sqlite3_errmsg(db);
+        return false;
+      }
+      locked = (sqlite3_column_int(cache.stmt_cond_set.get(), 0) != 0);
+    }
+
+    if (!EnsurePrepared(
+            db,
+            cache.stmt_cond_set_member,
+            "SELECT timeline FROM cond_set_members "
+            "WHERE condition_set = ?1 AND condition_type = ?2;",
+            error_out)) {
+      return false;
+    }
+    {
+      ScopedStmtReset guard(cache.stmt_cond_set_member.get());
+      if (!BindText(cache.stmt_cond_set_member.get(), 1, timeline_or_set) ||
+          !BindText(cache.stmt_cond_set_member.get(), 2, condition_type)) {
+        error_out = "failed binding cond_set_members lookup";
+        return false;
+      }
+      const int rc = sqlite3_step(cache.stmt_cond_set_member.get());
+      if (rc == SQLITE_DONE) {
+        entry.missing_member = true;
+        auto [ins_it, _] = cache.chain_cache.insert_or_assign(cache.tmp_key, std::move(entry));
+        entry_out = &ins_it->second;
+        return true;
+      }
+      if (rc != SQLITE_ROW) {
+        error_out = std::string("cond_set_members lookup failed: ") + sqlite3_errmsg(db);
+        return false;
+      }
+      leaf_tl = ColText(cache.stmt_cond_set_member.get(), 0);
+    }
+    if (locked) {
+      entry.cut_set = std::string(timeline_or_set);
+    }
+  }
+
+  // Walk at most 1 hop (`leaf_tl` -> `parent_timeline`).
+  bool exists = false;
+  std::optional<std::string> parent;
+  std::string policy;
+  if (!QueryTimelineMeta(
+          db, cache, condition_type, leaf_tl, exists, parent, policy, error_out)) {
+    return false;
+  }
+
+  if (!exists) {
+    if (latest_reconciled_fallback) {
+      bool online_exists = false;
+      std::optional<std::string> online_parent;
+      std::string online_policy;
+      if (!QueryTimelineMeta(db,
+                             cache,
+                             condition_type,
+                             kTimelineOnline,
+                             online_exists,
+                             online_parent,
+                             online_policy,
+                             error_out)) {
+        return false;
+      }
+      if (online_exists) {
+        entry.chain.emplace_back(kTimelineOnline, online_policy);
+      } else {
+        entry.missing_member = true;
+      }
+      auto [ins_it, _] = cache.chain_cache.insert_or_assign(cache.tmp_key, std::move(entry));
+      entry_out = &ins_it->second;
+      return true;
+    }
+    entry.missing_member = true;
+    auto [ins_it, _] = cache.chain_cache.insert_or_assign(cache.tmp_key, std::move(entry));
+    entry_out = &ins_it->second;
+    return true;
+  }
+
+  entry.chain.emplace_back(leaf_tl, policy);
+  std::optional<std::string> effective_parent = parent;
+  if (!effective_parent.has_value() && latest_reconciled_fallback && leaf_tl != kTimelineOnline) {
+    effective_parent = std::string(kTimelineOnline);
+  }
+  if (effective_parent.has_value() && *effective_parent != leaf_tl) {
+    bool p_exists = false;
+    std::optional<std::string> p_parent;
+    std::string p_policy;
+    if (!QueryTimelineMeta(
+            db, cache, condition_type, *effective_parent, p_exists, p_parent, p_policy, error_out)) {
+      return false;
+    }
+    if (p_exists) {
+      entry.chain.emplace_back(*effective_parent, p_policy);
+    }
+  }
+  auto [ins_it, _] = cache.chain_cache.insert_or_assign(cache.tmp_key, std::move(entry));
+  entry_out = &ins_it->second;
+  return true;
+}
+
+[[nodiscard]] bool SameWinnerIdentity(const EffectiveWindow& a,
+                                      const EffectiveWindow& b) noexcept {
+  return a.origin_db_uuid == b.origin_db_uuid && a.origin_seq == b.origin_seq;
+}
+
+[[nodiscard]] std::map<std::string, std::string> ExtractUpstreamConditions(
+    std::string_view calib_json_str) {
+  std::map<std::string, std::string> out;
+  if (calib_json_str.empty() || calib_json_str == "{}") {
+    return out;
+  }
+  const auto parsed = nlohmann::json::parse(calib_json_str, nullptr, false);
+  if (!parsed.is_object()) {
+    return out;
+  }
+  auto inputs_it = parsed.find("inputs");
+  if (inputs_it == parsed.end() || !inputs_it->is_object()) {
+    return out;
+  }
+  auto up_it = inputs_it->find("upstream_conditions");
+  if (up_it == inputs_it->end() || !up_it->is_object()) {
+    return out;
+  }
+  for (auto it = up_it->begin(); it != up_it->end(); ++it) {
+    if (it.value().is_string()) {
+      out[it.key()] = it.value().get<std::string>();
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] bool JsonDiscreteFieldsEqual(const nlohmann::json& a,
+                                           const nlohmann::json& b) {
+  if (a.type() != b.type()) {
+    // Allow integer vs float type variations only if both are numbers? No, keep strict for discrete.
+    if (a.is_number_float() && b.is_number_float()) {
+      return true;
+    }
+    return false;
+  }
+  if (a.is_boolean() || a.is_string()) {
+    return a == b;
+  }
+  if (a.is_number_integer() || a.is_number_unsigned()) {
+    return a == b;
+  }
+  if (a.is_number_float()) {
+    return true;
+  }
+  if (a.is_object()) {
+    for (auto it = a.begin(); it != a.end(); ++it) {
+      auto bit = b.find(it.key());
+      if (bit == b.end()) {
+        if (it.value().is_boolean() || it.value().is_string() ||
+            it.value().is_number_integer() || it.value().is_number_unsigned()) {
+          return false;
+        }
+        continue;
+      }
+      if (!JsonDiscreteFieldsEqual(it.value(), *bit)) {
+        return false;
+      }
+    }
+    for (auto bit = b.begin(); bit != b.end(); ++bit) {
+      if (!a.contains(bit.key())) {
+        if (bit.value().is_boolean() || bit.value().is_string() ||
+            bit.value().is_number_integer() || bit.value().is_number_unsigned()) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  if (a.is_array()) {
+    // Arrays of numbers (e.g., q_xyzw, cov_rp_rad2, chamber_mesh_hv_v) are continuous axes;
+    // arrays of objects/strings/booleans are compared elementwise.
+    if (a.size() != b.size()) {
+      return false;
+    }
+    for (std::size_t i = 0U; i < a.size(); ++i) {
+      if (!JsonDiscreteFieldsEqual(a[i], b[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return true;
+}
+
+[[nodiscard]] bool LoadPayloadRawAndDecode(sqlite3* db,
+                                           ResolverStmtCache& cache,
+                                           std::string_view condition_type,
+                                           std::string_view sha256,
+                                           std::string_view calib_json,
+                                           PayloadFormat& fmt_out,
+                                           std::string& json_text_out,
+                                           ConditionDocument& doc_out,
+                                           bool decode_doc,
+                                           std::string& error_out) {
+  json_text_out.clear();
+  if (!EnsurePrepared(
+          db,
+          cache.stmt_payload_blob,
+          "SELECT payload_format, payload_blob, meta_json, schema_id "
+          "FROM cond_payloads WHERE sha256 = ?1;",
+          error_out)) {
+    return false;
+  }
+  ScopedStmtReset guard(cache.stmt_payload_blob.get());
+  if (!BindText(cache.stmt_payload_blob.get(), 1, sha256)) {
+    error_out = "failed binding payload sha256";
+    return false;
+  }
+  const int rc = sqlite3_step(cache.stmt_payload_blob.get());
+  if (rc != SQLITE_ROW) {
+    error_out = "payload not found: " + std::string(sha256);
+    return false;
+  }
+  const std::string fmt_str = ColText(cache.stmt_payload_blob.get(), 0);
+  if (!ParsePayloadFormat(fmt_str, fmt_out)) {
+    error_out = "unknown payload_format: " + fmt_str;
+    return false;
+  }
+  const void* blob_ptr = sqlite3_column_blob(cache.stmt_payload_blob.get(), 1);
+  const int blob_len = sqlite3_column_bytes(cache.stmt_payload_blob.get(), 1);
+  const std::string_view blob_view(
+      (blob_ptr != nullptr && blob_len > 0) ? static_cast<const char*>(blob_ptr) : "",
+      static_cast<std::size_t>(std::max(0, blob_len)));
+  const std::string meta_json = ColText(cache.stmt_payload_blob.get(), 2);
+  const std::string schema_id = ColText(cache.stmt_payload_blob.get(), 3);
+
+  if (decode_doc) {
+    return DecodeDbPayload(condition_type,
+                           schema_id,
+                           fmt_out,
+                           blob_view,
+                           meta_json,
+                           calib_json.empty() ? std::string_view("{}") : calib_json,
+                           doc_out,
+                           error_out);
+  }
+
+  if (fmt_out == PayloadFormat::kJson) {
+    json_text_out.assign(blob_view.data(), blob_view.size());
+    return true;
+  }
+  if (fmt_out == PayloadFormat::kJsonZst) {
+    std::vector<unsigned char> raw;
+    if (!DecompressZstdBounded(blob_view, kMaxPayloadDecompressBytes, raw, error_out)) {
+      return false;
+    }
+    json_text_out.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
+    return true;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool ListWindowsInRangeImpl(sqlite3* db,
+                            ResolverStmtCache& /*cache*/,
+                            std::string_view condition_type,
+                            std::string_view timeline,
+                            std::int64_t from_ns,
+                            std::int64_t to_ns,
+                            const std::map<std::string, std::uint64_t>* vector_cut,
+                            std::vector<EffectiveWindow>& out,
+                            std::string& error_out) {
+  out.clear();
+  if (to_ns <= from_ns) {
+    return true;
+  }
+
+  UniqueSqliteStmt stmt;
+  if (!PrepareStmt(
+          db,
+          "SELECT w.origin_db_uuid, w.origin_seq, w.logical_seq, w.valid_from_ns, "
+          "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
+          "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
+          "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
+          "COALESCE(p.pedigree, 'CALIBRATED') "
+          "FROM cond_validity_windows w "
+          "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
+          "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
+          "  AND w.valid_from_ns < ?4 "
+          "  AND (w.valid_to_ns IS NULL OR w.valid_to_ns > ?3) "
+          "ORDER BY w.valid_from_ns ASC, w.logical_seq ASC, w.origin_db_uuid ASC, w.origin_seq ASC;",
+          stmt,
+          error_out)) {
+    return false;
+  }
+  ScopedStmtReset guard(stmt.get());
+  if (!BindText(stmt.get(), 1, condition_type) || !BindText(stmt.get(), 2, timeline) ||
+      sqlite3_bind_int64(stmt.get(), 3, static_cast<sqlite3_int64>(from_ns)) != SQLITE_OK ||
+      sqlite3_bind_int64(stmt.get(), 4, static_cast<sqlite3_int64>(to_ns)) != SQLITE_OK) {
+    error_out = "failed binding ListWindowsInRange";
+    return false;
+  }
+
+  while (true) {
+    const int rc = sqlite3_step(stmt.get());
+    if (rc == SQLITE_DONE) {
+      break;
+    }
+    if (rc != SQLITE_ROW) {
+      error_out = std::string("ListWindowsInRange failed: ") + sqlite3_errmsg(db);
+      return false;
+    }
+    EffectiveWindow w = ReadWinnerRow(stmt.get(), condition_type, timeline);
+    if (vector_cut != nullptr) {
+      const auto it = vector_cut->find(w.origin_db_uuid);
+      const std::uint64_t max_seq = (it != vector_cut->end()) ? it->second : 0U;
+      if (w.origin_seq > max_seq) {
+        continue;
+      }
+    }
+    out.push_back(std::move(w));
+  }
+  return true;
+}
+
+bool ResolveImpl(sqlite3* db,
+                 ResolverStmtCache& cache,
+                 std::string_view condition_type,
+                 std::string_view timeline_or_set,
+                 bool is_condition_set,
+                 std::int64_t utc_ns,
+                 std::optional<EffectiveWindow>& out,
+                 std::string& error_out) {
+  out = std::nullopt;
+  if (utc_ns < 0) {
+    return true;
+  }
+
+  const ChainCacheEntry* chain_entry = nullptr;
+  if (!BuildTimelineChain(db,
+                          cache,
+                          condition_type,
+                          timeline_or_set,
+                          is_condition_set,
+                          chain_entry,
+                          error_out)) {
+    return false;
+  }
+  if (chain_entry == nullptr || chain_entry->missing_member || chain_entry->chain.empty()) {
+    return true;
+  }
+  const auto& chain = chain_entry->chain;
+  const auto& cut_set = chain_entry->cut_set;
+
+  ResolvedRaw center;
+  if (!ResolveChainRaw(db, cache, condition_type, chain, cut_set, utc_ns, center, error_out)) {
+    return false;
+  }
+  if (!center.window.has_value()) {
+    return true;
+  }
+
+  // Same-winner coalescing is only needed when a child timeline can overlay/revert a parent
+  // and the raw row itself extends beyond the clamped [floor_ns, ceiling_ns) bounds.
+  if (chain.size() > 1U) {
+    std::int64_t coalesced_from = center.floor_ns;
+    std::int64_t coalesced_to = center.ceiling_ns;
+    const std::int64_t raw_from = center.window->raw_valid_from_ns;
+    const std::int64_t raw_to = center.window->raw_valid_to_ns.value_or(kOpenEndedValidToNs);
+
+    while (coalesced_to < raw_to) {
+      ResolvedRaw probe;
+      if (!ResolveChainRaw(
+              db, cache, condition_type, chain, cut_set, coalesced_to, probe, error_out)) {
+        return false;
+      }
+      if (!probe.window.has_value() || !SameWinnerIdentity(*probe.window, *center.window)) {
+        break;
+      }
+      if (probe.ceiling_ns <= coalesced_to) {
+        break;
+      }
+      coalesced_to = probe.ceiling_ns;
+    }
+
+    while (coalesced_from > raw_from) {
+      ResolvedRaw probe;
+      if (!ResolveChainRaw(
+              db, cache, condition_type, chain, cut_set, coalesced_from - 1, probe, error_out)) {
+        return false;
+      }
+      if (!probe.window.has_value() || !SameWinnerIdentity(*probe.window, *center.window)) {
+        break;
+      }
+      if (probe.floor_ns >= coalesced_from) {
+        break;
+      }
+      coalesced_from = probe.floor_ns;
+    }
+
+    center.window->from_ns = coalesced_from;
+    center.window->to_ns = coalesced_to;
+  }
+
+  out = std::move(center.window);
+  return true;
+}
+
+bool ResolveBracketedImpl(sqlite3* db,
+                          ResolverStmtCache& cache,
+                          std::string_view condition_type,
+                          std::string_view timeline_or_set,
+                          bool is_condition_set,
+                          std::int64_t utc_ns,
+                          std::int64_t max_interp_gap_ns,
+                          std::optional<BracketedWindows>& out,
+                          std::string& error_out) {
+  out = std::nullopt;
+
+  std::optional<EffectiveWindow> before_opt;
+  if (!ResolveImpl(
+          db, cache, condition_type, timeline_or_set, is_condition_set, utc_ns, before_opt, error_out)) {
+    return false;
+  }
+  if (!before_opt.has_value()) {
+    return true;
+  }
+
+  BracketedWindows bw{};
+  bw.before = std::move(*before_opt);
+  bw.can_interpolate = false;
+
+  if (bw.before.to_ns == kOpenEndedValidToNs) {
+    bw.clamp_reason = "open_ended_tail";
+    out = std::move(bw);
+    return true;
+  }
+
+  std::optional<EffectiveWindow> after_opt;
+  if (!ResolveImpl(db,
+                   cache,
+                   condition_type,
+                   timeline_or_set,
+                   is_condition_set,
+                   bw.before.to_ns,
+                   after_opt,
+                   error_out)) {
+    return false;
+  }
+  if (!after_opt.has_value()) {
+    bw.clamp_reason = "no_next_window";
+    out = std::move(bw);
+    return true;
+  }
+  bw.after = std::move(*after_opt);
+
+  // Barrier 1: Both endpoints must be unclipped point-sample knots (never boxcar backfills).
+  if (!bw.before.is_point_sample() || !bw.after->is_point_sample()) {
+    bw.clamp_reason = "non_point_sample_window";
+    out = std::move(bw);
+    return true;
+  }
+
+  // Barrier 2: Positive gap within max_interp_gap_ns.
+  const std::int64_t dt = bw.after->from_ns - bw.before.from_ns;
+  if (max_interp_gap_ns <= 0 || dt <= 0 || dt > max_interp_gap_ns) {
+    bw.clamp_reason = (max_interp_gap_ns <= 0) ? "interp_disabled" : "interp_gap_exceeded";
+    out = std::move(bw);
+    return true;
+  }
+
+  // Barrier 3: Matching epoch_id and upstream_conditions SHAs in calibration_json (+ epoch_dependencies).
+  if (bw.before.epoch_id != bw.after->epoch_id) {
+    bw.clamp_reason = "epoch_id_mismatch";
+    out = std::move(bw);
+    return true;
+  }
+  const auto up_before = ExtractUpstreamConditions(bw.before.calibration_json);
+  const auto up_after = ExtractUpstreamConditions(bw.after->calibration_json);
+  if (up_before != up_after) {
+    bw.clamp_reason = "upstream_conditions_mismatch";
+    out = std::move(bw);
+    return true;
+  }
+
+  if (!EnsurePrepared(
+          db,
+          cache.stmt_type_deps,
+          "SELECT epoch_dependencies_json FROM cond_types WHERE condition_type = ?1;",
+          error_out)) {
+    return false;
+  }
+  std::vector<std::string> deps;
+  {
+    ScopedStmtReset guard(cache.stmt_type_deps.get());
+    if (!BindText(cache.stmt_type_deps.get(), 1, condition_type)) {
+      error_out = "failed binding type deps lookup";
+      return false;
+    }
+    if (sqlite3_step(cache.stmt_type_deps.get()) == SQLITE_ROW) {
+      const std::string deps_str = ColText(cache.stmt_type_deps.get(), 0);
+      const auto parsed = nlohmann::json::parse(deps_str, nullptr, false);
+      if (parsed.is_array()) {
+        for (const auto& item : parsed) {
+          if (item.is_string()) {
+            deps.push_back(item.get<std::string>());
+          }
+        }
+      }
+    }
+  }
+  for (const auto& dep : deps) {
+    if (dep == condition_type || up_before.find(dep) != up_before.end()) {
+      continue;
+    }
+    std::optional<EffectiveWindow> dep_b;
+    std::optional<EffectiveWindow> dep_a;
+    if (!ResolveImpl(
+            db, cache, dep, timeline_or_set, is_condition_set, bw.before.from_ns, dep_b, error_out) ||
+        !ResolveImpl(
+            db, cache, dep, timeline_or_set, is_condition_set, bw.after->from_ns, dep_a, error_out)) {
+      return false;
+    }
+    if (dep_b.has_value() != dep_a.has_value() ||
+        (dep_b.has_value() && dep_b->payload_sha256 != dep_a->payload_sha256)) {
+      bw.clamp_reason = "upstream_dependency_changed";
+      out = std::move(bw);
+      return true;
+    }
+  }
+
+  // Barrier 4: Discrete regime/fault state equality (codec when registered, else JSON fields).
+  if (bw.before.payload_sha256 != bw.after->payload_sha256) {
+    const auto codec = ConditionTypeRegistry::Instance().FindCodec(condition_type);
+    if (codec != nullptr) {
+      if (!codec->Traits().supports_interp) {
+        bw.clamp_reason = "discrete_step_type";
+        out = std::move(bw);
+        return true;
+      }
+      PayloadFormat fmt_b = PayloadFormat::kJsonZst;
+      PayloadFormat fmt_a = PayloadFormat::kJsonZst;
+      std::string dummy_json;
+      ConditionDocument doc_b;
+      ConditionDocument doc_a;
+      if (!LoadPayloadRawAndDecode(db,
+                                   cache,
+                                   condition_type,
+                                   bw.before.payload_sha256,
+                                   bw.before.calibration_json,
+                                   fmt_b,
+                                   dummy_json,
+                                   doc_b,
+                                   true,
+                                   error_out) ||
+          !LoadPayloadRawAndDecode(db,
+                                   cache,
+                                   condition_type,
+                                   bw.after->payload_sha256,
+                                   bw.after->calibration_json,
+                                   fmt_a,
+                                   dummy_json,
+                                   doc_a,
+                                   true,
+                                   error_out)) {
+        return false;
+      }
+      CompiledPayloadPtr comp_b;
+      CompiledPayloadPtr comp_a;
+      if (!codec->Compile(doc_b, comp_b, error_out) ||
+          !codec->Compile(doc_a, comp_a, error_out)) {
+        return false;
+      }
+      if (!codec->DiscreteStateEqual(comp_b.get(), comp_a.get())) {
+        bw.clamp_reason = "discrete_state_mismatch";
+        out = std::move(bw);
+        return true;
+      }
+    } else {
+      PayloadFormat fmt_b = PayloadFormat::kJsonZst;
+      PayloadFormat fmt_a = PayloadFormat::kJsonZst;
+      std::string json_b;
+      std::string json_a;
+      ConditionDocument dummy_doc;
+      if (!LoadPayloadRawAndDecode(db,
+                                   cache,
+                                   condition_type,
+                                   bw.before.payload_sha256,
+                                   bw.before.calibration_json,
+                                   fmt_b,
+                                   json_b,
+                                   dummy_doc,
+                                   false,
+                                   error_out) ||
+          !LoadPayloadRawAndDecode(db,
+                                   cache,
+                                   condition_type,
+                                   bw.after->payload_sha256,
+                                   bw.after->calibration_json,
+                                   fmt_a,
+                                   json_a,
+                                   dummy_doc,
+                                   false,
+                                   error_out)) {
+        return false;
+      }
+      if (!json_b.empty() && !json_a.empty()) {
+        const auto jb = nlohmann::json::parse(json_b, nullptr, false);
+        const auto ja = nlohmann::json::parse(json_a, nullptr, false);
+        if (jb.is_object() && ja.is_object()) {
+          const nlohmann::json& pb = jb.contains("params") ? jb["params"] : jb;
+          const nlohmann::json& pa = ja.contains("params") ? ja["params"] : ja;
+          if (!JsonDiscreteFieldsEqual(pb, pa)) {
+            bw.clamp_reason = "discrete_state_mismatch";
+            out = std::move(bw);
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  bw.can_interpolate = true;
+  bw.clamp_reason.clear();
+  out = std::move(bw);
+  return true;
+}
+
+}  // namespace detail
+}  // namespace muon::conditions::v3
