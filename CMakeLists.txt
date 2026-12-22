@@ -38,7 +38,60 @@ else()
 endif()
 
 if(NOT TARGET Muon::WireFx3)
-  find_package(MuonContracts COMPONENTS WireFx3 REQUIRED)
+  set(_contracts_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/contracts_stage")
+  set(_contracts_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/contracts_build")
+  get_filename_component(_stage_contracts_real "${_contracts_stage_dir}" REALPATH)
+
+  set(_stage_contracts_from_sibling FALSE)
+  if(DEFINED MuonContracts_DIR AND MuonContracts_DIR)
+    get_filename_component(_cached_contracts_real "${MuonContracts_DIR}" REALPATH)
+    string(FIND "${_cached_contracts_real}" "${_stage_contracts_real}/" _c_stage_pos)
+    if(_c_stage_pos EQUAL 0)
+      set(_stage_contracts_from_sibling TRUE)
+    endif()
+  endif()
+
+  if(NOT _stage_contracts_from_sibling)
+    find_package(MuonContracts CONFIG QUIET COMPONENTS WireFx3)
+    if(NOT MuonContracts_FOUND)
+      set(_stage_contracts_from_sibling TRUE)
+    endif()
+  endif()
+
+  if(_stage_contracts_from_sibling AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../contracts/CMakeLists.txt")
+    if(NOT EXISTS "${_contracts_build_dir}/CMakeCache.txt" OR
+       NOT EXISTS "${_contracts_stage_dir}/lib/cmake/MuonContracts/MuonContractsConfig.cmake")
+      message(STATUS "MuonCore: configuring sibling ../contracts into ${_contracts_stage_dir}")
+      set(_cfg_type "${CMAKE_BUILD_TYPE}")
+      if(NOT _cfg_type)
+        set(_cfg_type "RelWithDebInfo")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/../contracts" -B "${_contracts_build_dir}"
+          -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=${_cfg_type}
+          -DCMAKE_INSTALL_RPATH=\$ORIGIN -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=TRUE
+          -DMUON_CONTRACTS_BUILD_WIRE=ON -DMUON_CONTRACTS_BUILD_PROTO=OFF -DBUILD_TESTING=OFF
+          -DCMAKE_INSTALL_PREFIX=${_contracts_stage_dir}
+        RESULT_VARIABLE _rc)
+      if(NOT _rc EQUAL 0)
+        message(FATAL_ERROR "MuonCore: failed to configure ../contracts (${_rc})")
+      endif()
+    endif()
+    message(STATUS "MuonCore: incrementally building/installing sibling ../contracts into ${_contracts_stage_dir}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${_contracts_build_dir}" --parallel RESULT_VARIABLE _rc)
+    if(NOT _rc EQUAL 0)
+      message(FATAL_ERROR "MuonCore: failed to build ../contracts (${_rc})")
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" --install "${_contracts_build_dir}" RESULT_VARIABLE _rc)
+    if(NOT _rc EQUAL 0)
+      message(FATAL_ERROR "MuonCore: failed to install ../contracts (${_rc})")
+    endif()
+    unset(MuonContracts_DIR CACHE)
+    list(PREPEND CMAKE_PREFIX_PATH "${_contracts_stage_dir}")
+    find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3)
+  elseif(NOT TARGET Muon::WireFx3)
+    find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3)
+  endif()
 endif()
 
 muon_provide_catch2()
@@ -59,6 +112,38 @@ add_subdirectory(plugins/track_fit_2d)
 add_subdirectory(plugins/clustering)
 add_subdirectory(plugins/mva_recon)
 add_subdirectory(cli)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/legacy_convert/CMakeLists.txt")
+  add_subdirectory(tools/legacy_convert)
+endif()
+
+# Enforce ADR-015 / ADR-019 DAG purity across all core shared libraries and binaries.
+muon_assert_targets_forbid_links(
+  TARGETS
+    muon_core_component
+    muon_core_edm
+    muon_core_conditions
+    muon_core_pipeline
+    muon_core_preprocess
+    muon_core_recon
+    muon_core_qc
+    muon_core_calibration
+    muon_core_monitoring
+    muon_core_io
+    muon-pipe
+  FORBIDDEN
+    Muon::Backbone
+    Muon::Daq
+    Muon::Gateway
+    Muon::ContractsProto
+    Muon::ContractsCommon
+    protobuf::libprotobuf
+    Muon::Zmq
+    PkgConfig::LIBUSB
+    usb-1.0
+    Muon::Libhv
+    muon_hv_static
+  MESSAGE "ADR-015 / ADR-019 DAG purity violation: MuonCore must stay hardware-, network-, and protobuf-free"
+)
 
 # Allow hardware-free calibration/dqm/preprocess CLIs to consume .mcap inputs via Muon::Io
 # without introducing a cyclic shared-library dependency in libmuon_core_{calibration,monitoring,preprocess}.

@@ -34,6 +34,9 @@ enum class ComponentKind : std::uint8_t {
   kPolicyPlugin = 3,
   kHalDriver = 4,
   kBoardAdapter = 5,
+  kConditionType = 6,
+  kConditionDerivation = 7,
+  kAcceptanceModel = 8,
 };
 
 [[nodiscard]] inline const char* ComponentKindName(ComponentKind kind) noexcept {
@@ -48,6 +51,12 @@ enum class ComponentKind : std::uint8_t {
       return "hal_driver";
     case ComponentKind::kBoardAdapter:
       return "board_adapter";
+    case ComponentKind::kConditionType:
+      return "condition_type";
+    case ComponentKind::kConditionDerivation:
+      return "condition_derivation";
+    case ComponentKind::kAcceptanceModel:
+      return "acceptance_model";
     case ComponentKind::kUnspecified:
       return "unspecified";
   }
