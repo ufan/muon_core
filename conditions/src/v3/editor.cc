@@ -616,10 +616,57 @@ struct LoadedPatchEdit {
   std::string calib_json{"{}"};
 };
 
+bool IsSubpathConfined(const std::filesystem::path& base_dir,
+                       const std::filesystem::path& rel_or_candidate,
+                       std::filesystem::path& resolved_out,
+                       std::string& error_out) {
+  if (base_dir.empty()) {
+    error_out = "confined payload_path requires non-empty patch_base_dir";
+    return false;
+  }
+  if (rel_or_candidate.empty() || rel_or_candidate.is_absolute()) {
+    error_out = "confined payload_path must be relative (rejected '" +
+                rel_or_candidate.string() + "')";
+    return false;
+  }
+  for (const auto& part : rel_or_candidate) {
+    if (part == "..") {
+      error_out = "confined payload_path forbids '..' traversal ('" +
+                  rel_or_candidate.string() + "')";
+      return false;
+    }
+  }
+  std::error_code ec;
+  const auto base_canon = std::filesystem::weakly_canonical(base_dir, ec);
+  if (ec) {
+    error_out = "failed resolving base_dir: " + ec.message();
+    return false;
+  }
+  const auto target_canon =
+      std::filesystem::weakly_canonical(base_dir / rel_or_candidate, ec);
+  if (ec) {
+    error_out = "failed resolving payload_path: " + ec.message();
+    return false;
+  }
+  auto b_it = base_canon.begin();
+  auto t_it = target_canon.begin();
+  for (; b_it != base_canon.end(); ++b_it, ++t_it) {
+    if (b_it->empty()) break;
+    if (t_it == target_canon.end() || *b_it != *t_it) {
+      error_out = "confined payload_path escapes patch_base_dir ('" +
+                  rel_or_candidate.string() + "')";
+      return false;
+    }
+  }
+  resolved_out = target_canon;
+  return true;
+}
+
 bool LoadAndValidatePatchEdits(const IConditionsStore& ref_store,
                                const ConditionsPatchSpec& patch,
                                const std::string& patch_base_dir,
                                bool check_epoch_deps,
+                               bool confine_payload_paths_to_base_dir,
                                std::vector<LoadedPatchEdit>& edits_out,
                                PatchPlanReport& report_out,
                                std::string& error_out) {
@@ -674,7 +721,13 @@ bool LoadAndValidatePatchEdits(const IConditionsStore& ref_store,
     if (ed.op == "put_window") {
       le.is_put = true;
       std::filesystem::path p(ed.payload_path);
-      if (p.is_relative() && !patch_base_dir.empty()) {
+      if (confine_payload_paths_to_base_dir) {
+        std::string cerr;
+        if (!IsSubpathConfined(std::filesystem::path(patch_base_dir), p, p, cerr)) {
+          report_out.errors.push_back(cerr);
+          continue;
+        }
+      } else if (p.is_relative() && !patch_base_dir.empty()) {
         p = std::filesystem::path(patch_base_dir) / p;
       }
       std::string perr;
@@ -1340,7 +1393,8 @@ bool ConditionsEditor::PlanPatch(const IConditionsStore& base_store,
                                  const ConditionsPatchSpec& patch,
                                  const std::string& patch_base_dir,
                                  PatchPlanReport& report_out,
-                                 std::string& error_out) {
+                                 std::string& error_out,
+                                 bool confine_payload_paths_to_base_dir) {
   error_out.clear();
   RegisterBuiltinConditionTypes();
   if (!base_store.IsOpen()) {
@@ -1349,14 +1403,16 @@ bool ConditionsEditor::PlanPatch(const IConditionsStore& base_store,
   }
   std::vector<LoadedPatchEdit> edits;
   return LoadAndValidatePatchEdits(
-      base_store, patch, patch_base_dir, true, edits, report_out, error_out);
+      base_store, patch, patch_base_dir, true, confine_payload_paths_to_base_dir, edits, report_out,
+      error_out);
 }
 
 bool ConditionsEditor::ApplyOverlay(const IConditionsStore& base_store,
                                     const ConditionsPatchSpec& patch,
                                     const std::string& patch_base_dir,
                                     const std::string& overlay_db_path,
-                                    std::string& error_out) {
+                                    std::string& error_out,
+                                    bool confine_payload_paths_to_base_dir) {
   error_out.clear();
   RegisterBuiltinConditionTypes();
   if (!base_store.IsOpen()) {
@@ -1367,7 +1423,8 @@ bool ConditionsEditor::ApplyOverlay(const IConditionsStore& base_store,
   std::vector<LoadedPatchEdit> edits;
   PatchPlanReport report;
   if (!LoadAndValidatePatchEdits(
-          base_store, patch, patch_base_dir, true, edits, report, error_out)) {
+          base_store, patch, patch_base_dir, true, confine_payload_paths_to_base_dir, edits, report,
+          error_out)) {
     return false;
   }
 
@@ -1483,8 +1540,8 @@ bool ConditionsEditor::Promote(SqliteConditionsStoreV3& target_store,
   // Gates 1, 2, 3: Schema + Compile() + station_id + epoch_dependencies + timeline != online.
   std::vector<LoadedPatchEdit> edits;
   PatchPlanReport report;
-  if (!LoadAndValidatePatchEdits(target_store, patch, patch_base_dir, !forced_manual, edits, report,
-                                 error_out)) {
+  if (!LoadAndValidatePatchEdits(target_store, patch, patch_base_dir, !forced_manual, false, edits,
+                                 report, error_out)) {
     return false;
   }
 

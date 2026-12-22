@@ -838,28 +838,61 @@ bool SqliteConditionsStoreV3::OpenReadOnly(const std::string& db_path,
     return false;
   }
 
-  sqlite3* raw_db = nullptr;
-  int rc = SQLITE_OK;
-  if (immutable) {
-    const std::string uri = detail::PercentEncodeFileUri(db_path, "immutable=1");
-    rc = sqlite3_open_v2(uri.c_str(), &raw_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr);
-  } else {
-    rc = sqlite3_open_v2(db_path.c_str(), &raw_db, SQLITE_OPEN_READONLY, nullptr);
-  }
-  detail::UniqueSqliteDb db(raw_db);
-  if (rc != SQLITE_OK || !db) {
-    error_out = std::string("sqlite3_open_v2(READONLY) failed: ") +
+  auto try_open_ro = [&](bool use_immutable, detail::UniqueSqliteDb& db_out,
+                         StationMetaRecord& meta_out, std::string& err_tmp) -> bool {
+    err_tmp.clear();
+    sqlite3* raw_db = nullptr;
+    int rc = SQLITE_OK;
+    if (use_immutable) {
+      const std::string uri = detail::PercentEncodeFileUri(db_path, "immutable=1");
+      rc = sqlite3_open_v2(uri.c_str(), &raw_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr);
+    } else {
+      rc = sqlite3_open_v2(db_path.c_str(), &raw_db, SQLITE_OPEN_READONLY, nullptr);
+    }
+    detail::UniqueSqliteDb candidate(raw_db);
+    if (rc != SQLITE_OK || !candidate) {
+      err_tmp = std::string("sqlite3_open_v2(READONLY) failed: ") +
                 (raw_db != nullptr ? sqlite3_errmsg(raw_db) : sqlite3_errstr(rc));
-    return false;
-  }
+      return false;
+    }
 
-  sqlite3_busy_timeout(db.get(), 5000);
-  (void)sqlite3_db_config(db.get(), SQLITE_DBCONFIG_LOOKASIDE, nullptr, 0, 0);
-  if (!detail::ExecSql(db.get(), "PRAGMA cache_size = -2048;", error_out)) {
-    return false;
-  }
-  if (!ValidateV3HeaderAndSchema(db.get(), error_out)) {
-    return false;
+    sqlite3_busy_timeout(candidate.get(), 5000);
+    (void)sqlite3_db_config(candidate.get(), SQLITE_DBCONFIG_LOOKASIDE, nullptr, 0, 0);
+    if (!detail::ExecSql(candidate.get(), "PRAGMA cache_size = -2048;", err_tmp)) {
+      return false;
+    }
+    if (!ValidateV3HeaderAndSchema(candidate.get(), err_tmp)) {
+      return false;
+    }
+
+    auto tmp_store = std::make_unique<SqliteConditionsStoreV3>();
+    tmp_store->impl_->db = std::move(candidate);
+    tmp_store->impl_->db_path = db_path;
+    tmp_store->impl_->read_only = true;
+    tmp_store->impl_->is_memory = false;
+    if (!tmp_store->impl_->ReadStationMetaUnlocked(meta_out, err_tmp)) {
+      return false;
+    }
+    db_out = std::move(tmp_store->impl_->db);
+    return true;
+  };
+
+  detail::UniqueSqliteDb db;
+  StationMetaRecord meta{};
+  if (!try_open_ro(immutable, db, meta, error_out)) {
+    if (!immutable) {
+      struct stat wal_st {};
+      const bool no_pending_wal =
+          (::stat((db_path + "-wal").c_str(), &wal_st) != 0) || (wal_st.st_size == 0);
+      std::string imm_err;
+      if (no_pending_wal && try_open_ro(/*use_immutable=*/true, db, meta, imm_err)) {
+        error_out.clear();
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
   }
 
   auto store = std::make_unique<SqliteConditionsStoreV3>();
@@ -867,11 +900,6 @@ bool SqliteConditionsStoreV3::OpenReadOnly(const std::string& db_path,
   store->impl_->db_path = db_path;
   store->impl_->read_only = true;
   store->impl_->is_memory = false;
-
-  StationMetaRecord meta{};
-  if (!store->impl_->ReadStationMetaUnlocked(meta, error_out)) {
-    return false;
-  }
   store->impl_->origin_db_uuid = meta.db_instance_uuid;
   if (!detail::PrepareStmt(
           store->impl_->db.get(), "PRAGMA data_version;", store->impl_->stmt_data_version, error_out)) {
@@ -2144,6 +2172,41 @@ bool SqliteConditionsStoreV3::AttachAndMergeBundle(const std::string& bundle_db_
   if (bdl_ver != 3) {
     error_out = "bundle user_version mismatch (expected 3)";
     return false;
+  }
+
+  // CS-08 preflight: reject any bundle payload whose payload_format violates its type's payload_encoding.
+  {
+    detail::UniqueSqliteStmt chk_stmt;
+    if (!detail::PrepareStmt(
+            impl_->db.get(),
+            "SELECT p.condition_type, p.payload_format, "
+            "  COALESCE("
+            "    (SELECT mt.payload_encoding FROM main.cond_types mt WHERE mt.condition_type = p.condition_type), "
+            "    (SELECT bt.payload_encoding FROM bdl.cond_types bt WHERE bt.condition_type = p.condition_type)"
+            "  ) AS enc "
+            "FROM bdl.cond_payloads p "
+            "WHERE ("
+            "  (enc = 'arrow_table' AND p.payload_format != 'arrow.zst') OR "
+            "  (enc = 'json_tree' AND p.payload_format NOT IN ('json', 'json.zst')) OR "
+            "  enc IS NULL OR length(p.payload_blob) != p.stored_byte_size OR p.stored_byte_size <= 0"
+            ") LIMIT 1;",
+            chk_stmt,
+            error_out)) {
+      return false;
+    }
+    const int chk_rc = sqlite3_step(chk_stmt.get());
+    if (chk_rc == SQLITE_ROW) {
+      error_out = "bundle contains incompatible or corrupt payload_format '" +
+                  detail::ColText(chk_stmt.get(), 1) + "' for condition_type '" +
+                  detail::ColText(chk_stmt.get(), 0) + "' (encoding='" +
+                  detail::ColText(chk_stmt.get(), 2) + "')";
+      return false;
+    }
+    if (chk_rc != SQLITE_DONE) {
+      error_out = std::string("bundle payload preflight check failed: ") +
+                  sqlite3_errmsg(impl_->db.get());
+      return false;
+    }
   }
 
   {

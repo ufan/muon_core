@@ -305,7 +305,21 @@ class StationFrameChainDerivation final : public IConditionDerivation {
 
     chain->T_level_from_det = ComposeTransforms(chain->T_level_from_imu, chain->T_imu_from_det);
 
-    if (ext != nullptr) {
+    auto is_nominal_placeholder = [](const StationExtrinsics& e) noexcept {
+      if (e.position_source != "commissioned_default") return false;
+      if (e.site_origin_wgs84.has_value()) return false;
+      if (std::abs(e.t_m[0]) > 1e-12 || std::abs(e.t_m[1]) > 1e-12 ||
+          std::abs(e.t_m[2]) > 1e-12) {
+        return false;
+      }
+      if (std::abs(e.q_xyzw[0]) > 1e-12 || std::abs(e.q_xyzw[1]) > 1e-12 ||
+          std::abs(e.q_xyzw[2]) > 1e-12 || std::abs(std::abs(e.q_xyzw[3]) - 1.0) > 1e-12) {
+        return false;
+      }
+      return true;
+    };
+
+    if (ext != nullptr && !is_nominal_placeholder(*ext)) {
       chain->has_extrinsics = true;
       chain->T_site_from_det = MakeTransform(ext->q_xyzw, ext->t_m);
       chain->has_enu = ext->site_origin_wgs84.has_value();

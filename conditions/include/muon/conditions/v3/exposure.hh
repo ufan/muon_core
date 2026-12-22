@@ -28,6 +28,7 @@ struct AcceptanceViewState {
 struct AcceptanceSnapshot {
   std::string model_id{};
   std::vector<AcceptanceViewState> view_states{};
+  std::shared_ptr<const void> geometry_context{};
 
   [[nodiscard]] double EffectiveEfficiency(std::int32_t chamber_id,
                                            std::string_view view_id) const noexcept {

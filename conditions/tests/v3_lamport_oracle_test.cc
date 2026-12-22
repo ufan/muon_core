@@ -781,4 +781,42 @@ TEST_CASE("Backfill o Revert == Identity and all 4 ResolveBracketed barriers",
       REQUIRE(bw->after->payload_sha256 == sha_2000);
     }
   }
+
+  // CS-07: ResolveBracketed must NEVER interpolate across is_epoch_promotion = 1, even with identical epoch_id!
+  {
+    auto d_ep1 = MakeAttitudeDoc(0.10, false);
+    auto d_ep2 = MakeAttitudeDoc(0.20, false);
+    std::string sha_ep1, sha_ep2;
+    REQUIRE(store->PutPayload(d_ep1, PayloadFormat::kJsonZst, 20000, sha_ep1, err));
+    REQUIRE(store->PutPayload(d_ep2, PayloadFormat::kJsonZst, 20500, sha_ep2, err));
+
+    std::uint64_t oseq = 0U, lseq = 0U;
+    for (const auto& [ts, sha] : {std::pair{20000LL, sha_ep1}, std::pair{20500LL, sha_ep2}}) {
+      WindowInsertSpec ew{};
+      ew.condition_type = "station.attitude";
+      ew.timeline = kTimelineReconciled;
+      ew.valid_from_ns = ts;
+      ew.valid_to_ns = std::nullopt;
+      ew.is_epoch_promotion = true;
+      ew.epoch_id = 1U;
+      ew.payload_sha256 = sha;
+      ew.calibration_json =
+          nlohmann::json({{"inputs", {{"upstream_conditions", {{"planar.channel_map", sha_map1}}}}}})
+              .dump();
+      REQUIRE(store->InsertWindow(ew, oseq, lseq, err));
+    }
+
+    std::optional<EffectiveWindow> ew_check;
+    REQUIRE(store->Resolve(
+        "station.attitude", kConditionSetLatestReconciled, true, 20250, ew_check, err));
+    REQUIRE(ew_check.has_value());
+    REQUIRE(ew_check->is_epoch_promotion);
+    REQUIRE_FALSE(ew_check->is_point_sample());
+
+    std::optional<BracketedWindows> bw_ep;
+    REQUIRE(store->ResolveBracketed(
+        "station.attitude", kConditionSetLatestReconciled, true, 20250, kMaxGap, bw_ep, err));
+    REQUIRE(bw_ep.has_value());
+    REQUIRE_FALSE(bw_ep->can_interpolate);
+  }
 }

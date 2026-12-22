@@ -202,6 +202,107 @@ TEST_CASE("PlanarEffectiveGeometry, PlanarGasGain, and PlanarAcceptanceModel der
   CHECK_THAT(snap.ActiveFraction(0, "X"), WithinAbs(0.75, 1e-12));
   CHECK_THAT(snap.ActiveFraction(0, "Y"), WithinAbs(0.75, 1e-12));
   CHECK_THAT(acc_model->EvaluateRayAcceptance(snap, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}),
-             WithinAbs(0.95 * 0.75 * 0.90 * 0.75, 1e-12));
+             WithinAbs(0.95 * 0.90, 1e-12));
+  CHECK(acc_model->EvaluateRayAcceptance(snap, {-1.5, 0.0, 0.0}, {0.0, 0.0, 1.0}) == 0.0);
+  CHECK(acc_model->EvaluateRayAcceptance(snap, {0.0, 1.5, 0.0}, {0.0, 0.0, 1.0}) == 0.0);
   CHECK(acc_model->EvaluateRayAcceptance(snap, {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}) == 0.0);
+}
+
+TEST_CASE("CS-04: Nominal commissioned_default station.extrinsics preserves live station.attitude tilt",
+          "[v3][frames][cs_audit]") {
+  RegisterBuiltinConditionTypes();
+  auto& reg = ConditionTypeRegistry::Instance();
+  const auto chain_deriv = reg.FindDerivation(StationFrameChain::kDerivationId);
+  REQUIRE(chain_deriv != nullptr);
+
+  StationImuMount imu{};
+  imu.q_xyzw = {{0.0, 0.0, 0.0, 1.0}};
+
+  // 30 deg tilt in station.attitude
+  const double th_rad = 30.0 * 3.14159265358979323846 / 180.0;
+  StationAttitude att{};
+  att.q_xyzw = {{std::sin(0.5 * th_rad), 0.0, 0.0, std::cos(0.5 * th_rad)}};
+  att.cov_rp_rad2 = {1e-6};
+
+  // Nominal commissioned_default extrinsics placeholder (as seeded by InitStore)
+  StationExtrinsics nom_ext{};
+  nom_ext.position_source = "commissioned_default";
+  nom_ext.t_m = {{0.0, 0.0, 0.0}};
+  nom_ext.q_xyzw = {{0.0, 0.0, 0.0, 1.0}};
+  nom_ext.site_origin_wgs84 = std::nullopt;
+
+  std::string err;
+  CompiledPayloadPtr chain_ptr;
+  REQUIRE(chain_deriv->Derive({&imu, &att, &nom_ext}, chain_ptr, err));
+  const auto* chain = static_cast<const StationFrameChain*>(chain_ptr.get());
+  REQUIRE(chain != nullptr);
+  REQUIRE_FALSE(chain->has_extrinsics);
+  const auto p_lvl = chain->T_level_from_det.TransformPoint({{0.0, 0.0, 1.0}});
+  const auto p_site = chain->T_site_from_det.TransformPoint({{0.0, 0.0, 1.0}});
+  CHECK_THAT(p_site[0], WithinAbs(p_lvl[0], 1e-12));
+  CHECK_THAT(p_site[1], WithinAbs(p_lvl[1], 1e-12));
+  CHECK_THAT(p_site[2], WithinAbs(p_lvl[2], 1e-12));
+  CHECK(std::abs(p_site[1]) > 0.4);  // tilted, NOT zeroed to identity!
+}
+
+TEST_CASE("CS-06: PlanarAcceptanceModel ray intersection checks aperture bounds and strip mask",
+          "[v3][acceptance][cs_audit]") {
+  RegisterBuiltinConditionTypes();
+  RegisterBuiltinAcceptanceModels();
+  auto& reg = ConditionTypeRegistry::Instance();
+
+  auto geom = std::make_shared<PlanarGeometry>();
+  PlanarChamberGeom c0{};
+  c0.chamber_id = 0;
+  c0.z_center_mm = 100.0;
+  c0.apertures.readout = Box2dMm{-2.0, 2.0, -2.0, 2.0};
+  c0.views = {
+      PlanarViewGeom{"X", "strip_1d", 0.0, 0.0, 4U, 1.0, -2.0},
+      PlanarViewGeom{"Y", "strip_1d", 0.0, 90.0, 4U, 1.0, -2.0},
+  };
+  geom->chambers.push_back(c0);
+
+  auto align = std::make_shared<PlanarAlignment>();
+  align->chambers.push_back(PlanarChamberAlignment{0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+
+  auto resp = std::make_shared<PlanarChamberResponse>();
+  PlanarChamberResponseEntry cr0{};
+  cr0.chamber_id = 0;
+  cr0.enabled = true;
+  cr0.ref_mesh_hv_v = 530.0;
+  cr0.views = {PlanarViewResponse{"X", 0.95, 0.01}, PlanarViewResponse{"Y", 0.90, 0.01}};
+  resp->chambers.push_back(std::move(cr0));
+
+  const auto eff_geom_deriv = reg.FindDerivation(PlanarEffectiveGeometry::kDerivationId);
+  CompiledPayloadPtr eff_geom_ptr;
+  std::string err;
+  REQUIRE(eff_geom_deriv->Derive({geom.get(), align.get(), resp.get()}, eff_geom_ptr, err));
+
+  // Mask ONLY strip 0 in X ([-2.0, -1.0) mm).
+  auto cmap = std::make_shared<PlanarChannelMap>();
+  for (std::uint8_t ch = 0; ch < 4U; ++ch) {
+    cmap->entries.push_back(PlanarChannelMapEntry{0, 0, ch, 0, true, 0, "X", ch});
+    cmap->entries.push_back(PlanarChannelMapEntry{0, 1, ch, 0, true, 0, "Y", ch});
+  }
+  auto thr = std::make_shared<PlanarTriggerThreshold>();
+  thr->entries.push_back(PlanarTriggerThresholdEntry{0, 0, 0, 500.0, 100.0, true, "masked_strip_0"});
+
+  ConditionsSlice slice;
+  slice.SetSlotPayload(reg.SlotForType(PlanarGeometry::kTypeId), geom);
+  slice.SetSlotPayload(reg.SlotForType(PlanarChannelMap::kTypeId), cmap);
+  slice.SetSlotPayload(reg.SlotForType(PlanarTriggerThreshold::kTypeId), thr);
+  slice.SetDerivedPayload(PlanarEffectiveGeometry::kDerivationId, eff_geom_ptr);
+
+  auto acc_model = AcceptanceModelRegistry::Instance().Create("planar.acceptance");
+  REQUIRE(acc_model != nullptr);
+  AcceptanceSnapshot snap{};
+  REQUIRE(acc_model->ComputeAcceptance(slice, snap, err));
+
+  // Ray through active strip 2 (x=+0.5, y=+0.5) returns exact view efficiency product 0.95 * 0.90.
+  CHECK_THAT(acc_model->EvaluateRayAcceptance(snap, {0.5, 0.5, 0.0}, {0.0, 0.0, 1.0}),
+             WithinAbs(0.95 * 0.90, 1e-12));
+  // Ray through masked strip 0 (x=-1.5, y=+0.5) MUST return 0.0!
+  CHECK(acc_model->EvaluateRayAcceptance(snap, {-1.5, 0.5, 0.0}, {0.0, 0.0, 1.0}) == 0.0);
+  // Ray missing readout aperture (x=+5.0, y=0.0) MUST return 0.0!
+  CHECK(acc_model->EvaluateRayAcceptance(snap, {5.0, 0.0, 0.0}, {0.0, 0.0, 1.0}) == 0.0);
 }

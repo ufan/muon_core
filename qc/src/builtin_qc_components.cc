@@ -20,6 +20,7 @@
 #include <nlohmann/json.hpp>
 
 #include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/exposure.hh"
 #include "muon/conditions/v3/provider.hh"
 #include "muon/conditions/v3/registry.hh"
 #include "muon/edm/canonical_tracks.hh"
@@ -2038,6 +2039,7 @@ class AngularExposureQc final : public IQcComponent {
     double wx = 400.0;
     double wy = 400.0;
     double height_mm = 300.0;
+    double z_mid = 0.0;
     if (eff_geom_ && eff_geom_->chambers.size() >= 2U) {
       double z_min = std::numeric_limits<double>::max();
       double z_max = std::numeric_limits<double>::lowest();
@@ -2053,9 +2055,22 @@ class AngularExposureQc final : public IQcComponent {
         min_sx = std::min(min_sx, sx);
         min_sy = std::min(min_sy, sy);
       }
-      if (z_max > z_min && z_max - z_min > 1.0) height_mm = z_max - z_min;
+      if (z_max > z_min && z_max - z_min > 1.0) {
+        height_mm = z_max - z_min;
+        z_mid = 0.5 * (z_min + z_max);
+      }
       if (min_sx < std::numeric_limits<double>::max() && min_sx > 1.0) wx = min_sx;
       if (min_sy < std::numeric_limits<double>::max() && min_sy > 1.0) wy = min_sy;
+    }
+
+    bool any_masked_view = false;
+    if (has_acc_snap_) {
+      for (const auto& vs : acc_snap_.view_states) {
+        if (vs.total_channels > 0U && vs.active_channels < vs.total_channels) {
+          any_masked_view = true;
+          break;
+        }
+      }
     }
 
     constexpr int kBins = 15;  // 0..90 deg in exact 6 deg bins (2x 3-deg bins, zero aliasing)
@@ -2100,12 +2115,28 @@ class AngularExposureQc final : public IQcComponent {
         const double sin_ph = std::sin(ph_loc);
         const double ox = std::max(0.0, wx - height_mm * std::fabs(tan_th * cos_ph));
         const double oy = std::max(0.0, wy - height_mm * std::fabs(tan_th * sin_ph));
-        const double area = ox * oy;
+        double area = ox * oy;
         if (area <= 0.0) continue;
 
         double ux = sin_th * cos_ph;
         double uy = sin_th * sin_ph;
         double uz = cos_th;
+        if (any_masked_view) {
+          constexpr int kGrid = 8;
+          double acc_sum = 0.0;
+          const std::array<double, 3> dir_det{ux, uy, uz};
+          for (int gx = 0; gx < kGrid; ++gx) {
+            const double fx = ((static_cast<double>(gx) + 0.5) / kGrid) - 0.5;
+            const double x0 = fx * ox;
+            for (int gy = 0; gy < kGrid; ++gy) {
+              const double fy = ((static_cast<double>(gy) + 0.5) / kGrid) - 0.5;
+              const double y0 = fy * oy;
+              acc_sum += acc_model_.EvaluateRayAcceptance(acc_snap_, {x0, y0, z_mid}, dir_det);
+            }
+          }
+          area *= (acc_sum / static_cast<double>(kGrid * kGrid));
+          if (area <= 0.0) continue;
+        }
         rotate_to_world(ux, uy, uz);
         const double cos_th_world = std::clamp(std::fabs(uz), 0.0, 1.0);
         const double th_world_deg = std::acos(cos_th_world) * (180.0 / kPi);
@@ -2170,11 +2201,22 @@ class AngularExposureQc final : public IQcComponent {
         has_site_mat_ = true;
       }
     }
+    if (eff_geom_) {
+      std::string aerr;
+      muon::conditions::v3::AcceptanceSnapshot snap;
+      if (acc_model_.ComputeAcceptance(*slice, snap, aerr)) {
+        acc_snap_ = std::move(snap);
+        has_acc_snap_ = true;
+      }
+    }
   }
 
   SlotId tracks_slot_{kInvalidSlotId};
   ChamberRoleConfig roles_{};
   std::shared_ptr<const muon::conditions::v3::PlanarEffectiveGeometry> eff_geom_{};
+  muon::conditions::v3::PlanarAcceptanceModel acc_model_{};
+  muon::conditions::v3::AcceptanceSnapshot acc_snap_{};
+  bool has_acc_snap_{false};
   bool has_override_pose_deg_{false};
   std::array<double, 3> override_pose_deg_{{0.0, 0.0, 0.0}};
   bool has_site_mat_{false};

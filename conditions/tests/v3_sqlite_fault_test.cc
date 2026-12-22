@@ -660,3 +660,118 @@ TEST_CASE("1970-RTC cold boot 1-hour slope preservation and HistoricalAttitude j
   std::unique_ptr<SqliteConditionsStoreV3> bad_mem;
   REQUIRE(!SqliteConditionsStoreV3::OpenInMemoryFromZstd("not-zstd", bad_mem, err));
 }
+
+TEST_CASE("CS-05 & CS-08: OpenReadOnly on chmod 0555 WAL DB without -shm & arrow_table<=>arrow.zst DDL/bundle check",
+          "[conditions][v3][fault][cs_audit]") {
+  namespace fs = std::filesystem;
+  TempDirGuard tmp("muon_v3_cs05_cs08");
+  std::string err;
+
+  // CS-05: Checkpointed WAL DB inside a chmod 0555 directory with no -shm/-wal opens cleanly!
+  {
+    const fs::path ro_dir = tmp.dir / "ro_dir";
+    fs::create_directories(ro_dir);
+    const std::string db_p = (ro_dir / "wal_readonly.cond.db").string();
+    StationMetaRecord meta{};
+    meta.station_id = "st_cs05";
+    meta.db_instance_uuid = "cs05-uuid-00000001";
+    meta.created_utc_ns = 1000;
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(db_p, meta, w, err));
+    RegisterCoreTypes(*w);
+    std::string sha;
+    std::uint64_t oseq = 0U;
+    REQUIRE(w->AppendStreamWindow(
+        "gas.operating_state", MakeGasDoc(21.5), 1000LL, 0U, 1000LL, ClockQuality::kSyncedNtp, 1U,
+        sha, oseq, err));
+    REQUIRE(w->CheckpointWal(true, err));
+    w->Close();
+    std::error_code ec;
+    fs::remove(db_p + "-shm", ec);
+    fs::remove(db_p + "-wal", ec);
+
+    REQUIRE(::chmod(ro_dir.c_str(), 0555) == 0);
+    std::unique_ptr<SqliteConditionsStoreV3> ro;
+    const bool opened = SqliteConditionsStoreV3::OpenReadOnly(db_p, ro, err, /*immutable=*/false);
+    // Restore permissions before ASSERT so TempDirGuard cleans up cleanly even on failure.
+    ::chmod(ro_dir.c_str(), 0755);
+    INFO("CS-05 OpenReadOnly err=" << err);
+    REQUIRE(opened);
+    REQUIRE(ro != nullptr);
+    std::optional<EffectiveWindow> ew;
+    REQUIRE(ro->Resolve("gas.operating_state", kConditionSetLiveOnline, true, 1500LL, ew, err));
+    REQUIRE(ew.has_value());
+  }
+
+  // CS-08: Enforce arrow_table <=> arrow.zst and json_tree <=> json|json.zst in DDL & AttachAndMergeBundle.
+  {
+    const std::string db_p = (tmp.dir / "cs08_main.cond.db").string();
+    const std::string bdl_p = (tmp.dir / "cs08_bad_bundle.cond.db").string();
+    StationMetaRecord meta{};
+    meta.station_id = "st_cs08";
+    meta.db_instance_uuid = "cs08-uuid-00000001";
+    meta.created_utc_ns = 1000;
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(db_p, meta, w, err));
+
+    ConditionTypeTraits arrow_tr{};
+    arrow_tr.condition_type = "planar.pedestal";
+    arrow_tr.schema_version = "v1";
+    arrow_tr.lifecycle_class = ConditionLifecycleClass::kCalibratedEpoch;
+    arrow_tr.repr_kind = ConditionReprKind::kArrowTable;
+    REQUIRE(w->EnsureTypeRegistered(arrow_tr, "{}", 1000, err));
+
+    ConditionTypeTraits json_tr{};
+    json_tr.condition_type = "gas.operating_state";
+    json_tr.schema_version = "v1";
+    json_tr.lifecycle_class = ConditionLifecycleClass::kContinuousStream;
+    json_tr.repr_kind = ConditionReprKind::kJsonTree;
+    REQUIRE(w->EnsureTypeRegistered(json_tr, "{}", 1000, err));
+    w->Close();
+
+    // Direct SQLite INSERT violating arrow_table <=> arrow.zst must abort at DDL trigger!
+    sqlite3* raw = nullptr;
+    REQUIRE(sqlite3_open_v2(db_p.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    char* zerr = nullptr;
+    const int rc1 = sqlite3_exec(
+        raw,
+        "INSERT INTO cond_payloads VALUES ("
+        "'0000000000000000000000000000000000000000000000000000000000000001',"
+        "'planar.pedestal','json.zst','v1','CALIBRATED',2,2,'{}',1000,X'7B7D');",
+        nullptr, nullptr, &zerr);
+    if (zerr) sqlite3_free(zerr);
+    REQUIRE(rc1 != SQLITE_OK);
+
+    const int rc2 = sqlite3_exec(
+        raw,
+        "INSERT INTO cond_payloads VALUES ("
+        "'0000000000000000000000000000000000000000000000000000000000000002',"
+        "'gas.operating_state','arrow.zst','v1','CALIBRATED',2,2,'{}',1000,X'7B7D');",
+        nullptr, nullptr, &zerr);
+    if (zerr) sqlite3_free(zerr);
+    REQUIRE(rc2 != SQLITE_OK);
+    sqlite3_close(raw);
+
+    // AttachAndMergeBundle must ALSO reject a bundle DB whose cond_payloads violate format!
+    StationMetaRecord bmeta = meta;
+    bmeta.db_instance_uuid = "cs08-bad-bdl-0000001";
+    std::unique_ptr<SqliteConditionsStoreV3> bw;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(bdl_p, bmeta, bw, err));
+    REQUIRE(bw->EnsureTypeRegistered(arrow_tr, "{}", 1000, err));
+    bw->Close();
+    sqlite3* braw = nullptr;
+    REQUIRE(sqlite3_open_v2(bdl_p.c_str(), &braw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(braw, "DROP TRIGGER IF EXISTS trg_cond_payloads_format_check_insert;",
+                         nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(
+                braw,
+                "INSERT INTO cond_payloads VALUES ("
+                "'0000000000000000000000000000000000000000000000000000000000000003',"
+                "'planar.pedestal','json.zst','v1','CALIBRATED',2,2,'{}',1000,X'7B7D');",
+                nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(braw);
+
+    REQUIRE(SqliteConditionsStoreV3::OpenWriter(db_p, w, err));
+    REQUIRE_FALSE(w->AttachAndMergeBundle(bdl_p, err));
+  }
+}

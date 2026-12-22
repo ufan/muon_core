@@ -412,7 +412,7 @@ struct EffectiveWindow {
   std::string calibration_json{"{}"};
 
   [[nodiscard]] bool is_point_sample() const noexcept {
-    return !raw_valid_to_ns.has_value() && from_ns == raw_valid_from_ns;
+    return !is_epoch_promotion && !raw_valid_to_ns.has_value() && from_ns == raw_valid_from_ns;
   }
 };
 

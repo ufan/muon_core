@@ -206,13 +206,15 @@ class ConditionsEditor {
                                       const ConditionsPatchSpec& patch,
                                       const std::string& patch_base_dir,
                                       PatchPlanReport& report_out,
-                                      std::string& error_out);
+                                      std::string& error_out,
+                                      bool confine_payload_paths_to_base_dir = false);
 
   [[nodiscard]] static bool ApplyOverlay(const IConditionsStore& base_store,
                                          const ConditionsPatchSpec& patch,
                                          const std::string& patch_base_dir,
                                          const std::string& overlay_db_path,
-                                         std::string& error_out);
+                                         std::string& error_out,
+                                         bool confine_payload_paths_to_base_dir = false);
 
   // 5-gate offline promotion onto target_timeline != "online".
   [[nodiscard]] static bool Promote(SqliteConditionsStoreV3& target_store,

@@ -370,3 +370,81 @@ adm,chip,ch,mux_idx,connected,chamber,view,channel_idx
   REQUIRE_FALSE(ConditionsEditor::InitStore((tmp.path / "bad.cond.db").string(), bad_pkg.string(),
                                             "bad-station", "test", err));
 }
+
+TEST_CASE("P2-2: PlanPatch and ApplyOverlay confine payload_path to patch_base_dir when requested",
+          "[v3][editor][security][p2_2]") {
+  TempDirGuard tmp("v3_editor_p2_2");
+  const std::string pkg_dir =
+      (std::filesystem::path(MUON_CORE_CONFIGS_DIR) / "conditions" / "shentie").string();
+  const std::string db_path = (tmp.path / "base.cond.db").string();
+  std::string err;
+  REQUIRE(ConditionsEditor::InitStore(db_path, pkg_dir, "shentie-sec", "tester", err));
+
+  std::unique_ptr<SqliteConditionsStoreV3> base_ro;
+  REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(db_path, base_ro, err));
+
+  const std::filesystem::path base_dir = tmp.path / "patch_ws";
+  std::filesystem::create_directories(base_dir);
+  const std::filesystem::path outside = tmp.path / "outside.cond.toml";
+  WriteFile(outside, R"(format = "muon.condition.v1"
+condition_type = "gas.operating_state"
+schema_id = "gas.operating_state.v1"
+[meta]
+author = "tester"
+created_utc = "2026-12-22T08:00:00Z"
+detector_model = "shentie"
+pedigree = "CALIBRATED"
+[params]
+box_temp_c = 25.0
+box_humidity_rh = 30.0
+ambient_baro_kpa = 101.325
+box_gauge_kpa = 0.0
+gas_mode = "continuous"
+effective_flow_in_sccm = 50.0
+effective_flow_out_sccm = 50.0
+gas_protection_state = "normal"
+chamber_mesh_hv_v = [880.0, 880.0, 880.0]
+chamber_mesh_current_na = [10.0, 10.0, 10.0]
+drift_hv_v = 1200.0
+hv_state = "on"
+)");
+
+  ConditionsPatchSpec patch_rel_escape{};
+  patch_rel_escape.station_id = "shentie-sec";
+  patch_rel_escape.author = "rpc";
+  patch_rel_escape.reason = "traversal test";
+  patch_rel_escape.edits.push_back(
+      {"put_window", "gas.operating_state", "reconciled", "2026-12-22T09:00:00Z", "inf",
+       "../outside.cond.toml", 1U, "escape"});
+
+  PatchPlanReport rep{};
+  // Default (confine=false) allows CLI relative paths cleanly.
+  REQUIRE(ConditionsEditor::PlanPatch(*base_ro, patch_rel_escape, base_dir.string(), rep, err,
+                                      /*confine_payload_paths_to_base_dir=*/false));
+  REQUIRE(rep.valid);
+
+  // Confined (confine=true) MUST reject ../ traversal AND absolute paths!
+  REQUIRE_FALSE(ConditionsEditor::PlanPatch(*base_ro, patch_rel_escape, base_dir.string(), rep, err,
+                                            /*confine_payload_paths_to_base_dir=*/true));
+  REQUIRE_FALSE(rep.valid);
+  REQUIRE_FALSE(ConditionsEditor::ApplyOverlay(
+      *base_ro, patch_rel_escape, base_dir.string(), (tmp.path / "ovl_bad1.db").string(), err,
+      /*confine_payload_paths_to_base_dir=*/true));
+
+  ConditionsPatchSpec patch_abs = patch_rel_escape;
+  patch_abs.edits[0].payload_path = outside.string();
+  REQUIRE_FALSE(ConditionsEditor::ApplyOverlay(
+      *base_ro, patch_abs, base_dir.string(), (tmp.path / "ovl_bad2.db").string(), err,
+      /*confine_payload_paths_to_base_dir=*/true));
+
+  // Valid in-dir relative path passes even when confined!
+  WriteFile(base_dir / "inside.cond.toml", [&]() {
+    std::ifstream ifs(outside);
+    return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+  }());
+  ConditionsPatchSpec patch_ok = patch_rel_escape;
+  patch_ok.edits[0].payload_path = "inside.cond.toml";
+  REQUIRE(ConditionsEditor::ApplyOverlay(
+      *base_ro, patch_ok, base_dir.string(), (tmp.path / "ovl_ok.db").string(), err,
+      /*confine_payload_paths_to_base_dir=*/true));
+}

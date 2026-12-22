@@ -776,3 +776,302 @@ TEST_CASE("Repeatable overlays and ExplainAt pre_iov_grace_s across Provider and
 
   fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("CS-01 CS-02 CS-03 CS-09: Overlay revert_range, overlay condition_set, locked pre_iov_grace_s, and R2 cache",
+          "[v3][provider][cs_audit]") {
+  RegisterBuiltinConditionTypes();
+  namespace fs = std::filesystem;
+  const fs::path tmp = fs::temp_directory_path() /
+                       ("muon_v3_cs_audit_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+
+  const auto gas_codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+  const auto ctx_codec = ConditionTypeRegistry::Instance().FindCodec(StationContext::kTypeId);
+  const auto ped_codec = ConditionTypeRegistry::Instance().FindCodec(PlanarPedestal::kTypeId);
+  REQUIRE(gas_codec != nullptr);
+  REQUIRE(ctx_codec != nullptr);
+  REQUIRE(ped_codec != nullptr);
+
+  std::string err;
+  auto make_gas_doc = [&](double temp_c) {
+    GasOperatingState g{};
+    g.box_temp_c = temp_c;
+    g.ambient_baro_kpa = 101.2;
+    g.chamber_mesh_hv_v = {530.0};
+    g.chamber_mesh_current_na = {10.0};
+    g.hv_state = "on";
+    ConditionDocument d;
+    REQUIRE(gas_codec->Decompile(&g, MakeMeta(), d, err));
+    return d;
+  };
+  auto make_ctx_doc = [&](const std::string& label) {
+    StationContext c{};
+    c.noise_level = "quiet";
+    c.motion_state = "stationary";
+    c.regime_label = label;
+    c.origin_tier = "commissioned";
+    ConditionDocument d;
+    REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), d, err));
+    return d;
+  };
+
+  // CS-01 & CS-02: Base DB has online (temp=20) & reconciled (temp=99 on [100s,200s)) + station.context on [0, inf).
+  {
+    const std::string base_db = (tmp / "base_cs01.cond.db").string();
+    const std::string ovl_db = (tmp / "ovl_cs01.cond.db").string();
+    StationMetaRecord sm{};
+    sm.station_id = "cs-station";
+    sm.db_instance_uuid = "cs01-base-uuid-000001";
+    sm.created_utc_ns = 1000LL;
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(base_db, sm, w, err));
+    for (const char* ct : {GasOperatingState::kTypeId, StationContext::kTypeId}) {
+      const auto codec = ConditionTypeRegistry::Instance().FindCodec(ct);
+      REQUIRE(w->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, 1000LL, err));
+      REQUIRE(w->EnsureTimeline(
+          {ct, kTimelineOnline, std::nullopt, "since_stream", "", 1000LL}, err));
+      REQUIRE(w->EnsureTimeline(
+          {ct, kTimelineReconciled, std::string(kTimelineOnline), "overlay_bounded", "", 1000LL},
+          err));
+    }
+
+    const std::int64_t kT100 = 100LL * 1'000'000'000LL;
+    const std::int64_t kT110 = 110LL * 1'000'000'000LL;
+    const std::int64_t kT130 = 130LL * 1'000'000'000LL;
+    const std::int64_t kT150 = 150LL * 1'000'000'000LL;
+    const std::int64_t kT160 = 160LL * 1'000'000'000LL;
+    const std::int64_t kT200 = 200LL * 1'000'000'000LL;
+
+    std::string sha_on, sha_rec, sha_ctx;
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->PutPayload(make_gas_doc(20.0), PayloadFormat::kJsonZst, 0, sha_on, err));
+    REQUIRE(w->PutPayload(make_gas_doc(99.0), PayloadFormat::kJsonZst, 0, sha_rec, err));
+    REQUIRE(w->PutPayload(make_ctx_doc("BASE_CTX"), PayloadFormat::kJsonZst, 0, sha_ctx, err));
+
+    REQUIRE(w->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineOnline, 0, std::nullopt, false, false, 1U, sha_on,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(w->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineReconciled, kT100, kT200, false, false, 1U, sha_rec,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(w->InsertWindow(
+        {StationContext::kTypeId, kTimelineOnline, 0, std::nullopt, false, false, 1U, sha_ctx,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+
+    ConditionSetRecord cs_rec{};
+    cs_rec.condition_set = kConditionSetLatestReconciled;
+    cs_rec.members[GasOperatingState::kTypeId] = kTimelineReconciled;
+    cs_rec.members[StationContext::kTypeId] = kTimelineReconciled;
+    cs_rec.created_utc_ns = 0;
+    cs_rec.author = "t";
+    REQUIRE(w->UpsertConditionSet(cs_rec, false, err));
+    REQUIRE(w->CheckpointWal(true, err));
+    w->Close();
+
+    // Build overlay with:
+    //  1) revert_range on reconciled [120s, 150s) for gas.operating_state (CS-01)
+    //  2) overlay-only condition_set STUDY_SET_A (CS-02)
+    std::unique_ptr<SqliteConditionsStoreV3> base_ro;
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(base_db, base_ro, err));
+    ConditionsPatchSpec patch{};
+    patch.station_id = "cs-station";
+    patch.author = "analyst";
+    patch.reason = "cs01-cs02";
+    PatchEditOp rev_op{};
+    rev_op.op = "revert_range";
+    rev_op.condition_type = GasOperatingState::kTypeId;
+    rev_op.timeline = kTimelineReconciled;
+    rev_op.valid_from_utc = "1970-01-01T00:02:00Z";  // 120s
+    rev_op.valid_to_utc = "1970-01-01T00:02:30Z";    // 150s
+    rev_op.reason = "revert spike";
+    patch.edits.push_back(rev_op);
+
+    PatchConditionSetSpec pset{};
+    pset.name = "STUDY_SET_A";
+    pset.base_set = kConditionSetLatestReconciled;
+    patch.condition_set = pset;
+
+    REQUIRE(ConditionsEditor::ApplyOverlay(*base_ro, patch, tmp.string(), ovl_db, err));
+
+    // Verify CS-01 under LATEST_RECONCILED AND CS-02 under STUDY_SET_A!
+    for (const char* set_name : {kConditionSetLatestReconciled, "STUDY_SET_A"}) {
+      ConditionsBindingConfig bcfg{};
+      bcfg.db_path = base_db;
+      bcfg.candidate_overlay_paths = {ovl_db};
+      bcfg.spec.defaults.condition_set = set_name;
+      bcfg.spec.defaults.missing_policy = MissingPolicy::kFailFastProduction;
+
+      std::unique_ptr<ConditionsProvider> prov;
+      INFO("Open for set=" << set_name << " err=" << err);
+      REQUIRE(ConditionsProvider::Open(bcfg, prov, err));
+      const auto gas_slot = prov->ResolveSlot(GasOperatingState::kTypeId);
+      const auto ctx_slot = prov->ResolveSlot(StationContext::kTypeId);
+
+      // t=110s -> reconciled (99.0 C)
+      std::shared_ptr<const ConditionsSlice> s110;
+      INFO("Acquire 110s set=" << set_name << " err=" << err);
+      REQUIRE(prov->AcquireSlice(kT110, s110, err));
+      REQUIRE_THAT(s110->Get<GasOperatingState>(gas_slot)->box_temp_c, WithinAbs(99.0, 1e-9));
+      REQUIRE(s110->Get<StationContext>(ctx_slot)->regime_label == "BASE_CTX");
+
+      // t=130s -> reverted to parent online (20.0 C)!
+      std::shared_ptr<const ConditionsSlice> s130;
+      REQUIRE(prov->AcquireSlice(kT130, s130, err));
+      REQUIRE_THAT(s130->Get<GasOperatingState>(gas_slot)->box_temp_c, WithinAbs(20.0, 1e-9));
+      REQUIRE(s130->slice_to_ns <= kT150);
+
+      // t=160s -> back to reconciled (99.0 C)!
+      std::shared_ptr<const ConditionsSlice> s160;
+      REQUIRE(prov->AcquireSlice(kT160, s160, err));
+      REQUIRE_THAT(s160->Get<GasOperatingState>(gas_slot)->box_temp_c, WithinAbs(99.0, 1e-9));
+    }
+  }
+
+  // CS-03: pre_iov_grace_s > 0 must NOT leak post-cut backfills on locked set & must skip tombstones!
+  {
+    const std::string cut_db = (tmp / "cut_cs03.cond.db").string();
+    StationMetaRecord sm{};
+    sm.station_id = "cs03-station";
+    sm.db_instance_uuid = "cs03-uuid-00000001";
+    sm.created_utc_ns = 1000LL;
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(cut_db, sm, w, err));
+    const auto codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+    REQUIRE(w->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, 1000LL, err));
+    REQUIRE(w->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 1000LL},
+        err));
+    REQUIRE(w->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineReconciled, std::string(kTimelineOnline),
+         "overlay_bounded", "", 1000LL},
+        err));
+
+    const std::int64_t kT50 = 50LL * 1'000'000'000LL;
+    const std::int64_t kT60 = 60LL * 1'000'000'000LL;
+    const std::int64_t kT70 = 70LL * 1'000'000'000LL;
+    const std::int64_t kT80 = 80LL * 1'000'000'000LL;
+    const std::int64_t kT100 = 100LL * 1'000'000'000LL;
+
+    std::string sha_precut, sha_postcut;
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->PutPayload(make_gas_doc(22.0), PayloadFormat::kJsonZst, 0, sha_precut, err));
+    REQUIRE(w->PutPayload(make_gas_doc(88.0), PayloadFormat::kJsonZst, 0, sha_postcut, err));
+
+    // Pre-cut window starting at 80s on reconciled
+    REQUIRE(w->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineReconciled, kT80, kT100, false, false, 1U, sha_precut,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    // Lock TAG_LOCKED at cut = current origin_seq!
+    ConditionSetRecord cs_locked{};
+    cs_locked.condition_set = "TAG_LOCKED";
+    cs_locked.locked = true;
+    cs_locked.members[GasOperatingState::kTypeId] = kTimelineReconciled;
+    cs_locked.cuts[sm.db_instance_uuid] = os;
+    cs_locked.created_utc_ns = 0;
+    cs_locked.author = "t";
+    REQUIRE(w->UpsertConditionSet(cs_locked, true, err));
+
+    // Post-cut tombstone at 60s AND post-cut backfill at 70s!
+    REQUIRE(w->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineReconciled, kT60, kT70, false, true, 1U, std::nullopt,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(w->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineReconciled, kT70, kT80, false, false, 1U, sha_postcut,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(w->CheckpointWal(true, err));
+    w->Close();
+
+    ConditionsBindingConfig bcfg{};
+    bcfg.db_path = cut_db;
+    bcfg.spec.defaults.condition_set = "TAG_LOCKED";
+    bcfg.spec.defaults.missing_policy = MissingPolicy::kFailFastProduction;
+
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE(ConditionsProvider::Open(bcfg, prov, err));
+    std::shared_ptr<const ConditionsSlice> slice;
+    INFO("CS-03 pre-iov grace err=" << err);
+    REQUIRE(prov->AcquireSlice(kT50, slice, err, /*pre_iov_grace_s=*/60.0));
+    REQUIRE(slice->pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+    // Must clamp forward to pre-cut 80s (22.0 C), NOT leak post-cut 70s (88.0 C) or fail on 60s tombstone!
+    REQUIRE_THAT(
+        slice->Get<GasOperatingState>(prov->ResolveSlot(GasOperatingState::kTypeId))->box_temp_c,
+        WithinAbs(22.0, 1e-9));
+    REQUIRE(slice->slice_to_ns <= kT80);
+  }
+
+  // CS-09: Per-(condition_type, payload_sha256) R2 cache reuses compiled Arrow payload across epochs.
+  {
+    const std::string r2_db = (tmp / "r2_cache_cs09.cond.db").string();
+    StationMetaRecord sm{};
+    sm.station_id = "cs09-station";
+    sm.db_instance_uuid = "cs09-uuid-00000001";
+    sm.created_utc_ns = 0;
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(r2_db, sm, w, err));
+    for (const char* ct : {GasOperatingState::kTypeId, PlanarPedestal::kTypeId}) {
+      const auto codec = ConditionTypeRegistry::Instance().FindCodec(ct);
+      REQUIRE(w->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, 0, err));
+      REQUIRE(w->EnsureTimeline(
+          {ct, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+    }
+    PlanarPedestal big_ped{};
+    for (int ch = 0; ch < 3072; ++ch) {
+      big_ped.entries.push_back(PlanarPedestalEntry{
+          static_cast<std::uint8_t>(ch / 1024),
+          static_cast<std::uint8_t>((ch % 1024) / 128),
+          static_cast<std::uint8_t>(ch % 128),
+          16384.0 + 0.01 * ch,
+          3.2,
+          "ok",
+      });
+    }
+    ConditionDocument ped_doc;
+    REQUIRE(ped_codec->Decompile(&big_ped, MakeMeta(), ped_doc, err));
+    std::string ped_sha;
+    REQUIRE(w->PutPayload(ped_doc, PayloadFormat::kArrowZst, 0, ped_sha, err));
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->InsertWindow(
+        {PlanarPedestal::kTypeId, kTimelineOnline, 0, std::nullopt, false, false, 1U, ped_sha,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    for (int i = 0; i < 8; ++i) {
+      std::string gsha;
+      REQUIRE(w->PutPayload(make_gas_doc(20.0 + i), PayloadFormat::kJsonZst, 0, gsha, err));
+      REQUIRE(w->InsertWindow(
+          {GasOperatingState::kTypeId, kTimelineOnline, static_cast<std::int64_t>(i) * 1'000'000'000LL,
+           std::nullopt, false, false, 1U, gsha, std::nullopt, std::nullopt, 0,
+           ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+          os, ls, err));
+    }
+    REQUIRE(w->CheckpointWal(true, err));
+    w->Close();
+
+    ConditionsBindingConfig bcfg{};
+    bcfg.db_path = r2_db;
+    bcfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE(ConditionsProvider::Open(bcfg, prov, err));
+    const auto ped_slot = prov->ResolveSlot(PlanarPedestal::kTypeId);
+
+    const PlanarPedestal* first_ptr = nullptr;
+    for (int i = 0; i < 8; ++i) {
+      std::shared_ptr<const ConditionsSlice> sl;
+      REQUIRE(prov->AcquireSlice(static_cast<std::int64_t>(i) * 1'000'000'000LL + 1000LL, sl, err));
+      const auto p = sl->Get<PlanarPedestal>(ped_slot);
+      REQUIRE(p != nullptr);
+      REQUIRE(p->entries.size() == 3072U);
+      if (i == 0) first_ptr = p.get();
+      else REQUIRE(p.get() == first_ptr);  // Must share R2 compiled payload pointer across epochs!
+    }
+  }
+
+  fs::remove_all(tmp, ec);
+}

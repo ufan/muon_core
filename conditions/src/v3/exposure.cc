@@ -17,6 +17,27 @@
 
 namespace muon::conditions::v3 {
 
+namespace {
+
+struct ViewGeomDesc {
+  std::int32_t chamber_id{0};
+  std::string view_id{};
+  double z_eff_mm{0.0};
+  Box2dMm readout{};
+  double cos_alpha{1.0};
+  double sin_alpha{0.0};
+  double offset_mm{0.0};
+  double pitch_mm{1.6};
+  std::uint32_t n_channels{0U};
+  bool enabled{true};
+};
+
+struct PlanarAcceptanceGeomContext {
+  std::vector<ViewGeomDesc> views{};
+};
+
+}  // namespace
+
 bool PlanarAcceptanceModel::ComputeAcceptance(const ConditionsSlice& slice,
                                               AcceptanceSnapshot& out,
                                               std::string& error_out) const {
@@ -59,8 +80,10 @@ bool PlanarAcceptanceModel::ComputeAcceptance(const ConditionsSlice& slice,
     return true;
   };
 
+  auto gctx = std::make_shared<PlanarAcceptanceGeomContext>();
+
   auto populate_view = [&](std::int32_t chamber_id, bool enabled, const std::string& view_id,
-                           std::uint32_t n_channels, double eff) {
+                           std::uint32_t n_channels, double eff, const ViewGeomDesc& geom_desc) {
     AcceptanceViewState vs{};
     vs.chamber_id = chamber_id;
     vs.view_id = view_id;
@@ -72,6 +95,8 @@ bool PlanarAcceptanceModel::ComputeAcceptance(const ConditionsSlice& slice,
       vs.active_channels = 0U;
       vs.active_channel_mask.assign(n_channels, 0U);
       out.view_states.push_back(std::move(vs));
+      gctx->views.push_back(geom_desc);
+      gctx->views.back().enabled = false;
       return;
     }
 
@@ -99,22 +124,48 @@ bool PlanarAcceptanceModel::ComputeAcceptance(const ConditionsSlice& slice,
     }
     vs.active_channels = active;
     out.view_states.push_back(std::move(vs));
+    gctx->views.push_back(geom_desc);
   };
 
   if (eff_geom) {
     for (const auto& ch : eff_geom->chambers) {
       for (const auto& v : ch.views) {
-        populate_view(ch.chamber_id, ch.enabled, v.view_id, v.n_channels, v.eff);
+        ViewGeomDesc gd{};
+        gd.chamber_id = ch.chamber_id;
+        gd.view_id = v.view_id;
+        gd.z_eff_mm = v.z_mm;
+        gd.readout = ch.apertures.readout;
+        gd.cos_alpha = v.cos_alpha;
+        gd.sin_alpha = v.sin_alpha;
+        gd.offset_mm = v.offset_mm;
+        gd.pitch_mm = v.pitch_mm;
+        gd.n_channels = v.n_channels;
+        gd.enabled = ch.enabled;
+        populate_view(ch.chamber_id, ch.enabled, v.view_id, v.n_channels, v.eff, gd);
       }
     }
   } else {
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
     for (const auto& ch : raw_geom->chambers) {
       for (const auto& v : ch.views) {
-        populate_view(ch.chamber_id, true, v.view_id, v.n_channels, 1.0);
+        ViewGeomDesc gd{};
+        gd.chamber_id = ch.chamber_id;
+        gd.view_id = v.view_id;
+        gd.z_eff_mm = ch.z_center_mm + v.z_offset_mm;
+        gd.readout = ch.apertures.readout;
+        const double a_rad = v.angle_deg * kDegToRad;
+        gd.cos_alpha = std::cos(a_rad);
+        gd.sin_alpha = std::sin(a_rad);
+        gd.offset_mm = v.offset_mm;
+        gd.pitch_mm = v.pitch_mm;
+        gd.n_channels = v.n_channels;
+        gd.enabled = true;
+        populate_view(ch.chamber_id, true, v.view_id, v.n_channels, 1.0, gd);
       }
     }
   }
 
+  out.geometry_context = std::move(gctx);
   return true;
 }
 
@@ -133,6 +184,49 @@ double PlanarAcceptanceModel::EvaluateRayAcceptance(
   }
   if (std::abs(dir_det[2]) < 1e-9) {
     return 0.0;
+  }
+
+  const auto* gctx = static_cast<const PlanarAcceptanceGeomContext*>(state.geometry_context.get());
+  if (gctx != nullptr && gctx->views.size() == state.view_states.size()) {
+    double acc = 1.0;
+    for (std::size_t i = 0; i < state.view_states.size(); ++i) {
+      const auto& vs = state.view_states[i];
+      const auto& vg = gctx->views[i];
+      if (!vg.enabled || vs.total_channels == 0U || vs.active_channels == 0U ||
+          vs.view_efficiency <= 0.0 || vg.pitch_mm <= 0.0) {
+        return 0.0;
+      }
+      const double t = (vg.z_eff_mm - origin_det_mm[2]) / dir_det[2];
+      const double x = origin_det_mm[0] + t * dir_det[0];
+      const double y = origin_det_mm[1] + t * dir_det[1];
+      if (vg.readout.max_x_mm > vg.readout.min_x_mm &&
+          vg.readout.max_y_mm > vg.readout.min_y_mm) {
+        if (!vg.readout.Contains(x, y)) {
+          return 0.0;
+        }
+      }
+      const double u = x * vg.cos_alpha + y * vg.sin_alpha;
+      const double s_real = (u - vg.offset_mm) / vg.pitch_mm;
+      if (s_real < -1e-9) {
+        return 0.0;
+      }
+      std::size_t strip_idx =
+          (s_real < 0.0) ? 0U : static_cast<std::size_t>(std::floor(s_real));
+      if (strip_idx >= vs.total_channels) {
+        if (std::abs(s_real - static_cast<double>(vs.total_channels)) < 1e-9 &&
+            vs.total_channels > 0U) {
+          strip_idx = vs.total_channels - 1U;
+        } else {
+          return 0.0;
+        }
+      }
+      if (strip_idx >= vs.active_channel_mask.size() ||
+          vs.active_channel_mask[strip_idx] == 0U) {
+        return 0.0;
+      }
+      acc *= std::clamp(vs.view_efficiency, 0.0, 1.0);
+    }
+    return std::clamp(acc, 0.0, 1.0);
   }
 
   double acc = 1.0;

@@ -1277,7 +1277,12 @@ bool ResolveBracketedImpl(sqlite3* db,
   }
   bw.after = std::move(*after_opt);
 
-  // Barrier 1: Both endpoints must be unclipped point-sample knots (never boxcar backfills).
+  // Barrier 1: Both endpoints must be unclipped point-sample knots (never boxcar backfills or epoch promotions).
+  if (bw.before.is_epoch_promotion || bw.after->is_epoch_promotion) {
+    bw.clamp_reason = "epoch_promotion_boundary";
+    out = std::move(bw);
+    return true;
+  }
   if (!bw.before.is_point_sample() || !bw.after->is_point_sample()) {
     bw.clamp_reason = "non_point_sample_window";
     out = std::move(bw);
