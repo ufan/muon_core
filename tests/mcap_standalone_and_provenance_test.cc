@@ -1,0 +1,453 @@
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "muon/calibration/calibration_stages.hh"
+#include "muon/conditions/schema_validator.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/inspector_editor.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/store.hh"
+#include "muon/edm/batch_frame.hh"
+#include "muon/edm/canonical_tracks.hh"
+#include "muon/edm/column_schema.hh"
+#include "muon/edm/provenance.hh"
+#include "muon/io/data_sinks.hh"
+#include "muon/io/data_sources.hh"
+#include "muon/io/edm_io.hh"
+#include "muon/io/mcap_io.hh"
+#include "muon/monitoring/monitoring_stages.hh"
+#include "muon/pipeline/pipeline_compiler.hh"
+#include "muon/pipeline/stage_registry.hh"
+#include "muon/preprocess/preprocess_stages.hh"
+#include "muon/recon/recon_stages.hh"
+
+namespace {
+
+namespace fs = std::filesystem;
+namespace v3 = muon::conditions::v3;
+using namespace muon::edm;
+using namespace muon::pipeline;
+using namespace muon::io;
+
+void RegisterAll() {
+  RegisterBuiltinEdmColumns();
+  v3::RegisterBuiltinConditionTypes();
+  muon::preprocess::RegisterPreprocessStages();
+  muon::recon::RegisterReconStages();
+  muon::calibration::RegisterCalibrationStages();
+  muon::monitoring::RegisterMonitoringStages();
+}
+
+std::string MakeScratchDir(const char* name) {
+  const auto p = fs::temp_directory_path() /
+                 (std::string("muon_v3_mcap_prov_") + name + "_" +
+                  std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(p, ec);
+  fs::create_directories(p, ec);
+  return p.string();
+}
+
+class CollectTracksSink final : public IDataSink {
+ public:
+  std::string_view Name() const noexcept override { return "CollectTracksSink"; }
+  bool Open(const BatchSchema& s, std::string&) override {
+    tr_slot_ = s.FindSlot("tracks.world");
+    if (tr_slot_ == kInvalidSlotId) tr_slot_ = s.FindSlot("tracks");
+    return tr_slot_ != kInvalidSlotId;
+  }
+  bool Consume(const BatchFrame& f, std::string&) override {
+    if (f.SlotWritten(tr_slot_)) {
+      const auto& col = f.ConstColumn<Track>(tr_slot_);
+      tracks.insert(tracks.end(), col.rows().begin(), col.rows().end());
+    }
+    return true;
+  }
+  bool Close(std::string&) override { return true; }
+
+  SlotId tr_slot_{kInvalidSlotId};
+  std::vector<Track> tracks;
+};
+
+}  // namespace
+
+TEST_CASE("V3 MCAP standalone :memory: hydration, pack-standalone & 4-layer provenance",
+          "[v3][mcap][provenance]") {
+  RegisterAll();
+  const std::string scratch = MakeScratchDir("main");
+  const std::string f2_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
+  const std::string t1_toml = std::string(MUON_CORE_TOPOLOGIES_DIR) + "/T1_standard_muon.toml";
+  const std::string shentie_pkg = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+  const std::string nankeda_pkg = std::string(MUON_CORE_CONDITIONS_DIR) + "/nankeda";
+
+  std::string err;
+
+  // 1. Seed a standalone v3 DB and pack it into an MCAP (`pack-standalone`).
+  const std::string db_path = scratch + "/station.cond.db";
+  const std::string zst_path = scratch + "/conditions.cond.db.zst";
+  const std::string raw_mcap = scratch + "/raw.mcap";
+  const std::string standalone_mcap = scratch + "/standalone.mcap";
+
+  REQUIRE(v3::ConditionsEditor::InitStore(
+      db_path, shentie_pkg, "standalone-mcap-station", "v3-test", err));
+  {
+    std::unique_ptr<v3::SqliteConditionsStoreV3> ro;
+    REQUIRE(v3::SqliteConditionsStoreV3::OpenReadOnly(db_path, ro, err));
+    REQUIRE(ro->ExportZstdBundleToFile(zst_path, err));
+  }
+
+  REQUIRE(ConvertDatToMcap(f2_dat, raw_mcap, "standalone-run", 64U, err, 1781409600000000000ULL));
+
+  const auto pack_t0 = std::chrono::steady_clock::now();
+  REQUIRE(PackStandaloneMcap(raw_mcap, zst_path, standalone_mcap, err));
+  const double pack_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pack_t0).count();
+  INFO("PackStandaloneMcap elapsed_ms=" << pack_ms);
+  REQUIRE(pack_ms < 250.0);  // Well under interactive/batch ceiling (typically < 10 ms)
+
+  McapInspectSummary minsp;
+  REQUIRE(InspectMcapFile(standalone_mcap, minsp, err));
+  REQUIRE(minsp.has_conditions_bundle);
+  REQUIRE(minsp.conditions_bundle_bytes > 0U);
+
+  // 2. Compile & run `standalone.mcap` WITHOUT --db or --conditions-package:
+  //    PipelineCompiler hydrates `:memory:` directly from embedded `muon.conditions_bundle`!
+  const std::string out_edm = scratch + "/out.edm";
+  const std::string out_jsonl = scratch + "/out.jsonl";
+  const std::string out_mcap = scratch + "/out_prod.mcap";
+  std::string pipe_provenance_json;
+  {
+    PipelineConfig cfg;
+    REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
+    // Clear TOML default package source to force pure MCAP `:memory:` hydration.
+    cfg.conditions.binding = v3::ConditionsBindingConfig{};
+    cfg.sources[0].kind = "mcap";
+    cfg.sources[0].path = standalone_mcap;
+
+    CompileOptions copts{};
+    auto msrc = std::make_shared<McapFileSource>(standalone_mcap, 64U);
+    copts.preattached_sources["primary"] = msrc;
+
+    std::unique_ptr<CompiledPipeline> pipe;
+    REQUIRE(PipelineCompiler::Compile(cfg, copts, pipe, err));
+    REQUIRE(pipe->conditions_receipt().entries.size() >= 8U);
+    bool saw_mcap_bundle_src = false;
+    for (const auto& re : pipe->conditions_receipt().entries) {
+      if (re.condition_type == "planar.channel_map" &&
+          re.authority_status == v3::AuthorityStatus::kAuthoritativeStore &&
+          re.source_target.empty() && !re.payload_sha256s.empty()) {
+        saw_mcap_bundle_src = true;
+      }
+    }
+    REQUIRE(saw_mcap_bundle_src);
+
+    auto sink_tr = std::make_shared<CollectTracksSink>();
+    REQUIRE(pipe->AttachSink("default", sink_tr, err));
+    REQUIRE(pipe->Run(err));
+    REQUIRE(sink_tr->tracks.size() >= 7U);
+    pipe_provenance_json = pipe->provenance_json();
+    REQUIRE(!pipe_provenance_json.empty());
+  }
+
+  // Emit `.edm`, `.jsonl`, `.mcap` with embedded provenance and validate against Draft 2020-12 schema!
+  auto run_to_sink = [&](const std::shared_ptr<IDataSink>& sink) {
+    PipelineConfig cfg;
+    REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
+    cfg.conditions.binding = v3::ConditionsBindingConfig{};
+    cfg.sources[0].kind = "mcap";
+    cfg.sources[0].path = standalone_mcap;
+    CompileOptions copts{};
+    copts.preattached_sources["primary"] = std::make_shared<McapFileSource>(standalone_mcap, 64U);
+    std::unique_ptr<CompiledPipeline> pipe;
+    REQUIRE(PipelineCompiler::Compile(cfg, copts, pipe, err));
+    REQUIRE(pipe->AttachSink("default", sink, err));
+    REQUIRE(pipe->Run(err));
+    REQUIRE(!pipe->provenance_json().empty());
+  };
+
+  run_to_sink(std::make_shared<EdmBinarySink>(out_edm));
+  run_to_sink(std::make_shared<JsonlSummarySink>(out_jsonl));
+  run_to_sink(std::make_shared<McapFileSink>(out_mcap, "standalone-run"));
+
+  muon::conditions::SchemaValidator schema_val("");
+  // Validate `.edm` provenance trailer
+  {
+    EdmInspectSummary einsp;
+    REQUIRE(InspectEdmFile(out_edm, einsp, err));
+    REQUIRE(einsp.has_provenance);
+    REQUIRE(schema_val.ValidateJsonString("conditions_provenance.schema.json", einsp.provenance_json, err));
+    const auto pj = nlohmann::json::parse(einsp.provenance_json);
+    REQUIRE(pj["schema"] == "muon.provenance.v1");
+    REQUIRE(pj.contains("layers"));
+    REQUIRE(pj["layers"].contains("L0_acquisition"));
+    REQUIRE(pj["layers"].contains("L1_preprocess"));
+    REQUIRE(pj["layers"].contains("L2_recon"));
+  }
+  // Validate `.mcap` provenance attachment
+  {
+    McapInspectSummary oinsp;
+    REQUIRE(InspectMcapFile(out_mcap, oinsp, err));
+    REQUIRE(!oinsp.provenance_json.empty());
+    REQUIRE(schema_val.ValidateJsonString("conditions_provenance.schema.json", oinsp.provenance_json, err));
+  }
+  // Validate `.jsonl` provenance tail record
+  {
+    std::ifstream jfs(out_jsonl);
+    std::string last_line, line;
+    while (std::getline(jfs, line)) {
+      if (!line.empty()) last_line = line;
+    }
+    const auto lj = nlohmann::json::parse(last_line);
+    REQUIRE(lj["record_type"] == "muon.provenance.v1");
+    REQUIRE(schema_val.ValidateJsonString(
+        "conditions_provenance.schema.json", lj["provenance"].dump(), err));
+  }
+
+  // 3. `--from` .edm provenance continuity guard!
+  {
+    const std::string ckpt_edm = scratch + "/ckpt_eb.edm";
+    {
+      PipelineConfig cfg;
+      REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
+      cfg.conditions.binding = v3::ConditionsBindingConfig{};
+      cfg.conditions.binding.package_dir = shentie_pkg;
+      cfg.sources[0].path = f2_dat;
+      CompileOptions copts{};
+      copts.until_stage = "event_builder";
+      std::unique_ptr<CompiledPipeline> pipe;
+      REQUIRE(PipelineCompiler::Compile(cfg, copts, pipe, err));
+      auto edm_sink = std::make_shared<EdmBinarySink>(ckpt_edm);
+      edm_sink->SetProvenanceJson(pipe->provenance_json());
+      REQUIRE(pipe->AttachSink("default", std::move(edm_sink), err));
+      REQUIRE(pipe->AttachSource("primary", std::make_shared<RawDatFileSource>(f2_dat, 64U), err));
+      REQUIRE(pipe->Run(err));
+    }
+
+    // Resume with DIFFERENT geometry/package (nankeda != shentie) MUST fail without override!
+    PipelineConfig res_cfg;
+    REQUIRE(LoadPipelineConfigFromToml(t1_toml, res_cfg, err));
+    res_cfg.conditions.binding = v3::ConditionsBindingConfig{};
+    res_cfg.conditions.binding.package_dir = nankeda_pkg;
+    res_cfg.sources[0].kind = "edm";
+    res_cfg.sources[0].path = ckpt_edm;
+
+    CompileOptions bad_opts{};
+    bad_opts.from_stage = "spacepoint_builder";
+    bad_opts.resume_source = std::make_shared<EdmFileSource>(ckpt_edm);
+    bad_opts.preattached_sources["primary"] = bad_opts.resume_source;
+    bad_opts.allow_provenance_mismatch = false;
+
+    std::unique_ptr<CompiledPipeline> bad_pipe;
+    REQUIRE(!PipelineCompiler::Compile(res_cfg, bad_opts, bad_pipe, err));
+    REQUIRE(err.find("provenance") != std::string::npos);
+
+    // Explicitly passing allow_provenance_mismatch = true permits override.
+    CompileOptions ok_opts{};
+    ok_opts.from_stage = "spacepoint_builder";
+    ok_opts.resume_source = std::make_shared<EdmFileSource>(ckpt_edm);
+    ok_opts.preattached_sources["primary"] = ok_opts.resume_source;
+    ok_opts.allow_provenance_mismatch = true;
+    ok_opts.override_conditions_binding = v3::ConditionsBindingConfig{};
+    ok_opts.override_conditions_binding->package_dir = shentie_pkg;
+    std::unique_ptr<CompiledPipeline> ok_pipe;
+    INFO("ok_pipe err=" << err);
+    REQUIRE(PipelineCompiler::Compile(res_cfg, ok_opts, ok_pipe, err));
+  }
+
+  // 4. `--pre-iov-grace-s` strict fail-fast default vs `CLAMPED_FORWARD`.
+  {
+    const std::string late_db = scratch + "/late.cond.db";
+    const std::int64_t t_iov = 1781409700000000000LL;
+    const std::int64_t t_query = t_iov - 5000000000LL;  // 5s BEFORE IOV starts
+    std::vector<v3::ConditionDocument> docs;
+    REQUIRE(v3::BaselineGenerator::ExpandPlanarPackage(shentie_pkg, docs, err));
+
+    v3::StationMetaRecord sm{};
+    sm.station_id = "grace-station";
+    sm.db_instance_uuid = "grace0123456789abcdef0123456789";
+    sm.created_utc_ns = t_iov;
+    std::unique_ptr<v3::SqliteConditionsStoreV3> writer;
+    REQUIRE(v3::SqliteConditionsStoreV3::CreateEmptyWriter(late_db, sm, writer, err));
+    v3::ConditionSetRecord cs_live{};
+    cs_live.condition_set = v3::kConditionSetLiveOnline;
+    cs_live.locked = false;
+    cs_live.description = "Live online";
+    cs_live.created_utc_ns = t_iov;
+    cs_live.author = "grace-test";
+    for (const auto& d : docs) {
+      const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec(d.condition_type());
+      REQUIRE(codec != nullptr);
+      REQUIRE(writer->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, t_iov, err));
+      REQUIRE(writer->EnsureTimeline(
+          {d.condition_type(), v3::kTimelineOnline, std::nullopt, "since_stream", "", t_iov}, err));
+      std::string sha;
+      const auto fmt = (d.repr_kind() == v3::ConditionReprKind::kArrowTable)
+                           ? v3::PayloadFormat::kArrowZst
+                           : v3::PayloadFormat::kJsonZst;
+      REQUIRE(writer->PutPayload(d, fmt, t_iov, sha, err));
+      v3::WindowInsertSpec ws{};
+      ws.condition_type = d.condition_type();
+      ws.timeline = v3::kTimelineOnline;
+      ws.valid_from_ns = t_iov;
+      ws.epoch_id = 1U;
+      ws.payload_sha256 = sha;
+      ws.clock_quality = v3::ClockQuality::kOfflineAuthored;
+      ws.committed_utc_ns = t_iov;
+      ws.author = "grace-test";
+      std::uint64_t oseq = 0, lseq = 0;
+      REQUIRE(writer->InsertWindow(ws, oseq, lseq, err));
+      cs_live.members[d.condition_type()] = v3::kTimelineOnline;
+    }
+    REQUIRE(writer->UpsertConditionSet(cs_live, false, err));
+    writer.reset();
+
+    v3::ConditionsBindingConfig bind{};
+    bind.db_path = late_db;
+    bind.spec.defaults.condition_set = v3::kConditionSetLiveOnline;
+    bind.spec.defaults.missing_policy = v3::MissingPolicy::kFailFastProduction;
+
+    std::unique_ptr<v3::ConditionsProvider> prov;
+    REQUIRE(v3::ConditionsProvider::Open(bind, prov, err));
+
+    std::shared_ptr<const v3::ConditionsSlice> s_fail;
+    REQUIRE(!prov->AcquireSlice(t_query, s_fail, err, /*pre_iov_grace_s=*/0.0));
+
+    std::shared_ptr<const v3::ConditionsSlice> s_ok;
+    INFO("AcquireSlice grace err=" << err);
+    REQUIRE(prov->AcquireSlice(t_query, s_ok, err, /*pre_iov_grace_s=*/10.0));
+    REQUIRE(s_ok != nullptr);
+    REQUIRE(s_ok->pre_iov_clamp_status == v3::PreIovClampStatus::kClampedForward);
+  }
+
+  std::error_code ec;
+  fs::remove_all(scratch, ec);
+}
+
+#ifdef MUON_PIPE_BIN
+TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-package override",
+          "[v3][cli][arrow][provenance]") {
+  RegisterAll();
+  const std::string scratch = MakeScratchDir("cli_arrow_override");
+  const std::string dat_path = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
+  const std::string topo_path = std::string(MUON_CORE_TOPOLOGIES_DIR) + "/T1_standard_muon.toml";
+  const std::string only150_pkg = std::string(MUON_CORE_CONDITIONS_DIR) + "/150only";
+  const std::string shentie_pkg = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+  const std::string arrow_out = scratch + "/tracks.arrow";
+
+  auto run_cmd = [](const std::string& cmd, std::string& stdout_str) -> int {
+    stdout_str.clear();
+    FILE* pipe = ::popen((cmd + " 2>&1").c_str(), "r");
+    if (!pipe) return -1;
+    char buf[4096];
+    while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+      stdout_str += buf;
+    }
+    const int rc = ::pclose(pipe);
+    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+  };
+
+  // 1. Export Arrow IPC file & inspect it via muon-pipe inspect.
+  nlohmann::json j_def;
+  {
+    std::string out_exp;
+    const std::string cmd_exp = std::string(MUON_PIPE_BIN) + " export -i \"" + dat_path +
+                                "\" -c \"" + topo_path + "\" -o \"" + arrow_out + "\"";
+    const int rc_exp = run_cmd(cmd_exp, out_exp);
+    INFO("export stdout:\n" << out_exp);
+    REQUIRE(rc_exp == 0);
+    REQUIRE(fs::exists(arrow_out));
+    j_def = nlohmann::json::parse(out_exp);
+
+    std::string out_insp;
+    const std::string cmd_insp =
+        std::string(MUON_PIPE_BIN) + " inspect \"" + arrow_out + "\"";
+    const int rc_insp = run_cmd(cmd_insp, out_insp);
+    INFO("inspect stdout:\n" << out_insp);
+    REQUIRE(rc_insp == 0);
+
+    const auto insp_j = nlohmann::json::parse(out_insp);
+    REQUIRE(insp_j.value("format", "") == "arrow");
+    REQUIRE(insp_j.value("row_count", 0ULL) > 0ULL);
+    REQUIRE(insp_j.contains("columns"));
+    REQUIRE(insp_j["columns"].size() == 21U);
+    REQUIRE(insp_j.contains("provenance"));
+    REQUIRE(insp_j["provenance"].is_object());
+    REQUIRE(insp_j["provenance"].value("schema", "") == "muon.provenance.v1");
+
+    muon::conditions::SchemaValidator prov_val("");
+    std::string verr;
+    INFO("schema verr=" << verr);
+    REQUIRE(prov_val.ValidateJsonString(
+        "conditions_provenance.schema.json", insp_j["provenance"].dump(), verr));
+  }
+
+  // 2. --conditions-package 150only must override T1_standard_muon.toml's [conditions.sources.base] (shentie).
+  {
+    auto pkg_geom_sha = [&](const std::string& pkg_dir) {
+      std::string err;
+      v3::ConditionsBindingConfig bind{};
+      bind.package_dir = pkg_dir;
+      std::unique_ptr<v3::ConditionsProvider> prov;
+      REQUIRE(v3::ConditionsProvider::Open(bind, prov, err));
+      std::shared_ptr<const v3::ConditionsSlice> slice;
+      REQUIRE(prov->AcquireSlice(1781409700000000000LL, slice, err));
+      for (const auto& e : slice->receipt.entries) {
+        if (e.condition_type == "planar.geometry" && !e.payload_sha256s.empty()) {
+          return e.payload_sha256s[0];
+        }
+      }
+      return std::string{};
+    };
+    const std::string expected_shentie_sha = pkg_geom_sha(shentie_pkg);
+    const std::string expected_150_sha = pkg_geom_sha(only150_pkg);
+    REQUIRE(!expected_shentie_sha.empty());
+    REQUIRE(!expected_150_sha.empty());
+    REQUIRE(expected_shentie_sha != expected_150_sha);
+
+    const std::string arrow_150 = scratch + "/tracks_150.arrow";
+    std::string out_ovr;
+    const int rc_ovr = run_cmd(std::string(MUON_PIPE_BIN) + " export -i \"" + dat_path +
+                                   "\" -c \"" + topo_path + "\" --conditions-package \"" +
+                                   only150_pkg + "\" -o \"" + arrow_150 + "\"",
+                               out_ovr);
+    INFO("override export stdout:\n" << out_ovr);
+    REQUIRE(rc_ovr == 0);
+    const auto j_ovr = nlohmann::json::parse(out_ovr);
+
+    auto receipt_geom_sha = [](const nlohmann::json& rj) {
+      for (const auto& e : rj.at("entries")) {
+        if (e.value("condition_type", "") == "planar.geometry" &&
+            !e["payload_sha256s"].empty()) {
+          return e["payload_sha256s"][0].get<std::string>();
+        }
+      }
+      return std::string{};
+    };
+    const std::string got_def_sha = receipt_geom_sha(j_def["conditions_receipt"]);
+    const std::string got_ovr_sha = receipt_geom_sha(j_ovr["conditions_receipt"]);
+    REQUIRE(got_def_sha == expected_shentie_sha);
+    REQUIRE(got_ovr_sha == expected_150_sha);
+    REQUIRE(got_ovr_sha != got_def_sha);
+  }
+
+  std::error_code ec;
+  fs::remove_all(scratch, ec);
+}
+#endif

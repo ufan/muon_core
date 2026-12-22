@@ -1,9 +1,13 @@
 #include "muon/calibration/threshold_builder.hh"
 
+#include <zstd.h>
+
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <iomanip>
 #include <map>
@@ -16,7 +20,9 @@
 
 #include <nlohmann/json.hpp>
 
-#include "muon/conditions/tabular_csv.hh"
+#include "calib_v3_helpers.hh"
+#include "muon/conditions/v3/registry.hh"
+#include "muon/edm/sha256.hh"
 
 namespace muon::calibration {
 namespace {
@@ -29,27 +35,57 @@ const std::vector<std::string>& CanonicalThresholdCsvHeaders() {
   return kHeaders;
 }
 
-const std::vector<std::string>& DaqWireThresholdCsvHeaders() {
-  static const std::vector<std::string> kHeaders = {"adm", "chip", "ch", "wire_threshold"};
-  return kHeaders;
+std::string FormatDoubleC(double v, int prec = 6) {
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << std::fixed << std::setprecision(prec) << v;
+  return oss.str();
 }
 
-const char* SyncStateToString(muon::edm::SyncState state) noexcept {
-  return muon::edm::ToString(state);
+bool ParseInt64C(std::string_view sv, std::int64_t& out) noexcept {
+  std::string s(sv);
+  char* endp = nullptr;
+  const long long v = std::strtoll(s.c_str(), &endp, 10);
+  if (endp == s.c_str()) return false;
+  while (*endp != '\0' && std::isspace(static_cast<unsigned char>(*endp))) ++endp;
+  if (*endp != '\0') return false;
+  out = static_cast<std::int64_t>(v);
+  return true;
 }
 
-[[maybe_unused]] bool ParseSyncState(std::string_view text, muon::edm::SyncState& out) noexcept {
-  return muon::edm::ParseSyncState(std::string(text), out);
+bool CompressZstdStr(std::string_view src, std::string& dst, std::string& error_out) {
+  const std::size_t bound = ZSTD_compressBound(src.size());
+  dst.resize(bound);
+  const std::size_t rc = ZSTD_compress(dst.data(), bound, src.data(), src.size(), 3);
+  if (ZSTD_isError(rc)) {
+    error_out = std::string("Zstd compress failed: ") + ZSTD_getErrorName(rc);
+    return false;
+  }
+  dst.resize(rc);
+  return true;
+}
+
+bool DecompressZstdStr(std::string_view src, std::string& dst, std::string& error_out) {
+  const unsigned long long rsz = ZSTD_getFrameContentSize(src.data(), src.size());
+  if (rsz == ZSTD_CONTENTSIZE_ERROR || rsz == ZSTD_CONTENTSIZE_UNKNOWN ||
+      rsz > 64ULL * 1024ULL * 1024ULL) {
+    error_out = "Zstd invalid frame content size";
+    return false;
+  }
+  dst.resize(static_cast<std::size_t>(rsz));
+  if (rsz == 0ULL) return true;
+  const std::size_t rc = ZSTD_decompress(dst.data(), dst.size(), src.data(), src.size());
+  if (ZSTD_isError(rc) || rc != dst.size()) {
+    error_out = std::string("Zstd decompress failed: ") + ZSTD_getErrorName(rc);
+    return false;
+  }
+  return true;
 }
 
 bool IsValidSha256Hex(std::string_view s) noexcept {
-  if (s.size() != 64U) {
-    return false;
-  }
+  if (s.size() != 64U) return false;
   for (char c : s) {
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-      return false;
-    }
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
   }
   return true;
 }
@@ -69,7 +105,7 @@ nlohmann::json HostTimestampToJson(const muon::edm::HostTimestamp& ts) {
       {"mono_ns", ts.mono_ns},
       {"boot_id", ts.boot_id.empty() ? std::string("local-boot") : ts.boot_id},
       {"uncertainty_ns", ts.uncertainty_ns},
-      {"sync_state", SyncStateToString(ts.sync_state)},
+      {"sync_state", muon::edm::ToString(ts.sync_state)},
   };
 }
 
@@ -82,7 +118,7 @@ bool ParseHostTimestampJson(const nlohmann::json& j,
     out.boot_id = j.at("boot_id").get<std::string>();
     out.uncertainty_ns = j.at("uncertainty_ns").get<std::uint32_t>();
     const std::string ss = j.at("sync_state").get<std::string>();
-    if (!ParseSyncState(ss, out.sync_state)) {
+    if (!muon::edm::ParseSyncState(ss, out.sync_state)) {
       error_out = "invalid sync_state in created_at: " + ss;
       return false;
     }
@@ -93,13 +129,19 @@ bool ParseHostTimestampJson(const nlohmann::json& j,
   return true;
 }
 
+std::uint32_t MaskAbsThreshold(const ThresholdFormulaConfig& cfg) noexcept {
+  return (cfg.firmware_convention == FirmwareConvention::kFieldRelative) ? 0U
+                                                                         : cfg.lab_absolute_mask_wire;
+}
+
 nlohmann::json ThresholdMetaToJson(const TriggerThresholdConfigMeta& meta) {
   nlohmann::json j{
       {"schema_version", meta.schema_version},
       {"snapshot_id", meta.snapshot_id},
       {"device_id", meta.device_id},
+      {"threshold_epoch_id", meta.threshold_epoch_id},
       {"created_at", HostTimestampToJson(meta.created_at)},
-      {"firmware_convention", muon::conditions::ToString(meta.firmware_convention)},
+      {"firmware_convention", ToString(meta.firmware_convention)},
       {"k_sigma", meta.k_sigma},
       {"min_delta_adc", meta.min_delta_adc},
       {"max_delta_adc", meta.max_delta_adc},
@@ -116,51 +158,64 @@ nlohmann::json ThresholdMetaToJson(const TriggerThresholdConfigMeta& meta) {
       {"payload_format", meta.payload_format},
       {"payload_sha256", meta.payload_sha256},
   };
-  if (!meta.campaign_id.empty()) {
-    j["campaign_id"] = meta.campaign_id;
-  }
-  if (meta.threshold_epoch_id > 0U) {
-    j["threshold_epoch_id"] = meta.threshold_epoch_id;
-  }
+  if (!meta.campaign_id.empty()) j["campaign_id"] = meta.campaign_id;
   if (IsValidSha256Hex(meta.pedestal_calibration_sha256)) {
     j["pedestal_calibration_sha256"] = meta.pedestal_calibration_sha256;
   }
   if (IsValidSha256Hex(meta.channel_map_sha256)) {
     j["channel_map_sha256"] = meta.channel_map_sha256;
   }
-  if (!meta.preset_origin.empty()) {
-    j["preset_origin"] = meta.preset_origin;
-  }
+  if (!meta.preset_origin.empty()) j["preset_origin"] = meta.preset_origin;
   return j;
 }
 
-void EntriesToCanonicalDoc(const std::vector<ChannelThresholdEntry>& entries,
-                           muon::conditions::TabularCsvDocument& doc_out) {
-  doc_out.headers = CanonicalThresholdCsvHeaders();
-  doc_out.rows.clear();
-  doc_out.rows.reserve(entries.size());
-  for (const auto& e : entries) {
-    doc_out.rows.push_back({
-        std::to_string(static_cast<unsigned>(e.adm)),
-        std::to_string(static_cast<unsigned>(e.chip)),
-        std::to_string(static_cast<unsigned>(e.ch)),
-        std::to_string(e.wire_threshold),
-        std::to_string(e.abs_threshold),
-        e.masked ? "1" : "0",
-        e.reason,
-    });
+std::string SerializeThresholdCsv(const std::vector<ChannelThresholdEntry>& entries) {
+  std::ostringstream oss;
+  const auto& hdrs = CanonicalThresholdCsvHeaders();
+  for (std::size_t i = 0; i < hdrs.size(); ++i) {
+    if (i > 0U) oss << ',';
+    oss << hdrs[i];
   }
+  oss << '\n';
+  for (const auto& e : entries) {
+    oss << static_cast<unsigned>(e.adm) << ',' << static_cast<unsigned>(e.chip) << ','
+        << static_cast<unsigned>(e.ch) << ',' << e.wire_threshold << ',' << e.abs_threshold << ','
+        << (e.masked ? '1' : '0') << ',' << e.reason << '\n';
+  }
+  return oss.str();
 }
 
-std::uint32_t MaskAbsThreshold(const ThresholdFormulaConfig& cfg) noexcept {
-  const std::uint32_t mask_wire = ActiveMaskWireValue(cfg);
-  if (cfg.firmware_convention == muon::conditions::FirmwareConvention::kFieldRelative) {
-    return std::min(kMaxWireThreshold24, mask_wire + kDefaultPedestalCenterAdc);
-  }
-  return std::min(kMaxWireThreshold24, mask_wire);
+bool IsPhysicalInV3Map(const muon::conditions::v3::PlanarChannelMap& cmap,
+                       std::uint8_t adm,
+                       std::uint8_t chip,
+                       std::uint8_t ch) noexcept {
+  if (adm >= cmap.adm_count || ch >= cmap.channels_per_chip) return false;
+  return chip < cmap.ChipsOnAdm(adm);
 }
 
 }  // namespace
+
+const char* ToString(FirmwareConvention conv) noexcept {
+  switch (conv) {
+    case FirmwareConvention::kLabAbsolute:
+      return "lab_absolute";
+    case FirmwareConvention::kFieldRelative:
+      return "field_relative";
+  }
+  return "lab_absolute";
+}
+
+bool ParseFirmwareConvention(std::string_view text, FirmwareConvention& out) noexcept {
+  if (text == "lab_absolute") {
+    out = FirmwareConvention::kLabAbsolute;
+    return true;
+  }
+  if (text == "field_relative") {
+    out = FirmwareConvention::kFieldRelative;
+    return true;
+  }
+  return false;
+}
 
 const char* ToString(FieldRelativeMode mode) noexcept {
   switch (mode) {
@@ -184,79 +239,86 @@ bool ParseFieldRelativeMode(std::string_view text, FieldRelativeMode& out) noexc
   return false;
 }
 
+ThresholdPolicyConfig MakeDefaultFieldTbm4SigmaPolicy() {
+  ThresholdPolicyConfig cfg{};
+  cfg.preset_origin = "field_tbm_4sigma";
+  cfg.firmware_convention = FirmwareConvention::kFieldRelative;
+  cfg.k_sigma = 4.0;
+  cfg.min_delta_adc = 128;
+  cfg.max_delta_adc = 8192;
+  cfg.field_relative_mask_wire = 0x00004000U;
+  cfg.lab_absolute_mask_wire = 0x00000000U;
+  return cfg;
+}
+
+ThresholdPolicyConfig MakeDefaultLab3SigmaPolicy() {
+  ThresholdPolicyConfig cfg{};
+  cfg.preset_origin = "lab_3sigma";
+  cfg.firmware_convention = FirmwareConvention::kLabAbsolute;
+  cfg.k_sigma = 3.0;
+  cfg.min_delta_adc = 128;
+  cfg.max_delta_adc = 8192;
+  cfg.field_relative_mask_wire = 0x00004000U;
+  cfg.lab_absolute_mask_wire = 0x00000000U;
+  return cfg;
+}
+
 WireThresholdEvaluation ComputeWireThreshold(double fit_mean,
                                              double fit_sigma,
                                              const ThresholdFormulaConfig& cfg) noexcept {
   WireThresholdEvaluation eval{};
-
   const std::uint32_t mask_wire = ActiveMaskWireValue(cfg);
   const std::uint32_t mask_abs = MaskAbsThreshold(cfg);
 
-  if (!std::isfinite(fit_mean) || !std::isfinite(fit_sigma) || !std::isfinite(cfg.k_sigma) ||
-      fit_sigma < 0.0 || cfg.k_sigma <= 0.0) {
-    eval.exceeds_max_delta = true;
+  if (!std::isfinite(fit_mean) || !std::isfinite(fit_sigma) || fit_sigma < 0.0 ||
+      !std::isfinite(cfg.k_sigma) || cfg.k_sigma < 0.0) {
     eval.wire_threshold = mask_wire;
     eval.abs_threshold = mask_abs;
+    eval.exceeds_max_delta = true;
     return eval;
   }
 
-  if (cfg.firmware_convention == muon::conditions::FirmwareConvention::kFieldRelative) {
+  const double min_d = static_cast<double>(cfg.min_delta_adc);
+  const double max_d = static_cast<double>(cfg.max_delta_adc);
+  const double raw_delta = std::floor(cfg.k_sigma * fit_sigma);
+  if (raw_delta > max_d) {
+    eval.wire_threshold = mask_wire;
+    eval.abs_threshold = mask_abs;
+    eval.exceeds_max_delta = true;
+    return eval;
+  }
+
+  if (raw_delta < min_d) {
+    eval.clamped_to_min_delta = true;
+  }
+  const double eff_delta = std::max(min_d, raw_delta);
+
+  if (cfg.firmware_convention == FirmwareConvention::kFieldRelative) {
+    const double center = static_cast<double>(kDefaultPedestalCenterAdc);
     double raw_wire = 0.0;
-    if (cfg.field_relative_mode == FieldRelativeMode::kLegacyTwoSided) {
-      // Two-sided hardware comparator fires on |adc - 0x4000| > wire_threshold:
-      // guard BOTH (0x4000 + wire >= fit_mean + k*sigma) AND (0x4000 - wire <= fit_mean - k*sigma)
-      // so baselines drifted below 0x4000 never enter a free-run trigger storm (HIGH-11).
-      const double upper_wire =
-          std::floor(fit_mean + cfg.k_sigma * fit_sigma) -
-          static_cast<double>(kDefaultPedestalCenterAdc);
-      const double lower_safe_wire =
-          static_cast<double>(kDefaultPedestalCenterAdc) -
-          std::floor(fit_mean - cfg.k_sigma * fit_sigma);
-      raw_wire = std::max(upper_wire, lower_safe_wire);
+    if (cfg.field_relative_mode == FieldRelativeMode::kNegativeGoingExact) {
+      const double neg_thresh = std::floor(fit_mean - eff_delta);
+      raw_wire = center - neg_thresh;
+      eval.abs_threshold = static_cast<std::uint32_t>(
+          std::clamp(neg_thresh, 0.0, static_cast<double>(kMaxWireThreshold24)));
     } else {
-      raw_wire =
-          static_cast<double>(kDefaultPedestalCenterAdc) - std::floor(fit_mean - cfg.k_sigma * fit_sigma);
+      const double mean_offset = std::fabs(fit_mean - center);
+      raw_wire = std::floor(mean_offset + eff_delta);
+      eval.abs_threshold = static_cast<std::uint32_t>(
+          std::clamp(std::floor(center + raw_wire), 0.0, static_cast<double>(kMaxWireThreshold24)));
     }
 
-    if (!std::isfinite(raw_wire) || raw_wire > static_cast<double>(cfg.max_delta_adc)) {
-      eval.exceeds_max_delta = true;
-      eval.wire_threshold = mask_wire;
-      eval.abs_threshold = mask_abs;
+    if (!std::isfinite(raw_wire) || raw_wire <= 0.0) {
+      eval.wire_threshold = static_cast<std::uint32_t>(std::min(min_d, max_d));
+      eval.clamped_to_min_delta = true;
       return eval;
     }
-
-    if (raw_wire < static_cast<double>(cfg.min_delta_adc)) {
-      eval.clamped_to_min_delta = true;
-      eval.wire_threshold = cfg.min_delta_adc;
-    } else {
-      eval.wire_threshold = static_cast<std::uint32_t>(raw_wire);
-    }
-    eval.wire_threshold = std::min(eval.wire_threshold, kMaxWireThreshold24);
-    if (cfg.field_relative_mode == FieldRelativeMode::kNegativeGoingExact) {
-      eval.abs_threshold = (eval.wire_threshold <= kDefaultPedestalCenterAdc)
-                               ? (kDefaultPedestalCenterAdc - eval.wire_threshold)
-                               : 0U;
-    } else {
-      eval.abs_threshold =
-          std::min(kMaxWireThreshold24, eval.wire_threshold + kDefaultPedestalCenterAdc);
-    }
+    const double clamped_wire = std::min(raw_wire, static_cast<double>(kMaxWireThreshold24));
+    eval.wire_threshold = static_cast<std::uint32_t>(clamped_wire);
     return eval;
   }
 
-  // kLabAbsolute convention: floor(fit_mean - k_sigma * fit_sigma).
-  double delta = cfg.k_sigma * fit_sigma;
-  if (!std::isfinite(delta) || delta > static_cast<double>(cfg.max_delta_adc)) {
-    eval.exceeds_max_delta = true;
-    eval.wire_threshold = mask_wire;
-    eval.abs_threshold = mask_abs;
-    return eval;
-  }
-  if (delta < static_cast<double>(cfg.min_delta_adc)) {
-    eval.clamped_to_min_delta = true;
-    delta = static_cast<double>(cfg.min_delta_adc);
-  }
-
-  const double raw_abs = std::floor(fit_mean - delta);
+  const double raw_abs = std::floor(fit_mean - eff_delta);
   if (!std::isfinite(raw_abs) || raw_abs <= 0.0) {
     eval.wire_threshold = cfg.lab_absolute_mask_wire;
     eval.abs_threshold = eval.wire_threshold;
@@ -270,12 +332,16 @@ WireThresholdEvaluation ComputeWireThreshold(double fit_mean,
 
 ThresholdBuildResult ThresholdBuilder::Build(
     const PedestalCalibrationSnapshot& pedestal_snapshot,
-    const muon::conditions::CampaignConfig& campaign_config,
-    const muon::conditions::ChannelMap* channel_map,
-    const ThresholdBuilderOptions& options) const {
+    const ThresholdPolicyConfig& policy,
+    const muon::conditions::v3::PlanarChannelMap* channel_map,
+    const ThresholdBuilderOptions& options,
+    const muon::conditions::v3::PlanarTriggerLogic* trigger_logic) const {
   ThresholdBuilderOptions merged = options;
   if (merged.pedestal_calibration_sha256.empty()) {
     merged.pedestal_calibration_sha256 = pedestal_snapshot.meta.payload_sha256;
+  }
+  if (merged.channel_map_sha256.empty()) {
+    merged.channel_map_sha256 = pedestal_snapshot.meta.channel_map_sha256;
   }
   if (merged.campaign_id.empty()) {
     merged.campaign_id = pedestal_snapshot.meta.campaign_id;
@@ -283,35 +349,36 @@ ThresholdBuildResult ThresholdBuilder::Build(
   if (merged.device_id.empty()) {
     merged.device_id = pedestal_snapshot.meta.device_id;
   }
-  return Build(pedestal_snapshot.channels, campaign_config, channel_map, merged);
+  return Build(pedestal_snapshot.channels, policy, channel_map, merged, trigger_logic);
 }
 
 ThresholdBuildResult ThresholdBuilder::Build(
     const std::vector<ChannelPedestalResult>& pedestals,
-    const muon::conditions::CampaignConfig& campaign_config,
-    const muon::conditions::ChannelMap* channel_map,
-    const ThresholdBuilderOptions& options) const {
+    const ThresholdPolicyConfig& policy,
+    const muon::conditions::v3::PlanarChannelMap* channel_map,
+    const ThresholdBuilderOptions& options,
+    const muon::conditions::v3::PlanarTriggerLogic* trigger_logic) const {
   ThresholdBuildResult result{};
 
   if (pedestals.empty() && channel_map == nullptr) {
-    result.error = "cannot build thresholds with empty pedestals and no ChannelMap";
+    result.error = "cannot build thresholds with empty pedestals and no PlanarChannelMap";
     return result;
   }
 
   ThresholdFormulaConfig formula{};
-  formula.firmware_convention = campaign_config.firmware_convention;
+  formula.firmware_convention = policy.firmware_convention;
   formula.field_relative_mode = options.field_relative_mode;
-  formula.k_sigma = campaign_config.thresholds.k_sigma;
-  formula.min_delta_adc = campaign_config.thresholds.min_delta_adc;
-  formula.max_delta_adc = campaign_config.thresholds.max_delta_adc;
-  formula.field_relative_mask_wire = campaign_config.thresholds.field_relative_mask_wire;
-  formula.lab_absolute_mask_wire = campaign_config.thresholds.lab_absolute_mask_wire;
+  formula.k_sigma = policy.k_sigma;
+  formula.min_delta_adc = policy.min_delta_adc;
+  formula.max_delta_adc = policy.max_delta_adc;
+  formula.field_relative_mask_wire = policy.field_relative_mask_wire;
+  formula.lab_absolute_mask_wire = policy.lab_absolute_mask_wire;
 
   const std::uint32_t mask_wire = ActiveMaskWireValue(formula);
   const std::uint32_t mask_abs = MaskAbsThreshold(formula);
 
   std::set<ChannelKey> manual_masks;
-  for (const auto& addr : campaign_config.thresholds.manual_mask_channels) {
+  for (const auto& addr : policy.manual_mask_channels) {
     manual_masks.emplace(addr.adm, addr.chip, addr.ch);
   }
   std::set<ChannelKey> hot_masks;
@@ -324,14 +391,13 @@ ThresholdBuildResult ThresholdBuilder::Build(
     ped_by_key[{p.adm, p.chip, p.ch}] = &p;
   }
 
-  // Ordered universe of channels: union of ChannelMap entries and pedestal entries.
   std::set<ChannelKey> all_keys;
   for (const auto& kv : ped_by_key) {
     all_keys.insert(kv.first);
   }
   if (channel_map != nullptr) {
-    for (const auto& m : channel_map->entries()) {
-      if (!channel_map->IsPhysicalChannel(m.adm, m.chip, m.ch)) {
+    for (const auto& m : channel_map->entries) {
+      if (!IsPhysicalInV3Map(*channel_map, m.adm, m.chip, m.ch)) {
         continue;
       }
       all_keys.emplace(m.adm, m.chip, m.ch);
@@ -360,194 +426,192 @@ ThresholdBuildResult ThresholdBuilder::Build(
     entry.chip = chip;
     entry.ch = ch;
 
-    const bool map_unconnected =
-        (channel_map != nullptr) &&
-        (channel_map->Lookup(adm, chip, ch) == nullptr || !channel_map->Lookup(adm, chip, ch)->connected);
-    const bool ped_unconnected =
+    const auto* mapping = (channel_map != nullptr) ? channel_map->Lookup(adm, chip, ch) : nullptr;
+    const bool is_unconnected =
+        (channel_map != nullptr && (mapping == nullptr || !mapping->connected)) ||
         (ped != nullptr && ped->quality_flag == ChannelQualityFlag::kUnconnected);
 
-    if (map_unconnected || (channel_map == nullptr && ped_unconnected)) {
+    if (is_unconnected) {
+      entry.pedestal_mean_adc = (ped != nullptr && std::isfinite(ped->fit_mean)) ? ped->fit_mean : 16384.0;
+      entry.threshold_delta_adc = 0.0;
+      entry.wire_threshold = mask_wire;
+      entry.abs_threshold = mask_abs;
       entry.masked = true;
       entry.reason = "unconnected";
-      entry.wire_threshold = mask_wire;
-      entry.abs_threshold = mask_abs;
       ++masked_total;
       ++masked_unconnected;
-    } else if (manual_masks.count(key) != 0U) {
+    } else if (manual_masks.count(key) > 0U) {
+      entry.pedestal_mean_adc = (ped != nullptr && std::isfinite(ped->fit_mean)) ? ped->fit_mean : 16384.0;
+      entry.threshold_delta_adc = 0.0;
+      entry.wire_threshold = mask_wire;
+      entry.abs_threshold = mask_abs;
       entry.masked = true;
       entry.reason = "manual_mask";
-      entry.wire_threshold = mask_wire;
-      entry.abs_threshold = mask_abs;
       ++masked_total;
-    } else if (hot_masks.count(key) != 0U) {
-      entry.masked = true;
-      entry.reason = "hot_overlay";
+    } else if (hot_masks.count(key) > 0U) {
+      entry.pedestal_mean_adc = (ped != nullptr && std::isfinite(ped->fit_mean)) ? ped->fit_mean : 16384.0;
+      entry.threshold_delta_adc = 0.0;
       entry.wire_threshold = mask_wire;
       entry.abs_threshold = mask_abs;
+      entry.masked = true;
+      entry.reason = "hot_strip_overlay";
       ++masked_total;
       ++masked_hot_overlay;
-    } else if (ped == nullptr) {
+    } else if (ped == nullptr || ped->n_samples == 0U || !std::isfinite(ped->fit_mean) ||
+               !std::isfinite(ped->fit_sigma)) {
+      entry.pedestal_mean_adc = 16384.0;
+      entry.threshold_delta_adc = 0.0;
+      entry.wire_threshold = mask_wire;
+      entry.abs_threshold = mask_abs;
       entry.masked = true;
       entry.reason = "missing_pedestal";
+      ++masked_total;
+    } else if (ped->quality_flag == ChannelQualityFlag::kDeadStuck) {
+      entry.pedestal_mean_adc = ped->fit_mean;
+      entry.threshold_delta_adc = 0.0;
       entry.wire_threshold = mask_wire;
       entry.abs_threshold = mask_abs;
+      entry.masked = true;
+      entry.reason = "dead_stuck";
       ++masked_total;
-      ++masked_noisy;
-    } else if (ped->quality_flag != ChannelQualityFlag::kGood) {
+    } else if (ped->quality_flag == ChannelQualityFlag::kNoisyEmi ||
+               ped->quality_flag == ChannelQualityFlag::kNonGaussian ||
+               ped->quality_flag == ChannelQualityFlag::kPedestalOutOfRange ||
+               ped->quality_flag == ChannelQualityFlag::kUnderflowExcess) {
+      entry.pedestal_mean_adc = ped->fit_mean;
+      entry.threshold_delta_adc = 0.0;
+      entry.wire_threshold = mask_wire;
+      entry.abs_threshold = mask_abs;
       entry.masked = true;
       entry.reason = ToString(ped->quality_flag);
-      entry.wire_threshold = mask_wire;
-      entry.abs_threshold = mask_abs;
       ++masked_total;
       ++masked_noisy;
     } else if (options.mask_open_bond_channels && ped->possible_open_bond) {
-      entry.masked = true;
-      entry.reason = "possible_open_bond";
+      entry.pedestal_mean_adc = ped->fit_mean;
+      entry.threshold_delta_adc = 0.0;
       entry.wire_threshold = mask_wire;
       entry.abs_threshold = mask_abs;
+      entry.masked = true;
+      entry.reason = "open_bond";
       ++masked_total;
-      ++masked_noisy;
     } else {
-      const WireThresholdEvaluation eval =
-          ComputeWireThreshold(ped->fit_mean, ped->fit_sigma, formula);
+      const double raw_delta = std::floor(formula.k_sigma * ped->fit_sigma);
+      const double board_indep_delta = std::max(static_cast<double>(formula.min_delta_adc), raw_delta);
+      const auto eval = ComputeWireThreshold(ped->fit_mean, ped->fit_sigma, formula);
+      entry.pedestal_mean_adc = ped->fit_mean;
+      entry.threshold_delta_adc = eval.exceeds_max_delta ? 0.0 : board_indep_delta;
+      entry.wire_threshold = eval.wire_threshold;
+      entry.abs_threshold = eval.abs_threshold;
       if (eval.exceeds_max_delta) {
         entry.masked = true;
         entry.reason = "exceeds_max_delta";
-        entry.wire_threshold = mask_wire;
-        entry.abs_threshold = mask_abs;
         ++masked_total;
         ++masked_noisy;
       } else {
         entry.masked = false;
         entry.reason = "ok";
-        entry.wire_threshold = eval.wire_threshold;
-        entry.abs_threshold = eval.abs_threshold;
       }
     }
 
-    masked_by_key.emplace(key, entry.masked);
+    masked_by_key[key] = entry.masked;
     entries.push_back(std::move(entry));
   }
 
-  // Trigger-aware per-plane (layer x {X, Y}) and per-view (X, Y) masked budgets.
-  bool budget_passed = true;
-  double max_plane_masked_frac = 0.0;
+  std::vector<PlaneBudgetStatus> plane_budgets;
   std::uint32_t healthy_x = 0;
   std::uint32_t healthy_y = 0;
-  bool has_x_planes = false;
-  bool has_y_planes = false;
+  double max_plane_masked_frac = 0.0;
+  bool budget_passed = true;
 
   if (channel_map != nullptr) {
-    const auto planes = channel_map->Planes();
-    result.plane_budgets.reserve(planes.size());
-    for (const auto& [layer, axis] : planes) {
-      const auto& plane_channels = channel_map->PlaneChannels(layer, axis);
-      std::uint32_t connected = static_cast<std::uint32_t>(plane_channels.size());
-      std::uint32_t masked_on_plane = 0;
-      std::uint32_t open_bond_unmasked_on_plane = 0;
-      for (const auto& m : plane_channels) {
-        const ChannelKey ck{m.adm, m.chip, m.ch};
-        const auto it = masked_by_key.find(ck);
-        if (it == masked_by_key.end() || it->second) {
-          ++masked_on_plane;
-        } else {
-          const auto pit = ped_by_key.find(ck);
-          if (pit != ped_by_key.end() && pit->second != nullptr && pit->second->possible_open_bond) {
-            ++open_bond_unmasked_on_plane;
-          }
-        }
+    struct PlaneAgg {
+      std::uint32_t connected{0};
+      std::uint32_t masked{0};
+    };
+    std::map<std::pair<std::int8_t, char>, PlaneAgg> planes;
+    for (const auto& m : channel_map->entries) {
+      if (!m.connected || m.chamber < 0 || (m.view != "X" && m.view != "Y")) {
+        continue;
       }
-      if (open_bond_unmasked_on_plane > 0U && connected > 0U) {
-        const double eff_frac =
-            static_cast<double>(masked_on_plane + open_bond_unmasked_on_plane) /
-            static_cast<double>(connected);
-        if (eff_frac > campaign_config.health_budgets.plane_warn_masked_frac) {
-          std::ostringstream oss;
-          oss << "plane (layer=" << static_cast<int>(layer) << ", axis=" << axis << ") has "
-              << open_bond_unmasked_on_plane << " possible_open_bond channels (effective dead+masked="
-              << std::fixed << std::setprecision(4) << eff_frac << ")";
-          result.warnings.push_back(oss.str());
-        }
+      auto& agg = planes[{static_cast<std::int8_t>(m.chamber), m.view[0]}];
+      ++agg.connected;
+      const auto mit = masked_by_key.find({m.adm, m.chip, m.ch});
+      if (mit == masked_by_key.end() || mit->second) {
+        ++agg.masked;
       }
-      const double frac = (connected > 0U)
-                              ? (static_cast<double>(masked_on_plane) / static_cast<double>(connected))
-                              : 1.0;
-      const bool warn = frac > campaign_config.health_budgets.plane_warn_masked_frac;
-      const bool exceeded = frac > campaign_config.health_budgets.plane_max_masked_frac;
-      max_plane_masked_frac = std::max(max_plane_masked_frac, frac);
+    }
 
-      PlaneBudgetStatus st{};
-      st.layer = layer;
-      st.axis = axis;
-      st.connected_count = connected;
-      st.masked_count = masked_on_plane;
-      st.masked_frac = frac;
-      st.warning = warn;
-      st.exceeded = exceeded;
-      result.plane_budgets.push_back(st);
+    std::map<char, std::pair<std::uint32_t, std::uint32_t>> view_totals;
+    for (const auto& [key, agg] : planes) {
+      PlaneBudgetStatus p{};
+      p.layer = key.first;
+      p.axis = key.second;
+      p.connected_count = agg.connected;
+      p.masked_count = agg.masked;
+      p.masked_frac = (agg.connected > 0U)
+                          ? static_cast<double>(agg.masked) / static_cast<double>(agg.connected)
+                          : 0.0;
+      p.warning = (p.masked_frac > policy.plane_warn_masked_frac);
+      p.exceeded = (p.masked_frac > policy.plane_max_masked_frac);
+      max_plane_masked_frac = std::max(max_plane_masked_frac, p.masked_frac);
 
-      if (axis == 'X') {
-        has_x_planes = true;
-        if (!exceeded) {
-          ++healthy_x;
-        }
-      } else if (axis == 'Y') {
-        has_y_planes = true;
-        if (!exceeded) {
-          ++healthy_y;
-        }
-      }
+      auto& vt = view_totals[p.axis];
+      vt.first += agg.connected;
+      vt.second += agg.masked;
 
-      if (warn) {
+      if (p.warning && !p.exceeded) {
         std::ostringstream oss;
-        oss << "plane (layer=" << static_cast<int>(layer) << ", axis=" << axis
-            << ") masked_frac=" << std::fixed << std::setprecision(4) << frac << " ("
-            << masked_on_plane << "/" << connected << ") exceeds warn threshold "
-            << campaign_config.health_budgets.plane_warn_masked_frac;
+        oss << "plane " << static_cast<int>(p.layer) << p.axis << " masked fraction "
+            << FormatDoubleC(p.masked_frac * 100.0, 2) << "% exceeds warning threshold "
+            << FormatDoubleC(policy.plane_warn_masked_frac * 100.0, 1) << "%";
         result.warnings.push_back(oss.str());
       }
-      if (exceeded) {
+      if (p.exceeded) {
         budget_passed = false;
         std::ostringstream oss;
-        oss << "plane (layer=" << static_cast<int>(layer) << ", axis=" << axis
-            << ") masked_frac=" << std::fixed << std::setprecision(4) << frac << " ("
-            << masked_on_plane << "/" << connected << ") exceeds max budget "
-            << campaign_config.health_budgets.plane_max_masked_frac;
+        oss << "plane " << static_cast<int>(p.layer) << p.axis << " masked fraction "
+            << FormatDoubleC(p.masked_frac * 100.0, 2) << "% exceeds max budget "
+            << FormatDoubleC(policy.plane_max_masked_frac * 100.0, 1) << "% (" << p.masked_count
+            << "/" << p.connected_count << ")";
+        result.budget_failures.push_back(oss.str());
+      } else {
+        if (p.axis == 'X') ++healthy_x;
+        if (p.axis == 'Y') ++healthy_y;
+      }
+      plane_budgets.push_back(p);
+    }
+
+    for (const auto& [axis, tot] : view_totals) {
+      if (tot.first == 0U) continue;
+      const double vf = static_cast<double>(tot.second) / static_cast<double>(tot.first);
+      if (vf > policy.view_max_masked_frac) {
+        budget_passed = false;
+        std::ostringstream oss;
+        oss << "view " << axis << " masked fraction " << FormatDoubleC(vf * 100.0, 2)
+            << "% exceeds view max budget "
+            << FormatDoubleC(policy.view_max_masked_frac * 100.0, 1) << "%";
         result.budget_failures.push_back(oss.str());
       }
     }
 
-    if (has_x_planes && healthy_x < campaign_config.trigger.trigger_layers) {
+    if (healthy_x < policy.min_healthy_x_planes) {
       budget_passed = false;
-      std::ostringstream oss;
-      oss << "view X has only " << healthy_x << " healthy planes (trigger_layers requires "
-          << campaign_config.trigger.trigger_layers << ")";
-      result.budget_failures.push_back(oss.str());
+      result.budget_failures.push_back("healthy X planes (" + std::to_string(healthy_x) +
+                                       ") < min required (" +
+                                       std::to_string(policy.min_healthy_x_planes) + ")");
     }
-    if (has_y_planes && healthy_y < campaign_config.trigger.trigger_layers) {
+    if (healthy_y < policy.min_healthy_y_planes) {
       budget_passed = false;
-      std::ostringstream oss;
-      oss << "view Y has only " << healthy_y << " healthy planes (trigger_layers requires "
-          << campaign_config.trigger.trigger_layers << ")";
-      result.budget_failures.push_back(oss.str());
+      result.budget_failures.push_back("healthy Y planes (" + std::to_string(healthy_y) +
+                                       ") < min required (" +
+                                       std::to_string(policy.min_healthy_y_planes) + ")");
     }
-  } else {
-    // Fallback when no ChannelMap is provided: enforce global connected masked fraction budget.
-    const std::uint32_t connected_est =
-        (entries.size() > masked_unconnected)
-            ? static_cast<std::uint32_t>(entries.size() - masked_unconnected)
-            : 0U;
-    const std::uint32_t masked_conn = masked_total - masked_unconnected;
-    max_plane_masked_frac =
-        (connected_est > 0U)
-            ? (static_cast<double>(masked_conn) / static_cast<double>(connected_est))
-            : 1.0;
-    if (max_plane_masked_frac > campaign_config.health_budgets.plane_warn_masked_frac) {
-      result.warnings.push_back("global masked fraction exceeds plane_warn_masked_frac");
-    }
-    if (max_plane_masked_frac > campaign_config.health_budgets.plane_max_masked_frac) {
+  } else if (all_keys.size() > 0U) {
+    const double overall = static_cast<double>(masked_total) / static_cast<double>(all_keys.size());
+    max_plane_masked_frac = overall;
+    if (overall > policy.plane_max_masked_frac) {
       budget_passed = false;
-      result.budget_failures.push_back("global masked fraction exceeds plane_max_masked_frac");
+      result.budget_failures.push_back("overall masked fraction exceeds plane_max_masked_frac");
     }
   }
 
@@ -558,50 +622,139 @@ ThresholdBuildResult ThresholdBuilder::Build(
                          ? MakeDefaultSnapshotId("th", now_ts.utc_ns)
                          : options.snapshot_id;
   meta.device_id = options.device_id.empty() ? std::string("muon-daq") : options.device_id;
-  meta.campaign_id = options.campaign_id.empty() ? campaign_config.campaign_name
-                                                 : options.campaign_id;
-  meta.threshold_epoch_id = (options.threshold_epoch_id > 0U) ? options.threshold_epoch_id : 1U;
+  meta.campaign_id = options.campaign_id;
+  meta.threshold_epoch_id = std::max<std::uint64_t>(1U, options.threshold_epoch_id);
   meta.pedestal_calibration_sha256 = options.pedestal_calibration_sha256;
-  if (channel_map != nullptr) {
-    meta.channel_map_sha256 = channel_map->meta().payload_sha256;
-  }
+  meta.channel_map_sha256 = options.channel_map_sha256;
   meta.created_at = now_ts;
-  meta.firmware_convention = campaign_config.firmware_convention;
-  meta.preset_origin = muon::conditions::ToString(campaign_config.thresholds.preset);
-  meta.k_sigma = campaign_config.thresholds.k_sigma;
-  meta.min_delta_adc = campaign_config.thresholds.min_delta_adc;
-  meta.max_delta_adc = campaign_config.thresholds.max_delta_adc;
+  meta.firmware_convention = policy.firmware_convention;
+  meta.preset_origin = policy.preset_origin;
+  meta.k_sigma = policy.k_sigma;
+  meta.min_delta_adc = policy.min_delta_adc;
+  meta.max_delta_adc = policy.max_delta_adc;
   meta.mask_wire_value = mask_wire;
-  meta.fired_strips = campaign_config.trigger.fired_strips;
-  meta.trigger_layers = campaign_config.trigger.trigger_layers;
+  meta.fired_strips =
+      (trigger_logic != nullptr && trigger_logic->fired_strips_min > 0U)
+          ? trigger_logic->fired_strips_min
+          : policy.fired_strips;
+  meta.trigger_layers =
+      (trigger_logic != nullptr && trigger_logic->trigger_chambers_min > 0U)
+          ? trigger_logic->trigger_chambers_min
+          : policy.trigger_layers;
   meta.channel_count = static_cast<std::uint32_t>(entries.size());
   meta.masked_total_count = masked_total;
   meta.masked_unconnected_count = masked_unconnected;
   meta.masked_noisy_count = masked_noisy;
   meta.masked_hot_overlay_count = masked_hot_overlay;
-  meta.max_plane_masked_frac = std::clamp(max_plane_masked_frac, 0.0, 1.0);
+  meta.max_plane_masked_frac = max_plane_masked_frac;
   meta.budget_passed = budget_passed;
 
-  muon::conditions::TabularCsvDocument doc;
-  EntriesToCanonicalDoc(entries, doc);
-  std::string payload;
-  std::string format;
-  std::string sha256;
-  std::string encode_err;
-  if (!muon::conditions::EncodeCanonicalCsvPayload(
-          doc, /*compress_zstd=*/false, payload, format, sha256, encode_err)) {
-    result.error = "failed to encode canonical threshold CSV: " + encode_err;
-    return result;
-  }
-  meta.payload_format = std::move(format);
-  meta.payload_sha256 = std::move(sha256);
+  const std::string csv_payload = SerializeThresholdCsv(entries);
+  meta.payload_format = "csv.v1";
+  meta.payload_sha256 = muon::edm::ComputeSha256Hex(csv_payload);
 
   result.snapshot.meta = std::move(meta);
   result.snapshot.channels = std::move(entries);
+  result.plane_budgets = std::move(plane_budgets);
   result.healthy_x_planes = healthy_x;
   result.healthy_y_planes = healthy_y;
   result.ok = true;
   return result;
+}
+
+bool ToPlanarTriggerThresholdConditionDocument(
+    const TriggerThresholdConfigSnapshot& snapshot,
+    const std::vector<std::string>& source_files,
+    const std::map<std::string, std::string>& upstream_conditions,
+    std::string_view detector_model,
+    muon::conditions::v3::ConditionDocument& doc_out,
+    std::string& error_out) {
+  namespace v3 = muon::conditions::v3;
+  v3::RegisterBuiltinConditionTypes();
+  const auto codec =
+      v3::ConditionTypeRegistry::Instance().FindCodec(v3::PlanarTriggerThreshold::kTypeId);
+  if (!codec) {
+    error_out = "missing v3 codec for planar.trigger_threshold";
+    return false;
+  }
+
+  v3::PlanarTriggerThreshold thr{};
+  thr.entries.reserve(snapshot.channels.size());
+  for (const auto& c : snapshot.channels) {
+    v3::PlanarTriggerThresholdEntry e{};
+    e.adm = c.adm;
+    e.chip = c.chip;
+    e.ch = c.ch;
+    e.pedestal_mean_adc = c.pedestal_mean_adc;
+    e.threshold_delta_adc = c.threshold_delta_adc;
+    e.masked = c.masked;
+    e.mask_reason = c.reason.empty() ? (c.masked ? "masked" : "ok") : c.reason;
+    thr.entries.push_back(std::move(e));
+  }
+
+  v3::ConditionMeta meta{};
+  meta.author = "muon-calibration";
+  meta.created_utc =
+      detail::FormatUtcRfc3339Z(static_cast<std::int64_t>(snapshot.meta.created_at.utc_ns));
+  meta.detector_model =
+      detector_model.empty() ? snapshot.meta.device_id : std::string(detector_model);
+  meta.pedigree = "CALIBRATED";
+  meta.label = snapshot.meta.snapshot_id.empty() ? std::string("threshold-calib")
+                                                 : snapshot.meta.snapshot_id;
+  meta.description = "ThresholdBuilder board-independent planar.trigger_threshold table";
+
+  if (!codec->Decompile(&thr, meta, doc_out, error_out)) {
+    return false;
+  }
+
+  std::map<std::string, std::string> up = upstream_conditions;
+  if (up.find(v3::PlanarPedestal::kTypeId) == up.end() &&
+      IsValidSha256Hex(snapshot.meta.pedestal_calibration_sha256)) {
+    up[v3::PlanarPedestal::kTypeId] = snapshot.meta.pedestal_calibration_sha256;
+  }
+  if (up.find(v3::PlanarChannelMap::kTypeId) == up.end() &&
+      IsValidSha256Hex(snapshot.meta.channel_map_sha256)) {
+    up[v3::PlanarChannelMap::kTypeId] = snapshot.meta.channel_map_sha256;
+  }
+
+  const nlohmann::json solver_params{
+      {"k_sigma", snapshot.meta.k_sigma},
+      {"min_delta_adc", snapshot.meta.min_delta_adc},
+      {"max_delta_adc", snapshot.meta.max_delta_adc},
+      {"preset_origin", snapshot.meta.preset_origin},
+  };
+  const nlohmann::json diag{
+      {"channel_count", snapshot.meta.channel_count},
+      {"masked_total_count", snapshot.meta.masked_total_count},
+      {"masked_unconnected_count", snapshot.meta.masked_unconnected_count},
+      {"masked_noisy_count", snapshot.meta.masked_noisy_count},
+      {"masked_hot_overlay_count", snapshot.meta.masked_hot_overlay_count},
+      {"max_plane_masked_frac", snapshot.meta.max_plane_masked_frac},
+      {"budget_passed", snapshot.meta.budget_passed},
+  };
+  std::vector<std::string> warnings;
+  if (!snapshot.meta.budget_passed) {
+    warnings.push_back("masked_fraction_budget_exceeded");
+  }
+  const std::string grade = snapshot.meta.budget_passed ? "PASS" : "FAIL";
+  auto cert = detail::BuildCalibrationCertificate(
+      source_files, snapshot.meta.snapshot_id, up, "ThresholdBuilder", solver_params, grade,
+      warnings, diag);
+  doc_out.set_calibration(std::move(cert));
+  return codec->Validate(doc_out, error_out);
+}
+
+bool WriteCandidateThresholdDocument(
+    const muon::conditions::v3::ConditionDocument& doc,
+    const std::string& out_file_or_dir,
+    const std::string& out_candidate_overlay_db,
+    std::int64_t valid_from_utc_ns,
+    std::string& written_file_out,
+    std::string& payload_sha256_out,
+    std::string& error_out) {
+  return detail::WriteCandidateDocumentAndOverlay(
+      doc, out_file_or_dir, out_candidate_overlay_db, valid_from_utc_ns,
+      doc.meta().detector_model, written_file_out, payload_sha256_out, error_out);
 }
 
 bool SerializeTriggerThresholdConfig(const TriggerThresholdConfigSnapshot& snapshot,
@@ -612,37 +765,33 @@ bool SerializeTriggerThresholdConfig(const TriggerThresholdConfigSnapshot& snaps
   error_out.clear();
   meta_json_out.clear();
   payload_out.clear();
-
   if (snapshot.channels.empty()) {
     error_out = "cannot serialize empty TriggerThresholdConfigSnapshot";
     return false;
   }
 
-  muon::conditions::TabularCsvDocument doc;
-  EntriesToCanonicalDoc(snapshot.channels, doc);
-
-  std::string format;
-  std::string sha256;
-  if (!muon::conditions::EncodeCanonicalCsvPayload(
-          doc, compress_zstd, payload_out, format, sha256, error_out)) {
-    return false;
+  const std::string csv_text = SerializeThresholdCsv(snapshot.channels);
+  std::string format = "csv.v1";
+  if (compress_zstd) {
+    if (!CompressZstdStr(csv_text, payload_out, error_out)) return false;
+    format = "csv.zst.v1";
+  } else {
+    payload_out = csv_text;
   }
 
   TriggerThresholdConfigMeta meta_copy = snapshot.meta;
   meta_copy.schema_version = 1;
+  meta_copy.threshold_epoch_id = std::max<std::uint64_t>(1U, meta_copy.threshold_epoch_id);
   meta_copy.channel_count = static_cast<std::uint32_t>(snapshot.channels.size());
-  meta_copy.payload_format = std::move(format);
-  meta_copy.payload_sha256 = std::move(sha256);
+  meta_copy.payload_format = format;
+  meta_copy.payload_sha256 = muon::edm::ComputeSha256Hex(payload_out);
   if (meta_copy.snapshot_id.empty()) {
     meta_copy.snapshot_id = MakeDefaultSnapshotId("th", meta_copy.created_at.utc_ns);
   }
-  if (meta_copy.device_id.empty()) {
-    meta_copy.device_id = "muon-daq";
-  }
+  if (meta_copy.device_id.empty()) meta_copy.device_id = "muon-daq";
   if (meta_copy.created_at.boot_id.empty()) {
     meta_copy.created_at = CaptureHostTimestamp();
   }
-
   meta_json_out = ThresholdMetaToJson(meta_copy).dump();
   return true;
 }
@@ -653,22 +802,17 @@ bool ExportDaqWireThresholdCsv(const TriggerThresholdConfigSnapshot& snapshot,
   error_out.clear();
   csv_out.clear();
   if (snapshot.channels.empty()) {
-    error_out = "cannot export DAQ wire threshold CSV from empty snapshot";
+    error_out = "cannot export DAQ wire CSV from empty TriggerThresholdConfigSnapshot";
     return false;
   }
-
-  muon::conditions::TabularCsvDocument doc;
-  doc.headers = DaqWireThresholdCsvHeaders();
-  doc.rows.reserve(snapshot.channels.size());
+  std::ostringstream oss;
+  oss << "adm,chip,ch,wire_threshold\n";
   for (const auto& e : snapshot.channels) {
-    doc.rows.push_back({
-        std::to_string(static_cast<unsigned>(e.adm)),
-        std::to_string(static_cast<unsigned>(e.chip)),
-        std::to_string(static_cast<unsigned>(e.ch)),
-        std::to_string(e.wire_threshold),
-    });
+    oss << static_cast<unsigned>(e.adm) << ',' << static_cast<unsigned>(e.chip) << ','
+        << static_cast<unsigned>(e.ch) << ',' << e.wire_threshold << '\n';
   }
-  return muon::conditions::SerializeTabularCsv(doc, csv_out, error_out);
+  csv_out = oss.str();
+  return true;
 }
 
 bool LoadTriggerThresholdEntriesFromCsv(std::string_view csv_text,
@@ -676,65 +820,61 @@ bool LoadTriggerThresholdEntriesFromCsv(std::string_view csv_text,
                                         std::string& error_out) {
   error_out.clear();
   entries_out.clear();
-
-  muon::conditions::TabularCsvDocument doc;
-  if (!muon::conditions::ParseTabularCsv(
-          csv_text, CanonicalThresholdCsvHeaders(), doc, error_out, /*trim_cells=*/true)) {
-    return false;
-  }
-
-  entries_out.reserve(doc.rows.size());
-  for (std::size_t r = 0; r < doc.rows.size(); ++r) {
-    const auto& row = doc.rows[r];
-    std::int64_t adm = 0;
-    std::int64_t chip = 0;
-    std::int64_t ch = 0;
-    std::int64_t wire_th = 0;
-    std::int64_t abs_th = 0;
-    std::int64_t masked = 0;
-    if (!muon::conditions::ParseInt64Classic(row[0], adm) ||
-        !muon::conditions::ParseInt64Classic(row[1], chip) ||
-        !muon::conditions::ParseInt64Classic(row[2], ch) ||
-        !muon::conditions::ParseInt64Classic(row[3], wire_th) ||
-        !muon::conditions::ParseInt64Classic(row[4], abs_th) ||
-        !muon::conditions::ParseInt64Classic(row[5], masked)) {
-      error_out = "malformed TriggerThresholdConfig CSV row " + std::to_string(r);
+  std::istringstream iss{std::string(csv_text)};
+  std::string line;
+  bool checked_header = false;
+  std::size_t row_idx = 0U;
+  while (std::getline(iss, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line.front() == '#') continue;
+    std::vector<std::string> row;
+    std::stringstream ss(line);
+    std::string cell;
+    while (std::getline(ss, cell, ',')) row.push_back(cell);
+    if (!checked_header) {
+      checked_header = true;
+      if (row == CanonicalThresholdCsvHeaders()) continue;
+      error_out = "unexpected threshold CSV header";
       return false;
     }
-    if (adm < 0 || adm > 255 || chip < 0 || chip > 255 || ch < 0 || ch > 127 || wire_th < 0 ||
-        wire_th > static_cast<std::int64_t>(kMaxWireThreshold24) || abs_th < 0 ||
-        abs_th > static_cast<std::int64_t>(kMaxWireThreshold24) || (masked != 0 && masked != 1)) {
-      error_out = "out-of-range TriggerThresholdConfig CSV row " + std::to_string(r);
+    if (row.size() != 7U) {
+      error_out = "malformed threshold CSV column count at row " + std::to_string(row_idx);
       return false;
     }
-
-    ChannelThresholdEntry e{};
-    e.adm = static_cast<std::uint8_t>(adm);
-    e.chip = static_cast<std::uint8_t>(chip);
-    e.ch = static_cast<std::uint8_t>(ch);
-    e.wire_threshold = static_cast<std::uint32_t>(wire_th);
-    e.abs_threshold = static_cast<std::uint32_t>(abs_th);
-    e.masked = (masked == 1);
-    e.reason = row[6];
-    entries_out.push_back(std::move(e));
+    std::int64_t adm = 0, chip = 0, ch = 0, wire = 0, abs_t = 0, masked = 0;
+    if (!ParseInt64C(row[0], adm) || !ParseInt64C(row[1], chip) || !ParseInt64C(row[2], ch) ||
+        !ParseInt64C(row[3], wire) || !ParseInt64C(row[4], abs_t) ||
+        !ParseInt64C(row[5], masked)) {
+      error_out = "malformed threshold CSV row " + std::to_string(row_idx);
+      return false;
+    }
+    if (adm < 0 || adm > 255 || chip < 0 || chip > 255 || ch < 0 || ch > 127 || wire < 0 ||
+        wire > static_cast<std::int64_t>(kMaxWireThreshold24) || abs_t < 0 ||
+        abs_t > static_cast<std::int64_t>(kMaxWireThreshold24) ||
+        (masked != 0 && masked != 1) || row[6].empty()) {
+      error_out = "out-of-range threshold CSV row " + std::to_string(row_idx);
+      return false;
+    }
+    ChannelThresholdEntry entry{};
+    entry.adm = static_cast<std::uint8_t>(adm);
+    entry.chip = static_cast<std::uint8_t>(chip);
+    entry.ch = static_cast<std::uint8_t>(ch);
+    entry.wire_threshold = static_cast<std::uint32_t>(wire);
+    entry.abs_threshold = static_cast<std::uint32_t>(abs_t);
+    entry.masked = (masked == 1);
+    entry.reason = row[6];
+    entries_out.push_back(std::move(entry));
+    ++row_idx;
   }
-  return true;
+  return checked_header;
 }
 
 bool LoadTriggerThresholdConfigFromCanonicalPayload(
     std::string_view meta_json,
     std::string_view payload,
-    const muon::conditions::SchemaValidator* validator,
     TriggerThresholdConfigSnapshot& out,
     std::string& error_out) {
   error_out.clear();
-  if (validator != nullptr) {
-    if (!validator->ValidateJsonString(
-            kTriggerThresholdConfigMetaSchemaRelPath, meta_json, error_out)) {
-      return false;
-    }
-  }
-
   TriggerThresholdConfigMeta meta{};
   try {
     const nlohmann::json j = nlohmann::json::parse(meta_json.begin(), meta_json.end());
@@ -745,16 +885,10 @@ bool LoadTriggerThresholdConfigFromCanonicalPayload(
     meta.threshold_epoch_id = j.value("threshold_epoch_id", static_cast<std::uint64_t>(1));
     meta.pedestal_calibration_sha256 = j.value("pedestal_calibration_sha256", std::string{});
     meta.channel_map_sha256 = j.value("channel_map_sha256", std::string{});
-    if (!ParseHostTimestampJson(j.at("created_at"), meta.created_at, error_out)) {
-      return false;
-    }
-    const std::string fw = j.at("firmware_convention").get<std::string>();
-    if (fw == "field_relative") {
-      meta.firmware_convention = muon::conditions::FirmwareConvention::kFieldRelative;
-    } else if (fw == "lab_absolute") {
-      meta.firmware_convention = muon::conditions::FirmwareConvention::kLabAbsolute;
-    } else {
-      error_out = "invalid firmware_convention: " + fw;
+    if (!ParseHostTimestampJson(j.at("created_at"), meta.created_at, error_out)) return false;
+    if (!ParseFirmwareConvention(j.at("firmware_convention").get<std::string>(),
+                                 meta.firmware_convention)) {
+      error_out = "invalid firmware_convention";
       return false;
     }
     meta.preset_origin = j.value("preset_origin", std::string{});
@@ -778,19 +912,16 @@ bool LoadTriggerThresholdConfigFromCanonicalPayload(
     return false;
   }
 
-  const std::string actual_sha256 = muon::conditions::ComputeSha256Hex(payload);
+  const std::string actual_sha256 = muon::edm::ComputeSha256Hex(payload);
   if (actual_sha256 != meta.payload_sha256) {
-    error_out = "TriggerThresholdConfig payload SHA-256 mismatch: expected " + meta.payload_sha256 +
-                ", got " + actual_sha256;
+    error_out = "TriggerThresholdConfig payload SHA-256 mismatch";
     return false;
   }
 
   std::string csv_text;
-  if (meta.payload_format == muon::conditions::kPayloadFormatCsvZstV1) {
-    if (!muon::conditions::DecompressZstd(payload, csv_text, error_out)) {
-      return false;
-    }
-  } else if (meta.payload_format == muon::conditions::kPayloadFormatCsvV1) {
+  if (meta.payload_format == "csv.zst.v1") {
+    if (!DecompressZstdStr(payload, csv_text, error_out)) return false;
+  } else if (meta.payload_format == "csv.v1") {
     csv_text.assign(payload.data(), payload.size());
   } else {
     error_out = "unsupported TriggerThresholdConfig payload_format: " + meta.payload_format;
@@ -798,9 +929,7 @@ bool LoadTriggerThresholdConfigFromCanonicalPayload(
   }
 
   std::vector<ChannelThresholdEntry> entries;
-  if (!LoadTriggerThresholdEntriesFromCsv(csv_text, entries, error_out)) {
-    return false;
-  }
+  if (!LoadTriggerThresholdEntriesFromCsv(csv_text, entries, error_out)) return false;
   if (entries.size() != meta.channel_count) {
     error_out = "TriggerThresholdConfig channel_count metadata mismatch";
     return false;
@@ -809,34 +938,6 @@ bool LoadTriggerThresholdConfigFromCanonicalPayload(
   out.meta = std::move(meta);
   out.channels = std::move(entries);
   return true;
-}
-
-bool StoreTriggerThresholdConfig(const TriggerThresholdConfigSnapshot& snapshot,
-                                 muon::conditions::IConditionsStore& store,
-                                 const muon::conditions::SchemaValidator* validator,
-                                 bool compress_zstd,
-                                 std::string& blob_sha256_out,
-                                 std::string& error_out) {
-  error_out.clear();
-  blob_sha256_out.clear();
-
-  std::string meta_json;
-  std::string payload;
-  if (!SerializeTriggerThresholdConfig(snapshot, compress_zstd, meta_json, payload, error_out)) {
-    return false;
-  }
-
-  if (validator != nullptr) {
-    if (!validator->ValidateJsonString(
-            kTriggerThresholdConfigMetaSchemaRelPath, meta_json, error_out)) {
-      return false;
-    }
-  }
-
-  const std::string_view fmt = compress_zstd ? muon::conditions::kPayloadFormatCsvZstV1
-                                             : muon::conditions::kPayloadFormatCsvV1;
-  return store.PutBlob("trigger_threshold_config", payload, meta_json, blob_sha256_out, error_out,
-                       fmt, static_cast<std::int64_t>(snapshot.meta.created_at.utc_ns));
 }
 
 }  // namespace muon::calibration

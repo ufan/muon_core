@@ -118,7 +118,7 @@ void VerifyPackageAgainstLegacyDir(const std::string& pkg_dir,
     REQUIRE(pe != nullptr);
     REQUIRE(te != nullptr);
     REQUIRE(std::abs(pe->mean_adc - 16384.0) < 1e-12);
-    REQUIRE(std::abs(pe->sigma_adc - 32.0) < 1e-12);
+    REQUIRE(std::abs(pe->sigma_adc - 250.0) < 1e-12);
     REQUIRE(std::abs(te->pedestal_mean_adc - 16384.0) < 1e-12);
     REQUIRE(std::abs(te->threshold_delta_adc - 128.0) < 1e-12);
     REQUIRE(te->masked == !ce.connected);

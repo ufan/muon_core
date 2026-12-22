@@ -1,4 +1,5 @@
 #include "muon/recon/track_quality_scorer.hh"
+#include "muon/recon/track_fit_math.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -144,7 +145,7 @@ TrackQualityFeatures ExtractTrackQualityFeatures(
     const Track& track,
     const SpacePoint* const* pts,
     std::size_t n_pts,
-    const muon::conditions::DetectorGeometry* geom) noexcept {
+    const muon::conditions::v3::PlanarEffectiveGeometry* geom) noexcept {
   TrackQualityFeatures f{};
   f.is_full_plane = IsTrackFullPlane(track.quality_flags);
   f.chi2 = std::max(0.0, track.chi2);
@@ -177,24 +178,29 @@ TrackQualityFeatures ExtractTrackQualityFeatures(
     double pitch = 1.6;
     double gap = 5.0;
     if (geom != nullptr) {
-      if (const auto* lg = geom->Layer(p->layer)) {
-        if (lg->mpv_charge_fc > 0.0) q_mpv = lg->mpv_charge_fc;
-        if (lg->x_plane.width_mm > 0.0) pitch = lg->x_plane.width_mm;
-        if (lg->drift_gap_mm > 0.0) gap = lg->drift_gap_mm;
+      if (const auto* ch = geom->FindChamber(p->layer)) {
+        if (const auto* vx = ch->FindView("X"); vx != nullptr && vx->pitch_mm > 0.0) {
+          pitch = vx->pitch_mm;
+        }
+        if (ch->drift_gap_mm > 0.0) {
+          gap = ch->drift_gap_mm;
+        }
+        const double px = track.x0_mm + track.kx * p->z_mm;
+        const double py = track.y0_mm + track.ky * p->z_mm;
+        double lx = px, ly = py;
+        ChamberGlobalToLocalMm(*ch, px, py, lx, ly);
+        min_margin = std::min(min_margin, ch->apertures.fiducial.InwardMarginMm(lx, ly));
       }
-      const double px = track.x0_mm + track.kx * p->z_mm;
-      const double py = track.y0_mm + track.ky * p->z_mm;
-      double lx = px, ly = py;
-      geom->GlobalToLocalMm(p->layer, px, py, lx, ly);
-      min_margin = std::min(min_margin, geom->InwardMarginToFiducialBoxMm(p->layer, lx, ly));
     }
 
     const bool is_1d =
         (p->quality_flags & (kSpacePointSingleAxisX | kSpacePointSingleAxisY |
                              kSpacePoint1DProjected)) != 0U;
     if (is_1d && (p->quality_flags & kSpacePointSingleAxisY) != 0U && geom != nullptr) {
-      if (const auto* lg = geom->Layer(p->layer)) {
-        if (lg->y_plane.width_mm > 0.0) pitch = lg->y_plane.width_mm;
+      if (const auto* ch = geom->FindChamber(p->layer)) {
+        if (const auto* vy = ch->FindView("Y"); vy != nullptr && vy->pitch_mm > 0.0) {
+          pitch = vy->pitch_mm;
+        }
       }
     }
     const double n0_exp = ExpectedNormalIncidenceStrips(pitch, gap);
@@ -493,10 +499,10 @@ bool TrackWorkingPointEvaluator::ConfigureFromStage(
     const muon::pipeline::ConditionsBundle& conds,
     std::string& error_out) {
   TrackWorkingPointConfig wcfg{};
-  std::string default_scorer = "analytic_baseline";
-  if (conds.layer_tuning && !conds.layer_tuning->scorer_mode.empty()) {
-    default_scorer = conds.layer_tuning->scorer_mode;
-  }
+  std::string default_scorer =
+      (conds.tuning.scorer_mode.empty() || conds.tuning.scorer_mode == "two_tier")
+          ? std::string("analytic_baseline")
+          : conds.tuning.scorer_mode;
   if (cfg.params.Has("tier2_policy")) {
     default_scorer = cfg.params.GetString("tier2_policy", default_scorer);
   }
@@ -505,8 +511,11 @@ bool TrackWorkingPointEvaluator::ConfigureFromStage(
   wcfg.scorer_threshold = std::numeric_limits<double>::quiet_NaN();
   if (cfg.params.Has("quality_scorer_threshold")) {
     wcfg.scorer_threshold = cfg.params.GetDouble("quality_scorer_threshold", 0.0);
-  } else if (conds.layer_tuning && conds.layer_tuning->has_scorer_threshold) {
-    wcfg.scorer_threshold = conds.layer_tuning->scorer_threshold;
+  } else if (wcfg.policy_or_scorer != "two_tier" && wcfg.policy_or_scorer != "analytic_baseline" &&
+             wcfg.policy_or_scorer != "dual_working_points" && wcfg.policy_or_scorer != "dual" &&
+             std::isfinite(conds.tuning.scorer_threshold) &&
+             conds.tuning.scorer_threshold != 0.5) {
+    wcfg.scorer_threshold = conds.tuning.scorer_threshold;
   }
   wcfg.guard_max_1d_plane_mult = static_cast<std::uint32_t>(
       std::max<std::int64_t>(1, cfg.params.GetInt("guard_max_1d_plane_mult", 6)));
@@ -530,7 +539,7 @@ TrackWorkingPointDecision TrackWorkingPointEvaluator::EvaluateCandidate(
     const Track& track,
     const SpacePoint* const* pts,
     std::size_t n_pts,
-    const muon::conditions::DetectorGeometry* geom,
+    const muon::conditions::v3::PlanarEffectiveGeometry* geom,
     const EventOccupancyContext& ev_occ) const noexcept {
   TrackWorkingPointDecision out{};
   out.base_quality_flags = static_cast<std::uint8_t>(track.quality_flags & kTrackMissingPlane);

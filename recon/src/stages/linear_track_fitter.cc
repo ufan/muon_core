@@ -13,6 +13,7 @@
 #include "muon/pipeline/node_metrics.hh"
 #include "muon/pipeline/stage_registry.hh"
 #include "stages/track_fit_math.hh"
+#include "v3_recon_helpers.hh"
 
 namespace muon::recon {
 
@@ -42,8 +43,20 @@ bool LinearTrackFitter::Configure(const StageConfig& cfg,
   sp_slot_ = ResolveConfiguredSlot(cfg, desc, "spacepoints", schema, true, error_out);
   tracks_slot_ = ResolveConfiguredSlot(cfg, desc, "tracks", schema, true, error_out);
   std::int64_t default_min_layers = 3;
-  if (conds.geometry && conds.geometry->TrackerLayerCount() >= 2U) {
-    default_min_layers = static_cast<std::int64_t>(conds.geometry->TrackerLayerCount());
+  dut_chambers_.clear();
+  for (std::int32_t c : conds.tuning.dut_chambers) dut_chambers_.insert(c);
+  disabled_chambers_.clear();
+  for (std::int32_t c : conds.tuning.disabled_chambers) disabled_chambers_.insert(c);
+  has_explicit_min_layers_ = cfg.params.Has("min_layers");
+  has_explicit_fiducial_ = cfg.params.Has("fiducial_half_width_mm");
+
+  const auto init_geom = detail::ResolveEffectiveGeometry(conds.initial_slice.get());
+  if (init_geom) {
+    const std::size_t trk =
+        detail::CountTrackerChambers(init_geom.get(), dut_chambers_, disabled_chambers_);
+    if (trk >= 2U) {
+      default_min_layers = static_cast<std::int64_t>(trk);
+    }
   }
   min_layers_ = static_cast<std::size_t>(
       std::max<std::int64_t>(2, cfg.params.GetInt("min_layers", default_min_layers)));
@@ -53,19 +66,11 @@ bool LinearTrackFitter::Configure(const StageConfig& cfg,
       std::max<std::int64_t>(64, cfg.params.GetInt("max_combinations", 16384)));
   allow_single_missing_plane_ = cfg.params.GetBool("allow_single_missing_plane", true);
   exclude_dut_layers_ = cfg.params.GetBool("exclude_dut_layers", true);
-  max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.max_track_rmse_mm);
-  double default_fid = 215.0;
-  if (conds.geometry && conds.geometry->layer_count() > 0U) {
-    double max_dim = 0.0;
-    for (const auto& lg : conds.geometry->layers()) {
-      max_dim = std::max({max_dim, lg.size_x_mm, lg.size_y_mm});
-    }
-    if (max_dim > 0.0) {
-      default_fid = 0.5 * max_dim + 15.0;
-    }
-  }
+  max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.tuning.max_track_rmse_mm);
+  mcs_momentum_prior_gev_ =
+      cfg.params.GetDouble("mcs_momentum_prior_gev", conds.tuning.mcs_momentum_prior_gev);
+  const double default_fid = detail::MaxChamberHalfApertureMm(init_geom.get());
   fiducial_half_width_mm_ = cfg.params.GetDouble("fiducial_half_width_mm", default_fid);
-  geom_ = conds.geometry;
   if (!wp_eval_.ConfigureFromStage(cfg, conds, error_out)) {
     error_out = "LinearTrackFitter " + error_out;
     return false;
@@ -85,13 +90,31 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
           ? &frame.ConstColumn<EventHeader>(events_slot_)
           : nullptr;
 
+  const auto* slice = detail::ResolveSlicePtr(frame, ctx);
+  const auto eff_geom_shared = detail::ResolveEffectiveGeometry(slice);
+  const auto* eff_geom = eff_geom_shared.get();
+
+  std::size_t eff_min_layers = min_layers_;
+  if (!has_explicit_min_layers_ && eff_geom != nullptr) {
+    const std::size_t trk =
+        detail::CountTrackerChambers(eff_geom, dut_chambers_, disabled_chambers_);
+    if (trk >= 2U) {
+      eff_min_layers = trk;
+    }
+  }
+  const double eff_fid =
+      (!has_explicit_fiducial_ && eff_geom != nullptr)
+          ? detail::MaxChamberHalfApertureMm(eff_geom)
+          : fiducial_half_width_mm_;
+
   TrackFitOptions full_opts{};
-  full_opts.min_layers_x = min_layers_;
-  full_opts.min_layers_y = min_layers_;
+  full_opts.min_layers_x = eff_min_layers;
+  full_opts.min_layers_y = eff_min_layers;
   full_opts.allow_single_missing_plane = false;
   full_opts.max_rmse_mm = max_rmse_mm_;
-  full_opts.fiducial_half_width_mm = fiducial_half_width_mm_;
-  full_opts.geometry = geom_.get();
+  full_opts.fiducial_half_width_mm = eff_fid;
+  full_opts.geometry = eff_geom;
+  full_opts.mcs_momentum_prior_gev = mcs_momentum_prior_gev_;
   full_opts.frame_id = kTrackFrameDetector;
 
   TrackFitOptions rescue_opts = full_opts;
@@ -107,21 +130,19 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
 
   const std::size_t n_ev = sp_tbl.EventCount();
   for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
-    const auto slice = sp_tbl.event_slice(ev_i);
-    if (slice.empty()) {
+    const auto sp_slice = sp_tbl.event_slice(ev_i);
+    if (sp_slice.empty()) {
       continue;
     }
 
     // Group SpacePoints by layer sorted by layer Z descending.
     std::map<std::int8_t, std::vector<const SpacePoint*>> per_layer;
-    const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
-    const bool filter_disabled = geom_ && geom_->HasDisabledLayers();
     std::uint32_t ev_max_plane_mult = 1U;
     std::size_t ev_n_2d_anchors = 0U;
-    for (const auto& sp : slice) {
+    for (const auto& sp : sp_slice) {
       if (sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
-          ((filter_dut && geom_->IsDutLayer(sp.layer)) ||
-           (filter_disabled && geom_->IsDisabledLayer(sp.layer)))) {
+          detail::IsChamberDisabledOrDut(sp.layer, eff_geom, dut_chambers_, disabled_chambers_,
+                                         exclude_dut_layers_)) {
         continue;
       }
       ev_max_plane_mult =
@@ -132,7 +153,7 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
       }
       per_layer[sp.layer].push_back(&sp);
     }
-    if (per_layer.size() < min_layers_) {
+    if (per_layer.size() < eff_min_layers) {
       continue;
     }
 
@@ -165,7 +186,7 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
     });
 
     EventOccupancyContext ev_occ{};
-    ev_occ.min_layers = min_layers_;
+    ev_occ.min_layers = eff_min_layers;
     ev_occ.max_plane_mult = ev_max_plane_mult;
     ev_occ.n_2d_anchors = ev_n_2d_anchors;
     bool ev_has_mva_any = false;
@@ -235,7 +256,7 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
             Track cand{};
             if (FitWeightedTrackFromPoints(chosen, opts, cand)) {
               const auto wdec = wp_eval_.EvaluateCandidate(
-                  cand, chosen.data(), chosen.size(), geom_.get(), ev_occ);
+                  cand, chosen.data(), chosen.size(), eff_geom, ev_occ);
               if (wdec.passes_tier2) {
                 ev_has_mva_any = true;
                 if (IsTrackFullPlane(wdec.base_quality_flags)) ev_has_mva_full = true;
@@ -359,9 +380,9 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
         }
       };
 
-      const std::size_t min_x = opts.allow_single_missing_plane && min_layers_ >= 3U
-                                    ? (min_layers_ - 1U)
-                                    : min_layers_;
+      const std::size_t min_x = opts.allow_single_missing_plane && eff_min_layers >= 3U
+                                    ? (eff_min_layers - 1U)
+                                    : eff_min_layers;
       std::vector<Cand1D> xcands, ycands;
       find_best_1d(true, min_x, xcands);
       find_best_1d(false, min_x, ycands);
@@ -416,7 +437,7 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
           Track cand{};
           if (FitWeightedTrackFromPoints(combined, opts, cand)) {
             const auto wdec = wp_eval_.EvaluateCandidate(
-                cand, combined.data(), combined.size(), geom_.get(), ev_occ);
+                cand, combined.data(), combined.size(), eff_geom, ev_occ);
             if (wdec.passes_tier2) {
               ev_has_mva_any = true;
               if (IsTrackFullPlane(wdec.base_quality_flags)) ev_has_mva_full = true;
@@ -451,8 +472,8 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
     }
     found_best = search_subset(all_idx, full_opts, best_track, best_dec, best_rmse);
 
-    // Fallback 1: (N-1)-layer full-2D subset when N > min_layers_.
-    if (!found_best && buckets.size() > min_layers_) {
+    // Fallback 1: (N-1)-layer full-2D subset when N > eff_min_layers.
+    if (!found_best && buckets.size() > eff_min_layers) {
       for (std::size_t drop = 0U; drop < buckets.size(); ++drop) {
         std::vector<std::size_t> sub_idx;
         sub_idx.reserve(buckets.size() - 1U);
@@ -474,7 +495,7 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
     }
 
     // Fallback 2: 5-of-6 single-missing-plane rescue across all layers.
-    if (!found_best && allow_single_missing_plane_ && min_layers_ >= 3U) {
+    if (!found_best && allow_single_missing_plane_ && eff_min_layers >= 3U) {
       found_best = search_subset(all_idx, rescue_opts, best_track, best_dec, best_rmse);
     }
 
@@ -495,6 +516,7 @@ bool LinearTrackFitter::Process(BatchFrame& frame,
       wp_eval_.UpdateAndCheckRegimeGuard(batch_mva_full, batch_mva_total);
   for (auto& st : staged_tracks) {
     if (!wp_eval_.FinalizeTrack(st.track, st.dec, regime_guard_ok)) continue;
+    st.track.exposure_epoch_idx = frame.exposure_epoch_idx();
     tracks_out.push_back(st.track);
     if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
       ctx.metrics->ObservePhysics("track_theta_deg", st.track.theta_deg, 0.0, 90.0, 45U);

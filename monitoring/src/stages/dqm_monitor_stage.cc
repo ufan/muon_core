@@ -5,6 +5,8 @@
 #include <fstream>
 #include <map>
 
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
@@ -63,12 +65,13 @@ bool DqmMonitorStage::Configure(const StageConfig& cfg,
   DqmAnalyzerConfig dcfg;
   dcfg.instance_id = cfg.params.GetString("instance_id", "muon-pipe-dqm");
   dcfg.mode = "offline";
-  if (conds.channel_map) {
-    dcfg.channel_map = *conds.channel_map;
+  std::shared_ptr<const muon::conditions::v3::PlanarChannelMap> cmap;
+  if (conds.initial_slice) {
+    const auto& creg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+    cmap = conds.initial_slice->Get<muon::conditions::v3::PlanarChannelMap>(
+        creg.SlotForType(muon::conditions::v3::PlanarChannelMap::kTypeId));
   }
-  if (conds.campaign) {
-    dcfg.campaign = *conds.campaign;
-  }
+  dcfg.channel_map = cmap;
   analyzer_ = std::make_unique<DqmAnalyzer>(std::move(dcfg));
 
   auto& reg = analyzer_->registry();
@@ -87,10 +90,18 @@ bool DqmMonitorStage::Configure(const StageConfig& cfg,
 
   plane_hits_.clear();
   plane_strips_.clear();
-  if (conds.channel_map) {
-    for (const auto& [layer, axis] : conds.channel_map->Planes()) {
-      plane_strips_[{layer, axis}] =
-          static_cast<std::uint32_t>(conds.channel_map->PlaneChannels(layer, axis).size());
+  if (cmap) {
+    std::map<std::pair<std::int8_t, char>, std::int32_t> max_strip;
+    for (const auto& e : cmap->entries) {
+      if (!e.connected || e.chamber < 0 || e.channel_idx < 0) continue;
+      if (e.view != "X" && e.view != "Y") continue;
+      const char ax = e.view[0];
+      const std::pair<std::int8_t, char> key{static_cast<std::int8_t>(e.chamber), ax};
+      auto& mx = max_strip[key];
+      mx = std::max(mx, e.channel_idx + 1);
+    }
+    for (const auto& [k, cnt] : max_strip) {
+      plane_strips_[k] = static_cast<std::uint32_t>(cnt);
     }
   }
 

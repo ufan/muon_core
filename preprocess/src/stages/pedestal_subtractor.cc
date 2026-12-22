@@ -7,18 +7,20 @@
 
 #include <muon/wire/fx3/protocol.hh>
 
-#include "muon/conditions/conditions_store.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
 #include "muon/edm/readout_edm.hh"
 #include "muon/pipeline/node_metrics.hh"
 #include "muon/pipeline/stage_registry.hh"
+#include "v3_slice_lookup.hh"
 
 namespace muon::preprocess {
 
 using namespace muon::edm;
 using namespace muon::pipeline;
+using namespace muon::conditions::v3;
 
 StageDescriptor PedestalSubtractor::Describe() const {
   return {
@@ -44,7 +46,11 @@ bool PedestalSubtractor::Configure(const StageConfig& cfg,
     return false;
   }
 
-  polarity_ = conds.signal_polarity;
+  auto& reg = ConditionTypeRegistry::Instance();
+  ped_slot_ = reg.SlotForType(PlanarPedestal::kTypeId);
+  thr_slot_ = reg.SlotForType(PlanarTriggerThreshold::kTypeId);
+
+  polarity_ = conds.tuning.signal_polarity;
   const std::string pol_override = cfg.params.GetString("signal_polarity");
   if (pol_override == "negative") polarity_ = SignalPolarity::kNegative;
   if (pol_override == "positive") polarity_ = SignalPolarity::kPositive;
@@ -60,52 +66,62 @@ bool PedestalSubtractor::Configure(const StageConfig& cfg,
     std::lock_guard<std::mutex> lk(ema_mu_);
     online_means_.clear();
   }
-  store_.Clear();
-  store_.SetDefaults(default_mean_, default_sigma_);
-  use_static_csv_ = false;
-  ped_iov_resolver_.Reset();
+  {
+    std::lock_guard<std::mutex> clk(cache_mu_);
+    cached_ped_raw_ = nullptr;
+    cached_thr_raw_ = nullptr;
+    cached_ped_owner_.reset();
+    cached_thr_owner_.reset();
+    cached_store_.reset();
+  }
 
-  const std::string ped_path = cfg.params.GetString("pedestal_csv", conds.pedestal_csv_path);
+  static_store_.Clear();
+  static_store_.SetDefaults(default_mean_, default_sigma_);
+  use_static_csv_ = false;
+
+  const std::string ped_path = cfg.params.GetString("pedestal_csv", "");
   if (!ped_path.empty()) {
-    if (!store_.LoadFromCsvFile(ped_path, error_out)) {
+    if (!static_store_.LoadFromCsvFile(ped_path, error_out)) {
       error_out = "PedestalSubtractor failed loading pedestal_csv '" + ped_path + "': " + error_out;
       return false;
     }
     use_static_csv_ = true;
-  } else {
-    const float def_m = default_mean_;
-    const float def_s = default_sigma_;
-    const std::string ped_tag = cfg.params.GetString("pedestal_tag", "default");
-    ped_iov_resolver_.Configure(
-        conds.conditions_store, "pedestal", ped_tag,
-        [def_m, def_s](const muon::conditions::BlobRecord& blob,
-                       const muon::conditions::IovRecord& /*iov*/,
-                       PedestalCalibStore& parsed_out,
-                       std::string& perr) -> bool {
-          parsed_out.SetDefaults(def_m, def_s);
-          return parsed_out.LoadFromBlob(blob, perr);
-        });
   }
   return true;
 }
 
 bool PedestalSubtractor::Process(BatchFrame& frame,
                                  StageExecContext& ctx,
-                                 std::string& error_out) {
+                                 std::string& /*error_out*/) {
   const auto& raw = frame.ConstColumn<RawDigi>(in_slot_);
   auto& out = frame.MutableColumn<CalibDigi>(out_slot_);
   out.clear_keep_capacity();
   out.reserve(raw.size());
 
-  const PedestalCalibStore* active_store = &store_;
-  std::shared_ptr<const PedestalCalibStore> iov_store;
-  if (!use_static_csv_ && ped_iov_resolver_.enabled()) {
-    if (!ped_iov_resolver_.Resolve(static_cast<std::int64_t>(frame.timestamp_ns()), iov_store,
-                                   error_out)) {
-      return false;
-    }
-    if (iov_store) {
-      active_store = iov_store.get();
+  std::shared_ptr<const PedestalCalibStore> slice_store;
+  const PedestalCalibStore* active_store = &static_store_;
+
+  if (!use_static_csv_) {
+    const auto* slice = detail::ResolveSlicePtr(frame, ctx);
+    if (slice != nullptr) {
+      const auto ped = slice->Get<PlanarPedestal>(ped_slot_);
+      const auto thr = slice->Get<PlanarTriggerThreshold>(thr_slot_);
+      if (ped) {
+        std::lock_guard<std::mutex> clk(cache_mu_);
+        if (cached_ped_raw_ != ped.get() || cached_thr_raw_ != thr.get() ||
+            cached_ped_owner_.lock() != ped || cached_thr_owner_.lock() != thr || !cached_store_) {
+          auto built = std::make_shared<PedestalCalibStore>();
+          built->SetDefaults(default_mean_, default_sigma_);
+          built->LoadFromPlanarPedestal(*ped, thr.get());
+          cached_ped_raw_ = ped.get();
+          cached_thr_raw_ = thr.get();
+          cached_ped_owner_ = ped;
+          cached_thr_owner_ = thr;
+          cached_store_ = std::move(built);
+        }
+        slice_store = cached_store_;
+        active_store = slice_store.get();
+      }
     }
   }
 
@@ -117,8 +133,6 @@ bool PedestalSubtractor::Process(BatchFrame& frame,
     const double adc_d = static_cast<double>(r.adc_signed);
     double mean_used = static_cast<double>(ped.mean);
 
-    // Online EMA pedestal tracking is restricted to non-zero-suppressed 0x0F baseline frames by
-    // default so zero-suppressed 0x0B cosmic pulses never bias the baseline mean (HIGH-06).
     const bool allow_ema_here =
         online_ema_alpha_ > 0.0 &&
         (!online_ema_baseline_only_ || r.trigger_mode == muon::wire::fx3::kUsbModeBaseline);
@@ -140,7 +154,6 @@ bool PedestalSubtractor::Process(BatchFrame& frame,
       }
     }
 
-    // Perform 24-bit ADC subtraction in double precision before narrowing delta to float32.
     double sig_d = 0.0;
     if (polarity_ == SignalPolarity::kNegative) {
       sig_d = mean_used - adc_d;

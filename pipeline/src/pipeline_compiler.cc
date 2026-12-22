@@ -2,7 +2,11 @@
 
 #include <tbb/flow_graph.h>
 #include <tbb/task_arena.h>
+#include <nlohmann/json.hpp>
 #include <toml.hpp>
+
+#include <dlfcn.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -22,13 +26,13 @@
 #include <unordered_set>
 #include <vector>
 
-#include "muon/conditions/campaign_config.hh"
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/conditions_store.hh"
-#include "muon/conditions/detector_geometry.hh"
-#include "muon/conditions/schema_validator.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/exposure.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/planar_edm.hh"
+#include "muon/edm/sha256.hh"
 #include "muon/pipeline/stage_registry.hh"
 
 namespace muon::pipeline {
@@ -116,6 +120,141 @@ std::pair<std::string, std::string> DefaultSourceColumn(const SourceSpec& src) {
   return {src.column_tag, src.column_type};
 }
 
+std::string ExecutableDir() {
+  char buf[4096]{};
+  const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n > 0) {
+    buf[n] = '\0';
+    return fs::path(buf).parent_path().lexically_normal().string();
+  }
+  return {};
+}
+
+std::string ResolveConditionsArtifactPath(const std::string& base_dir,
+                                          const std::string& raw,
+                                          bool is_package_dir) {
+  if (raw.empty()) {
+    return {};
+  }
+  // Leave inline JSON override text untouched.
+  for (const char ch : raw) {
+    if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+      continue;
+    }
+    if (ch == '{') {
+      return raw;
+    }
+    break;
+  }
+  const fs::path p(raw);
+  if (p.is_absolute()) {
+    return raw;
+  }
+
+  auto matches = [&](const fs::path& cand) -> bool {
+    std::error_code ec;
+    if (is_package_dir) {
+      return fs::is_directory(cand, ec) && fs::exists(cand / "condition_package.toml", ec);
+    }
+    return fs::exists(cand, ec);
+  };
+
+  if (!base_dir.empty()) {
+    const fs::path bd(base_dir);
+    for (const fs::path& cand : {bd / p, bd / "conditions" / p}) {
+      if (matches(cand)) {
+        return cand.lexically_normal().string();
+      }
+    }
+    fs::path cur = bd;
+    for (int depth = 0; depth < 5 && cur.has_parent_path(); ++depth) {
+      cur = cur.parent_path();
+      for (const fs::path& cand :
+           {cur / p, cur / "conditions" / p, cur / "configs" / "conditions" / p}) {
+        if (matches(cand)) {
+          return cand.lexically_normal().string();
+        }
+      }
+    }
+  }
+
+  const std::string exe_dir = ExecutableDir();
+  if (!exe_dir.empty()) {
+    const fs::path prefix = fs::path(exe_dir).parent_path();
+    const fs::path inst_cand = prefix / "share" / "muon_core" / "conditions" / p;
+    if (matches(inst_cand)) {
+      return inst_cand.lexically_normal().string();
+    }
+  }
+
+#ifdef MUON_CORE_CONDITIONS_SOURCE_DIR
+  {
+    const fs::path src_cand = fs::path(MUON_CORE_CONDITIONS_SOURCE_DIR) / p;
+    if (matches(src_cand)) {
+      return src_cand.lexically_normal().string();
+    }
+  }
+#endif
+
+  if (matches(p)) {
+    return p.lexically_normal().string();
+  }
+  if (!base_dir.empty()) {
+    return (fs::path(base_dir) / p).lexically_normal().string();
+  }
+  return raw;
+}
+
+void ResolveBindingPaths(const std::string& base_dir,
+                         muon::conditions::v3::ConditionsBindingConfig& binding) {
+  if (binding.db_path.has_value() && !binding.db_path->empty()) {
+    binding.db_path = ResolveConditionsArtifactPath(base_dir, *binding.db_path, false);
+  }
+  if (binding.package_dir.has_value() && !binding.package_dir->empty()) {
+    binding.package_dir = ResolveConditionsArtifactPath(base_dir, *binding.package_dir, true);
+  }
+  for (auto& ov : binding.candidate_overlay_paths) {
+    ov = ResolveConditionsArtifactPath(base_dir, ov, false);
+  }
+  for (auto& kv : binding.spec.sources) {
+    const bool is_pkg = (kv.second.kind == "package");
+    kv.second.path = ResolveConditionsArtifactPath(base_dir, kv.second.path, is_pkg);
+  }
+  for (auto& kv : binding.spec.bindings) {
+    if (!kv.second.file.empty()) {
+      kv.second.file = ResolveConditionsArtifactPath(base_dir, kv.second.file, false);
+    }
+  }
+  for (auto& kv : binding.spec.overrides) {
+    kv.second = ResolveConditionsArtifactPath(base_dir, kv.second, false);
+  }
+  for (auto& cli : binding.cli_overrides) {
+    const std::size_t eq = cli.find('=');
+    if (eq != std::string::npos && eq + 1U < cli.size()) {
+      const std::string key = cli.substr(0U, eq + 1U);
+      const std::string val = ResolveConditionsArtifactPath(base_dir, cli.substr(eq + 1U), false);
+      cli = key + val;
+    }
+  }
+}
+
+bool HasConfiguredConditionsSource(const muon::conditions::v3::ConditionsBindingConfig& b) {
+  return (b.db_path.has_value() && !b.db_path->empty()) ||
+         (b.package_dir.has_value() && !b.package_dir->empty()) ||
+         (b.mcap_bundle_zstd_bytes.has_value() && !b.mcap_bundle_zstd_bytes->empty()) ||
+         !b.spec.sources.empty() || !b.spec.bindings.empty() || !b.spec.overrides.empty() ||
+         !b.cli_overrides.empty() || !b.candidate_overlay_paths.empty();
+}
+
+void SyncTuningBundle(PipelineConfig& cfg) {
+  cfg.conditions.tuning = cfg.tuning;
+  if (cfg.conditions.binding.run_id.empty() && !cfg.conditions.run_id.empty()) {
+    cfg.conditions.binding.run_id = cfg.conditions.run_id;
+  } else if (!cfg.conditions.binding.run_id.empty()) {
+    cfg.conditions.run_id = cfg.conditions.binding.run_id;
+  }
+}
+
 struct SourceReaderRegistryHolder {
   std::mutex mu{};
   std::unordered_map<std::string, PipelineCompiler::SourceSchemaReader> readers{};
@@ -124,179 +263,6 @@ struct SourceReaderRegistryHolder {
 SourceReaderRegistryHolder& SourceSchemaReaders() {
   static SourceReaderRegistryHolder holder;
   return holder;
-}
-
-bool ResolveConditions(const PipelineConfig& cfg,
-                       ConditionsBundle& out,
-                       std::string& error_out) {
-  if (!out.site_config_dir.empty()) {
-    out.site_config_dir = ResolveConfigPath(cfg.base_dir, out.site_config_dir);
-  }
-  if (!out.conditions_db_path.empty()) {
-    out.conditions_db_path = ResolveConfigPath(cfg.base_dir, out.conditions_db_path);
-  }
-  if (!out.campaign_json_path.empty()) {
-    out.campaign_json_path = ResolveConfigPath(cfg.base_dir, out.campaign_json_path);
-  }
-  if (!out.channel_map_dir.empty()) {
-    out.channel_map_dir = ResolveConfigPath(cfg.base_dir, out.channel_map_dir);
-  }
-  if (!out.pedestal_csv_path.empty()) {
-    out.pedestal_csv_path = ResolveConfigPath(cfg.base_dir, out.pedestal_csv_path);
-  }
-  if (!out.gain_csv_path.empty()) {
-    out.gain_csv_path = ResolveConfigPath(cfg.base_dir, out.gain_csv_path);
-  }
-  if (!out.geometry_json_path.empty()) {
-    out.geometry_json_path = ResolveConfigPath(cfg.base_dir, out.geometry_json_path);
-  }
-  if (!out.layer_tuning_json_path.empty()) {
-    out.layer_tuning_json_path = ResolveConfigPath(cfg.base_dir, out.layer_tuning_json_path);
-  }
-
-  if (!out.geometry) {
-    if (!out.geometry_json_path.empty() && fs::exists(out.geometry_json_path)) {
-      auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
-      if (!muon::conditions::DetectorGeometry::LoadFromJsonFile(
-              out.geometry_json_path, *geom, error_out)) {
-        return false;
-      }
-      out.geometry = geom;
-    }
-  }
-
-  if (!out.geometry) {
-    if (out.site_config_dir.empty() && !out.detector_model.empty()) {
-      const std::string probe = ResolveConfigPath(cfg.base_dir, "legacy/config/" + out.detector_model);
-      if (!probe.empty() && fs::exists(probe)) {
-        out.site_config_dir = probe;
-      }
-    }
-    if (!out.site_config_dir.empty() && fs::exists(out.site_config_dir)) {
-      auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
-      if (!muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(
-              out.site_config_dir, *geom, error_out)) {
-        return false;
-      }
-      out.geometry = geom;
-      if (!out.channel_map) {
-        auto cmap = std::make_shared<muon::conditions::ChannelMap>();
-        if (!geom->LoadChannelMapFromLegacySiteDir(out.site_config_dir, *cmap, error_out)) {
-          return false;
-        }
-        out.channel_map = cmap;
-      }
-    } else if (out.detector_model == "nankeda") {
-      out.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
-          muon::conditions::DetectorGeometry::MakeDefaultNankeda());
-    } else {
-      out.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
-          muon::conditions::DetectorGeometry::MakeDefaultShentie());
-    }
-  }
-
-  if (out.geometry && (!out.dut_layers.empty() || !out.disabled_layers.empty())) {
-    out.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
-        out.geometry->WithLayerRoles(out.dut_layers, out.disabled_layers));
-  }
-  if (out.geometry && out.has_mount_rotation_deg) {
-    auto mounted = std::make_shared<muon::conditions::DetectorGeometry>(*out.geometry);
-    mounted->set_site_rotation_deg(out.mount_rotation_deg);
-    out.geometry = std::move(mounted);
-  }
-
-  if (!out.channel_map && !out.channel_map_dir.empty() && fs::exists(out.channel_map_dir)) {
-    auto cmap = std::make_shared<muon::conditions::ChannelMap>();
-    if (!muon::conditions::ChannelMap::LoadFromDirectory(out.channel_map_dir, nullptr, *cmap,
-                                                         error_out)) {
-      return false;
-    }
-    out.channel_map = cmap;
-  }
-
-  if (!out.campaign) {
-    if (!out.campaign_json_path.empty()) {
-      if (!fs::exists(out.campaign_json_path)) {
-        error_out = "campaign_json file not found: " + out.campaign_json_path;
-        return false;
-      }
-      std::ifstream ifs(out.campaign_json_path, std::ios::binary);
-      if (!ifs.is_open()) {
-        error_out = "Failed to open campaign_json: " + out.campaign_json_path;
-        return false;
-      }
-      std::ostringstream oss;
-      oss << ifs.rdbuf();
-      if (!ifs.good() && !ifs.eof()) {
-        error_out = "Failed reading campaign_json: " + out.campaign_json_path;
-        return false;
-      }
-
-      std::unique_ptr<muon::conditions::SchemaValidator> validator;
-      for (const std::string& cand : {
-               ResolveConfigPath(cfg.base_dir, "contracts"),
-               ResolveConfigPath(cfg.base_dir, "core/contracts"),
-               ResolveConfigPath(cfg.base_dir, "../contracts"),
-           }) {
-        if (!cand.empty() &&
-            fs::exists(fs::path(cand) / "science/conditions/campaign_config.schema.json")) {
-          validator = std::make_unique<muon::conditions::SchemaValidator>(cand);
-          break;
-        }
-      }
-
-      auto camp = std::make_shared<muon::conditions::CampaignConfig>();
-      if (!muon::conditions::LoadCampaignConfigFromJsonString(
-              oss.str(), validator.get(), *camp, error_out)) {
-        error_out = "Failed parsing campaign_json '" + out.campaign_json_path + "': " + error_out;
-        return false;
-      }
-      out.campaign = std::move(camp);
-    } else {
-      out.campaign = std::make_shared<muon::conditions::CampaignConfig>(
-          muon::conditions::MakeDefaultLab3SigmaConfig());
-    }
-  }
-
-  if (!out.conditions_store && !out.conditions_db_path.empty()) {
-    const fs::path cpath(out.conditions_db_path);
-    const fs::path db_file = fs::is_directory(cpath) ? (cpath / "conditions.db") : cpath;
-    if (fs::is_regular_file(db_file)) {
-      auto store = std::make_shared<muon::conditions::SqliteConditionsStore>();
-      if (!store->OpenReadOnly(out.conditions_db_path, error_out)) {
-        return false;
-      }
-      out.conditions_store = store;
-    }
-  }
-
-  if (!out.layer_tuning && !out.layer_tuning_json_path.empty()) {
-    auto lt = std::make_shared<muon::conditions::LayerTuningProfilePayload>();
-    if (!muon::conditions::LoadLayerTuningProfileFile(out.layer_tuning_json_path, *lt, error_out)) {
-      return false;
-    }
-    out.layer_tuning = std::move(lt);
-  } else if (!out.layer_tuning && out.conditions_store) {
-    std::optional<muon::conditions::IovRecord> iov;
-    std::string qerr;
-    if (out.conditions_store->ResolveIovAt(
-            muon::conditions::kLayerTuningSubsystem, muon::conditions::kLayerTuningDefaultTag,
-            std::numeric_limits<std::int64_t>::max() / 2, iov, qerr) &&
-        iov.has_value()) {
-      muon::conditions::BlobRecord blob;
-      auto lt = std::make_shared<muon::conditions::LayerTuningProfilePayload>();
-      if (out.conditions_store->GetBlob(iov->blob_sha256, blob, qerr) &&
-          muon::conditions::ParseLayerTuningProfileJson(blob.bytes, *lt, qerr)) {
-        out.layer_tuning = std::move(lt);
-      }
-    }
-  }
-  if (out.geometry && out.layer_tuning) {
-    out.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
-        out.geometry->WithLayerTuning(*out.layer_tuning));
-  }
-
-  return true;
 }
 
 DepotStatsSnapshot CollectDepotStats(
@@ -341,6 +307,20 @@ struct CompiledStage {
 struct CompiledPipeline::Impl {
   PipelineConfig config{};
   ConditionsBundle conditions{};
+  std::unique_ptr<muon::conditions::v3::ConditionsProvider> provider{};
+  std::shared_ptr<const muon::conditions::v3::ConditionsSlice> initial_slice{};
+  muon::conditions::v3::ConditionsReceipt latest_receipt{};
+  mutable std::mutex receipt_mu{};
+  std::vector<muon::conditions::v3::ExposureEpochSummary> exposure_epochs{};
+  std::string last_regime_key{};
+  bool has_pre_iov_clamp{false};
+  bool has_l1_stage{false};
+  bool has_l2_stage{false};
+  std::string algo_config_l1_sha{};
+  std::string algo_config_l2_sha{};
+  std::string upstream_provenance_json{};
+  std::string provenance_json{};
+  mutable std::mutex epoch_mu{};
   muon::edm::BatchSchema schema{};
   std::vector<std::string> execution_order{};
   std::vector<std::string> active_output_stages{};
@@ -351,10 +331,99 @@ struct CompiledPipeline::Impl {
   std::unordered_map<std::string, std::shared_ptr<IDataSink>> sinks{};
   ITelemetrySink* telemetry_sink{nullptr};
   mutable std::mutex depot_mu{};
-  mutable std::mutex reload_mu{};
   std::vector<const muon::edm::FrameDepot*> active_readout_depots{};
   std::vector<const muon::edm::FrameDepot*> active_event_depots{};
   DepotStatsSnapshot last_depot_stats{};
+
+  std::uint32_t RegisterOrUpdateEpochLocked(
+      const std::shared_ptr<const muon::conditions::v3::ConditionsSlice>& slice,
+      std::int64_t t0_ns,
+      std::int64_t t1_ns) {
+    std::lock_guard<std::mutex> lk(epoch_mu);
+    if (slice &&
+        slice->pre_iov_clamp_status == muon::conditions::v3::PreIovClampStatus::kClampedForward) {
+      has_pre_iov_clamp = true;
+    }
+    const std::string digest = slice ? slice->slice_digest_sha256 : std::string{};
+    muon::conditions::v3::PlanarAcceptanceModel acc_model;
+    muon::conditions::v3::AcceptanceSnapshot acc_snap;
+    bool has_acc = false;
+    if (slice) {
+      std::string acc_err;
+      has_acc = acc_model.ComputeAcceptance(*slice, acc_snap, acc_err);
+    }
+    std::ostringstream reg_ss;
+    reg_ss << digest << '|';
+    if (has_acc) {
+      reg_ss << acc_snap.model_id;
+      for (const auto& vs : acc_snap.view_states) {
+        reg_ss << ':' << vs.chamber_id << '.' << vs.view_id << '=' << vs.active_channels << '/'
+               << vs.total_channels << '@' << vs.view_efficiency << '*' << vs.relative_gain_scale;
+      }
+    }
+    const std::string regime = reg_ss.str();
+    const bool start_new = exposure_epochs.empty() ||
+                           digest != exposure_epochs.back().slice_digest_sha256 ||
+                           regime != last_regime_key;
+    if (start_new) {
+      muon::conditions::v3::ExposureEpochSummary ep{};
+      ep.epoch_idx = static_cast<std::uint32_t>(exposure_epochs.size());
+      ep.valid_from_utc_ns = std::max<std::int64_t>(0, t0_ns);
+      ep.valid_to_utc_ns = std::max<std::int64_t>(ep.valid_from_utc_ns, t1_ns);
+      ep.valid_live_seconds =
+          (ep.valid_to_utc_ns > ep.valid_from_utc_ns)
+              ? static_cast<double>(ep.valid_to_utc_ns - ep.valid_from_utc_ns) * 1e-9
+              : 0.0;
+      ep.slice_digest_sha256 = digest;
+      if (slice) {
+        if (const auto fc = slice->GetDerived<muon::conditions::v3::StationFrameChain>()) {
+          ep.T_level_from_det = fc->T_level_from_det;
+          ep.T_site_from_det = fc->T_site_from_det;
+        }
+        if (has_acc) {
+          ep.acceptance_model = std::string(acc_model.ModelId());
+          ep.acceptance_state = std::move(acc_snap);
+        } else {
+          ep.acceptance_model = "planar.acceptance.v1";
+        }
+      } else {
+        ep.acceptance_model = "planar.acceptance.v1";
+      }
+      exposure_epochs.push_back(std::move(ep));
+      last_regime_key = regime;
+    } else {
+      auto& cur = exposure_epochs.back();
+      if (t0_ns > 0 && (cur.valid_from_utc_ns == 0 || t0_ns < cur.valid_from_utc_ns)) {
+        cur.valid_from_utc_ns = t0_ns;
+      }
+      if (t1_ns > cur.valid_to_utc_ns) {
+        cur.valid_to_utc_ns = t1_ns;
+      }
+      if (cur.valid_to_utc_ns > cur.valid_from_utc_ns && cur.valid_from_utc_ns > 0) {
+        cur.valid_live_seconds =
+            static_cast<double>(cur.valid_to_utc_ns - cur.valid_from_utc_ns) * 1e-9;
+      }
+    }
+    return exposure_epochs.back().epoch_idx;
+  }
+
+  void UpdateEpochBoundsLocked(std::uint32_t idx, std::int64_t t0_ns, std::int64_t t1_ns) {
+    std::lock_guard<std::mutex> lk(epoch_mu);
+    if (idx >= exposure_epochs.size()) {
+      return;
+    }
+    auto& cur = exposure_epochs[idx];
+    if (t0_ns > 0 && (cur.valid_from_utc_ns == 0 || t0_ns < cur.valid_from_utc_ns)) {
+      cur.valid_from_utc_ns = t0_ns;
+    }
+    if (t1_ns > cur.valid_to_utc_ns) {
+      cur.valid_to_utc_ns = t1_ns;
+    }
+    if (cur.valid_to_utc_ns > cur.valid_from_utc_ns && cur.valid_from_utc_ns > 0) {
+      cur.valid_live_seconds =
+          static_cast<double>(cur.valid_to_utc_ns - cur.valid_from_utc_ns) * 1e-9;
+    }
+  }
 };
 
 CompiledPipeline::CompiledPipeline() : impl_(std::make_unique<Impl>()) {}
@@ -380,12 +449,74 @@ const ConditionsBundle& CompiledPipeline::resolved_conditions() const noexcept {
   return impl_->conditions;
 }
 
+const muon::conditions::v3::ConditionsProvider* CompiledPipeline::conditions_provider()
+    const noexcept {
+  return impl_->provider.get();
+}
+
+muon::conditions::v3::ConditionsProvider* CompiledPipeline::conditions_provider() noexcept {
+  return impl_->provider.get();
+}
+
+const muon::conditions::v3::ConditionsReceipt& CompiledPipeline::conditions_receipt()
+    const noexcept {
+  return impl_->latest_receipt;
+}
+
+std::shared_ptr<const muon::conditions::v3::ConditionsSlice>
+CompiledPipeline::initial_conditions_slice() const noexcept {
+  return impl_->initial_slice;
+}
+
+const std::string& CompiledPipeline::provenance_json() const noexcept {
+  return impl_->provenance_json;
+}
+
+const std::vector<muon::conditions::v3::ExposureEpochSummary>& CompiledPipeline::exposure_epochs()
+    const noexcept {
+  return impl_->exposure_epochs;
+}
+
 bool CompiledPipeline::AttachSource(std::string_view source_id,
                                     std::shared_ptr<IDataSource> source,
                                     std::string& error_out) {
   if (!source) {
     error_out = "Null IDataSource for '" + std::string(source_id) + "'";
     return false;
+  }
+  const auto bundle = source->EmbeddedConditionsBundleZstd();
+  if (bundle.has_value() && !bundle->empty() &&
+      (!impl_->conditions.binding.db_path.has_value() ||
+       impl_->conditions.binding.db_path->empty()) &&
+      (!impl_->conditions.binding.package_dir.has_value() ||
+       impl_->conditions.binding.package_dir->empty()) &&
+      (!impl_->conditions.binding.mcap_bundle_zstd_bytes.has_value() ||
+       impl_->conditions.binding.mcap_bundle_zstd_bytes->empty())) {
+    impl_->conditions.binding.mcap_bundle_zstd_bytes = *bundle;
+    impl_->conditions.binding.spec.sources.erase("base");
+    std::unique_ptr<muon::conditions::v3::ConditionsProvider> mcap_prov;
+    if (!muon::conditions::v3::ConditionsProvider::Open(
+            impl_->conditions.binding, mcap_prov, error_out)) {
+      error_out = "Failed hydrating embedded MCAP conditions bundle: " + error_out;
+      return false;
+    }
+    impl_->provider = std::move(mcap_prov);
+    std::shared_ptr<const muon::conditions::v3::ConditionsSlice> init_slice;
+    std::string probe_err;
+    if (impl_->provider->AcquireSlice(
+            0, init_slice, probe_err, impl_->conditions.tuning.pre_iov_grace_s)) {
+      impl_->initial_slice = init_slice;
+      impl_->conditions.initial_slice = init_slice;
+      if (init_slice) {
+        impl_->latest_receipt = init_slice->receipt;
+      }
+    }
+  }
+  if (impl_->upstream_provenance_json.empty()) {
+    const std::string sp = source->SourceProvenanceJson();
+    if (!sp.empty()) {
+      impl_->upstream_provenance_json = sp;
+    }
   }
   impl_->sources[std::string(source_id)] = std::move(source);
   return true;
@@ -430,50 +561,6 @@ bool CompiledPipeline::DisableTap(std::string_view stage_id) {
 
 void CompiledPipeline::SetTelemetrySink(ITelemetrySink* sink) {
   impl_->telemetry_sink = sink;
-}
-
-bool CompiledPipeline::ReloadConditions(std::string& error_out) {
-  std::lock_guard<std::mutex> rlk(impl_->reload_mu);
-  error_out.clear();
-  auto& conds = impl_->conditions;
-  if ((!conds.conditions_store || !conds.conditions_store->IsOpen()) &&
-      !conds.conditions_db_path.empty()) {
-    const fs::path cpath(conds.conditions_db_path);
-    const fs::path db_file = fs::is_directory(cpath) ? (cpath / "conditions.db") : cpath;
-    if (fs::is_regular_file(db_file)) {
-      auto store = std::make_shared<muon::conditions::SqliteConditionsStore>();
-      if (!store->OpenReadOnly(conds.conditions_db_path, error_out)) {
-        return false;
-      }
-      conds.conditions_store = std::move(store);
-    }
-  }
-  if (conds.conditions_store && conds.conditions_store->IsOpen() &&
-      conds.layer_tuning_json_path.empty()) {
-    std::optional<muon::conditions::IovRecord> iov;
-    std::string qerr;
-    if (conds.conditions_store->ResolveIovAt(
-            muon::conditions::kLayerTuningSubsystem, muon::conditions::kLayerTuningDefaultTag,
-            std::numeric_limits<std::int64_t>::max() / 2, iov, qerr) &&
-        iov.has_value()) {
-      muon::conditions::BlobRecord blob;
-      auto lt = std::make_shared<muon::conditions::LayerTuningProfilePayload>();
-      if (conds.conditions_store->GetBlob(iov->blob_sha256, blob, qerr) &&
-          muon::conditions::ParseLayerTuningProfileJson(blob.bytes, *lt, qerr)) {
-        conds.layer_tuning = std::move(lt);
-        if (conds.geometry) {
-          conds.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
-              conds.geometry->WithLayerTuning(*conds.layer_tuning));
-        }
-      }
-    }
-  }
-  for (const auto& cs_ptr : impl_->stages) {
-    if (cs_ptr && cs_ptr->stage) {
-      cs_ptr->stage->OnConditionsReloaded(conds);
-    }
-  }
-  return true;
 }
 
 std::vector<StageMetricsSnapshot> CompiledPipeline::MetricsSnapshots() const {
@@ -659,7 +746,7 @@ class TimestampWindowJoinHandle final : public IJoinHandle {
     inputs_.reserve(n_in);
     for (std::size_t p = 0U; p < n_in; ++p) {
       auto fn = std::make_unique<InNode>(
-          g, tbb::flow::unlimited, [p](const muon::edm::FrameLease& f) {
+          g, tbb::flow::serial, [p](const muon::edm::FrameLease& f) {
             return TaggedItem{p, f};
           });
       tbb::flow::make_edge(*fn, mf_);
@@ -767,7 +854,7 @@ class TimestampWindowJoinHandle final : public IJoinHandle {
     if (horizon_ts > static_cast<std::uint64_t>(window_ns_)) {
       const std::uint64_t cutoff = horizon_ts - static_cast<std::uint64_t>(window_ns_);
       for (std::size_t p = 1U; p < buffers_.size(); ++p) {
-        while (buffers_[p].size() > 1U && buffers_[p].front().ts_ns < cutoff) {
+        while (buffers_[p].size() > 4U && buffers_[p].front().ts_ns < cutoff) {
           buffers_[p].pop_front();
         }
       }
@@ -801,12 +888,316 @@ class TimestampWindowJoinHandle final : public IJoinHandle {
   MfNode mf_;
 };
 
+bool IsL1PreprocessStageType(std::string_view stype) noexcept {
+  return stype == "Fx3PacketFramer" || stype == "Adas1128Decoder" ||
+         stype == "PedestalSubtractor" || stype == "CommonModeFilter" ||
+         stype == "GasGainNormalizer" || stype == "ZeroSuppressor" ||
+         stype == "DirectChannelMapper" || stype == "MuxStripResolver" ||
+         stype == "WaveformPeakExtractor";
+}
+
+std::string ComputeLayerAlgoConfigSha256(const PipelineConfig& cfg,
+                                        const std::vector<bool>& keep_mask,
+                                        bool is_l1) {
+  nlohmann::json j = nlohmann::json::object();
+  j["layer"] = is_l1 ? "L1_preprocess" : "L2_recon";
+  j["tuning"] = {
+      {"signal_polarity", static_cast<int>(cfg.tuning.signal_polarity)},
+      {"seed_sn", cfg.tuning.seed_sn},
+      {"neighbor_sn", cfg.tuning.neighbor_sn},
+      {"min_signal_adc", cfg.tuning.min_signal_adc},
+      {"max_track_rmse_mm", cfg.tuning.max_track_rmse_mm},
+      {"scorer_mode", cfg.tuning.scorer_mode},
+      {"scorer_threshold", cfg.tuning.scorer_threshold},
+  };
+  nlohmann::json stages_arr = nlohmann::json::array();
+  for (std::size_t i = 0U; i < cfg.stages.size(); ++i) {
+    if (i < keep_mask.size() && !keep_mask[i]) {
+      continue;
+    }
+    const bool st_is_l1 = IsL1PreprocessStageType(cfg.stages[i].type);
+    if (st_is_l1 != is_l1) {
+      continue;
+    }
+    nlohmann::json sj = nlohmann::json::object();
+    sj["id"] = cfg.stages[i].id;
+    sj["type"] = cfg.stages[i].type;
+    std::map<std::string, std::string> sorted_params;
+    for (const auto& [k, v] : cfg.stages[i].params.raw()) {
+      sorted_params[k] = v;
+    }
+    sj["params"] = sorted_params;
+    stages_arr.push_back(std::move(sj));
+  }
+  j["stages"] = std::move(stages_arr);
+  return muon::edm::ComputeSha256Hex(j.dump());
+}
+
+nlohmann::json ReceiptToProvenanceJson(const muon::conditions::v3::ConditionsReceipt& rec) {
+  nlohmann::json arr = nlohmann::json::array();
+  for (const auto& e : rec.entries) {
+    std::string tier = "P1";
+    if (e.authority_status == muon::conditions::v3::AuthorityStatus::kCandidateOverlay) {
+      tier = "P2";
+    } else if (e.authority_status == muon::conditions::v3::AuthorityStatus::kEphemeralOverride) {
+      tier = "P3";
+    }
+    nlohmann::json item = {
+        {"condition_type", e.condition_type},
+        {"tier", tier},
+        {"authority_status", muon::conditions::v3::ToString(e.authority_status)},
+        {"eval_mode", muon::conditions::v3::ToString(e.eval_mode)},
+        {"window_count", e.window_count},
+        {"payload_sha256s", e.payload_sha256s},
+    };
+    if (!e.source_alias.empty()) {
+      item["source_alias"] = e.source_alias;
+    }
+    if (!e.condition_set_or_timeline.empty()) {
+      if (e.condition_set_or_timeline == muon::conditions::v3::kConditionSetLiveOnline ||
+          e.condition_set_or_timeline == muon::conditions::v3::kConditionSetLatestReconciled) {
+        item["condition_set"] = e.condition_set_or_timeline;
+      } else {
+        item["timeline"] = e.condition_set_or_timeline;
+      }
+    }
+    if (e.overridden_store_window.has_value() &&
+        e.overridden_store_window->payload_sha256.size() == 64U) {
+      item["overridden_store_window_sha256"] = e.overridden_store_window->payload_sha256;
+    }
+    arr.push_back(std::move(item));
+  }
+  return arr;
+}
+
+bool IsReceiptReproducible(const muon::conditions::v3::ConditionsReceipt& rec,
+                           bool has_pre_iov_clamp) noexcept {
+  if (has_pre_iov_clamp || rec.entries.empty()) {
+    return false;
+  }
+  for (const auto& e : rec.entries) {
+    if (e.authority_status != muon::conditions::v3::AuthorityStatus::kAuthoritativeStore) {
+      return false;
+    }
+  }
+  return true;
+}
+
+nlohmann::json BuildProcessingLayerJson(const muon::conditions::v3::ConditionsReceipt& rec,
+                                        bool has_pre_iov_clamp,
+                                        const std::string& algo_sha) {
+  return nlohmann::json{
+      {"receipts", ReceiptToProvenanceJson(rec)},
+      {"pre_iov_clamp_status", has_pre_iov_clamp ? "CLAMPED_FORWARD" : "NONE"},
+      {"reproducible_grade", IsReceiptReproducible(rec, has_pre_iov_clamp)},
+      {"algo_config_sha256",
+       algo_sha.size() == 64U ? algo_sha : muon::edm::ComputeSha256Hex("default")},
+  };
+}
+
+bool CheckEdmFromProvenanceContinuity(const std::string& upstream_prov_json,
+                                      const muon::conditions::v3::ConditionsReceipt& cur_rec,
+                                      std::string& error_out) {
+  if (upstream_prov_json.empty()) {
+    return true;
+  }
+  try {
+    const auto up = nlohmann::json::parse(upstream_prov_json);
+    if (!up.contains("layers") || !up["layers"].is_object()) {
+      return true;
+    }
+    const auto& layers = up["layers"];
+    const nlohmann::json* up_layer = nullptr;
+    if (layers.contains("L1_preprocess") && layers["L1_preprocess"].is_object()) {
+      up_layer = &layers["L1_preprocess"];
+    } else if (layers.contains("L2_recon") && layers["L2_recon"].is_object()) {
+      up_layer = &layers["L2_recon"];
+    }
+    if (up_layer == nullptr || !up_layer->contains("receipts") ||
+        !(*up_layer)["receipts"].is_array()) {
+      return true;
+    }
+    std::map<std::string, const muon::conditions::v3::ConditionResolutionEntry*> cur_by_type;
+    for (const auto& ce : cur_rec.entries) {
+      cur_by_type[ce.condition_type] = &ce;
+    }
+    for (const auto& ur : (*up_layer)["receipts"]) {
+      if (!ur.is_object() || !ur.contains("condition_type")) {
+        continue;
+      }
+      const std::string ctype = ur["condition_type"].get<std::string>();
+      const auto it = cur_by_type.find(ctype);
+      if (it == cur_by_type.end()) {
+        error_out = "--from provenance continuity mismatch: upstream .edm used condition_type '" +
+                    ctype + "' which is missing from active conditions";
+        return false;
+      }
+      const auto* ce = it->second;
+      if (ur.contains("authority_status") &&
+          ur["authority_status"].get<std::string>() !=
+              muon::conditions::v3::ToString(ce->authority_status)) {
+        error_out = "--from provenance continuity mismatch on '" + ctype +
+                    "': authority_status differs (" +
+                    ur["authority_status"].get<std::string>() + " vs " +
+                    muon::conditions::v3::ToString(ce->authority_status) + ")";
+        return false;
+      }
+      if (ur.contains("payload_sha256s") && ur["payload_sha256s"].is_array()) {
+        const auto up_shas = ur["payload_sha256s"].get<std::vector<std::string>>();
+        if (up_shas != ce->payload_sha256s) {
+          error_out = "--from provenance continuity mismatch on '" + ctype +
+                      "': payload_sha256s differ between upstream .edm and current conditions";
+          return false;
+        }
+      }
+    }
+    return true;
+  } catch (const std::exception& ex) {
+    error_out = std::string("--from failed parsing upstream provenance JSON: ") + ex.what();
+    return false;
+  }
+}
+
+std::string FileSha256HexSafe(const std::string& path) {
+  if (path.empty()) {
+    return {};
+  }
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    return {};
+  }
+  std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  return muon::edm::ComputeSha256Hex(data);
+}
+
+std::string BuildPipelineProvenanceV1Json(
+    const PipelineConfig& cfg,
+    const std::unordered_map<std::string, std::shared_ptr<IDataSource>>& sources,
+    const muon::conditions::v3::ConditionsReceipt& receipt,
+    bool has_pre_iov_clamp,
+    bool has_l1_stage,
+    bool has_l2_stage,
+    const std::string& l1_sha,
+    const std::string& l2_sha,
+    const std::string& upstream_prov_json,
+    const std::vector<muon::conditions::v3::ExposureEpochSummary>& epochs) {
+  nlohmann::json root = {
+      {"schema", muon::conditions::v3::kProvenanceSchemaV1},
+      {"layers", nlohmann::json::object()},
+  };
+  nlohmann::json up_doc;
+  bool has_up = false;
+  if (!upstream_prov_json.empty()) {
+    try {
+      up_doc = nlohmann::json::parse(upstream_prov_json);
+      has_up = up_doc.is_object();
+    } catch (...) {
+      has_up = false;
+    }
+  }
+
+  // L0_acquisition
+  if (has_up && up_doc.contains("layers") && up_doc["layers"].contains("L0_acquisition")) {
+    root["layers"]["L0_acquisition"] = up_doc["layers"]["L0_acquisition"];
+  } else {
+    std::string run_id = cfg.conditions.run_id;
+    if (run_id.empty()) {
+      run_id = cfg.name.empty() ? "offline-run" : cfg.name;
+    }
+    nlohmann::json segs = nlohmann::json::array();
+    for (const auto& s : cfg.sources) {
+      std::string spath = s.path;
+      if (spath.empty()) {
+        const auto sit = sources.find(s.id);
+        if (sit != sources.end() && sit->second) {
+          spath = sit->second->SourcePath();
+        }
+      }
+      if (!spath.empty()) {
+        const std::string sha = FileSha256HexSafe(spath);
+        if (sha.size() == 64U) {
+          segs.push_back(nlohmann::json{{"path", spath}, {"sha256", sha}});
+        } else {
+          segs.push_back(spath);
+        }
+      }
+    }
+    root["layers"]["L0_acquisition"] = nlohmann::json{
+        {"run_id", run_id},
+        {"segment_files", std::move(segs)},
+    };
+  }
+
+  // L1_preprocess
+  if (has_up && !has_l1_stage && up_doc.contains("layers") &&
+      up_doc["layers"].contains("L1_preprocess")) {
+    root["layers"]["L1_preprocess"] = up_doc["layers"]["L1_preprocess"];
+  } else if (has_l1_stage || !has_l2_stage) {
+    root["layers"]["L1_preprocess"] = BuildProcessingLayerJson(receipt, has_pre_iov_clamp, l1_sha);
+  }
+
+  // L2_recon
+  if (has_l2_stage) {
+    root["layers"]["L2_recon"] = BuildProcessingLayerJson(receipt, has_pre_iov_clamp, l2_sha);
+  }
+
+  // exposure_epochs
+  nlohmann::json ep_arr = nlohmann::json::array();
+  for (const auto& ep : epochs) {
+    nlohmann::json views_arr = nlohmann::json::array();
+    for (const auto& vs : ep.acceptance_state.view_states) {
+      views_arr.push_back(nlohmann::json{
+          {"chamber_id", vs.chamber_id},
+          {"view_id", vs.view_id},
+          {"view_efficiency", vs.view_efficiency},
+          {"relative_gain_scale", vs.relative_gain_scale},
+          {"total_channels", vs.total_channels},
+          {"active_channels", vs.active_channels},
+          {"active_channel_mask", vs.active_channel_mask},
+      });
+    }
+    nlohmann::json acc_state = {
+        {"model_id", ep.acceptance_state.model_id.empty() ? ep.acceptance_model
+                                                          : ep.acceptance_state.model_id},
+        {"view_states", std::move(views_arr)},
+    };
+    const std::string digest = (ep.slice_digest_sha256.size() == 64U)
+                                   ? ep.slice_digest_sha256
+                                   : muon::edm::ComputeSha256Hex(ep.slice_digest_sha256);
+    ep_arr.push_back(nlohmann::json{
+        {"epoch_idx", ep.epoch_idx},
+        {"valid_from_utc_ns", std::max<std::int64_t>(0, ep.valid_from_utc_ns)},
+        {"valid_to_utc_ns", std::max<std::int64_t>(0, ep.valid_to_utc_ns)},
+        {"valid_live_seconds", std::max(0.0, ep.valid_live_seconds)},
+        {"daq_deadtime_seconds", std::max(0.0, ep.daq_deadtime_seconds)},
+        {"slice_digest_sha256", digest},
+        {"T_level_from_det",
+         {{"q_xyzw", ep.T_level_from_det.q_xyzw}, {"t_m", ep.T_level_from_det.t_m}}},
+        {"T_site_from_det",
+         {{"q_xyzw", ep.T_site_from_det.q_xyzw}, {"t_m", ep.T_site_from_det.t_m}}},
+        {"acceptance_model",
+         ep.acceptance_model.empty() ? "planar.acceptance.v1" : ep.acceptance_model},
+        {"acceptance_state", std::move(acc_state)},
+    });
+  }
+  root["exposure_epochs"] = std::move(ep_arr);
+  return root.dump(2);
+}
+
 }  // namespace
 
 bool CompiledPipeline::Run(std::string& error_out) {
   if (impl_->config.sources.empty()) {
     error_out = "Pipeline has no configured sources";
     return false;
+  }
+
+  // Reset exposure epochs cleanly per Run().
+  {
+    std::lock_guard<std::mutex> elk(impl_->epoch_mu);
+    impl_->exposure_epochs.clear();
+    impl_->last_regime_key.clear();
+    impl_->has_pre_iov_clamp = false;
   }
 
   // Open all sources before entering TBB graph.
@@ -828,6 +1219,11 @@ bool CompiledPipeline::Run(std::string& error_out) {
     }
   }
 
+  if (!impl_->provider) {
+    error_out = "CompiledPipeline has no ConditionsProvider";
+    return false;
+  }
+
   const std::size_t max_inflight = std::max<std::size_t>(1U, impl_->config.max_inflight);
   const std::size_t readout_cap =
       std::max<std::size_t>(impl_->config.readout_depot_capacity, max_inflight + 2U);
@@ -841,11 +1237,11 @@ bool CompiledPipeline::Run(std::string& error_out) {
     std::string id;
     bool loop{false};
     std::shared_ptr<IDataSource> source;
-    std::unique_ptr<muon::edm::FrameDepot> depot;
+    muon::edm::FrameDepot* depot{nullptr};
+    std::atomic<bool>* stop_flag{nullptr};
     std::unique_ptr<tbb::flow::input_node<muon::edm::FrameLease>> input;
     std::unique_ptr<tbb::flow::limiter_node<muon::edm::FrameLease>> limiter;
     std::unique_ptr<tbb::flow::broadcast_node<muon::edm::FrameLease>> bcast;
-    std::atomic<bool> stop_flag{false};
   };
 
   struct StageRuntime {
@@ -862,6 +1258,8 @@ bool CompiledPipeline::Run(std::string& error_out) {
     std::unique_ptr<
         tbb::flow::function_node<muon::edm::FrameLease, tbb::flow::continue_msg, tbb::flow::lightweight>>
         tap_lightweight;
+    std::shared_ptr<const void> last_slice_opaque;
+    std::uint32_t last_epoch_idx{0U};
   };
 
   struct SinkRuntime {
@@ -925,21 +1323,31 @@ bool CompiledPipeline::Run(std::string& error_out) {
     }
   }
 
-  // Scope ensures TBB graph and all node buffers destruct cleanly before DepotStats / closing.
-  std::vector<std::unique_ptr<SourceRuntime>> src_runtimes;
-  std::unordered_map<std::string, SourceRuntime*> src_by_id;
+  std::vector<std::unique_ptr<muon::edm::FrameDepot>> readout_depots;
+  std::vector<std::unique_ptr<std::atomic<bool>>> source_stop_flags;
+  readout_depots.reserve(impl_->config.sources.size());
+  source_stop_flags.reserve(impl_->config.sources.size());
+  for (const auto& src_spec : impl_->config.sources) {
+    const bool join_paced = join_paced_loop_sources.count(src_spec.id) > 0U;
+    const std::size_t src_cap = join_paced ? std::max(readout_cap, event_cap + 8U) : readout_cap;
+    readout_depots.push_back(std::make_unique<muon::edm::FrameDepot>(
+        src_cap, impl_->schema, muon::edm::DepotKind::kReadout));
+    source_stop_flags.push_back(std::make_unique<std::atomic<bool>>(false));
+  }
 
   auto record_error = [&](const std::string& msg) {
     if (!failed.exchange(true, std::memory_order_acq_rel)) {
       std::lock_guard<std::mutex> lock(err_mu);
       runtime_err = msg;
     }
-    for (auto& sr : src_runtimes) {
-      if (sr) {
-        sr->stop_flag.store(true, std::memory_order_release);
-        if (sr->depot) {
-          sr->depot->NotifyWaiters();
-        }
+    for (auto& sf : source_stop_flags) {
+      if (sf) {
+        sf->store(true, std::memory_order_release);
+      }
+    }
+    for (auto& rd : readout_depots) {
+      if (rd) {
+        rd->NotifyWaiters();
       }
     }
   };
@@ -956,7 +1364,7 @@ bool CompiledPipeline::Run(std::string& error_out) {
     explicit ActiveDepotsGuard(CompiledPipeline::Impl* p) : impl(p) {}
     ~ActiveDepotsGuard() { FinalizeAndDetach(); }
 
-    void Attach(const std::vector<std::unique_ptr<SourceRuntime>>& srcs,
+    void Attach(const std::vector<std::unique_ptr<muon::edm::FrameDepot>>& rdepots,
                 const muon::edm::FrameDepot* ev_depot,
                 const muon::edm::FrameDepot* j_depot) {
       if (impl == nullptr) {
@@ -964,10 +1372,10 @@ bool CompiledPipeline::Run(std::string& error_out) {
       }
       std::lock_guard<std::mutex> lock(impl->depot_mu);
       impl->active_readout_depots.clear();
-      impl->active_readout_depots.reserve(srcs.size());
-      for (const auto& sr : srcs) {
-        if (sr && sr->depot) {
-          impl->active_readout_depots.push_back(sr->depot.get());
+      impl->active_readout_depots.reserve(rdepots.size());
+      for (const auto& rd : rdepots) {
+        if (rd) {
+          impl->active_readout_depots.push_back(rd.get());
         }
       }
       impl->active_event_depots.clear();
@@ -993,21 +1401,28 @@ bool CompiledPipeline::Run(std::string& error_out) {
     }
   } depots_guard(impl_.get());
 
+  depots_guard.Attach(readout_depots, event_depot.get(), join_depot.get());
+
+  // CRITICAL: Declare `tbb::flow::graph graph;` BEFORE `src_runtimes`, `stage_runtimes`,
+  // `sink_runtimes`, and `producers` so all `graph_node`s destruct before `graph` (~graph_node
+  // ASan stack-use-after-scope fix), while depots outlive the entire graph block.
   {
     tbb::flow::graph graph;
+    std::vector<std::unique_ptr<SourceRuntime>> src_runtimes;
+    std::unordered_map<std::string, SourceRuntime*> src_by_id;
     std::unordered_map<std::string, tbb::flow::broadcast_node<muon::edm::FrameLease>*> producers;
 
     // 1. Build sources (input_node -> limiter_node -> broadcast_node; join-paced loops omit input_node).
     src_runtimes.reserve(impl_->config.sources.size());
-    for (const auto& src_spec : impl_->config.sources) {
+    for (std::size_t sidx = 0; sidx < impl_->config.sources.size(); ++sidx) {
+      const auto& src_spec = impl_->config.sources[sidx];
       auto sr = std::make_unique<SourceRuntime>();
       sr->id = src_spec.id;
       sr->loop = src_spec.loop;
       sr->source = impl_->sources[src_spec.id];
       const bool join_paced = join_paced_loop_sources.count(src_spec.id) > 0U;
-      const std::size_t src_cap = join_paced ? std::max(readout_cap, event_cap + 8U) : readout_cap;
-      sr->depot = std::make_unique<muon::edm::FrameDepot>(
-          src_cap, impl_->schema, muon::edm::DepotKind::kReadout);
+      sr->depot = readout_depots[sidx].get();
+      sr->stop_flag = source_stop_flags[sidx].get();
       sr->bcast = std::make_unique<tbb::flow::broadcast_node<muon::edm::FrameLease>>(graph);
 
       if (!join_paced) {
@@ -1032,7 +1447,7 @@ bool CompiledPipeline::Run(std::string& error_out) {
                   return {};
                 }
               }
-              muon::edm::FrameLease lease = sr_raw->depot->AcquireBlocking(&sr_raw->stop_flag);
+              muon::edm::FrameLease lease = sr_raw->depot->AcquireBlocking(sr_raw->stop_flag);
               if (!lease.valid()) {
                 fc.stop();
                 return {};
@@ -1062,6 +1477,33 @@ bool CompiledPipeline::Run(std::string& error_out) {
               if (!impl_->conditions.run_id.empty()) {
                 lease->set_run_id(impl_->conditions.run_id);
               }
+              if (HasConfiguredConditionsSource(impl_->conditions.binding) ||
+                  impl_->conditions.binding.spec.defaults.missing_policy ==
+                      muon::conditions::v3::MissingPolicy::kAllowSyntheticDefaults) {
+                const std::int64_t frame_ts_ns =
+                    static_cast<std::int64_t>(lease->timestamp_ns());
+                std::shared_ptr<const muon::conditions::v3::ConditionsSlice> slice;
+                std::string cond_err;
+                if (!impl_->provider->AcquireSlice(
+                        frame_ts_ns, slice, cond_err, impl_->conditions.tuning.pre_iov_grace_s)) {
+                  record_error("Conditions AcquireSlice failed at timestamp_ns=" +
+                               std::to_string(frame_ts_ns) + ": " + cond_err);
+                  fc.stop();
+                  return {};
+                }
+                lease->SetConditionsSliceOpaque(slice);
+                lease->set_exposure_epoch_idx(
+                    impl_->RegisterOrUpdateEpochLocked(slice, frame_ts_ns, frame_ts_ns));
+                if (slice) {
+                  std::lock_guard<std::mutex> rlk(impl_->receipt_mu);
+                  impl_->latest_receipt = slice->receipt;
+                }
+              } else {
+                const std::int64_t frame_ts_ns =
+                    static_cast<std::int64_t>(lease->timestamp_ns());
+                lease->set_exposure_epoch_idx(
+                    impl_->RegisterOrUpdateEpochLocked(nullptr, frame_ts_ns, frame_ts_ns));
+              }
               CommitAllStagedSlots(*lease);
               lease->FreezeHeader();
               if (!sr_raw->loop) {
@@ -1077,8 +1519,6 @@ bool CompiledPipeline::Run(std::string& error_out) {
       src_by_id[sr->id] = sr.get();
       src_runtimes.push_back(std::move(sr));
     }
-
-    depots_guard.Attach(src_runtimes, event_depot.get(), join_depot.get());
 
     // 2. Build compiled stage nodes + lightweight tap branches.
     std::vector<StageRuntime> stage_runtimes(impl_->stages.size());
@@ -1133,9 +1573,17 @@ bool CompiledPipeline::Run(std::string& error_out) {
                 return;
               }
               auto& stage_obj = *impl_->stages[idx];
+              if (in_lease->conditions_slice_opaque()) {
+                stage_runtimes[idx].last_slice_opaque = in_lease->conditions_slice_opaque();
+              }
+              stage_runtimes[idx].last_epoch_idx = in_lease->exposure_epoch_idx();
+              const auto slice_ref =
+                  std::static_pointer_cast<const muon::conditions::v3::ConditionsSlice>(
+                      in_lease->conditions_slice_opaque());
               const auto t0 = std::chrono::steady_clock::now();
               StageExecContext ctx;
               ctx.conditions = &impl_->conditions;
+              ctx.slice = slice_ref.get();
               ctx.schema = &impl_->schema;
               ctx.event_depot = event_depot.get();
               ctx.metrics = stage_obj.metrics.get();
@@ -1147,6 +1595,10 @@ bool CompiledPipeline::Run(std::string& error_out) {
               ctx.window_emit = [&](muon::edm::FrameLease out_l) {
                 if (!out_l.valid() || failed.load(std::memory_order_acquire)) {
                   return;
+                }
+                if (!out_l->conditions_slice_opaque()) {
+                  out_l->SetConditionsSliceOpaque(stage_runtimes[idx].last_slice_opaque);
+                  out_l->set_exposure_epoch_idx(stage_runtimes[idx].last_epoch_idx);
                 }
                 CommitAllStagedSlots(*out_l);
                 out_l->FreezeHeader();
@@ -1165,6 +1617,10 @@ bool CompiledPipeline::Run(std::string& error_out) {
               if (ok) {
                 for (auto& out_l : produced) {
                   if (out_l.valid()) {
+                    if (!out_l->conditions_slice_opaque()) {
+                      out_l->SetConditionsSliceOpaque(stage_runtimes[idx].last_slice_opaque);
+                      out_l->set_exposure_epoch_idx(stage_runtimes[idx].last_epoch_idx);
+                    }
                     CommitAllStagedSlots(*out_l);
                     out_l->FreezeHeader();
                     r_out += CountAndRecordSlotsRows(
@@ -1203,9 +1659,17 @@ bool CompiledPipeline::Run(std::string& error_out) {
                 return;
               }
               auto& stage_obj = *impl_->stages[idx];
+              if (in_lease->conditions_slice_opaque()) {
+                stage_runtimes[idx].last_slice_opaque = in_lease->conditions_slice_opaque();
+              }
+              stage_runtimes[idx].last_epoch_idx = in_lease->exposure_epoch_idx();
+              const auto slice_ref =
+                  std::static_pointer_cast<const muon::conditions::v3::ConditionsSlice>(
+                      in_lease->conditions_slice_opaque());
               const auto t0 = std::chrono::steady_clock::now();
               StageExecContext ctx;
               ctx.conditions = &impl_->conditions;
+              ctx.slice = slice_ref.get();
               ctx.schema = &impl_->schema;
               ctx.event_depot = event_depot.get();
               ctx.metrics = stage_obj.metrics.get();
@@ -1251,9 +1715,15 @@ bool CompiledPipeline::Run(std::string& error_out) {
             return {};
           }
           auto& stage_obj = *impl_->stages[idx];
+          std::shared_ptr<const muon::conditions::v3::ConditionsSlice> join_slice;
+          if (!inputs.empty() && inputs[0].valid()) {
+            join_slice = std::static_pointer_cast<const muon::conditions::v3::ConditionsSlice>(
+                inputs[0]->conditions_slice_opaque());
+          }
           const auto t0 = std::chrono::steady_clock::now();
           StageExecContext ctx;
           ctx.conditions = &impl_->conditions;
+          ctx.slice = join_slice.get();
           ctx.schema = &impl_->schema;
           ctx.event_depot = event_depot.get();
           ctx.join_depot = join_depot.get();
@@ -1275,6 +1745,10 @@ bool CompiledPipeline::Run(std::string& error_out) {
               stage_obj.stage->SupportsMultiFrameJoin()) {
             ok = stage_obj.stage->ProcessJoin(inputs, out_lease, ctx, err);
             if (ok && out_lease.valid()) {
+              if (!out_lease->conditions_slice_opaque() && !inputs.empty() && inputs[0].valid()) {
+                out_lease->SetConditionsSliceOpaque(inputs[0]->conditions_slice_opaque());
+                out_lease->set_exposure_epoch_idx(inputs[0]->exposure_epoch_idx());
+              }
               CommitAllStagedSlots(*out_lease);
               out_lease->FreezeHeader();
             }
@@ -1362,7 +1836,7 @@ bool CompiledPipeline::Run(std::string& error_out) {
                 const std::uint64_t join_key = stage_raw->ExtractJoinKey(f0, 0U);
                 for (SourceRuntime* aux_sr : paced_sources) {
                   muon::edm::FrameLease aux_lease =
-                      aux_sr->depot->AcquireBlocking(&aux_sr->stop_flag);
+                      aux_sr->depot->AcquireBlocking(aux_sr->stop_flag);
                   if (!aux_lease.valid()) {
                     return {};
                   }
@@ -1384,6 +1858,22 @@ bool CompiledPipeline::Run(std::string& error_out) {
                     aux_lease->set_timestamp_ns(f0->timestamp_ns());
                   }
                   aux_lease->set_run_id(impl_->conditions.run_id);
+                  if (HasConfiguredConditionsSource(impl_->conditions.binding) ||
+                      impl_->conditions.binding.spec.defaults.missing_policy ==
+                          muon::conditions::v3::MissingPolicy::kAllowSyntheticDefaults) {
+                    const std::int64_t aux_ts_ns =
+                        static_cast<std::int64_t>(aux_lease->timestamp_ns());
+                    std::shared_ptr<const muon::conditions::v3::ConditionsSlice> slice;
+                    std::string cond_err;
+                    if (!impl_->provider->AcquireSlice(
+                            aux_ts_ns, slice, cond_err,
+                            impl_->conditions.tuning.pre_iov_grace_s)) {
+                      record_error("Conditions AcquireSlice failed on aux source at timestamp_ns=" +
+                                   std::to_string(aux_ts_ns) + ": " + cond_err);
+                      return {};
+                    }
+                    aux_lease->SetConditionsSliceOpaque(slice);
+                  }
                   CommitAllStagedSlots(*aux_lease);
                   aux_lease->FreezeHeader();
                   aux_sr->bcast->try_put(std::move(aux_lease));
@@ -1406,9 +1896,13 @@ bool CompiledPipeline::Run(std::string& error_out) {
                     return {};
                   }
                   auto& stage_obj = *impl_->stages[idx];
+                  const auto slice_ref =
+                      std::static_pointer_cast<const muon::conditions::v3::ConditionsSlice>(
+                          lease->conditions_slice_opaque());
                   const auto t0 = std::chrono::steady_clock::now();
                   StageExecContext ctx;
                   ctx.conditions = &impl_->conditions;
+                  ctx.slice = slice_ref.get();
                   ctx.schema = &impl_->schema;
                   ctx.event_depot = event_depot.get();
                   ctx.metrics = stage_obj.metrics.get();
@@ -1469,6 +1963,20 @@ bool CompiledPipeline::Run(std::string& error_out) {
               return tbb::flow::continue_msg{};
             }
             std::string err;
+            const auto ev_slot = impl_->schema.FindSlot("events");
+            if (ev_slot != muon::edm::kInvalidSlotId && lease->SlotWritten(ev_slot)) {
+              const auto& evs = lease->ConstColumn<muon::edm::EventHeader>(ev_slot);
+              std::int64_t tmin = static_cast<std::int64_t>(lease->timestamp_ns());
+              std::int64_t tmax = tmin;
+              for (const auto& ev : evs.rows()) {
+                if (ev.t0_ns > 0U) {
+                  const auto ets = static_cast<std::int64_t>(ev.t0_ns);
+                  if (tmin == 0 || ets < tmin) tmin = ets;
+                  if (ets > tmax) tmax = ets;
+                }
+              }
+              impl_->UpdateEpochBoundsLocked(lease->exposure_epoch_idx(), tmin, tmax);
+            }
             std::lock_guard<std::mutex> lock(*sink_mu);
             if (!sink->Consume(*lease, err)) {
               record_error("Sink '" + std::string(sink->Name()) + "' failed: " + err);
@@ -1515,8 +2023,14 @@ bool CompiledPipeline::Run(std::string& error_out) {
       for (std::size_t idx = 0; idx < impl_->stages.size() && !failed.load(); ++idx) {
         auto& cs = *impl_->stages[idx];
         auto& rt = stage_runtimes[idx];
+        const auto phase2_slice =
+            rt.last_slice_opaque
+                ? std::static_pointer_cast<const muon::conditions::v3::ConditionsSlice>(
+                      rt.last_slice_opaque)
+                : impl_->initial_slice;
         StageExecContext ctx;
         ctx.conditions = &impl_->conditions;
+        ctx.slice = phase2_slice.get();
         ctx.schema = &impl_->schema;
         ctx.event_depot = event_depot.get();
         ctx.metrics = cs.metrics.get();
@@ -1530,6 +2044,11 @@ bool CompiledPipeline::Run(std::string& error_out) {
           ctx.window_emit = [&](muon::edm::FrameLease fl) {
             if (!fl.valid()) {
               return;
+            }
+            if (!fl->conditions_slice_opaque()) {
+              fl->SetConditionsSliceOpaque(
+                  rt.last_slice_opaque ? rt.last_slice_opaque : impl_->initial_slice);
+              fl->set_exposure_epoch_idx(rt.last_epoch_idx);
             }
             CommitAllStagedSlots(*fl);
             fl->FreezeHeader();
@@ -1559,6 +2078,11 @@ bool CompiledPipeline::Run(std::string& error_out) {
           }
           for (auto& fl : flushed) {
             if (fl.valid()) {
+              if (!fl->conditions_slice_opaque()) {
+                fl->SetConditionsSliceOpaque(
+                    rt.last_slice_opaque ? rt.last_slice_opaque : impl_->initial_slice);
+                fl->set_exposure_epoch_idx(rt.last_epoch_idx);
+              }
               CommitAllStagedSlots(*fl);
               fl->FreezeHeader();
               ++flushed_frames;
@@ -1591,6 +2115,11 @@ bool CompiledPipeline::Run(std::string& error_out) {
             break;
           }
           if (final_lease.valid()) {
+            if (!final_lease->conditions_slice_opaque()) {
+              final_lease->SetConditionsSliceOpaque(
+                  rt.last_slice_opaque ? rt.last_slice_opaque : impl_->initial_slice);
+              final_lease->set_exposure_epoch_idx(rt.last_epoch_idx);
+            }
             CommitAllStagedSlots(*final_lease);
             final_lease->FreezeHeader();
             const std::uint64_t final_rows =
@@ -1631,9 +2160,11 @@ bool CompiledPipeline::Run(std::string& error_out) {
 
     // Clear recycle callbacks before stack graph nodes go out of scope.
     for (auto& sr : src_runtimes) {
-      sr->depot->SetOnRecycle(nullptr);
+      if (sr && sr->depot) {
+        sr->depot->SetOnRecycle(nullptr);
+      }
     }
-  }  // flow::graph destroyed here -> every buffered FrameLease returned cleanly.
+  }  // nodes destruct before `graph` destructs, and depots outlive all nodes.
 
   // Synchronize final depot statistics (readout depots + event depot) & detach active pointers
   // before local runtime depots destruct, then emit telemetry snapshots.
@@ -1645,9 +2176,24 @@ bool CompiledPipeline::Run(std::string& error_out) {
     }
   }
 
-  for (auto& sr : src_runtimes) {
-    if (sr->source) {
-      sr->source->Close();
+  for (const auto& src_spec : impl_->config.sources) {
+    auto it = impl_->sources.find(src_spec.id);
+    if (it != impl_->sources.end() && it->second) {
+      it->second->Close();
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> rlk(impl_->receipt_mu);
+    std::lock_guard<std::mutex> elk(impl_->epoch_mu);
+    impl_->provenance_json = BuildPipelineProvenanceV1Json(
+        impl_->config, impl_->sources, impl_->latest_receipt, impl_->has_pre_iov_clamp,
+        impl_->has_l1_stage, impl_->has_l2_stage, impl_->algo_config_l1_sha,
+        impl_->algo_config_l2_sha, impl_->upstream_provenance_json, impl_->exposure_epochs);
+  }
+  for (auto& kv : impl_->sinks) {
+    if (kv.second) {
+      kv.second->SetProvenanceJson(impl_->provenance_json);
     }
   }
 
@@ -1726,77 +2272,135 @@ bool LoadPipelineConfigFromTomlString(std::string_view toml_text,
           }
         }
       }
+      if (auto v = (*pipe)["run_id"].value<std::string>()) {
+        cfg.conditions.run_id = *v;
+        cfg.conditions.binding.run_id = *v;
+      }
+
+      if (const auto* tun = (*pipe)["tuning"].as_table()) {
+        auto& t = cfg.tuning;
+        auto read_double = [](const toml::table& tb, std::string_view k, double& dst) {
+          if (auto dv = tb[k].value<double>()) {
+            dst = *dv;
+          } else if (auto iv = tb[k].value<std::int64_t>()) {
+            dst = static_cast<double>(*iv);
+          }
+        };
+        auto read_chambers = [](const toml::table& tb, std::string_view k,
+                                std::vector<std::int32_t>& dst) {
+          if (const auto* arr = tb[k].as_array()) {
+            dst.clear();
+            for (const auto& elem : *arr) {
+              if (auto iv = elem.value<std::int64_t>()) {
+                if (*iv >= 0) {
+                  dst.push_back(static_cast<std::int32_t>(*iv));
+                }
+              }
+            }
+          }
+        };
+        read_chambers(*tun, "dut_chambers", t.dut_chambers);
+        read_chambers(*tun, "dut_layers", t.dut_chambers);
+        read_chambers(*tun, "disabled_chambers", t.disabled_chambers);
+        read_chambers(*tun, "disabled_layers", t.disabled_chambers);
+        if (auto v = (*tun)["signal_polarity"].value<std::string>()) {
+          if (!ParseSignalPolarity(*v, t.signal_polarity)) {
+            error_out = "Unknown pipeline.tuning.signal_polarity '" + *v + "'";
+            return false;
+          }
+        }
+        read_double(*tun, "seed_sn", t.seed_sn);
+        read_double(*tun, "neighbor_sn", t.neighbor_sn);
+        read_double(*tun, "zero_suppress_sigma", t.zero_suppress_sigma);
+        read_double(*tun, "min_signal_adc", t.min_signal_adc);
+        read_double(*tun, "event_window_ns", t.event_window_ns);
+        read_double(*tun, "max_track_rmse_mm", t.max_track_rmse_mm);
+        read_double(*tun, "mcs_momentum_prior_gev", t.mcs_momentum_prior_gev);
+        if (auto v = (*tun)["scorer_mode"].value<std::string>()) t.scorer_mode = *v;
+        read_double(*tun, "scorer_threshold", t.scorer_threshold);
+        if (auto v = (*tun)["hot_mask_spec"].value<std::string>()) t.hot_mask_spec = *v;
+        if (auto v = (*tun)["hot_mask"].value<std::string>()) t.hot_mask_spec = *v;
+        read_double(*tun, "hot_strip_occupancy_limit", t.hot_strip_occupancy_limit);
+        t.hot_strip_occupancy_limit = std::max(0.0, t.hot_strip_occupancy_limit);
+        if (auto v = (*tun)["clip_box"].value<std::string>()) t.clip_box = *v;
+        read_double(*tun, "pre_iov_grace_s", t.pre_iov_grace_s);
+        t.pre_iov_grace_s = std::max(0.0, t.pre_iov_grace_s);
+        if (const auto* op = (*tun)["override_pose_deg"].as_array()) {
+          if (op->size() != 3U) {
+            error_out =
+                "pipeline.tuning.override_pose_deg must have exactly 3 numeric elements "
+                "[roll, pitch, yaw]";
+            return false;
+          }
+          for (std::size_t i = 0U; i < 3U; ++i) {
+            if (auto dv = (*op)[i].value<double>()) {
+              t.override_pose_deg[i] = *dv;
+            } else if (auto iv = (*op)[i].value<std::int64_t>()) {
+              t.override_pose_deg[i] = static_cast<double>(*iv);
+            } else {
+              error_out = "pipeline.tuning.override_pose_deg elements must be numeric";
+              return false;
+            }
+          }
+          t.has_override_pose_deg = true;
+        }
+      }
     }
 
     if (const auto* cond = tbl["conditions"].as_table()) {
       auto& c = cfg.conditions;
-      if (auto v = (*cond)["detector_model"].value<std::string>()) c.detector_model = *v;
-      if (auto v = (*cond)["site_config_dir"].value<std::string>()) c.site_config_dir = *v;
-      if (auto v = (*cond)["conditions_db"].value<std::string>()) c.conditions_db_path = *v;
-      if (auto v = (*cond)["campaign_json"].value<std::string>()) c.campaign_json_path = *v;
-      if (auto v = (*cond)["channel_map_dir"].value<std::string>()) c.channel_map_dir = *v;
-      if (auto v = (*cond)["pedestal_csv"].value<std::string>()) c.pedestal_csv_path = *v;
-      if (auto v = (*cond)["gain_csv"].value<std::string>()) c.gain_csv_path = *v;
-      if (auto v = (*cond)["geometry_json"].value<std::string>()) c.geometry_json_path = *v;
-      if (auto v = (*cond)["layer_tuning_json"].value<std::string>()) c.layer_tuning_json_path = *v;
-      if (auto v = (*cond)["run_id"].value<std::string>()) c.run_id = *v;
-      if (const auto* dl = (*cond)["dut_layers"].as_array()) {
-        c.dut_layers.clear();
-        for (const auto& elem : *dl) {
-          if (auto iv = elem.value<std::int64_t>()) {
-            if (*iv >= 0 && *iv < 16) {
-              c.dut_layers.push_back(static_cast<std::int8_t>(*iv));
-            }
-          }
+      if (auto v = (*cond)["run_id"].value<std::string>()) {
+        c.run_id = *v;
+        c.binding.run_id = *v;
+      }
+      if (auto v = (*cond)["mode"].value<std::string>()) {
+        if (*v == "live_wal" || *v == "kLiveWalWatch") {
+          c.binding.mode = muon::conditions::v3::ConditionsRuntimeMode::kLiveWalWatch;
         }
       }
-      if (const auto* dis = (*cond)["disabled_layers"].as_array()) {
-        c.disabled_layers.clear();
-        for (const auto& elem : *dis) {
-          if (auto iv = elem.value<std::int64_t>()) {
-            if (*iv >= 0 && *iv < 16) {
-              c.disabled_layers.push_back(static_cast<std::int8_t>(*iv));
-            }
+      if (auto v = (*cond)["station_id"].value<std::string>()) {
+        c.binding.station_id = *v;
+      }
+
+      const bool has_v3_binding = cond->contains("sources") || cond->contains("defaults") ||
+                                  cond->contains("bindings") || cond->contains("overrides");
+      if (has_v3_binding) {
+        toml::table clean_cond;
+        for (const char* k : {"sources", "defaults", "bindings", "overrides"}) {
+          if (const auto* n = cond->get(k)) {
+            clean_cond.insert_or_assign(k, *n);
           }
         }
-      }
-      if (auto v = (*cond)["hot_mask"].value<std::string>()) c.hot_mask_spec = *v;
-      if (auto v = (*cond)["hot_strip_occupancy_limit"].value<double>()) {
-        c.hot_strip_occupancy_limit = std::max(0.0, *v);
-      }
-      if (auto v = (*cond)["clip_box"].value<std::string>()) c.clip_box = *v;
-      if (const auto* mr = (*cond)["mount_rotation_deg"].as_array()) {
-        if (mr->size() != 3U) {
-          error_out = "conditions.mount_rotation_deg must have exactly 3 numeric elements [roll, pitch, yaw]";
+        toml::table wrapper;
+        wrapper.insert_or_assign("conditions", std::move(clean_cond));
+        std::ostringstream cond_oss;
+        cond_oss << wrapper;
+        const std::string saved_run_id = c.binding.run_id;
+        const std::string saved_station_id = c.binding.station_id;
+        const auto saved_mode = c.binding.mode;
+        if (!muon::conditions::v3::ParseConditionsBindingToml(
+                cond_oss.str(), c.binding, error_out)) {
           return false;
         }
-        std::array<double, 3> rot{0.0, 0.0, 0.0};
-        for (std::size_t i = 0U; i < 3U; ++i) {
-          if (auto dv = (*mr)[i].value<double>()) {
-            rot[i] = *dv;
-          } else if (auto iv = (*mr)[i].value<std::int64_t>()) {
-            rot[i] = static_cast<double>(*iv);
-          } else {
-            error_out = "conditions.mount_rotation_deg elements must be numeric";
-            return false;
-          }
+        if (c.binding.run_id.empty()) c.binding.run_id = saved_run_id;
+        if (c.binding.station_id.empty()) c.binding.station_id = saved_station_id;
+        if (saved_mode == muon::conditions::v3::ConditionsRuntimeMode::kLiveWalWatch) {
+          c.binding.mode = saved_mode;
         }
-        c.has_mount_rotation_deg = true;
-        c.mount_rotation_deg = rot;
-      }
-      if (auto v = (*cond)["signal_polarity"].value<std::string>()) {
-        if (!ParseSignalPolarity(*v, c.signal_polarity)) {
-          error_out = "Unknown conditions.signal_polarity '" + *v + "'";
-          return false;
+        ResolveBindingPaths(base_dir, c.binding);
+      } else {
+        if (auto v = (*cond)["conditions_db"].value<std::string>()) {
+          c.binding.db_path = ResolveConfigPath(base_dir, *v);
+        }
+        if (auto v = (*cond)["overlay_db"].value<std::string>()) {
+          c.binding.candidate_overlay_paths.push_back(ResolveConfigPath(base_dir, *v));
+        }
+        if (auto v = (*cond)["condition_set"].value<std::string>()) {
+          c.binding.spec.defaults.condition_set = *v;
         }
       }
-      if (auto v = (*cond)["seed_sn"].value<double>()) c.seed_sn = *v;
-      if (auto v = (*cond)["neighbor_sn"].value<double>()) c.neighbor_sn = *v;
-      if (auto v = (*cond)["zero_suppress_sigma"].value<double>()) c.zero_suppress_sigma = *v;
-      if (auto v = (*cond)["min_signal_adc"].value<double>()) c.min_signal_adc = *v;
-      if (auto v = (*cond)["event_window_ns"].value<double>()) c.event_window_ns = *v;
-      if (auto v = (*cond)["max_track_rmse_mm"].value<double>()) c.max_track_rmse_mm = *v;
     }
+    SyncTuningBundle(cfg);
 
     if (const auto* srcs = tbl["sources"].as_array()) {
       for (const auto& elem : *srcs) {
@@ -1911,12 +2515,21 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
   }
   if (opts.override_conditions.has_value()) {
     cfg.conditions = *opts.override_conditions;
+    cfg.tuning = cfg.conditions.tuning;
   }
+  if (opts.override_conditions_binding.has_value()) {
+    cfg.conditions.binding = *opts.override_conditions_binding;
+  }
+  if (opts.override_tuning.has_value()) {
+    cfg.tuning = *opts.override_tuning;
+  }
+  SyncTuningBundle(cfg);
   if (cfg.sources.empty()) {
     cfg.sources.push_back(SourceSpec{});
   }
 
-  // Load configured and CLI-specified plugins.
+  // Load configured and CLI-specified `.so` plugins (kPipelineStage / kConditionType /
+  // kConditionDerivation / kAcceptanceModel) BEFORE ConditionsProvider::Open().
   auto& reg = StageRegistry::Instance();
   for (const auto& p : cfg.plugins) {
     if (!reg.LoadPlugin(p, error_out)) {
@@ -2113,8 +2726,75 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
   compiled->impl_->config = cfg;
   compiled->impl_->keep_stages = opts.keep_stages;
   compiled->impl_->conditions = cfg.conditions;
-  if (!ResolveConditions(cfg, compiled->impl_->conditions, error_out)) {
+  for (std::size_t i = 0U; i < cfg.stages.size(); ++i) {
+    if (!keep_mask[i]) {
+      continue;
+    }
+    if (IsL1PreprocessStageType(cfg.stages[i].type)) {
+      compiled->impl_->has_l1_stage = true;
+    } else {
+      compiled->impl_->has_l2_stage = true;
+    }
+  }
+  compiled->impl_->algo_config_l1_sha = ComputeLayerAlgoConfigSha256(cfg, keep_mask, true);
+  compiled->impl_->algo_config_l2_sha = ComputeLayerAlgoConfigSha256(cfg, keep_mask, false);
+  ResolveBindingPaths(cfg.base_dir, compiled->impl_->conditions.binding);
+
+  if ((!compiled->impl_->conditions.binding.db_path.has_value() ||
+       compiled->impl_->conditions.binding.db_path->empty()) &&
+      (!compiled->impl_->conditions.binding.package_dir.has_value() ||
+       compiled->impl_->conditions.binding.package_dir->empty()) &&
+      (!compiled->impl_->conditions.binding.mcap_bundle_zstd_bytes.has_value() ||
+       compiled->impl_->conditions.binding.mcap_bundle_zstd_bytes->empty())) {
+    for (const auto& kv : opts.preattached_sources) {
+      if (kv.second) {
+        const auto bundle = kv.second->EmbeddedConditionsBundleZstd();
+        if (bundle.has_value() && !bundle->empty()) {
+          compiled->impl_->conditions.binding.mcap_bundle_zstd_bytes = *bundle;
+          compiled->impl_->conditions.binding.spec.sources.erase("base");
+          break;
+        }
+      }
+    }
+  }
+
+  if (!muon::conditions::v3::ConditionsProvider::Open(
+          compiled->impl_->conditions.binding, compiled->impl_->provider, error_out)) {
+    error_out = "ConditionsProvider::Open failed: " + error_out;
     return false;
+  }
+
+  if (HasConfiguredConditionsSource(compiled->impl_->conditions.binding) ||
+      compiled->impl_->conditions.binding.spec.defaults.missing_policy ==
+          muon::conditions::v3::MissingPolicy::kAllowSyntheticDefaults) {
+    std::int64_t probe_ts_ns = 0;
+    if (opts.resume_source) {
+      const std::string up_prov = opts.resume_source->SourceProvenanceJson();
+      if (!up_prov.empty()) {
+        try {
+          const auto upj = nlohmann::json::parse(up_prov);
+          if (upj.contains("exposure_epochs") && upj["exposure_epochs"].is_array() &&
+              !upj["exposure_epochs"].empty()) {
+            const auto& ep0 = upj["exposure_epochs"][0];
+            if (ep0.contains("valid_from_utc_ns")) {
+              probe_ts_ns = ep0["valid_from_utc_ns"].get<std::int64_t>();
+            }
+          }
+        } catch (...) {
+        }
+      }
+    }
+    std::shared_ptr<const muon::conditions::v3::ConditionsSlice> init_slice;
+    std::string probe_err;
+    if (compiled->impl_->provider->AcquireSlice(
+            probe_ts_ns, init_slice, probe_err,
+            compiled->impl_->conditions.tuning.pre_iov_grace_s)) {
+      compiled->impl_->initial_slice = init_slice;
+      compiled->impl_->conditions.initial_slice = init_slice;
+      if (init_slice) {
+        compiled->impl_->latest_receipt = init_slice->receipt;
+      }
+    }
   }
 
   auto& schema = compiled->impl_->schema;
@@ -2124,6 +2804,16 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
     if (opts.resume_source) {
       if (!opts.resume_source->DeclareOutputColumns(schema, cfg.sources[0].id, error_out)) {
         return false;
+      }
+      const std::string up_prov = opts.resume_source->SourceProvenanceJson();
+      if (!up_prov.empty()) {
+        compiled->impl_->upstream_provenance_json = up_prov;
+        if (!opts.allow_provenance_mismatch) {
+          if (!CheckEdmFromProvenanceContinuity(up_prov, compiled->impl_->latest_receipt,
+                                                error_out)) {
+            return false;
+          }
+        }
       }
       compiled->impl_->sources[cfg.sources[0].id] = opts.resume_source;
     }

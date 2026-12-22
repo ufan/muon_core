@@ -186,14 +186,14 @@ class ConditionTypeRegistry {
   ConditionTypeRegistry();
 
   mutable std::mutex mu_{};
-  std::unordered_map<std::string, std::shared_ptr<const IConditionCodec>> codecs_{};
-  std::unordered_map<std::string, std::shared_ptr<const IConditionDerivation>> derivations_{};
-  std::unordered_map<std::string, CondSlotId> type_to_slot_{};
-  std::vector<std::string> slot_to_type_{};
   muon::component::ComponentRegistry<IConditionCodec> codec_components_{
       muon::component::ComponentKind::kConditionType};
   muon::component::ComponentRegistry<IConditionDerivation> derivation_components_{
       muon::component::ComponentKind::kConditionDerivation};
+  std::unordered_map<std::string, std::shared_ptr<const IConditionCodec>> codecs_{};
+  std::unordered_map<std::string, std::shared_ptr<const IConditionDerivation>> derivations_{};
+  std::unordered_map<std::string, CondSlotId> type_to_slot_{};
+  std::vector<std::string> slot_to_type_{};
 };
 
 }  // namespace muon::conditions::v3

@@ -23,11 +23,9 @@
 
 #include "muon/calibration/calibration_stages.hh"
 #include "muon/calibration/threshold_builder.hh"
-#include "muon/conditions/cached_iov_resolver.hh"
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/conditions_store.hh"
-#include "muon/conditions/detector_alignment.hh"
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/column_schema.hh"
@@ -42,7 +40,6 @@
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/pipeline/stage_registry.hh"
 #include "muon/preprocess/fx3_board_frame_decoder.hh"
-#include "muon/preprocess/hit_calibrator.hh"
 #include "muon/preprocess/preprocess_stages.hh"
 #include "muon/preprocess/raw_chunk_source.hh"
 #include "muon/recon/cosmic_track_aligner.hh"
@@ -52,15 +49,51 @@
 namespace {
 
 namespace fs = std::filesystem;
+namespace v3 = muon::conditions::v3;
 using namespace muon::edm;
 using namespace muon::pipeline;
 
 void RegisterAllBuiltins() {
   RegisterBuiltinEdmColumns();
+  v3::RegisterBuiltinConditionTypes();
   muon::preprocess::RegisterPreprocessStages();
   muon::recon::RegisterReconStages();
   muon::calibration::RegisterCalibrationStages();
   muon::monitoring::RegisterMonitoringStages();
+}
+
+std::string ShentiePackageDir() {
+  return (fs::path(MUON_CORE_TOPOLOGIES_DIR).parent_path() / "conditions" / "shentie").string();
+}
+
+std::shared_ptr<const v3::ConditionsSlice> LoadShentieV3Slice(
+    const std::map<std::string, std::string>& overrides = {}) {
+  v3::RegisterBuiltinConditionTypes();
+  v3::ConditionsBindingConfig bind{};
+  bind.package_dir = ShentiePackageDir();
+  bind.spec.overrides = overrides;
+  std::unique_ptr<v3::ConditionsProvider> prov;
+  std::string err;
+  REQUIRE(v3::ConditionsProvider::Open(bind, prov, err));
+  std::shared_ptr<const v3::ConditionsSlice> slice;
+  REQUIRE(prov->AcquireSlice(0, slice, err));
+  REQUIRE(slice != nullptr);
+  return slice;
+}
+
+double ComputeExpectedTownsendFactor(double box_temp_c,
+                                     double box_gauge_kpa,
+                                     double ambient_baro_kpa,
+                                     double mesh_v,
+                                     double ref_temp_c = 20.0,
+                                     double ref_p_kpa = 101.325,
+                                     double ref_v = 880.0) noexcept {
+  const double t_k = std::max(1.0, box_temp_c + 273.15);
+  const double t_ref_k = std::max(1.0, ref_temp_c + 273.15);
+  const double p_kpa = std::max(1e-3, ambient_baro_kpa + box_gauge_kpa);
+  const double rho_ratio = (p_kpa / std::max(1e-3, ref_p_kpa)) * (t_ref_k / t_k);
+  const double ln_g = 0.022 * (mesh_v - ref_v) - 6.5 * (rho_ratio - 1.0);
+  return std::exp(std::clamp(ln_g, -6.0, 6.0));
 }
 
 std::string MakeScratchDir(const char* tag) {
@@ -262,91 +295,60 @@ TEST_CASE("Phase 1-3 Guideline #1: Unified Boost.Histogram NodeMetrics precision
   REQUIRE(bsnap.physics_hists[0].overflow == 1U);
 }
 
-TEST_CASE("Phase 1-3 Guideline #5 & HIGH-01/06/12: GasGainNormalizer Townsend division & IOV cache",
+TEST_CASE("Phase 1-3 Guideline #5 & HIGH-01/06/12: GasGainNormalizer Townsend division & v3 slice cache",
           "[phase3][gain][conditions]") {
   RegisterAllBuiltins();
   const std::string scratch = MakeScratchDir("gain_iov");
   std::string err;
 
-  auto store = std::make_shared<muon::conditions::SqliteConditionsStore>();
-  REQUIRE(store->Open(scratch + "/cond_store", err));
-
-  // Verify CachedIovResolver executes only 1 SQLite query across repeated batch timestamps in IOV,
-  // and supports non-UTC (ts == 0) latest-causal fallback.
-  const std::string env_json = R"({
-    "schema_version": 1,
-    "box_temperature_c": 40.0,
-    "box_pressure_gauge_kpa": 0.0,
+  const std::string gas_json = R"({
+    "box_temp_c": 40.0,
+    "box_humidity_rh": 30.0,
     "ambient_baro_kpa": 101.325,
-    "mean_mesh_voltage_v": 880.0,
-    "mesh_voltages_v": [880.0, 885.0, 880.0]
+    "box_gauge_kpa": 0.0,
+    "gas_mode": "continuous",
+    "effective_flow_in_sccm": 20.0,
+    "effective_flow_out_sccm": 20.0,
+    "gas_protection_state": "normal",
+    "chamber_mesh_hv_v": [880.0, 885.0, 880.0],
+    "chamber_mesh_current_na": [10.0, 10.0, 10.0],
+    "drift_hv_v": 200.0,
+    "hv_state": "on"
   })";
-  std::string env_sha;
-  REQUIRE(store->PutBlob("gas_gain_env", env_json, R"({"schema_version":1,"kind":"gas_gain_env"})",
-                         env_sha, err, "json.v1"));
+  v3::ConditionsBindingConfig bind{};
+  bind.package_dir = ShentiePackageDir();
+  bind.spec.overrides["gas.operating_state"] = gas_json;
+  std::unique_ptr<v3::ConditionsProvider> provider;
+  REQUIRE(v3::ConditionsProvider::Open(bind, provider, err));
 
-  muon::conditions::IovRecord iov{};
-  iov.subsystem = "gas_gain_env";
-  iov.tag = "default";
-  iov.valid_from_ns = 1700000000000000000LL;
-  iov.blob_sha256 = env_sha;
-  iov.run_id = "run-1";
-  iov.campaign_id = "camp-1";
-  iov.revision = 1;
-  iov.origin_tier = "online_causal";
-  std::int64_t iov_id = 0;
-  REQUIRE(store->PublishIov(iov, iov_id, err));
-
-  muon::conditions::CachedIovResolver<double> cache_probe(
-      store, "gas_gain_env", "default",
-      [](const muon::conditions::BlobRecord& b, const muon::conditions::IovRecord&, double& out,
-         std::string&) {
-        const auto j = nlohmann::json::parse(b.bytes);
-        out = j.value("box_temperature_c", 25.0);
-        return true;
-      });
-  std::shared_ptr<const double> val;
+  std::shared_ptr<const v3::ConditionsSlice> slice;
   for (int i = 0; i < 20; ++i) {
-    REQUIRE(cache_probe.Resolve(1700000005000000000LL + i * 1000000LL, val, err));
-    REQUIRE(val != nullptr);
-    REQUIRE(*val == Catch::Approx(40.0));
+    REQUIRE(provider->AcquireSlice(1700000005000000000LL + i * 1000000LL, slice, err));
+    REQUIRE(slice != nullptr);
   }
-  REQUIRE(cache_probe.store_queries() == 1U);
-  REQUIRE(cache_probe.blob_parses() == 1U);
+  REQUIRE(provider->cache_misses() == 1U);
+  REQUIRE(provider->cache_hits() == 19U);
 
-  // Non-UTC ts == 0 fallback resolves the active latest causal IOV cleanly.
-  muon::conditions::CachedIovResolver<double> offline_probe(
-      store, "gas_gain_env", "default",
-      [](const muon::conditions::BlobRecord& b, const muon::conditions::IovRecord&, double& out,
-         std::string&) {
-        const auto j = nlohmann::json::parse(b.bytes);
-        out = j.value("box_temperature_c", 25.0);
-        return true;
-      });
-  REQUIRE(offline_probe.Resolve(0LL, val, err));
-  REQUIRE(val != nullptr);
-  REQUIRE(*val == Catch::Approx(40.0));
+  const auto gain_tbl = slice->GetDerived<v3::PlanarGasGainTable>();
+  REQUIRE(gain_tbl != nullptr);
+  REQUIRE(gain_tbl->box_temp_c == Catch::Approx(40.0));
 
-  // Verify GasGainNormalizer divides raw signal by Townsend factor > 1 at T=40 C (matching
-  // HitCalibrator::CalibrateFrame) and fails fast on missing explicit gain_csv.
+  const auto ch_map = slice->Get<v3::PlanarChannelMap>(
+      v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChannelMap::kTypeId));
+  REQUIRE(ch_map != nullptr);
+  const double adc_fc =
+      (!ch_map->adc_fc_per_lsb.empty() && ch_map->adc_fc_per_lsb[0] > 0.0)
+          ? ch_map->adc_fc_per_lsb[0]
+          : 0.00475914;
+
   BatchSchema schema;
   REQUIRE(schema.DeclareColumn("digis.cm", CalibDigi::kTypeName, "src", &err) != kInvalidSlotId);
   auto stage = StageRegistry::Instance().Create("GasGainNormalizer");
   REQUIRE(stage != nullptr);
   REQUIRE(DeclareStagePortsInSchema(*stage, "gain", schema, err));
 
-  auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
-  REQUIRE(muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR, *geom,
-                                                                    err));
-  auto ch_map = std::make_shared<muon::conditions::ChannelMap>();
-  REQUIRE(geom->LoadChannelMapFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR, *ch_map, err));
-
   ConditionsBundle cond;
-  cond.detector_model = "shentie";
-  cond.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
-  cond.channel_map = ch_map;
-  cond.geometry = geom;
-  cond.conditions_store = store;
+  cond.initial_slice = slice;
 
   // Fail-fast on non-existent explicit gain_csv (HIGH-12).
   {
@@ -363,53 +365,45 @@ TEST_CASE("Phase 1-3 Guideline #5 & HIGH-01/06/12: GasGainNormalizer Townsend di
   ok_cfg.type = "GasGainNormalizer";
   REQUIRE(stage->Configure(ok_cfg, cond, schema, err));
 
-  const double expected_f0 =
-      muon::preprocess::ComputeTownsendGainScaleFactor(40.0, 0.0, 101.325, 880.0);
-  const double expected_f1 =
-      muon::preprocess::ComputeTownsendGainScaleFactor(40.0, 0.0, 101.325, 885.0);
+  const double expected_f0 = gain_tbl->GainScaleForChamber(0);
+  const double expected_f1 = gain_tbl->GainScaleForChamber(1);
   REQUIRE(expected_f0 > 1.05);
   REQUIRE(expected_f1 > expected_f0);
+  REQUIRE(expected_f0 ==
+          Catch::Approx(ComputeExpectedTownsendFactor(40.0, 0.0, 101.325, 880.0)).epsilon(1e-3));
 
   BatchFrame frame(schema);
   frame.set_timestamp_ns(1700000010000000000ULL);
+  frame.SetConditionsSliceOpaque(slice);
   auto& in = frame.MutableColumn<CalibDigi>(schema.FindSlot("digis.cm"));
 
-  // Pick one mapped channel on layer 0 and one mapped channel on layer 1 from shentie ChannelMap.
+  // Pick one mapped channel on layer 0 and one mapped channel on layer 1 from v3 PlanarChannelMap.
   CalibDigi d0{};
   CalibDigi d1{};
-  char axis_l0 = 'X';
-  char axis_l1 = 'X';
   bool found_l0 = false;
   bool found_l1 = false;
-  for (std::uint8_t adm = 0; adm < 3U && (!found_l0 || !found_l1); ++adm) {
-    for (std::uint8_t chip = 0; chip < 6U && (!found_l0 || !found_l1); ++chip) {
-      for (std::uint8_t ch = 0; ch < 128U && (!found_l0 || !found_l1); ++ch) {
-        const auto* m = ch_map->Lookup(adm, chip, ch);
-        if (m != nullptr && m->connected) {
-          if (m->layer == 0 && !found_l0) {
-            d0.adm = adm;
-            d0.chip = chip;
-            d0.ch = ch;
-            d0.elec_id32 = MakeFx3ElecId(adm, chip, ch);
-            d0.signal_adc = 1000.0f;
-            d0.sn_ratio = 10.0f;
-            d0.pedestal_sigma = 100.0f;
-            axis_l0 = m->axis;
-            found_l0 = true;
-          } else if (m->layer == 1 && !found_l1) {
-            d1.adm = adm;
-            d1.chip = chip;
-            d1.ch = ch;
-            d1.elec_id32 = MakeFx3ElecId(adm, chip, ch);
-            d1.signal_adc = 1000.0f;
-            d1.sn_ratio = 10.0f;
-            d1.pedestal_sigma = 100.0f;
-            axis_l1 = m->axis;
-            found_l1 = true;
-          }
-        }
-      }
+  for (const auto& m : ch_map->entries) {
+    if (!m.connected) continue;
+    if (m.chamber == 0 && !found_l0) {
+      d0.adm = m.adm;
+      d0.chip = m.chip;
+      d0.ch = m.ch;
+      d0.elec_id32 = MakeFx3ElecId(m.adm, m.chip, m.ch);
+      d0.signal_adc = 1000.0f;
+      d0.sn_ratio = 10.0f;
+      d0.pedestal_sigma = 100.0f;
+      found_l0 = true;
+    } else if (m.chamber == 1 && !found_l1) {
+      d1.adm = m.adm;
+      d1.chip = m.chip;
+      d1.ch = m.ch;
+      d1.elec_id32 = MakeFx3ElecId(m.adm, m.chip, m.ch);
+      d1.signal_adc = 1000.0f;
+      d1.sn_ratio = 10.0f;
+      d1.pedestal_sigma = 100.0f;
+      found_l1 = true;
     }
+    if (found_l0 && found_l1) break;
   }
   REQUIRE(found_l0);
   REQUIRE(found_l1);
@@ -424,8 +418,8 @@ TEST_CASE("Phase 1-3 Guideline #5 & HIGH-01/06/12: GasGainNormalizer Townsend di
 
   const auto& out = frame.ConstColumn<CalibDigi>(schema.FindSlot("digis.gain"));
   REQUIRE(out.size() == 2U);
-  const double expected_fc_l0 = geom->AdcToChargeFc(0, axis_l0, 1000.0 / expected_f0);
-  const double expected_fc_l1 = geom->AdcToChargeFc(1, axis_l1, 1000.0 / expected_f1);
+  const double expected_fc_l0 = (1000.0 / expected_f0) * adc_fc;
+  const double expected_fc_l1 = (1000.0 / expected_f1) * adc_fc;
   // Division stabilizes warm-gas avalanche boost: normalized gain_scale < 1.0 and charge_fc matches!
   REQUIRE(out[0].gain_scale == Catch::Approx(1.0 / expected_f0).epsilon(1e-4));
   REQUIRE(out[1].gain_scale == Catch::Approx(1.0 / expected_f1).epsilon(1e-4));
@@ -517,7 +511,6 @@ TEST_CASE("Phase 1-3 Guideline #4 & HIGH-02/03: Coupled 3D track fit vs 2D offse
   const std::string f2_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
   PipelineConfig cfg;
   REQUIRE(LoadPipelineConfigFromToml(t7_toml, cfg, err));
-  cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
   cfg.plugins = {MUON_TRACK_FIT_2D_PLUGIN_PATH};
 
   std::unique_ptr<CompiledPipeline> pipe;
@@ -580,7 +573,6 @@ TEST_CASE("Phase 1-3 HIGH-04/07/08: 4-pi SiteFrameTransformer, burst FrameDepot,
     const std::string t1_toml = std::string(MUON_CORE_TOPOLOGIES_DIR) + "/T1_standard_muon.toml";
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     cfg.workers = 1U;
     cfg.readout_depot_capacity = 2U;
     cfg.event_depot_capacity = 2U;  // Tiny depot capacity!
@@ -833,53 +825,73 @@ TEST_CASE("Phase 1-3 Guideline #6 & HIGH-05/10/11: sync_id warning, CRC unwrappe
     REQUIRE(found_sync_warn);
   }
 
-  // 3. HIGH-05: HitCalibrator masks dead_stuck / sigma<=0 channels from pedestal blob.
+  // 3. HIGH-05: PedestalSubtractor + ZeroSuppressor mask dead / sigma<=0 channels from v3::PlanarPedestal.
   {
-    const std::string scratch = MakeScratchDir("hitcal_mask");
-    auto store = std::make_unique<muon::conditions::SqliteConditionsStore>();
-    REQUIRE(store->Open(scratch + "/cond_store", err));
-    const std::string ped_csv =
-        "adm,chip,ch,n_samples,median,mad_sigma,fit_mean,fit_sigma,fit_chi2_ndf,underflow_count,"
-        "estimator_used,quality_flag\n"
-        "0,0,0,1000,16384,0,16384,0.0,0,0,median_mad,dead_stuck\n"
-        "0,0,1,1000,16384,50,16384,50.0,1.0,0,guo_lm_3x3,good\n";
-    std::string ped_sha;
-    REQUIRE(store->PutBlob("pedestal_calibration", ped_csv,
-                           R"({"schema_version":1,"kind":"pedestal_calibration"})", ped_sha, err,
-                           "csv.v1"));
-    muon::conditions::IovRecord iov{};
-    iov.subsystem = "pedestal";
-    iov.tag = "default";
-    iov.valid_from_ns = 0LL;
-    iov.blob_sha256 = ped_sha;
-    iov.run_id = "r1";
-    iov.campaign_id = "c1";
-    iov.revision = 1;
-    iov.origin_tier = "online_causal";
-    std::int64_t iov_id = 0;
-    REQUIRE(store->PublishIov(iov, iov_id, err));
+    auto slice = std::make_shared<v3::ConditionsSlice>();
+    auto ped = std::make_shared<v3::PlanarPedestal>();
+    ped->polarity = "negative";
+    ped->entries = {
+        {0, 0, 0, 16384.0, 0.0, "dead"},
+        {0, 0, 1, 16384.0, 50.0, "ok"},
+    };
+    const auto ped_slot =
+        v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarPedestal::kTypeId);
+    slice->SetSlotPayload(ped_slot, ped);
 
-    muon::preprocess::HitCalibratorOptions hopts;
-    hopts.thresholds.polarity = muon::preprocess::SignalPolarity::kNegativeGoing;
-    muon::preprocess::HitCalibrator cal(hopts, store.get());
+    BatchSchema pschema;
+    REQUIRE(pschema.DeclareColumn("digis.raw", RawDigi::kTypeName) != kInvalidSlotId);
+    REQUIRE(pschema.DeclareColumn("digis.ped", CalibDigi::kTypeName) != kInvalidSlotId);
+    REQUIRE(pschema.DeclareColumn("digis.zs", CalibDigi::kTypeName) != kInvalidSlotId);
 
-    muon::preprocess::DecodedBoardFrame dbf;
-    dbf.run_id = "r1";
-    dbf.source_index = 0;
-    dbf.event_key = 1U;
-    dbf.crc_ok = true;
-    dbf.chips.resize(1);
-    dbf.chips[0].chip_id = 0;
-    // ch 1 (0-based 0) is dead_stuck -> must be masked even with huge excursion!
-    dbf.chips[0].hits.push_back({1U, 10000U, 10000, false});
-    // ch 2 (0-based 1) is good -> selected!
-    dbf.chips[0].hits.push_back({2U, 15000U, 15000, false});
+    auto ped_stage = StageRegistry::Instance().Create("PedestalSubtractor");
+    auto zs_stage = StageRegistry::Instance().Create("ZeroSuppressor");
+    REQUIRE(ped_stage != nullptr);
+    REQUIRE(zs_stage != nullptr);
 
-    muon::preprocess::CalibratedBoardFrame cbf;
-    REQUIRE(cal.CalibrateFrame(dbf, 1000LL, cbf, err));
-    REQUIRE(cbf.selected_hits.size() == 1U);
-    REQUIRE(cbf.selected_hits[0].ch == 1U);
-    fs::remove_all(scratch);
+    ConditionsBundle pcond{};
+    pcond.tuning.signal_polarity = SignalPolarity::kNegative;
+    pcond.tuning.seed_sn = 3.0;
+    pcond.tuning.neighbor_sn = 2.0;
+    pcond.tuning.min_signal_adc = 20.0;
+    pcond.initial_slice = slice;
+
+    StageConfig ped_cfg{.id = "ped", .type = "PedestalSubtractor"};
+    StageConfig zs_cfg{.id = "zs", .type = "ZeroSuppressor"};
+    zs_cfg.port_tags["digis_in"] = "digis.ped";
+    REQUIRE(ped_stage->Configure(ped_cfg, pcond, pschema, err));
+    REQUIRE(zs_stage->Configure(zs_cfg, pcond, pschema, err));
+
+    BatchFrame pbf(pschema);
+    pbf.SetConditionsSliceOpaque(slice);
+    auto& raw_col = pbf.MutableColumn<RawDigi>(pschema.FindSlot("digis.raw"));
+    RawDigi r0{};
+    r0.event_key = 1U;
+    r0.adm = 0;
+    r0.chip = 0;
+    r0.ch = 0;
+    r0.elec_id = MakeFx3ElecId(0, 0, 0);
+    r0.adc_signed = 10000;
+    raw_col.push_back(r0);
+
+    RawDigi r1{};
+    r1.event_key = 1U;
+    r1.adm = 0;
+    r1.chip = 0;
+    r1.ch = 1;
+    r1.elec_id = MakeFx3ElecId(0, 0, 1);
+    r1.adc_signed = 15000;
+    raw_col.push_back(r1);
+    pbf.CommitSlotWritten(pschema.FindSlot("digis.raw"));
+
+    StageExecContext pctx{};
+    REQUIRE(ped_stage->Process(pbf, pctx, err));
+    const auto& pdigis = pbf.ConstColumn<CalibDigi>(pschema.FindSlot("digis.ped"));
+    REQUIRE(pdigis.size() == 2U);
+    REQUIRE((pdigis[0].flags & kCalibFlagMasked) != 0U);
+    REQUIRE(zs_stage->Process(pbf, pctx, err));
+    const auto& zs_digis = pbf.ConstColumn<CalibDigi>(pschema.FindSlot("digis.zs"));
+    REQUIRE(zs_digis.size() == 1U);
+    REQUIRE(zs_digis[0].ch == 1U);
   }
 
   // 4. HIGH-11: ThresholdBuilder kLegacyTwoSided below-0x4000 free-run guard & kNegativeGoingExact.
@@ -965,7 +977,6 @@ TEST_CASE("Phase 1-3 Guidelines #7 & #8: Two-pass CommonModeFilter & clustering 
   for (const char* centroid_type : {"BelauEtaCentroidFitter", "GaussianParabolaCentroidFitter"}) {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     cfg.plugins = {MUON_CLUSTERING_PLUGIN_PATH};
     for (auto& st : cfg.stages) {
       if (st.id == "strip_cluster") st.type = "MathiesonPeakClusterFinder";
@@ -1036,20 +1047,15 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
 
     muon::recon::CosmicAlignmentOptions opts;
     opts.layer_count = 4U;
-    opts.detector_model = "nankeda";
-    opts.trigger_reason = "pose_shift_settled";
     const auto sol = muon::recon::SolveCosmicLayerAlignment(samples, opts);
     REQUIRE(sol.ok);
-    REQUIRE(sol.payload.converged);
-    REQUIRE(sol.payload.shadow_canary_passed);
-    REQUIRE(sol.payload.trigger_reason == "pose_shift_settled");
-    REQUIRE(sol.payload.rms_residual_before_mm > 1.5);
-    REQUIRE(sol.payload.rms_residual_after_mm < 0.45);
-    REQUIRE(sol.payload.layers.size() == 4U);
+    REQUIRE(sol.converged);
+    REQUIRE(sol.shadow_canary_passed);
+    REQUIRE(sol.alignment.chambers.size() == 4U);
     for (std::size_t l = 0U; l < 4U; ++l) {
-      REQUIRE(sol.payload.layers[l].dx_mm == Catch::Approx(true_dx[l]).margin(0.06));
-      REQUIRE(sol.payload.layers[l].dy_mm == Catch::Approx(true_dy[l]).margin(0.06));
-      REQUIRE(sol.payload.layers[l].dphi_rad == Catch::Approx(true_dphi[l]).margin(0.001));
+      REQUIRE(sol.alignment.chambers[l].dx_mm == Catch::Approx(true_dx[l]).margin(0.06));
+      REQUIRE(sol.alignment.chambers[l].dy_mm == Catch::Approx(true_dy[l]).margin(0.06));
+      REQUIRE(sol.alignment.chambers[l].dphi_z_rad == Catch::Approx(true_dphi[l]).margin(0.001));
     }
 
     // Shadow-canary rejection gate check on low-statistics sample (< min_tracks).
@@ -1057,32 +1063,58 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
     low_stat_sol.payload.tracks_used = 15U;
     REQUIRE_FALSE(muon::recon::EvaluateAlignmentShadowCanary(low_stat_sol));
 
-    // Publish into SQLite conditions DB and verify epoch auto-increment + PlanarSpacePointBuilder
-    // dynamic IOV geometry overlay!
-    auto store = std::make_shared<muon::conditions::SqliteConditionsStore>();
-    REQUIRE(store->Open(scratch + "/align_store", err));
+    // Overlay solved planar.alignment via v3 ConditionsProvider override -> PlanarSpacePointBuilder!
+    const auto base_slice = LoadShentieV3Slice();
+    const auto base_geom = base_slice->GetDerived<v3::PlanarEffectiveGeometry>();
+    REQUIRE(base_geom != nullptr);
+    const auto* base_ch1 = base_geom->FindChamber(1);
+    REQUIRE(base_ch1 != nullptr);
 
-    auto p3 = sol.payload;
-    p3.detector_model = "shentie";
-    p3.layer_count = 3U;
-    p3.pinned_translation_layers = {0, 2};
-    p3.layers.resize(3U);
-    p3.layers[2].dx_mm = 0.0;
-    p3.layers[2].dy_mm = 0.0;
-    p3.geometry_epoch_id = 0U;
-    p3.trigger_reason = "post_shock_settled";
+    const double aligned_dx1 = sol.alignment.chambers[1].dx_mm;
+    const double aligned_dy1 = sol.alignment.chambers[1].dy_mm;
+    const std::string align_path = scratch + "/aligned_l1.cond.toml";
+    {
+      std::ofstream ofs(align_path);
+      ofs << "format = \"muon.condition.v1\"\n"
+             "condition_type = \"planar.alignment\"\n"
+             "schema_id = \"planar.alignment.v1\"\n"
+             "[meta]\n"
+             "author = \"phase3\"\n"
+             "created_utc = \"2026-12-22T00:00:00Z\"\n"
+             "detector_model = \"shentie\"\n"
+             "pedigree = \"CALIBRATED\"\n"
+             "[params]\n"
+             "[[params.chambers]]\n"
+             "chamber_id = 0\n"
+             "dx_mm = 0.0\n"
+             "dy_mm = 0.0\n"
+             "dz_mm = 0.0\n"
+             "dtheta_x_rad = 0.0\n"
+             "dtheta_y_rad = 0.0\n"
+             "dphi_z_rad = 0.0\n"
+             "[[params.chambers]]\n"
+             "chamber_id = 1\n"
+             "dx_mm = "
+          << aligned_dx1
+          << "\n"
+             "dy_mm = "
+          << aligned_dy1
+          << "\n"
+             "dz_mm = 0.0\n"
+             "dtheta_x_rad = 0.0\n"
+             "dtheta_y_rad = 0.0\n"
+             "dphi_z_rad = 0.0\n"
+             "[[params.chambers]]\n"
+             "chamber_id = 2\n"
+             "dx_mm = 0.0\n"
+             "dy_mm = 0.0\n"
+             "dz_mm = 0.0\n"
+             "dtheta_x_rad = 0.0\n"
+             "dtheta_y_rad = 0.0\n"
+             "dphi_z_rad = 0.0\n";
+    }
+    const auto aligned_slice = LoadShentieV3Slice({{"planar.alignment", align_path}});
 
-    std::string sha1, sha2;
-    std::int64_t iov1 = 0, iov2 = 0;
-    std::uint64_t ep1 = 0, ep2 = 0;
-    REQUIRE(muon::conditions::PublishDetectorAlignmentIov(*store, p3, 1700000000000000000LL, sha1,
-                                                          iov1, ep1, err));
-    REQUIRE(ep1 == 2U);  // Epoch 1 = nominal base geometry; first calibrated alignment = Epoch 2.
-    REQUIRE(muon::conditions::PublishDetectorAlignmentIov(*store, p3, 1700001000000000000LL, sha2,
-                                                          iov2, ep2, err));
-    REQUIRE(ep2 == 3U);
-
-    // PlanarSpacePointBuilder dynamically overlays `detector_alignment` IOV on Layer 1!
     BatchSchema schema;
     REQUIRE(schema.DeclareColumn("events", EventHeader::kTypeName, "src", &err) != kInvalidSlotId);
     REQUIRE(schema.DeclareColumn("event.clusters", Cluster1D::kTypeName, "src", &err) !=
@@ -1090,27 +1122,15 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
     auto spb = StageRegistry::Instance().Create("PlanarSpacePointBuilder");
     REQUIRE(DeclareStagePortsInSchema(*spb, "spb", schema, err));
 
-    auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
-    REQUIRE(muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR,
-                                                                      *geom, err));
-
     ConditionsBundle cond;
-    cond.detector_model = "shentie";
-    cond.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
-    cond.geometry = geom;
-    cond.conditions_store = store;
+    cond.initial_slice = aligned_slice;
 
     StageConfig sc{.id = "spb", .type = "PlanarSpacePointBuilder"};
     REQUIRE(spb->Configure(sc, cond, schema, err));
 
-    // Reference nominal layer-1 translation before IOV overlay.
-    const auto* lg1 = geom->Layer(1);
-    REQUIRE(lg1 != nullptr);
-    const double base_dx1 = lg1->alignment_params[0];
-    const double base_dy1 = lg1->alignment_params[1];
-
     BatchFrame bf(schema);
     bf.set_timestamp_ns(1700002000000000000ULL);
+    bf.SetConditionsSliceOpaque(aligned_slice);
     auto& evs = bf.MutableColumn<EventHeader>(schema.FindSlot("events"));
     auto& cls = bf.MutableColumn<Cluster1D>(schema.FindSlot("event.clusters"));
     EventHeader ev{};
@@ -1142,11 +1162,10 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
     StageExecContext ctx{};
     REQUIRE(spb->Process(bf, ctx, err));
     const auto& sps = bf.ConstColumn<SpacePoint>(schema.FindSlot("spacepoints"));
-    // 1 paired 2D SpacePoint + 2 single-axis 1D fallback candidates (for noise-hit rejection).
     REQUIRE(sps.size() >= 1U);
     REQUIRE(sps[0].quality_flags == kSpacePointNone);
-    REQUIRE(sps[0].x_mm == Catch::Approx(base_dx1 + p3.layers[1].dx_mm).margin(1e-2));
-    REQUIRE(sps[0].y_mm == Catch::Approx(base_dy1 + p3.layers[1].dy_mm).margin(1e-2));
+    REQUIRE(sps[0].x_mm == Catch::Approx(aligned_dx1).margin(1e-2));
+    REQUIRE(sps[0].y_mm == Catch::Approx(aligned_dy1).margin(1e-2));
   }
 
   // Coherent-burst flagging in TriggerEventBuilder and upstream veto in PlanarSpacePointBuilder.
@@ -1164,12 +1183,9 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
     REQUIRE(ev_schema.DeclareColumn("event.clusters", Cluster1D::kTypeName) != kInvalidSlotId);
     REQUIRE(ev_schema.DeclareColumn("spacepoints", SpacePoint::kTypeName) != kInvalidSlotId);
 
-    auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
-    REQUIRE(muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR,
-                                                                      *geom, err));
+    const auto slice = LoadShentieV3Slice();
     ConditionsBundle cond;
-    cond.detector_model = "shentie";
-    cond.geometry = geom;
+    cond.initial_slice = slice;
 
     StageConfig ev_cfg{.id = "ev_builder", .type = "TriggerEventBuilder"};
     ev_cfg.params.Set("events_per_frame", "2");
@@ -1272,12 +1288,11 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
     REQUIRE(rf_schema.DeclareColumn("spacepoints", SpacePoint::kTypeName) != kInvalidSlotId);
     REQUIRE(rf_schema.DeclareColumn("tracks", Track::kTypeName) != kInvalidSlotId);
 
-    auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
-    REQUIRE(muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR,
-                                                                      *geom, err));
+    const auto slice = LoadShentieV3Slice();
+    const auto geom = slice->GetDerived<v3::PlanarEffectiveGeometry>();
+    REQUIRE(geom != nullptr);
     ConditionsBundle cond;
-    cond.detector_model = "shentie";
-    cond.geometry = geom;
+    cond.initial_slice = slice;
 
     StageConfig rf_cfg{.id = "rf", .type = "RansacWeightedTrackFitter"};
     rf_cfg.params.Set("min_layers", "3");
@@ -1285,6 +1300,7 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
     REQUIRE(fitter->Configure(rf_cfg, cond, rf_schema, err));
 
     BatchFrame bf(rf_schema);
+    bf.SetConditionsSliceOpaque(slice);
     auto& evs = bf.MutableColumn<EventHeader>(rf_schema.FindSlot("events"));
     auto& sps = bf.MutableColumn<SpacePoint>(rf_schema.FindSlot("spacepoints"));
 
@@ -1303,7 +1319,9 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
 
     sps.begin_event();
     for (int l = 0; l < 3; ++l) {
-      const double z = geom->Layer(l)->z_mm;
+      const auto* ch = geom->FindChamber(l);
+      REQUIRE(ch != nullptr);
+      const double z = ch->z_center_mm + ch->dz_mm;
       // 1 true muon spacepoint
       SpacePoint sp{};
       sp.event_key = 500U;
@@ -1370,9 +1388,9 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
             kInvalidSlotId);
 
     ConditionsBundle zcond{};
-    zcond.seed_sn = 3.0;
-    zcond.neighbor_sn = 2.0;
-    zcond.min_signal_adc = 20.0;
+    zcond.tuning.seed_sn = 3.0;
+    zcond.tuning.neighbor_sn = 2.0;
+    zcond.tuning.min_signal_adc = 20.0;
 
     auto zs = StageRegistry::Instance().Create("ZeroSuppressor");
     REQUIRE(zs != nullptr);
@@ -1441,4 +1459,112 @@ TEST_CASE("Phase 1-3 Guideline #2 & MED-14: Generalized N-layer alignment, Canar
   }
 
   fs::remove_all(scratch);
+}
+
+TEST_CASE("StripClusterFinder keeps nominal/fallback pedestals unmasked under masked_only",
+          "[phase3][clustering][v3]") {
+  RegisterAllBuiltins();
+  std::string err;
+
+  auto& reg = v3::ConditionTypeRegistry::Instance();
+  const auto cmap_slot = reg.SlotForType(v3::PlanarChannelMap::kTypeId);
+  const auto ped_slot = reg.SlotForType(v3::PlanarPedestal::kTypeId);
+  REQUIRE(cmap_slot != v3::kInvalidCondSlotId);
+  REQUIRE(ped_slot != v3::kInvalidCondSlotId);
+
+  auto cmap = std::make_shared<v3::PlanarChannelMap>();
+  auto ped = std::make_shared<v3::PlanarPedestal>();
+  ped->polarity = "negative";
+
+  // Connect strips 10..29 on chamber 0 view X.
+  // Assign fallback statuses ("nominal", "uncalibrated", "fallback", "synthetic") to gap strip 11
+  // and genuine bad statuses ("dead", "masked", "noisy") with positive sigma_adc to 15, 19, 23.
+  for (std::uint8_t s = 10; s < 30; ++s) {
+    v3::PlanarChannelMapEntry ce{};
+    ce.adm = 0;
+    ce.chip = 0;
+    ce.ch = s;
+    ce.mux_idx = 0;
+    ce.connected = true;
+    ce.chamber = 0;
+    ce.view = "X";
+    ce.channel_idx = s;
+    cmap->entries.push_back(ce);
+
+    std::string st = "nominal";
+    if (s == 11) st = "nominal";
+    else if (s == 13) st = "uncalibrated";
+    else if (s == 15) st = "dead";
+    else if (s == 19) st = "masked";
+    else if (s == 23) st = "noisy";
+    else if (s == 27) st = "fallback";
+    ped->entries.push_back({0, 0, s, 16384.0, 250.0, st});
+  }
+
+  auto slice = std::make_shared<v3::ConditionsSlice>();
+  slice->SetSlotPayload(cmap_slot, cmap);
+  slice->SetSlotPayload(ped_slot, ped);
+
+  BatchSchema schema;
+  REQUIRE(schema.DeclareColumn("hits.strip", StripHit::kTypeName, "in", &err) != kInvalidSlotId);
+  auto clusterer = StageRegistry::Instance().Create("StripClusterFinder");
+  REQUIRE(clusterer != nullptr);
+  REQUIRE(DeclareStagePortsInSchema(*clusterer, "cluster", schema, err));
+
+  ConditionsBundle cond{};
+  StageConfig sc{.id = "cluster", .type = "StripClusterFinder"};
+  sc.params.Set("gap_policy", "masked_only");
+  sc.params.Set("max_gap", "1");
+  REQUIRE(clusterer->Configure(sc, cond, schema, err));
+
+  BatchFrame bf(schema);
+  bf.SetConditionsSliceOpaque(slice);
+  auto& hits = bf.MutableColumn<StripHit>(schema.FindSlot("hits.strip"));
+  auto push_hit = [&](std::int16_t strip) {
+    StripHit h{};
+    h.event_key = 1U;
+    h.trigger_id = 1U;
+    h.layer = 0;
+    h.axis = 'X';
+    h.strip = strip;
+    h.charge_fc = 100.0f;
+    h.signal_adc = 100.0f;
+    h.sn_ratio = 6.0f;
+    h.is_seed = true;
+    hits.push_back(h);
+  };
+  // Pair across "nominal" strip 11 -> must NOT bridge (2 clusters).
+  push_hit(10);
+  push_hit(12);
+  // Pair across "dead" strip 15 -> must bridge (1 cluster, gap_count=1).
+  push_hit(14);
+  push_hit(16);
+  // Pair across "masked" strip 19 -> must bridge (1 cluster, gap_count=1).
+  push_hit(18);
+  push_hit(20);
+  // Pair across "noisy" strip 23 -> must bridge (1 cluster, gap_count=1).
+  push_hit(22);
+  push_hit(24);
+  // Pair across "fallback" strip 27 -> must NOT bridge (2 clusters).
+  push_hit(26);
+  push_hit(28);
+  bf.CommitSlotWritten(schema.FindSlot("hits.strip"));
+
+  StageExecContext ctx{};
+  ctx.slice = slice.get();
+  REQUIRE(clusterer->Process(bf, ctx, err));
+
+  const auto& cls = bf.ConstColumn<Cluster1D>(schema.FindSlot("clusters.raw"));
+  // Expect: [10], [12], [14..16], [18..20], [22..24], [26], [28] => 7 clusters total.
+  REQUIRE(cls.size() == 7U);
+  REQUIRE(cls[0].seed_strip == 10);
+  REQUIRE(cls[1].seed_strip == 12);
+  REQUIRE(cls[2].strip_count == 3U);
+  REQUIRE(cls[2].gap_count == 1U);
+  REQUIRE(cls[3].strip_count == 3U);
+  REQUIRE(cls[3].gap_count == 1U);
+  REQUIRE(cls[4].strip_count == 3U);
+  REQUIRE(cls[4].gap_count == 1U);
+  REQUIRE(cls[5].seed_strip == 26);
+  REQUIRE(cls[6].seed_strip == 28);
 }

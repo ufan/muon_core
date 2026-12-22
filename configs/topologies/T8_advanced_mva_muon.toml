@@ -12,14 +12,19 @@ max_inflight = 8
 metrics = "basic"
 plugins = ["libmuon_mva_recon_plugin.so"]
 
-[conditions]
-detector_model = "shentie"
-site_config_dir = "legacy/config/shentie"
+[pipeline.tuning]
 signal_polarity = "negative"
 seed_sn = 3.0
 neighbor_sn = 2.0
 min_signal_adc = 20.0
 max_track_rmse_mm = 3.0
+
+[conditions.sources.base]
+package = "shentie"
+
+[conditions.defaults]
+source = "base"
+set = "LIVE_ONLINE"
 
 [[sources]]
 id = "primary"

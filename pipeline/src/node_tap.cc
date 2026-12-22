@@ -43,7 +43,10 @@ bool LatestSlotMailbox::TryPop(muon::edm::FrameLease& out) noexcept {
 bool LatestSlotMailbox::WaitPop(muon::edm::FrameLease& out,
                                 std::chrono::milliseconds timeout) noexcept {
   std::unique_lock<std::mutex> lock(mu_);
-  cv_.wait_for(lock, timeout, [&]() { return has_item_ || closed_; });
+  // Use system_clock wait_until (pthread_cond_timedwait) rather than steady_clock wait_for
+  // (pthread_cond_clockwait), which older GCC libtsan does not intercept cleanly.
+  cv_.wait_until(lock, std::chrono::system_clock::now() + timeout,
+                 [&]() { return has_item_ || closed_; });
   if (!has_item_) {
     return false;
   }

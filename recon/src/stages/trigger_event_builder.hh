@@ -39,6 +39,9 @@ class TriggerEventBuilder final : public muon::pipeline::IStage {
     std::uint32_t trigger_id{0};
     std::uint64_t t0_ns{0};
     std::uint64_t first_seen_wall_ns{0};
+    std::uint64_t batch_timestamp_ns{0};
+    std::uint32_t exposure_epoch_idx{0};
+    std::shared_ptr<const void> slice_opaque{};
     std::vector<muon::edm::Cluster1D> clusters{};
   };
 
@@ -53,7 +56,9 @@ class TriggerEventBuilder final : public muon::pipeline::IStage {
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId events_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId ev_clusters_slot_{muon::edm::kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::unordered_set<std::int32_t> dut_chambers_{};
+  std::unordered_set<std::int32_t> disabled_chambers_{};
+  bool has_explicit_expected_layers_{false};
   std::size_t window_triggers_{256U};
   std::size_t events_per_frame_{16U};
   std::size_t expected_layers_{3U};

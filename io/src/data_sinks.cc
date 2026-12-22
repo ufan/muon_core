@@ -184,8 +184,15 @@ struct JsonlSummarySink::Impl {
   std::ofstream ofs{};
   const BatchSchema* schema{nullptr};
   std::uint64_t frames_written{0};
+  std::string provenance_json{};
   bool open{false};
 };
+
+void JsonlSummarySink::SetProvenanceJson(std::string provenance_json) {
+  if (impl_) {
+    impl_->provenance_json = std::move(provenance_json);
+  }
+}
 
 JsonlSummarySink::JsonlSummarySink(std::string output_path,
                                    bool include_samples,
@@ -230,6 +237,14 @@ bool JsonlSummarySink::Consume(const BatchFrame& frame, std::string& error_out) 
 
 bool JsonlSummarySink::Close(std::string& error_out) {
   if (impl_ && impl_->open) {
+    if (!impl_->provenance_json.empty()) {
+      try {
+        json pj = json::parse(impl_->provenance_json);
+        json wrap{{"record_type", "muon.provenance.v1"}, {"provenance", std::move(pj)}};
+        impl_->ofs << wrap.dump() << '\n';
+      } catch (...) {
+      }
+    }
     impl_->ofs.flush();
     const bool ok = impl_->ofs.good();
     impl_->ofs.close();

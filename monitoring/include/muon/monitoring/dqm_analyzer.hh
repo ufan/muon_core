@@ -8,8 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "muon/conditions/campaign_config.hh"
-#include "muon/conditions/channel_map.hh"
+#include "muon/conditions/v3/builtin_types.hh"
 #include "muon/monitoring/dqm_server.hh"
 #include "muon/monitoring/metrics_registry.hh"
 #include "muon/preprocess/decoded_board_frame.hh"
@@ -17,12 +16,29 @@
 
 namespace muon::monitoring {
 
+struct DqmRateBandsConfig {
+  double abs_min_hz{0.5};
+  double abs_max_hz{200.0};
+  std::uint32_t canary_duration_seconds{20};
+  double relative_warn_ratio{3.0};
+  double runaway_hz{500.0};
+  std::uint32_t runaway_hold_seconds{30};
+};
+
+struct DqmMicrophonicsConfig {
+  std::uint32_t coherent_strip_threshold{48};
+  double excavating_burst_rate_hz{5.0};
+  std::uint32_t excavating_enter_seconds{10};
+  std::uint32_t quiet_exit_seconds{60};
+};
+
 struct DqmAnalyzerConfig {
   std::string instance_id{"muon-dqm-0"};
   std::string mode{"live"};
   std::string campaign_id{"default"};
-  muon::conditions::CampaignConfig campaign{muon::conditions::MakeDefaultLab3SigmaConfig()};
-  std::optional<muon::conditions::ChannelMap> channel_map{};
+  DqmRateBandsConfig rate_bands{};
+  DqmMicrophonicsConfig microphonics{};
+  std::shared_ptr<const muon::conditions::v3::PlanarChannelMap> channel_map{};
 
   // Trigger assembly
   std::size_t expected_adms{3};
@@ -33,7 +49,7 @@ struct DqmAnalyzerConfig {
   std::uint32_t hot_strip_hold_seconds{10};
   std::uint64_t hot_strip_min_triggers{5};
 
-  // Rate anomaly hold duration (0 = derive from campaign.rate_bands.canary_duration_seconds, min 2 s)
+  // Rate anomaly hold duration (0 = derive from rate_bands.canary_duration_seconds, min 2 s)
   std::uint32_t rate_anomaly_hold_seconds{0};
 
   // Chip TEMP / VT drift detector

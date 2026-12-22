@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -11,14 +10,13 @@
 
 #include <tbb/enumerable_thread_specific.h>
 
-#include "muon/conditions/channel_map.hh"
+#include "muon/conditions/v3/types.hh"
 #include "muon/pipeline/stage.hh"
+#include "v3_slice_lookup.hh"
 
 namespace muon::preprocess {
 
 // Dual-threshold seed + adjacent-neighbor S/N filter skipping masked/unconnected channels.
-// Keeps neighbor_sn hits iff an adjacent physical strip (via ChannelMap) or (when no ChannelMap
-// is configured) an adjacent electronics channel in the same event passed seed_sn & min_signal_adc.
 class ZeroSuppressor final : public muon::pipeline::IStage {
  public:
   [[nodiscard]] muon::pipeline::StageDescriptor Describe() const override;
@@ -69,7 +67,8 @@ class ZeroSuppressor final : public muon::pipeline::IStage {
 
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId out_slot_{muon::edm::kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::ChannelMap> cmap_{};
+  muon::conditions::v3::CondSlotId cmap_slot_{muon::conditions::v3::kInvalidCondSlotId};
+  detail::EpochChannelMapHolder cmap_cache_{};
   struct LayerThresholds {
     float seed_sn{5.0f};
     float neighbor_sn{3.0f};

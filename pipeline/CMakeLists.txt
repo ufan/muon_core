@@ -1,5 +1,6 @@
 muon_provide_tbb()
 muon_provide_tomlplusplus()
+muon_provide_nlohmann_json()
 muon_provide_boost_histogram()
 muon_provide_threads()
 
@@ -20,6 +21,11 @@ target_include_directories(muon_core_pipeline
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
+target_compile_definitions(muon_core_pipeline
+  PRIVATE
+    MUON_CORE_CONDITIONS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../configs/conditions"
+)
+
 # oneTBB and TomlPlusPlus stay PRIVATE behind pImpl so Muon::Pipeline has clean exports.
 target_link_libraries(muon_core_pipeline
   PUBLIC
@@ -29,6 +35,7 @@ target_link_libraries(muon_core_pipeline
   PRIVATE
     TBB::tbb
     Muon::TomlPlusPlus
+    nlohmann_json::nlohmann_json
     $<BUILD_INTERFACE:Muon::BoostHistogram>
     Threads::Threads
 )

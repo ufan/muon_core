@@ -273,7 +273,7 @@ struct PedestalRow {
   std::uint8_t chip{0};
   std::uint8_t ch{0};
   double mean_adc{16384.0};
-  double sigma_adc{32.0};
+  double sigma_adc{250.0};
   std::string status{"ok"};
 };
 
@@ -1054,7 +1054,7 @@ bool ConvertLegacySiteDir(const LegacyConvertOptions& raw_opts, LegacyConvertRep
         "LegacyConvert",
         {{"mode", opts.pedestal_csv_path.has_value() ? "imported_csv" : "nominal_baseline"},
          {"default_mean_adc", 16384.0},
-         {"default_sigma_adc", 32.0}},
+         {"default_sigma_adc", 250.0}},
         {{"quality_grade", "PASS"},
          {"residual_warnings", nlohmann::json::array()},
          {"channel_count", cmap_rows.size()}});
@@ -1092,9 +1092,9 @@ bool ConvertLegacySiteDir(const LegacyConvertOptions& raw_opts, LegacyConvertRep
     for (const auto& r : cmap_rows) {
       const auto it = ped_map.find({r.adm, r.chip, r.ch});
       const double mean = (it != ped_map.end()) ? it->second.mean_adc : 16384.0;
-      const double sigma = (it != ped_map.end()) ? it->second.sigma_adc : 32.0;
+      const double sigma = (it != ped_map.end()) ? it->second.sigma_adc : 250.0;
       const std::string status =
-          (it != ped_map.end()) ? it->second.status : (r.connected ? "ok" : "unconnected");
+          (it != ped_map.end()) ? it->second.status : (r.connected ? "nominal" : "unconnected");
       oss << static_cast<unsigned>(r.adm) << ',' << static_cast<unsigned>(r.chip) << ','
           << static_cast<unsigned>(r.ch) << ',' << FormatNum(mean) << ',' << FormatNum(sigma)
           << ',' << status << '\n';

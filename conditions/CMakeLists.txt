@@ -4,7 +4,6 @@ muon_provide_sqlitecpp()
 muon_provide_zstd()
 muon_provide_nlohmann_json()
 muon_provide_jsoncons()
-muon_provide_rapidcsv()
 muon_provide_tomlplusplus()
 muon_provide_nanoarrow()
 
@@ -52,13 +51,6 @@ add_custom_target(muon_conditions_embedded_schemas DEPENDS "${_muon_embedded_sch
 
 set(_muon_conditions_sources
   src/schema_validator.cc
-  src/tabular_csv.cc
-  src/campaign_config.cc
-  src/channel_map.cc
-  src/detector_alignment.cc
-  src/detector_geometry.cc
-  src/layer_tuning_profile.cc
-  src/conditions_store.cc
 )
 
 # Guarded S1-W1..W3 v3 implementation sources (enabled automatically as workers land them).
@@ -120,7 +112,6 @@ target_link_libraries(muon_core_conditions
     Muon::Zstd
     nlohmann_json::nlohmann_json
     Muon::Jsoncons
-    Muon::Rapidcsv
     Muon::TomlPlusPlus
     Threads::Threads
 )
@@ -147,9 +138,8 @@ if(BUILD_TESTING)
   muon_apply_compile_options(muon_conditions_store_test)
   target_compile_definitions(muon_conditions_store_test
     PRIVATE
-      MUON_CONTRACTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../contracts"
-      MUON_LEGACY_SHENTIE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../legacy/config/shentie"
-      MUON_LEGACY_NANKEDA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../legacy/config/nankeda"
+      MUON_CONTRACTS_SYSTEM_CONDITIONS_DIR="${_muon_cond_schemas_dir}"
+      MUON_CORE_CONDITIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../configs/conditions"
   )
   target_link_libraries(muon_conditions_store_test
     PRIVATE

@@ -16,6 +16,8 @@ struct EdmInspectSummary {
   std::uint32_t format_version{0};
   std::uint64_t frame_count{0};
   std::vector<muon::edm::ColumnSpec> columns{};
+  bool has_provenance{false};
+  std::string provenance_json{};
 };
 
 // Reads Zstd-compressed + CRC-32/MPEG-2 checked `.edm` BatchFrame streams for `--from` resume.
@@ -38,6 +40,8 @@ class EdmFileSource final : public muon::pipeline::IDataSource {
                                std::string& error_out) override;
   void Close() noexcept override;
   [[nodiscard]] std::uint64_t TotalBatchesRead() const noexcept override;
+  [[nodiscard]] std::string SourceProvenanceJson() const override;
+  [[nodiscard]] std::string SourcePath() const override { return edm_path_; }
 
  private:
   struct Impl;
@@ -57,6 +61,7 @@ class EdmBinarySink final : public muon::pipeline::IDataSink {
                           std::string& error_out) override;
   [[nodiscard]] bool Consume(const muon::edm::BatchFrame& frame,
                              std::string& error_out) override;
+  void SetProvenanceJson(std::string provenance_json) override;
   [[nodiscard]] bool Close(std::string& error_out) override;
 
   [[nodiscard]] std::uint64_t frames_written() const noexcept;

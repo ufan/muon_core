@@ -19,12 +19,14 @@
 #include <boost/histogram.hpp>
 #include <nlohmann/json.hpp>
 
-#include "muon/conditions/conditions_store.hh"
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
 #include "muon/pipeline/node_metrics.hh"
+#include "muon/recon/track_fit_math.hh"
 
 namespace muon::qc {
 
@@ -227,18 +229,159 @@ double Chi2UpperPValue(double chi2, int ndf) noexcept {
   return std::clamp(p, 0.0, 1.0);
 }
 
-double TagProbeMatchRadiusMm(const muon::conditions::DetectorGeometry* geom,
-                             std::size_t layer) noexcept {
-  if (geom == nullptr || layer >= geom->layer_count()) return 15.0;
-  const auto& lg = geom->layers()[layer];
-  const double pitch = std::max(0.05, std::max(lg.x_plane.width_mm, lg.y_plane.width_mm));
-  const double min_size = std::max(20.0, std::min(lg.size_x_mm, lg.size_y_mm));
+struct ChamberRoleConfig {
+  std::unordered_map<std::int32_t, bool> dut_map{};
+  std::unordered_map<std::int32_t, bool> disabled_map{};
+  double mcs_momentum_prior_gev{3.0};
+
+  void Init(const muon::pipeline::PipelineTuningConfig& tuning) {
+    dut_map.clear();
+    for (std::int32_t id : tuning.dut_chambers) dut_map[id] = true;
+    disabled_map.clear();
+    for (std::int32_t id : tuning.disabled_chambers) disabled_map[id] = true;
+    mcs_momentum_prior_gev = tuning.mcs_momentum_prior_gev;
+  }
+
+  [[nodiscard]] bool IsDut(std::int32_t ch_id) const noexcept {
+    return dut_map.find(ch_id) != dut_map.end();
+  }
+
+  [[nodiscard]] bool IsDisabled(const muon::conditions::v3::PlanarEffectiveGeometry* geom,
+                                std::int32_t ch_id) const noexcept {
+    if (disabled_map.find(ch_id) != disabled_map.end()) return true;
+    if (geom != nullptr) {
+      if (const auto* ch = geom->FindChamber(ch_id); ch != nullptr && !ch->enabled) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool IsTracker(const muon::conditions::v3::PlanarEffectiveGeometry* geom,
+                               std::int32_t ch_id) const noexcept {
+    return !IsDut(ch_id) && !IsDisabled(geom, ch_id);
+  }
+
+  [[nodiscard]] std::vector<std::int32_t> DutChambers(
+      const muon::conditions::v3::PlanarEffectiveGeometry* geom) const {
+    std::vector<std::int32_t> out;
+    if (geom == nullptr) return out;
+    for (const auto& ch : geom->chambers) {
+      if (IsDut(ch.chamber_id) && !IsDisabled(geom, ch.chamber_id)) {
+        out.push_back(ch.chamber_id);
+      }
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::size_t TrackerCount(
+      const muon::conditions::v3::PlanarEffectiveGeometry* geom) const noexcept {
+    if (geom == nullptr) return 0U;
+    std::size_t n = 0U;
+    for (const auto& ch : geom->chambers) {
+      if (IsTracker(geom, ch.chamber_id)) ++n;
+    }
+    return n;
+  }
+};
+
+[[nodiscard]] std::size_t GeomChamberCount(
+    const muon::conditions::v3::PlanarEffectiveGeometry* geom) noexcept {
+  return (geom != nullptr && !geom->chambers.empty()) ? geom->chambers.size() : 3U;
+}
+
+[[nodiscard]] double ChamberPitchMaxMm(const muon::conditions::v3::PlanarEffectiveChamber& ch) noexcept {
+  double p = 1.6;
+  const auto* vx = ch.FindView("X");
+  const auto* vy = ch.FindView("Y");
+  if (vx != nullptr && vy != nullptr) {
+    p = std::max(vx->pitch_mm, vy->pitch_mm);
+  } else if (vx != nullptr) {
+    p = vx->pitch_mm;
+  } else if (vy != nullptr) {
+    p = vy->pitch_mm;
+  }
+  return std::max(0.05, p);
+}
+
+[[nodiscard]] bool ComputeTrackerIlluminatedBox(
+    const muon::conditions::v3::PlanarEffectiveGeometry& geom,
+    const ChamberRoleConfig& roles,
+    std::int32_t target_chamber,
+    muon::conditions::v3::Box2dMm& out_box) noexcept {
+  const auto* target = geom.FindChamber(target_chamber);
+  if (target == nullptr) return false;
+  const muon::conditions::v3::PlanarEffectiveChamber* z_min_tr = nullptr;
+  const muon::conditions::v3::PlanarEffectiveChamber* z_max_tr = nullptr;
+  for (const auto& ch : geom.chambers) {
+    if (!roles.IsTracker(&geom, ch.chamber_id)) continue;
+    const double z_eff = ch.z_center_mm + ch.dz_mm;
+    if (z_min_tr == nullptr || z_eff < (z_min_tr->z_center_mm + z_min_tr->dz_mm)) z_min_tr = &ch;
+    if (z_max_tr == nullptr || z_eff > (z_max_tr->z_center_mm + z_max_tr->dz_mm)) z_max_tr = &ch;
+  }
+  if (z_min_tr == nullptr || z_max_tr == nullptr) return false;
+  const double za = z_min_tr->z_center_mm + z_min_tr->dz_mm;
+  const double zb = z_max_tr->z_center_mm + z_max_tr->dz_mm;
+  if (std::fabs(zb - za) < 1e-3) return false;
+  const double zt = target->z_center_mm + target->dz_mm;
+  const double alpha = (zt - za) / (zb - za);
+  const double beta = 1.0 - alpha;
+
+  auto project_interval = [&](double a_min, double a_max, double b_min, double b_max,
+                              double& p_min, double& p_max) noexcept {
+    const double t1 = beta * a_min;
+    const double t2 = beta * a_max;
+    const double u1 = alpha * b_min;
+    const double u2 = alpha * b_max;
+    p_min = std::min(t1, t2) + std::min(u1, u2);
+    p_max = std::max(t1, t2) + std::max(u1, u2);
+  };
+
+  const auto& ba = z_min_tr->apertures.fiducial;
+  const auto& bb = z_max_tr->apertures.fiducial;
+  double px_min = 0.0, px_max = 0.0, py_min = 0.0, py_max = 0.0;
+  project_interval(ba.min_x_mm + z_min_tr->dx_mm, ba.max_x_mm + z_min_tr->dx_mm,
+                   bb.min_x_mm + z_max_tr->dx_mm, bb.max_x_mm + z_max_tr->dx_mm, px_min, px_max);
+  project_interval(ba.min_y_mm + z_min_tr->dy_mm, ba.max_y_mm + z_min_tr->dy_mm,
+                   bb.min_y_mm + z_max_tr->dy_mm, bb.max_y_mm + z_max_tr->dy_mm, py_min, py_max);
+
+  double lx_min = 1e9, lx_max = -1e9, ly_min = 1e9, ly_max = -1e9;
+  const double xs[2] = {px_min, px_max};
+  const double ys[2] = {py_min, py_max};
+  for (int ix = 0; ix < 2; ++ix) {
+    for (int iy = 0; iy < 2; ++iy) {
+      double lx = xs[ix], ly = ys[iy];
+      muon::recon::ChamberGlobalToLocalMm(*target, xs[ix], ys[iy], lx, ly);
+      lx_min = std::min(lx_min, lx);
+      lx_max = std::max(lx_max, lx);
+      ly_min = std::min(ly_min, ly);
+      ly_max = std::max(ly_max, ly);
+    }
+  }
+  const auto& fb = target->apertures.fiducial;
+  out_box.min_x_mm = std::max(lx_min, fb.min_x_mm);
+  out_box.max_x_mm = std::min(lx_max, fb.max_x_mm);
+  out_box.min_y_mm = std::max(ly_min, fb.min_y_mm);
+  out_box.max_y_mm = std::min(ly_max, fb.max_y_mm);
+  return (out_box.max_x_mm > out_box.min_x_mm) && (out_box.max_y_mm > out_box.min_y_mm);
+}
+
+double TagProbeMatchRadiusMm(const muon::conditions::v3::PlanarEffectiveGeometry* geom,
+                             std::int32_t layer) noexcept {
+  if (geom == nullptr) return 15.0;
+  const auto* ch = geom->FindChamber(layer);
+  if (ch == nullptr) return 15.0;
+  const double pitch = ChamberPitchMaxMm(*ch);
+  const double sx = ch->apertures.readout.max_x_mm - ch->apertures.readout.min_x_mm;
+  const double sy = ch->apertures.readout.max_y_mm - ch->apertures.readout.min_y_mm;
+  const double min_size = std::max(20.0, std::min(sx, sy));
   return std::clamp(10.0 * pitch, 4.0, std::min(15.0, 0.08 * min_size));
 }
 
-const SpacePoint* SelectCleanTagPoint(const std::vector<const SpacePoint*>& cands,
-                                      const muon::conditions::DetectorGeometry* geom,
-                                      std::size_t layer) noexcept {
+const SpacePoint* SelectCleanTagPoint(
+    const std::vector<const SpacePoint*>& cands,
+    const muon::conditions::v3::PlanarEffectiveGeometry* /*geom*/,
+    std::int32_t /*layer*/) noexcept {
   if (cands.empty()) return nullptr;
   bool has_charge = false;
   for (const SpacePoint* sp : cands) {
@@ -250,10 +393,7 @@ const SpacePoint* SelectCleanTagPoint(const std::vector<const SpacePoint*>& cand
   if (!has_charge) {
     return (cands.size() == 1U) ? cands[0] : nullptr;
   }
-  double q_mpv = 45.0;
-  if (geom != nullptr && layer < geom->layer_count() && geom->layers()[layer].mpv_charge_fc > 0.0) {
-    q_mpv = geom->layers()[layer].mpv_charge_fc;
-  }
+  constexpr double q_mpv = 45.0;
   const SpacePoint* best = nullptr;
   double best_q = 0.0;
   double second_q = 0.0;
@@ -367,16 +507,12 @@ class CalibrationHealthQc final : public IQcComponent {
     if (digis_slot_ == kInvalidSlotId) digis_slot_ = schema.FindSlot("digis.ped");
     clusters_slot_ = schema.FindSlot("event.clusters");
     if (clusters_slot_ == kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
-    has_pedestal_source_ = !conds.pedestal_csv_path.empty();
-    if (!has_pedestal_source_ && conds.conditions_store != nullptr &&
-        conds.conditions_store->IsOpen()) {
-      std::optional<muon::conditions::IovRecord> before_iov;
-      std::optional<muon::conditions::IovRecord> after_iov;
-      std::string iov_err;
-      if (conds.conditions_store->ResolveBracketedIovsAt("pedestal", "default", 0, before_iov,
-                                                         after_iov, iov_err)) {
-        has_pedestal_source_ = before_iov.has_value() || after_iov.has_value();
-      }
+    has_pedestal_source_ = false;
+    if (conds.initial_slice != nullptr) {
+      const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+      has_pedestal_source_ = static_cast<bool>(
+          conds.initial_slice->Get<muon::conditions::v3::PlanarPedestal>(
+              reg.SlotForType(muon::conditions::v3::PlanarPedestal::kTypeId)));
     }
     total_digis_ = 0U;
     fallback_digis_ = 0U;
@@ -457,8 +593,17 @@ class StripHealthQc final : public IQcComponent {
     hits_slot_ = schema.FindSlot("hits");
     clusters_slot_ = schema.FindSlot("event.clusters");
     if (clusters_slot_ == kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
-    geom_ = conds.geometry;
-    cmap_ = conds.channel_map;
+    roles_.Init(conds.tuning);
+    eff_geom_ = conds.initial_slice
+                    ? conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                    : nullptr;
+    if (conds.initial_slice) {
+      const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+      cmap_ = conds.initial_slice->Get<muon::conditions::v3::PlanarChannelMap>(
+          reg.SlotForType(muon::conditions::v3::PlanarChannelMap::kTypeId));
+    } else {
+      cmap_.reset();
+    }
     strip_counts_.clear();
     return true;
   }
@@ -467,7 +612,7 @@ class StripHealthQc final : public IQcComponent {
     if (hits_slot_ != kInvalidSlotId && frame.SlotWritten(hits_slot_)) {
       const auto& hits = frame.ConstColumn<StripHit>(hits_slot_);
       for (const auto& h : hits.rows()) {
-        if (geom_ && !geom_->IsTrackerLayer(h.layer)) continue;
+        if (eff_geom_ && !roles_.IsTracker(eff_geom_.get(), h.layer)) continue;
         const std::uint64_t key =
             (static_cast<std::uint64_t>(static_cast<std::uint8_t>(h.layer)) << 24U) |
             (static_cast<std::uint64_t>(static_cast<std::uint8_t>(h.axis)) << 16U) |
@@ -479,7 +624,7 @@ class StripHealthQc final : public IQcComponent {
     if (clusters_slot_ != kInvalidSlotId && frame.SlotWritten(clusters_slot_)) {
       const auto& cls = frame.ConstColumn<Cluster1D>(clusters_slot_);
       for (const auto& c : cls.rows()) {
-        if (geom_ && !geom_->IsTrackerLayer(c.layer)) continue;
+        if (eff_geom_ && !roles_.IsTracker(eff_geom_.get(), c.layer)) continue;
         const int strip = std::max(0, static_cast<int>(std::lround(c.centroid_strip)));
         const std::uint64_t key =
             (static_cast<std::uint64_t>(static_cast<std::uint8_t>(c.layer)) << 24U) |
@@ -505,11 +650,13 @@ class StripHealthQc final : public IQcComponent {
         e.count = cnt;
         e.occupancy = occ;
         if (cmap_) {
-          for (const auto& cm : cmap_->PlaneChannels(e.layer, e.axis)) {
-            if (cm.strip == e.strip) {
-              e.adm = cm.adm;
-              e.chip = cm.chip;
-              e.ch = cm.ch;
+          const char* view_name = (e.axis == 'Y') ? "Y" : "X";
+          for (const auto& cm : cmap_->entries) {
+            if (cm.connected && cm.chamber == e.layer && cm.view == view_name &&
+                cm.channel_idx == e.strip) {
+              e.adm = static_cast<std::int16_t>(cm.adm);
+              e.chip = static_cast<std::int16_t>(cm.chip);
+              e.ch = static_cast<std::int16_t>(cm.ch);
               break;
             }
           }
@@ -556,8 +703,9 @@ class StripHealthQc final : public IQcComponent {
  private:
   SlotId hits_slot_{kInvalidSlotId};
   SlotId clusters_slot_{kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
-  std::shared_ptr<const muon::conditions::ChannelMap> cmap_{};
+  ChamberRoleConfig roles_{};
+  std::shared_ptr<const muon::conditions::v3::PlanarEffectiveGeometry> eff_geom_{};
+  std::shared_ptr<const muon::conditions::v3::PlanarChannelMap> cmap_{};
   std::unordered_map<std::uint64_t, std::uint64_t> strip_counts_{};
 };
 
@@ -582,8 +730,11 @@ class PlaneClusterQc final : public IQcComponent {
                  std::string& /*error_out*/) override {
     clusters_slot_ = schema.FindSlot("event.clusters");
     if (clusters_slot_ == kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
-    geom_ = conds.geometry;
-    n_layers_ = (geom_ && geom_->layer_count() > 0U) ? geom_->layer_count() : 3U;
+    roles_.Init(conds.tuning);
+    eff_geom_ = conds.initial_slice
+                    ? conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                    : nullptr;
+    n_layers_ = GeomChamberCount(eff_geom_.get());
     plane_counts_.clear();
     for (std::size_t l = 0U; l < n_layers_; ++l) {
       plane_counts_["L" + std::to_string(l) + "X"] = 0U;
@@ -628,27 +779,31 @@ class PlaneClusterQc final : public IQcComponent {
     occ_bins.reserve(n_layers_ * 2U);
 
     double min_area_cm2 = std::numeric_limits<double>::max();
-    if (ctx.profile->area_normalize_plane_balance && geom_ && geom_->layer_count() > 0U) {
-      for (const auto& lg : geom_->layers()) {
-        if (lg.role != muon::conditions::LayerRole::kTracker) continue;
-        const double a = (lg.size_x_mm * lg.size_y_mm) / 100.0;
+    if (ctx.profile->area_normalize_plane_balance && eff_geom_ && !eff_geom_->chambers.empty()) {
+      for (const auto& ch : eff_geom_->chambers) {
+        if (!roles_.IsTracker(eff_geom_.get(), ch.chamber_id)) continue;
+        const double sx = ch.apertures.readout.max_x_mm - ch.apertures.readout.min_x_mm;
+        const double sy = ch.apertures.readout.max_y_mm - ch.apertures.readout.min_y_mm;
+        const double a = (sx * sy) / 100.0;
         if (a > 1.0) min_area_cm2 = std::min(min_area_cm2, a);
       }
     }
 
     for (std::size_t l = 0U; l < n_layers_; ++l) {
-      const bool is_dut = geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l));
+      const auto cid = static_cast<std::int32_t>(l);
+      const bool is_dut = eff_geom_ && !roles_.IsTracker(eff_geom_.get(), cid);
       double area_scale = 1.0;
-      if (ctx.profile->area_normalize_plane_balance && geom_ && l < geom_->layer_count()) {
-        const auto& lg = geom_->layers()[l];
-        const double area_cm2 = (lg.size_x_mm * lg.size_y_mm) / 100.0;
-        // Effective illuminated overlap area: a larger chamber shadowed by a smaller trigger
-        // telescope receives triggered muons over the smaller overlap aperture, not its full area.
-        const double eff_area =
-            (min_area_cm2 < std::numeric_limits<double>::max())
-                ? std::min(area_cm2, min_area_cm2)
-                : area_cm2;
-        if (eff_area > 1.0) area_scale = eff_area;
+      if (ctx.profile->area_normalize_plane_balance && eff_geom_) {
+        if (const auto* ch = eff_geom_->FindChamber(cid)) {
+          const double sx = ch->apertures.readout.max_x_mm - ch->apertures.readout.min_x_mm;
+          const double sy = ch->apertures.readout.max_y_mm - ch->apertures.readout.min_y_mm;
+          const double area_cm2 = (sx * sy) / 100.0;
+          const double eff_area =
+              (min_area_cm2 < std::numeric_limits<double>::max())
+                  ? std::min(area_cm2, min_area_cm2)
+                  : area_cm2;
+          if (eff_area > 1.0) area_scale = eff_area;
+        }
       }
       for (char ax : {'X', 'Y'}) {
         const std::string k = "L" + std::to_string(l) + ax;
@@ -710,7 +865,8 @@ class PlaneClusterQc final : public IQcComponent {
 
  private:
   SlotId clusters_slot_{kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  ChamberRoleConfig roles_{};
+  std::shared_ptr<const muon::conditions::v3::PlanarEffectiveGeometry> eff_geom_{};
   std::size_t n_layers_{3U};
   std::unordered_map<std::string, std::uint64_t> plane_counts_{};
   bh::histogram<std::tuple<bh::axis::regular<double>>> charge_h_;
@@ -740,8 +896,11 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
     sp_slot_ = schema.FindSlot("spacepoints");
     clusters_slot_ = schema.FindSlot("event.clusters");
     if (clusters_slot_ == kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
-    geom_ = conds.geometry;
-    n_layers_ = (geom_ && geom_->layer_count() > 0U) ? geom_->layer_count() : 3U;
+    roles_.Init(conds.tuning);
+    eff_geom_ = conds.initial_slice
+                    ? conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                    : nullptr;
+    n_layers_ = GeomChamberCount(eff_geom_.get());
     stats_.assign(n_layers_, LayerEffAccum{});
     return true;
   }
@@ -789,15 +948,17 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
           (cl_it != cl_by_ev.end()) ? &cl_it->second : nullptr;
 
       for (std::size_t probe = 0U; probe < n_layers_; ++probe) {
-        if (geom_ && geom_->IsDisabledLayer(static_cast<std::int8_t>(probe))) continue;
+        const auto probe_id = static_cast<std::int32_t>(probe);
+        if (eff_geom_ && roles_.IsDisabled(eff_geom_.get(), probe_id)) continue;
         std::vector<const SpacePoint*> tag_pts;
         tag_pts.reserve(n_layers_ - 1U);
         bool clean_tag = true;
         for (std::size_t l = 0U; l < n_layers_; ++l) {
           if (l == probe) continue;
+          const auto l_id = static_cast<std::int32_t>(l);
           // Tag strictly on active tracker layers (exclude DUT and disabled layers).
-          if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
-          const SpacePoint* tag = SelectCleanTagPoint(by_l[l], geom_.get(), l);
+          if (eff_geom_ && !roles_.IsTracker(eff_geom_.get(), l_id)) continue;
+          const SpacePoint* tag = SelectCleanTagPoint(by_l[l], eff_geom_.get(), l_id);
           if (tag == nullptr) {
             clean_tag = false;
             break;
@@ -827,11 +988,11 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
 
         // If N > 3, require tag points themselves to be collinear.
         bool tag_collinear = true;
+        const auto* probe_ch = eff_geom_ ? eff_geom_->FindChamber(probe_id) : nullptr;
         if (tag_pts.size() >= 3U) {
           double probe_pitch = 1.6;
-          if (geom_ && probe < geom_->layer_count()) {
-            const auto& lg = geom_->layers()[probe];
-            probe_pitch = std::max(0.05, std::max(lg.x_plane.width_mm, lg.y_plane.width_mm));
+          if (probe_ch != nullptr) {
+            probe_pitch = ChamberPitchMaxMm(*probe_ch);
           }
           const double col_tol = std::clamp(2.5 * probe_pitch, 1.5, 4.0);
           for (const SpacePoint* tp : tag_pts) {
@@ -846,19 +1007,17 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
         if (!tag_collinear) continue;
 
         const double z_probe =
-            (geom_ && probe < geom_->layer_count())
-                ? (geom_->layers()[probe].z_mm + geom_->layers()[probe].alignment_params[2])
-                : 0.0;
+            (probe_ch != nullptr) ? (probe_ch->z_center_mm + probe_ch->dz_mm) : 0.0;
         const double pred_x = x_bar + kx * (z_probe - z_bar);
         const double pred_y = y_bar + ky * (z_probe - z_bar);
 
         // Require predicted impact inside calib_core_box_mm so edge-clipped tracks never bias
         // efficiency downward.
-        if (geom_ && probe < geom_->layer_count()) {
+        if (probe_ch != nullptr) {
           double lx = pred_x;
           double ly = pred_y;
-          geom_->GlobalToLocalMm(static_cast<int>(probe), pred_x, pred_y, lx, ly);
-          if (!geom_->WithinCalibCoreBox(static_cast<int>(probe), lx, ly)) continue;
+          muon::recon::ChamberGlobalToLocalMm(*probe_ch, pred_x, pred_y, lx, ly);
+          if (!probe_ch->apertures.calib_core.Contains(lx, ly)) continue;
         } else {
           if (std::fabs(pred_x) > 170.0 || std::fabs(pred_y) > 170.0) continue;
         }
@@ -866,7 +1025,7 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
         auto& acc = stats_[probe];
         ++acc.tags_2d;
 
-        const double match_r = TagProbeMatchRadiusMm(geom_.get(), probe);
+        const double match_r = TagProbeMatchRadiusMm(eff_geom_.get(), probe_id);
         const double sb_in = 2.0 * match_r;
         const double sb_out = 4.0 * match_r;
         bool matched_2d = false;
@@ -885,8 +1044,8 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
           bool hit_y = false, sb_y = false;
           double lx_pred = pred_x;
           double ly_pred = pred_y;
-          if (geom_ && probe < geom_->layer_count()) {
-            geom_->GlobalToLocalMm(static_cast<int>(probe), pred_x, pred_y, lx_pred, ly_pred);
+          if (probe_ch != nullptr) {
+            muon::recon::ChamberGlobalToLocalMm(*probe_ch, pred_x, pred_y, lx_pred, ly_pred);
           }
           for (const Cluster1D* c : *ev_cls) {
             if (static_cast<std::size_t>(c->layer) != probe) continue;
@@ -929,8 +1088,9 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
     std::size_t evaluated_layers = 0U;
 
     for (std::size_t l = 0U; l < n_layers_; ++l) {
-      if (geom_ && geom_->IsDisabledLayer(static_cast<std::int8_t>(l))) continue;
-      const bool is_dut = geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l));
+      const auto cid = static_cast<std::int32_t>(l);
+      if (eff_geom_ && roles_.IsDisabled(eff_geom_.get(), cid)) continue;
+      const bool is_dut = eff_geom_ && !roles_.IsTracker(eff_geom_.get(), cid);
       const auto& acc = stats_[l];
       if (!is_dut) {
         min_tags = std::min(min_tags, acc.tags_2d);
@@ -1022,7 +1182,8 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
 
   SlotId sp_slot_{kInvalidSlotId};
   SlotId clusters_slot_{kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  ChamberRoleConfig roles_{};
+  std::shared_ptr<const muon::conditions::v3::PlanarEffectiveGeometry> eff_geom_{};
   std::size_t n_layers_{3U};
   std::vector<LayerEffAccum> stats_{};
 };
@@ -1054,10 +1215,21 @@ class TrackingStatisticalQc final : public IQcComponent {
     tracks_slot_ = schema.FindSlot("tracks");
     if (tracks_slot_ == kInvalidSlotId) tracks_slot_ = schema.FindSlot("tracks.world");
     sp_slot_ = schema.FindSlot("spacepoints");
-    geom_ = conds.geometry;
-    n_layers_ = (geom_ && geom_->layer_count() > 0U) ? geom_->layer_count() : 3U;
-    has_dut_ = (geom_ && geom_->HasDutLayers());
-    n_ref_layers_ = has_dut_ ? geom_->TrackerLayerCount() : n_layers_;
+    roles_.Init(conds.tuning);
+    eff_geom_ = conds.initial_slice
+                    ? conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                    : nullptr;
+    if (conds.initial_slice) {
+      const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+      cmap_ = conds.initial_slice->Get<muon::conditions::v3::PlanarChannelMap>(
+          reg.SlotForType(muon::conditions::v3::PlanarChannelMap::kTypeId));
+    } else {
+      cmap_.reset();
+    }
+    n_layers_ = GeomChamberCount(eff_geom_.get());
+    has_dut_ = !roles_.DutChambers(eff_geom_.get()).empty();
+    const std::size_t tracker_n = roles_.TrackerCount(eff_geom_.get());
+    n_ref_layers_ = (has_dut_ && tracker_n > 0U) ? tracker_n : n_layers_;
     tracks_full_ = 0U;
     tracks_missing_ = 0U;
     tracks_tier1_tight_ = 0U;
@@ -1184,7 +1356,9 @@ class TrackingStatisticalQc final : public IQcComponent {
         if (!is_full) continue;
         bool all_found = true;
         for (std::size_t l = 0U; l < n_layers_; ++l) {
-          if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
+          if (eff_geom_ && !roles_.IsTracker(eff_geom_.get(), static_cast<std::int32_t>(l))) {
+            continue;
+          }
           if (best_sp_scratch_[l] == nullptr) {
             all_found = false;
             break;
@@ -1193,16 +1367,18 @@ class TrackingStatisticalQc final : public IQcComponent {
         if (!all_found) continue;
         const double cos_theta = 1.0 / std::sqrt(1.0 + tr.kx * tr.kx + tr.ky * tr.ky);
         for (std::size_t l = 0U; l < n_layers_; ++l) {
-          if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
+          const auto cid = static_cast<std::int32_t>(l);
+          if (eff_geom_ && !roles_.IsTracker(eff_geom_.get(), cid)) continue;
+          const auto* ch = eff_geom_ ? eff_geom_->FindChamber(cid) : nullptr;
           const SpacePoint* sp = best_sp_scratch_[l];
           // Restrict on-track 2D avalanche MIP charge & pulls strictly to full-plane tracks inside
           // calib_core_box_mm (matching CosmicTrackAligner & LayerParameterTuner T2/T3) so perimeter
           // drift-field distortion, 5-of-6 noise rescues, and edge crosstalk never contaminate QC.
-          if (geom_) {
+          if (ch != nullptr) {
             double lx = sp->x_mm;
             double ly = sp->y_mm;
-            geom_->GlobalToLocalMm(sp->layer, sp->x_mm, sp->y_mm, lx, ly);
-            if (!geom_->WithinCalibCoreBox(sp->layer, lx, ly)) continue;
+            muon::recon::ChamberGlobalToLocalMm(*ch, sp->x_mm, sp->y_mm, lx, ly);
+            if (!ch->apertures.calib_core.Contains(lx, ly)) continue;
           }
 
           double qx_raw = static_cast<double>(sp->x_charge_fc);
@@ -1224,7 +1400,7 @@ class TrackingStatisticalQc final : public IQcComponent {
               ++ontrack_q_entries_;
             }
           }
-          auto record_1d_plane_q = [&](double q_raw, char axis) {
+          auto record_1d_plane_q = [&](double q_raw, char /*axis*/) {
             if (!(q_raw > 0.0) || !std::isfinite(q_raw)) return;
             const double dq_1d = q_raw * cos_theta;
             ontrack_1d_charge_h_(dq_1d);
@@ -1232,10 +1408,12 @@ class TrackingStatisticalQc final : public IQcComponent {
             ontrack_1d_q_sum2_ += dq_1d * dq_1d;
             ++ontrack_1d_q_entries_;
             double fc_per_adc = 0.00475914;
-            if (geom_) {
-              if (const auto* pg = geom_->Plane(sp->layer, axis);
-                  pg != nullptr && pg->fc_per_adc() > 0.0) {
-                fc_per_adc = pg->fc_per_adc();
+            if (cmap_) {
+              for (double v : cmap_->adc_fc_per_lsb) {
+                if (v > 0.0) {
+                  fc_per_adc = v;
+                  break;
+                }
               }
             }
             const double q_rail = 16384.0 * fc_per_adc;
@@ -1257,14 +1435,13 @@ class TrackingStatisticalQc final : public IQcComponent {
               tr.cov_y0_y0 + 2.0 * dz * tr.cov_y0_ky + dz * dz * tr.cov_ky_ky;
           double drift_broad = 0.58;
           double mcs_sigma = 0.15;
-          if (geom_ && l < geom_->layer_count()) {
-            const auto& lg = geom_->layers()[l];
-            if (lg.drift_broadening_mm_per_slope > 0.0) {
-              drift_broad = lg.drift_broadening_mm_per_slope;
-            } else if (lg.drift_gap_mm > 0.0) {
-              drift_broad = 0.116 * lg.drift_gap_mm;
+          if (ch != nullptr) {
+            if (ch->drift_broadening_mm_per_slope > 0.0) {
+              drift_broad = ch->drift_broadening_mm_per_slope;
+            } else if (ch->drift_gap_mm > 0.0) {
+              drift_broad = 0.116 * ch->drift_gap_mm;
             }
-            if (lg.mcs_sigma_mm >= 0.0) mcs_sigma = lg.mcs_sigma_mm;
+            mcs_sigma = muon::recon::EffectiveMcsSigmaMm(*ch, 0.15, roles_.mcs_momentum_prior_gev);
           }
           const double eff_var_x =
               static_cast<double>(sp->cov_xx) + mcs_sigma * mcs_sigma +
@@ -1381,7 +1558,7 @@ class TrackingStatisticalQc final : public IQcComponent {
     double worst_pull_sigma = 1.0;
     std::uint64_t min_pull_n = std::numeric_limits<std::uint64_t>::max();
     for (std::size_t l = 0U; l < n_layers_; ++l) {
-      if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
+      if (eff_geom_ && !roles_.IsTracker(eff_geom_.get(), static_cast<std::int32_t>(l))) continue;
       auto& lp = report.layer_pulls[l];
       lp.entries_x = pulls_x_[l].size();
       lp.entries_y = pulls_y_[l].size();
@@ -1514,7 +1691,9 @@ class TrackingStatisticalQc final : public IQcComponent {
  private:
   SlotId tracks_slot_{kInvalidSlotId};
   SlotId sp_slot_{kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  ChamberRoleConfig roles_{};
+  std::shared_ptr<const muon::conditions::v3::PlanarEffectiveGeometry> eff_geom_{};
+  std::shared_ptr<const muon::conditions::v3::PlanarChannelMap> cmap_{};
   std::size_t n_layers_{3U};
   std::size_t n_ref_layers_{3U};
   bool has_dut_{false};
@@ -1570,19 +1749,26 @@ class AlignmentResidualQc final : public IQcComponent {
     tracks_slot_ = schema.FindSlot("tracks");
     if (tracks_slot_ == kInvalidSlotId) tracks_slot_ = schema.FindSlot("tracks.world");
     sp_slot_ = schema.FindSlot("spacepoints");
-    geom_ = conds.geometry;
-    n_layers_ = (geom_ && geom_->layer_count() > 0U) ? geom_->layer_count() : 3U;
-    has_dut_ = (geom_ && geom_->HasDutLayers());
-    n_ref_layers_ = has_dut_ ? geom_->TrackerLayerCount() : n_layers_;
+    roles_.Init(conds.tuning);
+    eff_geom_ = conds.initial_slice
+                    ? conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                    : nullptr;
+    n_layers_ = GeomChamberCount(eff_geom_.get());
+    has_dut_ = !roles_.DutChambers(eff_geom_.get()).empty();
+    const std::size_t tracker_n = roles_.TrackerCount(eff_geom_.get());
+    n_ref_layers_ = (has_dut_ && tracker_n > 0U) ? tracker_n : n_layers_;
     profiles_.clear();
     profiles_.reserve(n_layers_);
     for (std::size_t l = 0U; l < n_layers_; ++l) {
       double half_x = 200.0;
       double half_y = 200.0;
-      if (geom_ && l < geom_->layer_count()) {
-        const auto& lg = geom_->layers()[l];
-        if (lg.size_x_mm > 1.0) half_x = 0.5 * lg.size_x_mm;
-        if (lg.size_y_mm > 1.0) half_y = 0.5 * lg.size_y_mm;
+      if (eff_geom_) {
+        if (const auto* ch = eff_geom_->FindChamber(static_cast<std::int32_t>(l))) {
+          const double sx = ch->apertures.readout.max_x_mm - ch->apertures.readout.min_x_mm;
+          const double sy = ch->apertures.readout.max_y_mm - ch->apertures.readout.min_y_mm;
+          if (sx > 1.0) half_x = 0.5 * sx;
+          if (sy > 1.0) half_y = 0.5 * sy;
+        }
       }
       LayerProf p;
       p.res_x_vs_y = bh::make_histogram_with(bh::dense_storage<bh::accumulators::mean<double>>(),
@@ -1644,7 +1830,9 @@ class AlignmentResidualQc final : public IQcComponent {
       }
       bool all_found = true;
       for (std::size_t l = 0U; l < n_layers_; ++l) {
-        if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
+        if (eff_geom_ && !roles_.IsTracker(eff_geom_.get(), static_cast<std::int32_t>(l))) {
+          continue;
+        }
         if (best_sp[l] == nullptr) {
           all_found = false;
           break;
@@ -1652,13 +1840,17 @@ class AlignmentResidualQc final : public IQcComponent {
       }
       if (!all_found) continue;
       for (std::size_t l = 0U; l < n_layers_; ++l) {
-        if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
+        if (eff_geom_ && !roles_.IsTracker(eff_geom_.get(), static_cast<std::int32_t>(l))) {
+          continue;
+        }
         const SpacePoint* sp = best_sp[l];
-        if (geom_) {
-          double lx = sp->x_mm;
-          double ly = sp->y_mm;
-          geom_->GlobalToLocalMm(sp->layer, sp->x_mm, sp->y_mm, lx, ly);
-          if (!geom_->WithinCalibCoreBox(sp->layer, lx, ly)) continue;
+        if (eff_geom_) {
+          if (const auto* ch = eff_geom_->FindChamber(sp->layer)) {
+            double lx = sp->x_mm;
+            double ly = sp->y_mm;
+            muon::recon::ChamberGlobalToLocalMm(*ch, sp->x_mm, sp->y_mm, lx, ly);
+            if (!ch->apertures.calib_core.Contains(lx, ly)) continue;
+          }
         }
         const double dz = sp->z_mm - tr.ref_z_mm;
         const double rx = sp->x_mm - (tr.x0_mm + tr.kx * dz);
@@ -1684,7 +1876,7 @@ class AlignmentResidualQc final : public IQcComponent {
     double max_abs_res = 0.0;
     std::uint64_t min_cnt = std::numeric_limits<std::uint64_t>::max();
     for (std::size_t l = 0U; l < n_layers_; ++l) {
-      if (geom_ && !geom_->IsTrackerLayer(static_cast<std::int8_t>(l))) continue;
+      if (eff_geom_ && !roles_.IsTracker(eff_geom_.get(), static_cast<std::int32_t>(l))) continue;
       const auto& lp = profiles_[l];
       const std::uint64_t n = static_cast<std::uint64_t>(lp.res_x_mean.count());
       min_cnt = std::min(min_cnt, n);
@@ -1748,7 +1940,8 @@ class AlignmentResidualQc final : public IQcComponent {
 
   SlotId tracks_slot_{kInvalidSlotId};
   SlotId sp_slot_{kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  ChamberRoleConfig roles_{};
+  std::shared_ptr<const muon::conditions::v3::PlanarEffectiveGeometry> eff_geom_{};
   std::size_t n_layers_{3U};
   std::size_t n_ref_layers_{3U};
   bool has_dut_{false};
@@ -1779,20 +1972,28 @@ class AngularExposureQc final : public IQcComponent {
                  std::string& /*error_out*/) override {
     tracks_slot_ = schema.FindSlot("tracks.world");
     if (tracks_slot_ == kInvalidSlotId) tracks_slot_ = schema.FindSlot("tracks");
-    geom_ = conds.geometry;
-    conds_store_ = conds.conditions_store;
-    has_iov_rot_ = false;
-    iov_rot_resolved_from_ts_ = false;
-    iov_rot_deg_ = {0.0, 0.0, 0.0};
-    if (conds_store_ && conds_store_->IsOpen()) {
-      (void)TryResolveExtrinsicsRotAt(std::numeric_limits<std::int64_t>::max() / 2,
-                                      iov_rot_deg_, has_iov_rot_);
-    }
+    roles_.Init(conds.tuning);
+    has_override_pose_deg_ = conds.tuning.has_override_pose_deg;
+    override_pose_deg_ = conds.tuning.override_pose_deg;
+    eff_geom_ = conds.initial_slice
+                    ? conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                    : nullptr;
+    has_site_mat_ = false;
+    site_mat_ = {{
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    }};
+    UpdateChainFromSlice(conds.initial_slice.get());
+
     double max_half = 200.0;
-    if (geom_ && geom_->layer_count() > 0U) {
+    if (eff_geom_ && !eff_geom_->chambers.empty()) {
       double mh = 0.0;
-      for (const auto& lg : geom_->layers()) {
-        mh = std::max({mh, 0.5 * lg.size_x_mm, 0.5 * lg.size_y_mm});
+      for (const auto& ch : eff_geom_->chambers) {
+        const double sx = ch.apertures.readout.max_x_mm - ch.apertures.readout.min_x_mm;
+        const double sy = ch.apertures.readout.max_y_mm - ch.apertures.readout.min_y_mm;
+        mh = std::max({mh, 0.5 * sx, 0.5 * sy});
       }
       if (mh > 1.0) max_half = mh;
     }
@@ -1809,21 +2010,12 @@ class AngularExposureQc final : public IQcComponent {
   }
 
   void Observe(const BatchFrame& frame) override {
+    if (const auto frame_slice = muon::pipeline::BatchFrameConditionsSlice(frame)) {
+      UpdateChainFromSlice(frame_slice.get());
+    }
     if (tracks_slot_ == kInvalidSlotId || !frame.SlotWritten(tracks_slot_)) return;
     const auto& tr_tbl = frame.ConstColumn<Track>(tracks_slot_);
     for (const auto& tr : tr_tbl.rows()) {
-      if (!iov_rot_resolved_from_ts_ && conds_store_ && conds_store_->IsOpen()) {
-        const std::uint64_t ts = (tr.t0_ns > 0U) ? tr.t0_ns : frame.timestamp_ns();
-        if (ts > 0U) {
-          std::array<double, 3> rot{0.0, 0.0, 0.0};
-          bool found = false;
-          if (TryResolveExtrinsicsRotAt(static_cast<std::int64_t>(ts), rot, found) && found) {
-            iov_rot_deg_ = rot;
-            has_iov_rot_ = true;
-          }
-          iov_rot_resolved_from_ts_ = true;
-        }
-      }
       // Fold undirected cosmic-ray zenith > 90 deg (e.g. 90-deg vertical pose) into [0, 90] deg.
       const double th = (tr.theta_deg > 90.0) ? (180.0 - tr.theta_deg) : tr.theta_deg;
       const double ph = tr.phi_deg;
@@ -1842,22 +2034,24 @@ class AngularExposureQc final : public IQcComponent {
   void Evaluate(const QcEvalContext& ctx, QcReport& report) const override {
     report.theta_p50_deg = (entries_ > 0U) ? HistQuantile(theta_h_, 0.50) : 0.0;
 
-    // Exact DetectorGeometry 2D (theta, phi) overlapping-rectangle aperture integration:
-    // H = z_max - z_min, overlap_x = max(0, W_x - H*|tan(theta)*cos(phi)|), etc.
+    // Exact PlanarEffectiveGeometry 2D (theta, phi) overlapping-rectangle aperture integration:
     double wx = 400.0;
     double wy = 400.0;
     double height_mm = 300.0;
-    if (geom_ && geom_->layer_count() >= 2U) {
+    if (eff_geom_ && eff_geom_->chambers.size() >= 2U) {
       double z_min = std::numeric_limits<double>::max();
       double z_max = std::numeric_limits<double>::lowest();
       double min_sx = std::numeric_limits<double>::max();
       double min_sy = std::numeric_limits<double>::max();
-      for (const auto& lg : geom_->layers()) {
-        if (lg.role != muon::conditions::LayerRole::kTracker) continue;
-        z_min = std::min(z_min, lg.z_mm);
-        z_max = std::max(z_max, lg.z_mm);
-        min_sx = std::min(min_sx, lg.size_x_mm);
-        min_sy = std::min(min_sy, lg.size_y_mm);
+      for (const auto& ch : eff_geom_->chambers) {
+        if (!roles_.IsTracker(eff_geom_.get(), ch.chamber_id)) continue;
+        const double z_eff = ch.z_center_mm + ch.dz_mm;
+        const double sx = ch.apertures.readout.max_x_mm - ch.apertures.readout.min_x_mm;
+        const double sy = ch.apertures.readout.max_y_mm - ch.apertures.readout.min_y_mm;
+        z_min = std::min(z_min, z_eff);
+        z_max = std::max(z_max, z_eff);
+        min_sx = std::min(min_sx, sx);
+        min_sy = std::min(min_sy, sy);
       }
       if (z_max > z_min && z_max - z_min > 1.0) height_mm = z_max - z_min;
       if (min_sx < std::numeric_limits<double>::max() && min_sx > 1.0) wx = min_sx;
@@ -1875,40 +2069,16 @@ class AngularExposureQc final : public IQcComponent {
       obs_p[static_cast<std::size_t>(b)] += c;
       obs_tot += c;
     }
-    // Precedence matches SiteFrameTransformer:
-    //   1) station_extrinsics IOV in conditions.db (highest)
-    //   2) DetectorGeometry::site_rotation_deg() (CLI --mount-rotation / TOML mount_rotation_deg > system.json)
-    const std::array<double, 3> rot_deg =
-        has_iov_rot_ ? iov_rot_deg_
-                     : (geom_ ? geom_->site_rotation_deg() : std::array<double, 3>{{0.0, 0.0, 0.0}});
     auto rotate_to_world = [&](double& x, double& y, double& z) noexcept {
-      const double to_rad = kPi / 180.0;
-      if (rot_deg[0] != 0.0) {
-        const double a = rot_deg[0] * to_rad;
-        const double c = std::cos(a);
-        const double s = std::sin(a);
-        const double ny = c * y - s * z;
-        const double nz = s * y + c * z;
-        y = ny;
-        z = nz;
-      }
-      if (rot_deg[1] != 0.0) {
-        const double a = rot_deg[1] * to_rad;
-        const double c = std::cos(a);
-        const double s = std::sin(a);
-        const double nx = c * x + s * z;
-        const double nz = -s * x + c * z;
-        x = nx;
-        z = nz;
-      }
-      if (rot_deg[2] != 0.0) {
-        const double a = rot_deg[2] * to_rad;
-        const double c = std::cos(a);
-        const double s = std::sin(a);
-        const double nx = c * x - s * y;
-        const double ny = s * x + c * y;
+      if (has_site_mat_) {
+        const double nx = site_mat_[0] * x + site_mat_[1] * y + site_mat_[2] * z;
+        const double ny = site_mat_[4] * x + site_mat_[5] * y + site_mat_[6] * z;
+        const double nz = site_mat_[8] * x + site_mat_[9] * y + site_mat_[10] * z;
         x = nx;
         y = ny;
+        z = nz;
+      } else if (has_override_pose_deg_) {
+        muon::recon::RotateDirectionEulerDeg(override_pose_deg_, x, y, z);
       }
     };
 
@@ -1992,54 +2162,28 @@ class AngularExposureQc final : public IQcComponent {
   }
 
  private:
-  bool TryResolveExtrinsicsRotAt(std::int64_t ts_ns,
-                                 std::array<double, 3>& rot_deg_out,
-                                 bool& found_out) const {
-    found_out = false;
-    if (!conds_store_ || !conds_store_->IsOpen()) return true;
-    std::optional<muon::conditions::IovRecord> iov;
-    std::string qerr;
-    if (!conds_store_->ResolveIovAt("station_extrinsics", "default", ts_ns, iov, qerr) ||
-        !iov.has_value()) {
-      return false;
-    }
-    muon::conditions::BlobRecord blob;
-    if (!conds_store_->GetBlob(iov->blob_sha256, blob, qerr)) {
-      return false;
-    }
-    try {
-      const auto j = nlohmann::json::parse(blob.bytes);
-      if (j.contains("site_pose_6dof") && j["site_pose_6dof"].is_object()) {
-        const auto& p = j["site_pose_6dof"];
-        rot_deg_out = {
-            p.value("roll_deg", 0.0),
-            p.value("pitch_deg", 0.0),
-            p.value("yaw_deg", 0.0),
-        };
-        found_out = true;
-        return true;
+  void UpdateChainFromSlice(const muon::conditions::v3::ConditionsSlice* slice) noexcept {
+    if (slice == nullptr) return;
+    if (const auto fc = slice->GetDerived<muon::conditions::v3::StationFrameChain>()) {
+      if (!has_override_pose_deg_ || fc->has_extrinsics) {
+        site_mat_ = fc->T_site_from_det.matrix_4x4;
+        has_site_mat_ = true;
       }
-      if (j.contains("site_rotation_deg") && j["site_rotation_deg"].is_array() &&
-          j["site_rotation_deg"].size() == 3U) {
-        rot_deg_out = {
-            j["site_rotation_deg"][0].get<double>(),
-            j["site_rotation_deg"][1].get<double>(),
-            j["site_rotation_deg"][2].get<double>(),
-        };
-        found_out = true;
-        return true;
-      }
-    } catch (...) {
     }
-    return false;
   }
 
   SlotId tracks_slot_{kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
-  std::shared_ptr<muon::conditions::SqliteConditionsStore> conds_store_{};
-  bool has_iov_rot_{false};
-  bool iov_rot_resolved_from_ts_{false};
-  std::array<double, 3> iov_rot_deg_{{0.0, 0.0, 0.0}};
+  ChamberRoleConfig roles_{};
+  std::shared_ptr<const muon::conditions::v3::PlanarEffectiveGeometry> eff_geom_{};
+  bool has_override_pose_deg_{false};
+  std::array<double, 3> override_pose_deg_{{0.0, 0.0, 0.0}};
+  bool has_site_mat_{false};
+  std::array<double, 16> site_mat_{{
+      1.0, 0.0, 0.0, 0.0,
+      0.0, 1.0, 0.0, 0.0,
+      0.0, 0.0, 1.0, 0.0,
+      0.0, 0.0, 0.0, 1.0,
+  }};
   bh::histogram<std::tuple<bh::axis::regular<double>>> theta_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>>> phi_h_;
   bh::histogram<std::tuple<bh::axis::regular<double>, bh::axis::regular<double>>> sky_h_;
@@ -2070,27 +2214,32 @@ class DutCalibrationQc final : public IQcComponent {
     sp_slot_ = schema.FindSlot("spacepoints");
     clusters_slot_ = schema.FindSlot("event.clusters");
     if (clusters_slot_ == kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
-    geom_ = conds.geometry;
+    roles_.Init(conds.tuning);
+    eff_geom_ = conds.initial_slice
+                    ? conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                    : nullptr;
     dut_match_radius_override_mm_ = profile.dut_match_radius_mm;
     duts_.clear();
 
-    if (!geom_ || !geom_->HasDutLayers()) {
+    const auto dut_indices = roles_.DutChambers(eff_geom_.get());
+    if (!eff_geom_ || dut_indices.empty()) {
       return true;
     }
-    n_tracker_layers_ = geom_->TrackerLayerCount();
-    const auto dut_indices = geom_->DutLayerIndices();
+    n_tracker_layers_ = roles_.TrackerCount(eff_geom_.get());
     duts_.reserve(dut_indices.size());
-    for (std::int8_t dl : dut_indices) {
-      const auto* lg = geom_->Layer(dl);
-      if (lg == nullptr) continue;
+    for (std::int32_t dl : dut_indices) {
+      const auto* ch = eff_geom_->FindChamber(dl);
+      if (ch == nullptr) continue;
+      const auto* vx = ch->FindView("X");
+      const auto* vy = ch->FindView("Y");
       DutAccum da{};
-      da.layer = dl;
-      da.variant_id = lg->variant_id;
-      da.z_mm = lg->z_mm + lg->alignment_params[2];
-      da.n_strips_x = std::max<std::uint32_t>(1U, lg->n_strips_x);
-      da.n_strips_y = std::max<std::uint32_t>(1U, lg->n_strips_y);
-      if (!geom_->ComputeTrackerIlluminatedBox(dl, da.illum_box)) {
-        da.illum_box = lg->fiducial_box_mm;
+      da.layer = static_cast<std::int8_t>(dl);
+      da.n_strips_x = std::max<std::uint32_t>(1U, vx ? vx->n_channels : 256U);
+      da.n_strips_y = std::max<std::uint32_t>(1U, vy ? vy->n_channels : 256U);
+      da.variant_id = "dut_" + std::to_string(da.n_strips_x) + "ch";
+      da.z_mm = ch->z_center_mm + ch->dz_mm;
+      if (!ComputeTrackerIlluminatedBox(*eff_geom_, roles_, dl, da.illum_box)) {
+        da.illum_box = ch->apertures.fiducial;
       }
       da.expected_strip_x.assign(da.n_strips_x, 0U);
       da.hit_strip_x.assign(da.n_strips_x, 0U);
@@ -2144,7 +2293,7 @@ class DutCalibrationQc final : public IQcComponent {
                                  kSpacePoint1DProjected)) != 0U) {
           continue;
         }
-        if (geom_->IsDutLayer(sp.layer)) {
+        if (roles_.IsDut(sp.layer)) {
           dut_sp_by_ev[sp.event_key].push_back(&sp);
           for (auto& da : duts_) {
             if (da.layer == sp.layer) {
@@ -2158,7 +2307,7 @@ class DutCalibrationQc final : public IQcComponent {
     std::unordered_map<std::uint64_t, std::vector<const Cluster1D*>> dut_cl_by_ev;
     if (cl_tbl != nullptr) {
       for (const auto& c : cl_tbl->rows()) {
-        if (geom_->IsDutLayer(c.layer)) {
+        if (roles_.IsDut(c.layer)) {
           dut_cl_by_ev[c.event_key].push_back(&c);
         }
       }
@@ -2174,17 +2323,19 @@ class DutCalibrationQc final : public IQcComponent {
       const auto cl_it = dut_cl_by_ev.find(tr.event_key);
 
       for (auto& da : duts_) {
+        const auto* ch = eff_geom_->FindChamber(da.layer);
+        if (ch == nullptr) continue;
         const double dz = da.z_mm - tr.ref_z_mm;
         const double pred_x = tr.x0_mm + tr.kx * dz;
         const double pred_y = tr.y0_mm + tr.ky * dz;
         double lx_pred = pred_x;
         double ly_pred = pred_y;
-        geom_->GlobalToLocalMm(da.layer, pred_x, pred_y, lx_pred, ly_pred);
+        muon::recon::ChamberGlobalToLocalMm(*ch, pred_x, pred_y, lx_pred, ly_pred);
 
         // Require extrapolated impact strictly inside intersection of tracker-projected
-        // illumination cone and DUT fiducial_box_mm.
+        // illumination cone and DUT fiducial box.
         if (!da.illum_box.Contains(lx_pred, ly_pred) ||
-            !geom_->WithinFiducialHitRange(da.layer, lx_pred, ly_pred)) {
+            !ch->apertures.fiducial.Contains(lx_pred, ly_pred)) {
           continue;
         }
 
@@ -2203,20 +2354,22 @@ class DutCalibrationQc final : public IQcComponent {
         ++da.grid_expected[cell_idx];
 
         // Predicted strip indices for dead-strip map
-        const auto* px_plane = geom_->Plane(da.layer, 'X');
-        const auto* py_plane = geom_->Plane(da.layer, 'Y');
+        const auto* px_view = ch->FindView("X");
+        const auto* py_view = ch->FindView("Y");
         int pred_sx = -1;
         int pred_sy = -1;
-        if (px_plane != nullptr && px_plane->width_mm > 0.0) {
-          const double signed_x = px_plane->is_pos ? lx_pred : -lx_pred;
-          pred_sx = static_cast<int>(std::lround((signed_x - px_plane->offset_mm) / px_plane->width_mm));
+        if (px_view != nullptr && px_view->pitch_mm > 0.0) {
+          const double local_u = lx_pred * px_view->cos_alpha + ly_pred * px_view->sin_alpha;
+          pred_sx = static_cast<int>(
+              std::lround((local_u - px_view->offset_mm) / px_view->pitch_mm - 0.5));
           if (pred_sx >= 0 && static_cast<std::uint32_t>(pred_sx) < da.n_strips_x) {
             ++da.expected_strip_x[static_cast<std::size_t>(pred_sx)];
           }
         }
-        if (py_plane != nullptr && py_plane->width_mm > 0.0) {
-          const double signed_y = py_plane->is_pos ? ly_pred : -ly_pred;
-          pred_sy = static_cast<int>(std::lround((signed_y - py_plane->offset_mm) / py_plane->width_mm));
+        if (py_view != nullptr && py_view->pitch_mm > 0.0) {
+          const double local_v = lx_pred * py_view->cos_alpha + ly_pred * py_view->sin_alpha;
+          pred_sy = static_cast<int>(
+              std::lround((local_v - py_view->offset_mm) / py_view->pitch_mm - 0.5));
           if (pred_sy >= 0 && static_cast<std::uint32_t>(pred_sy) < da.n_strips_y) {
             ++da.expected_strip_y[static_cast<std::size_t>(pred_sy)];
           }
@@ -2225,7 +2378,7 @@ class DutCalibrationQc final : public IQcComponent {
         const double match_r =
             (dut_match_radius_override_mm_ > 0.0)
                 ? dut_match_radius_override_mm_
-                : TagProbeMatchRadiusMm(geom_.get(), static_cast<std::size_t>(da.layer));
+                : TagProbeMatchRadiusMm(eff_geom_.get(), static_cast<std::int32_t>(da.layer));
         const double sb_in = 2.0 * match_r;
         const double sb_out = 4.0 * match_r;
 
@@ -2500,7 +2653,7 @@ class DutCalibrationQc final : public IQcComponent {
     double z_mm{0.0};
     std::uint32_t n_strips_x{256U};
     std::uint32_t n_strips_y{256U};
-    muon::conditions::Box2dMm illum_box{};
+    muon::conditions::v3::Box2dMm illum_box{};
     std::uint64_t fiducial_tracks{0U};
     std::uint64_t matched_2d{0U};
     std::uint64_t sideband_2d{0U};
@@ -2530,7 +2683,8 @@ class DutCalibrationQc final : public IQcComponent {
   SlotId tracks_slot_{kInvalidSlotId};
   SlotId sp_slot_{kInvalidSlotId};
   SlotId clusters_slot_{kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  ChamberRoleConfig roles_{};
+  std::shared_ptr<const muon::conditions::v3::PlanarEffectiveGeometry> eff_geom_{};
   std::size_t n_tracker_layers_{3U};
   double dut_match_radius_override_mm_{0.0};
   std::vector<DutAccum> duts_{};

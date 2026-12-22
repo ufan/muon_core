@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
 #include "muon/edm/canonical_tracks.hh"
 
 namespace muon::recon {
@@ -27,9 +27,10 @@ struct TrackFitOptions {
   // Optional calibrated chi2(ndf) probability gates (0 = disabled).
   double max_chi2_full_plane{0.0};
   double max_chi2_missing_plane{0.0};
-  // Optional geometry for exact per-layer local fiducial_box_mm containment and per-layer
+  // Optional effective geometry for per-chamber local fiducial containment and per-chamber
   // drift_gap_mm / mcs_sigma_mm in mixed-variant stacks.
-  const muon::conditions::DetectorGeometry* geometry{nullptr};
+  const muon::conditions::v3::PlanarEffectiveGeometry* geometry{nullptr};
+  double mcs_momentum_prior_gev{3.0};
 };
 
 // Coupled 4x4 3D line WLS: X(z) = x0 + kx*z, Y(z) = y0 + ky*z
@@ -104,5 +105,38 @@ void TransformTrackToWorldFrame(const std::array<double, 3>& rot_deg,
                                 const std::array<double, 3>& origin_mm,
                                 muon::edm::Track& tr,
                                 std::uint8_t target_frame_id = muon::edm::kTrackFrameWorld) noexcept;
+
+// Matrix overloads matching Transform3d (3x3 row-major R + translation in mm).
+void ApplyMatrixAndTranslation(const double r[9],
+                               const std::array<double, 3>& origin_mm,
+                               double& x,
+                               double& y,
+                               double& z) noexcept;
+void RotateCovarianceMatrix(const double r[9], muon::edm::SpacePoint& sp) noexcept;
+void TransformTrackMatrixToWorldFrame(
+    const double r[9],
+    const std::array<double, 3>& origin_mm,
+    muon::edm::Track& tr,
+    std::uint8_t target_frame_id = muon::edm::kTrackFrameWorld) noexcept;
+
+// Exact v3 PlanarEffectiveChamber geometry helpers matching legacy DetectorGeometry to < 1e-12.
+void ChamberRotation3x3(const muon::conditions::v3::PlanarEffectiveChamber& ch,
+                         std::array<double, 9>& r_out) noexcept;
+void ChamberGlobalToLocalMm(const muon::conditions::v3::PlanarEffectiveChamber& ch,
+                            double det_x_mm,
+                            double det_y_mm,
+                            double& local_x_mm,
+                            double& local_y_mm) noexcept;
+[[nodiscard]] double ChamberPlaneMeasurementAngleRad(
+    const muon::conditions::v3::PlanarEffectiveChamber& ch,
+    char axis) noexcept;
+[[nodiscard]] double ChamberStripToLocalMm(
+    const muon::conditions::v3::PlanarEffectiveChamber& ch,
+    char axis,
+    double strip) noexcept;
+[[nodiscard]] double EffectiveMcsSigmaMm(
+    const muon::conditions::v3::PlanarEffectiveChamber& ch,
+    double default_mcs_sigma_mm,
+    double mcs_momentum_prior_gev = 3.0) noexcept;
 
 }  // namespace muon::recon

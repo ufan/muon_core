@@ -206,6 +206,7 @@ struct Track {
   std::uint16_t n_spacepoints{0};
   std::uint8_t quality_flags{0};
   std::uint8_t frame_id{kTrackFrameDetector};
+  std::uint32_t exposure_epoch_idx{0};
 
   static constexpr auto reflect() {
     return std::make_tuple(
@@ -243,7 +244,8 @@ struct Track {
         MakeField("n_layers_y", &Track::n_layers_y),
         MakeField("n_spacepoints", &Track::n_spacepoints),
         MakeField("quality_flags", &Track::quality_flags),
-        MakeField("frame_id", &Track::frame_id));
+        MakeField("frame_id", &Track::frame_id),
+        MakeField("exposure_epoch_idx", &Track::exposure_epoch_idx));
   }
 };
 

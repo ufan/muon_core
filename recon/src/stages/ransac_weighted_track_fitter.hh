@@ -5,12 +5,12 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include <tbb/enumerable_thread_specific.h>
 
-#include "muon/conditions/detector_geometry.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/pipeline/stage.hh"
 #include "muon/recon/track_quality_scorer.hh"
@@ -36,15 +36,19 @@ class RansacWeightedTrackFitter final : public muon::pipeline::IStage {
   muon::edm::SlotId events_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId sp_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId tracks_slot_{muon::edm::kInvalidSlotId};
+  bool has_explicit_min_layers_{false};
+  bool has_explicit_fiducial_{false};
   std::size_t min_layers_{3U};
   std::size_t max_iterations_{256U};
   double inlier_threshold_mm_{5.0};
   double max_rmse_mm_{10.0};
   double fiducial_half_width_mm_{215.0};
+  double mcs_momentum_prior_gev_{3.0};
   bool allow_single_missing_plane_{true};
   bool exclude_dut_layers_{true};
   std::uint64_t seed_{0x9E3779B97F4A7C15ULL};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::unordered_set<std::int32_t> dut_chambers_{};
+  std::unordered_set<std::int32_t> disabled_chambers_{};
   struct PrecomputedPt {
     const muon::edm::SpacePoint* ptr{nullptr};
     double x{0.0};

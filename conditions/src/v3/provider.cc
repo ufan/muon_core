@@ -1050,6 +1050,11 @@ bool ConditionsProvider::Open(const ConditionsBindingConfig& config,
 
   for (const auto& kv : config.spec.sources) {
     const auto& src = kv.second;
+    if (base != nullptr &&
+        (src.alias == config.spec.defaults.source || src.alias == "base")) {
+      extra_stores[src.alias] = base;
+      continue;
+    }
     std::shared_ptr<const IConditionsStore> s;
     if (src.kind == "db") {
       if (!detail::OpenSqliteReadOnly(src.path, s, error_out)) return false;

@@ -1,16 +1,19 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
-#include "muon/conditions/cached_iov_resolver.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/types.hh"
 #include "muon/pipeline/stage.hh"
 #include "stages/pedestal_calib_store.hh"
 
 namespace muon::preprocess {
 
-// Subtracts baseline pedestals keyed by ElecID32 and marks masked/fallback channels.
+// Subtracts baseline pedestals keyed by ElecID32 using v3 ConditionsSlice (PlanarPedestal +
+// optional PlanarTriggerThreshold) or optional static CSV, marking masked/fallback channels.
 class PedestalSubtractor final : public muon::pipeline::IStage {
  public:
   [[nodiscard]] muon::pipeline::StageDescriptor Describe() const override;
@@ -24,27 +27,24 @@ class PedestalSubtractor final : public muon::pipeline::IStage {
                              muon::pipeline::StageExecContext& ctx,
                              std::string& error_out) override;
 
-  void OnConditionsReloaded(const muon::pipeline::ConditionsBundle& conds) override {
-    if (conds.conditions_store && !ped_iov_resolver_.enabled()) {
-      ped_iov_resolver_.SetStore(conds.conditions_store);
-    } else {
-      ped_iov_resolver_.Invalidate();
-    }
-  }
-
-  [[nodiscard]] std::uint64_t iov_store_queries() const noexcept {
-    return ped_iov_resolver_.store_queries();
-  }
-
  private:
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId out_slot_{muon::edm::kInvalidSlotId};
+  muon::conditions::v3::CondSlotId ped_slot_{muon::conditions::v3::kInvalidCondSlotId};
+  muon::conditions::v3::CondSlotId thr_slot_{muon::conditions::v3::kInvalidCondSlotId};
   muon::pipeline::SignalPolarity polarity_{muon::pipeline::SignalPolarity::kNegative};
   float default_mean_{16384.0f};
-  float default_sigma_{640.0f};
+  float default_sigma_{250.0f};
   bool use_static_csv_{false};
-  PedestalCalibStore store_{};
-  muon::conditions::CachedIovResolver<PedestalCalibStore> ped_iov_resolver_{};
+  PedestalCalibStore static_store_{};
+
+  mutable std::mutex cache_mu_{};
+  const muon::conditions::v3::PlanarPedestal* cached_ped_raw_{nullptr};
+  const muon::conditions::v3::PlanarTriggerThreshold* cached_thr_raw_{nullptr};
+  std::weak_ptr<const muon::conditions::v3::PlanarPedestal> cached_ped_owner_{};
+  std::weak_ptr<const muon::conditions::v3::PlanarTriggerThreshold> cached_thr_owner_{};
+  std::shared_ptr<const PedestalCalibStore> cached_store_{};
+
   double online_ema_alpha_{0.0};
   double online_ema_guard_sigma_{3.0};
   bool online_ema_baseline_only_{true};

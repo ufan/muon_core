@@ -6,7 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "muon/conditions/channel_map.hh"
+#include "muon/conditions/v3/builtin_types.hh"
 #include "muon/pipeline/stage.hh"
 
 namespace muon::calibration {
@@ -37,7 +37,7 @@ class PedestalCalibrator final : public muon::pipeline::IStage {
   std::string output_csv_path_{};
   std::string snapshot_id_{"calib-run"};
   std::string device_id_{"shentie"};
-  std::shared_ptr<const muon::conditions::ChannelMap> cmap_{};
+  std::shared_ptr<const muon::conditions::v3::PlanarChannelMap> cmap_{};
   std::unordered_map<std::uint32_t, std::vector<std::int32_t>> samples_{};
   std::uint64_t total_frames_{0};
   std::uint64_t total_digis_{0};

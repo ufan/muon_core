@@ -7,7 +7,6 @@ add_library(muon_core_preprocess SHARED
   src/raw_chunk_source.cc
   src/fx3_board_frame_decoder.cc
   src/preprocess_runner.cc
-  src/hit_calibrator.cc
   src/readout/fx3/fx3_packet_framer.cc
   src/readout/fx3/adas1128_decoder.cc
   src/stages/pedestal_calib_store.cc
@@ -42,17 +41,6 @@ target_link_libraries(muon_core_preprocess
     Muon::WireFx3
     TBB::tbb
     nlohmann_json::nlohmann_json
-    Threads::Threads
-)
-
-add_executable(muon_preprocess
-  apps/muon_preprocess_main.cc
-)
-muon_apply_compile_options(muon_preprocess)
-target_link_libraries(muon_preprocess
-  PRIVATE
-    Muon::Preprocess
-    CLI11::CLI11
     Threads::Threads
 )
 
@@ -91,27 +79,12 @@ if(BUILD_TESTING)
 
   add_test(NAME preprocess.parity_test COMMAND muon_preprocess_parity_test)
   set_tests_properties(preprocess.parity_test PROPERTIES LABELS "core:FR-005;core:FR-011;core:FR-012")
-
-  add_executable(muon_preprocess_hit_calibrator_test
-    tests/hit_calibrator_test.cc
-  )
-  muon_apply_compile_options(muon_preprocess_hit_calibrator_test)
-  target_link_libraries(muon_preprocess_hit_calibrator_test
-    PRIVATE
-      Muon::Preprocess
-  )
-
-  add_test(NAME preprocess.hit_calibrator_test COMMAND muon_preprocess_hit_calibrator_test)
-  set_tests_properties(preprocess.hit_calibrator_test PROPERTIES LABELS "core:FR-004;core:FR-009;core:FR-011")
 endif()
 
 install(TARGETS muon_core_preprocess
   EXPORT MuonCoreTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
-install(TARGETS muon_preprocess
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

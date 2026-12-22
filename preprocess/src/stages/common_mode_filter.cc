@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/ids.hh"
@@ -14,6 +16,7 @@ namespace muon::preprocess {
 
 using namespace muon::edm;
 using namespace muon::pipeline;
+using namespace muon::conditions::v3;
 
 StageDescriptor CommonModeFilter::Describe() const {
   return {
@@ -38,8 +41,16 @@ bool CommonModeFilter::Configure(const StageConfig& cfg,
   if (in_slot_ == kInvalidSlotId || out_slot_ == kInvalidSlotId) {
     return false;
   }
-  cmap_ = conds.channel_map;
-  geom_ = conds.geometry;
+
+  cmap_slot_ = ConditionTypeRegistry::Instance().SlotForType(PlanarChannelMap::kTypeId);
+
+  non_tracker_chambers_.clear();
+  for (std::int32_t c : conds.tuning.dut_chambers) {
+    non_tracker_chambers_.insert(c);
+  }
+  for (std::int32_t c : conds.tuning.disabled_chambers) {
+    non_tracker_chambers_.insert(c);
+  }
 
   mode_ = cfg.params.GetString("mode", "dense_only");
   if (mode_ != "dense_only" && mode_ != "always" && mode_ != "off") {
@@ -73,10 +84,36 @@ bool CommonModeFilter::Process(BatchFrame& frame,
     return true;
   }
 
+  const auto* slice = detail::ResolveSlicePtr(frame, ctx);
+  std::shared_ptr<const detail::DenseChannelMapCache> cmap;
+  const PlanarEffectiveGeometry* eff_geom = nullptr;
+  if (slice != nullptr) {
+    cmap = cmap_cache_.Get(slice->Get<PlanarChannelMap>(cmap_slot_));
+    eff_geom = slice->GetDerived<PlanarEffectiveGeometry>().get();
+  }
+
+  auto is_non_tracker_chamber = [&](std::int32_t cid) noexcept -> bool {
+    if (non_tracker_chambers_.count(cid) > 0U) {
+      return true;
+    }
+    if (eff_geom != nullptr) {
+      if (const auto* ec = eff_geom->FindChamber(cid); ec != nullptr && !ec->enabled) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const bool has_non_tracker =
+      !non_tracker_chambers_.empty() ||
+      (eff_geom != nullptr &&
+       std::any_of(eff_geom->chambers.begin(), eff_geom->chambers.end(),
+                   [](const PlanarEffectiveChamber& c) { return !c.enabled; }));
+
   auto chip_prefix_of = [](const CalibDigi& d) noexcept -> std::uint32_t {
     const std::uint32_t eid =
         (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
-    return eid >> 10U;  // (board/adm, group/chip)
+    return eid >> 10U;
   };
 
   auto& scratch = tls_scratch_.local();
@@ -129,7 +166,6 @@ bool CommonModeFilter::Process(BatchFrame& frame,
     }
 
     const std::size_t occ = end - pos;
-    const bool has_non_tracker = geom_ && (geom_->HasDutLayers() || geom_->HasDisabledLayers());
     bool is_dut_chip = false;
     bool has_calibrated_ped = false;
     std::size_t high_sn_count = 0U;
@@ -138,12 +174,12 @@ bool CommonModeFilter::Process(BatchFrame& frame,
       if ((d.flags & kCalibFlagPedFallback) == 0U) {
         has_calibrated_ped = true;
       }
-      if (has_non_tracker && !is_dut_chip && cmap_) {
+      if (has_non_tracker && !is_dut_chip && cmap) {
         const std::uint32_t eid =
             (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
-        if (const auto* entry = cmap_->LookupByElecId(eid);
-            entry != nullptr && entry->connected && entry->layer >= 0 &&
-            (geom_->IsDutLayer(entry->layer) || geom_->IsDisabledLayer(entry->layer))) {
+        if (const auto* entry = cmap->LookupByElecId(eid);
+            entry != nullptr && entry->connected && entry->chamber_id >= 0 &&
+            is_non_tracker_chamber(entry->chamber_id)) {
           is_dut_chip = true;
         }
       }
@@ -151,16 +187,12 @@ bool CommonModeFilter::Process(BatchFrame& frame,
         ++high_sn_count;
       }
     }
-    // Gate coherent burst telemetry on calibrated pedestals (!kCalibFlagPedFallback) and
-    // non-DUT tracker layers so uncalibrated fallback or dense neg10sigma DUT chips do not
-    // trigger false burst alarms.
     const bool allow_burst_metric = has_calibrated_ped && !is_dut_chip;
     if (allow_burst_metric && high_sn_count >= coherent_channel_threshold_) {
       scratch.burst_events.push_back(ev_key);
     }
 
     if (occ >= required_occupancy) {
-      // Pass 1: unclipped chip median m0 across all unmasked channels on this (event, chip).
       scratch.vals.clear();
       scratch.vals.reserve(occ);
       for (std::size_t k = pos; k < end; ++k) {
@@ -177,7 +209,6 @@ bool CommonModeFilter::Process(BatchFrame& frame,
         m0 = 0.5 * (static_cast<double>(lo) + m0);
       }
 
-      // Pass 2: signal-clipped baseline mean around m0 (|s_i - m0| <= outlier_sigma * sigma_i).
       double sum_clipped = 0.0;
       std::size_t cnt_clipped = 0U;
       for (std::size_t k = pos; k < end; ++k) {
@@ -204,23 +235,13 @@ bool CommonModeFilter::Process(BatchFrame& frame,
         }
       }
     }
-
     pos = end;
   }
 
-  if (ctx.metrics != nullptr) {
-    if (!scratch.burst_events.empty()) {
-      std::sort(scratch.burst_events.begin(), scratch.burst_events.end());
-      const auto uniq_end = std::unique(scratch.burst_events.begin(), scratch.burst_events.end());
-      const auto uniq_n =
-          static_cast<std::size_t>(std::distance(scratch.burst_events.begin(), uniq_end));
-      ctx.metrics->AddCustomGauge("coherent_burst_count", static_cast<double>(uniq_n));
-    }
-    if (cm_count > 0U) {
-      ctx.metrics->SetCustomGauge("cm_shift_rms_adc",
-                                  std::sqrt(cm_sq_sum / static_cast<double>(cm_count)));
-    }
-  }
+  std::sort(scratch.burst_events.begin(), scratch.burst_events.end());
+  const std::size_t coherent_burst_events = static_cast<std::size_t>(std::distance(
+      scratch.burst_events.begin(),
+      std::unique(scratch.burst_events.begin(), scratch.burst_events.end())));
 
   const bool track_hist =
       (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist);
@@ -229,13 +250,14 @@ bool CommonModeFilter::Process(BatchFrame& frame,
     scratch.hist_vals.reserve(n_rows);
   }
   for (std::size_t i = 0U; i < n_rows; ++i) {
-    CalibDigi d = rows[i];
+    auto d = rows[i];
     const float cm = scratch.chip_offsets[i];
     if (cm != 0.0f && (d.flags & kCalibFlagMasked) == 0U) {
       d.common_mode_offset = cm;
       const float old_sig = d.signal_adc;
       d.signal_adc -= cm;
-      d.sn_ratio = d.signal_adc / ((d.pedestal_sigma > 0.5f) ? d.pedestal_sigma : 1.0f);
+      const float sig = (d.pedestal_sigma > 0.5f) ? d.pedestal_sigma : 1.0f;
+      d.sn_ratio = d.signal_adc / sig;
       if ((d.flags & kCalibFlagGainApplied) != 0U && std::fabs(old_sig) > 1e-6f) {
         d.charge_fc *= (d.signal_adc / old_sig);
       } else {
@@ -251,6 +273,16 @@ bool CommonModeFilter::Process(BatchFrame& frame,
   if (track_hist && !scratch.hist_vals.empty()) {
     ctx.metrics->ObservePhysicsBatch("cm_signal_adc", scratch.hist_vals.data(),
                                      scratch.hist_vals.size(), -512.0, 4096.0, 64U);
+  }
+  if (ctx.metrics != nullptr) {
+    if (cm_count > 0U) {
+      const double cm_rms = std::sqrt(cm_sq_sum / static_cast<double>(cm_count));
+      ctx.metrics->SetCustomGauge("cm_shift_rms_adc", cm_rms);
+    }
+    if (coherent_burst_events > 0U) {
+      ctx.metrics->AddCustomGauge("coherent_burst_count",
+                                  static_cast<double>(coherent_burst_events));
+    }
   }
   return true;
 }

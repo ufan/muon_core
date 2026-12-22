@@ -11,6 +11,7 @@
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/ids.hh"
 #include "muon/edm/planar_edm.hh"
+#include "muon/edm/provenance.hh"
 #include "muon/edm/readout_edm.hh"
 #include "muon/edm/sha256.hh"
 #include "muon/edm/time.hh"
@@ -312,6 +313,22 @@ TEST_CASE("Modular EDM WaveformDigi, TpcHit3D, upgraded SpacePoint3D/Track3D, an
   tpc.VisitRows(10U, visitor);
   REQUIRE(visitor.rows == 1U);
   REQUIRE(visitor.fields == 13U);
+
+  FlatTable<Track> trk_tbl;
+  Track trk{};
+  trk.event_key = 99U;
+  trk.exposure_epoch_idx = 3U;
+  trk_tbl.push_back(trk);
+  std::vector<std::byte> trk_bytes;
+  REQUIRE(trk_tbl.SerializeBinary(trk_bytes));
+  FlatTable<Track> trk_dec;
+  std::size_t trk_consumed = 0U;
+  REQUIRE(trk_dec.DeserializeBinary(trk_bytes.data(), trk_bytes.size(), trk_consumed));
+  REQUIRE(trk_dec.RowCount() == 1U);
+  REQUIRE(trk_dec[0].exposure_epoch_idx == 3U);
+
+  RunProvenanceV1 prov{};
+  REQUIRE(prov.schema == "muon.provenance.v1");
 }
 
 }  // namespace

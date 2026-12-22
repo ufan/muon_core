@@ -1,6 +1,7 @@
 #include <CLI/CLI.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -8,13 +9,11 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <nlohmann/json.hpp>
-#include <set>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -23,21 +22,19 @@
 #include <vector>
 
 #include <boost/histogram.hpp>
-#include <nanoarrow/nanoarrow.hpp>
-#include <nanoarrow/nanoarrow_ipc.hpp>
+#include <nlohmann/json.hpp>
 
 #include "calib_commands.hh"
+#include "cond_commands.hh"
 #include "muon/calibration/alignment_calibrator.hh"
 #include "muon/calibration/auto_recalibrator.hh"
 #include "muon/calibration/baseline_extractor.hh"
 #include "muon/calibration/calibration_stages.hh"
-#include "muon/calibration/layer_parameter_tuner.hh"
-#include "muon/qc/qc_engine.hh"
-#include "muon/conditions/channel_map.hh"
+#include "muon/calibration/chamber_response_tuner.hh"
 #include "muon/conditions/cli_config_env.hh"
-#include "muon/conditions/conditions_store.hh"
-#include "muon/conditions/detector_alignment.hh"
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/types.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/column_schema.hh"
 #include "muon/edm/flat_table.hh"
@@ -51,13 +48,14 @@
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/pipeline/stage_registry.hh"
 #include "muon/preprocess/preprocess_stages.hh"
-#include "muon/preprocess/raw_chunk_source.hh"
+#include "muon/qc/qc_engine.hh"
 #include "muon/recon/cosmic_track_aligner.hh"
 #include "muon/recon/recon_stages.hh"
 
 namespace {
 
 namespace bh = boost::histogram;
+namespace v3 = muon::conditions::v3;
 
 class FineQuantileHist1D {
  public:
@@ -116,6 +114,7 @@ class FineQuantileHist1D {
 
 void RegisterAllBuiltinStages() {
   muon::edm::RegisterBuiltinEdmColumns();
+  v3::RegisterBuiltinConditionTypes();
   muon::preprocess::RegisterPreprocessStages();
   muon::recon::RegisterReconStages();
   muon::calibration::RegisterCalibrationStages();
@@ -157,11 +156,52 @@ std::vector<std::string> SplitComma(const std::string& s) {
   std::stringstream ss(s);
   std::string item;
   while (std::getline(ss, item, ',')) {
-    if (!item.empty()) {
-      out.push_back(item);
+    if (!item.empty()) out.push_back(item);
+  }
+  return out;
+}
+
+std::vector<std::int32_t> ParseChamberListCsv(const std::string& csv) {
+  std::vector<std::int32_t> out;
+  for (const auto& tok : SplitComma(csv)) {
+    try {
+      const int v = std::stoi(tok);
+      if (v >= 0 && v < 16) out.push_back(static_cast<std::int32_t>(v));
+    } catch (...) {
     }
   }
   return out;
+}
+
+bool ParseMountRotationCsv(const std::string& csv,
+                           bool& has_out,
+                           std::array<double, 3>& rot_deg_out,
+                           std::string& err_out) {
+  has_out = false;
+  rot_deg_out = {0.0, 0.0, 0.0};
+  if (csv.empty()) return true;
+  const auto toks = SplitComma(csv);
+  if (toks.size() != 3U) {
+    err_out = "--mount-rotation expects 3 comma-separated degrees 'roll,pitch,yaw' (got '" + csv +
+              "')";
+    return false;
+  }
+  for (std::size_t i = 0U; i < 3U; ++i) {
+    try {
+      std::size_t idx = 0U;
+      const double v = std::stod(toks[i], &idx);
+      if (idx != toks[i].size() || !std::isfinite(v)) {
+        err_out = "--mount-rotation invalid numeric token '" + toks[i] + "'";
+        return false;
+      }
+      rot_deg_out[i] = v;
+    } catch (...) {
+      err_out = "--mount-rotation invalid numeric token '" + toks[i] + "'";
+      return false;
+    }
+  }
+  has_out = true;
+  return true;
 }
 
 std::string DefaultExtForKind(const std::string& kind) {
@@ -174,18 +214,12 @@ std::string ResolveSinkPath(const muon::pipeline::OutputSpec& os,
                             std::size_t index,
                             const std::string& output_path,
                             const std::string& output_dir) {
-  if (index == 0U && !output_path.empty()) {
-    return output_path;
-  }
+  if (index == 0U && !output_path.empty()) return output_path;
   if (!output_dir.empty()) {
     const std::filesystem::path dir(output_dir);
-    if (os.path.empty()) {
-      return (dir / (os.id + DefaultExtForKind(os.kind))).string();
-    }
+    if (os.path.empty()) return (dir / (os.id + DefaultExtForKind(os.kind))).string();
     const std::filesystem::path rel(os.path);
-    if (rel.is_relative()) {
-      return (dir / rel).string();
-    }
+    if (rel.is_relative()) return (dir / rel).string();
     return os.path;
   }
   return os.path;
@@ -212,127 +246,229 @@ std::shared_ptr<muon::pipeline::IDataSink> MakeSinkForPath(
       kind = "jsonl";
     }
   }
-  if (kind == "edm") {
-    return std::make_shared<muon::io::EdmBinarySink>(out_path, keep_cols);
-  }
-  if (kind == "mcap") {
-    return std::make_shared<muon::io::McapFileSink>(out_path, run_id, keep_cols);
-  }
+  if (kind == "edm") return std::make_shared<muon::io::EdmBinarySink>(out_path, keep_cols);
+  if (kind == "mcap") return std::make_shared<muon::io::McapFileSink>(out_path, run_id, keep_cols);
   return std::make_shared<muon::io::JsonlSummarySink>(out_path, false, keep_cols);
 }
 
-std::vector<std::int8_t> ParseDutLayersCsv(const std::string& csv) {
-  std::vector<std::int8_t> out;
-  for (const auto& tok : SplitComma(csv)) {
-    try {
-      const int v = std::stoi(tok);
-      if (v >= 0 && v < 16) {
-        out.push_back(static_cast<std::int8_t>(v));
-      }
-    } catch (...) {
-    }
-  }
-  return out;
+std::string ResolveDefaultConditionsDir(const std::string& detector_model) {
+#ifdef MUON_DEFAULT_CONDITIONS_DIR
+  const std::filesystem::path p =
+      std::filesystem::path(MUON_DEFAULT_CONDITIONS_DIR) /
+      (detector_model.empty() ? std::string("shentie") : detector_model);
+  std::error_code ec;
+  if (std::filesystem::is_directory(p, ec)) return p.string();
+#else
+  (void)detector_model;
+#endif
+  return {};
 }
 
-bool ParseMountRotationCsv(const std::string& csv,
-                           bool& has_out,
-                           std::array<double, 3>& rot_deg_out,
-                           std::string& err_out) {
-  has_out = false;
-  rot_deg_out = {0.0, 0.0, 0.0};
-  if (csv.empty()) {
-    return true;
-  }
-  const auto toks = SplitComma(csv);
-  if (toks.size() != 3U) {
-    err_out = "--mount-rotation expects 3 comma-separated degrees 'roll,pitch,yaw' (got '" + csv +
-              "')";
-    return false;
-  }
-  for (std::size_t i = 0U; i < 3U; ++i) {
-    try {
-      std::size_t idx = 0U;
-      const double v = std::stod(toks[i], &idx);
-      if (idx != toks[i].size() || !std::isfinite(v)) {
-        err_out = "--mount-rotation invalid numeric token '" + toks[i] + "'";
-        return false;
-      }
-      rot_deg_out[i] = v;
-    } catch (...) {
-      err_out = "--mount-rotation invalid numeric token '" + toks[i] + "'";
-      return false;
-    }
-  }
-  has_out = true;
-  return true;
-}
-
-struct PipelineOverrides {
-  std::vector<std::int8_t> dut_layers{};
-  std::vector<std::int8_t> disabled_layers{};
-  bool has_mount_rot{false};
-  std::array<double, 3> mount_rot{{0.0, 0.0, 0.0}};
+// Uniform v3 conditions + timing flags attached across `run`, `export`, `qc`, `align`, `tune`,
+// `recalibrate`.
+struct UniformCondCliFlags {
+  std::string db_path{};
+  std::vector<std::string> overlays{};
+  std::string bind_file{};
+  std::string conditions_package{};
+  std::string condition_set{};
+  std::string eval_mode{};
+  double pre_iov_grace_s{-1.0};
+  bool allow_synthetic_defaults{false};
+  std::vector<std::string> overrides{};
+  std::string time_manifest{};
+  double tz_offset_hours{0.0};
+  bool allow_provenance_mismatch{false};
+  // Legacy convenience flags mapped cleanly onto v3 bindings / PipelineTuningConfig:
+  std::string site_config_dir{};
+  std::string detector_model{};
+  std::string dut_layers_csv{};
+  std::string disabled_layers_csv{};
+  std::string mount_rotation_csv{};
   std::string hot_mask_spec{};
   double hot_strip_occ_limit{0.0};
   std::string clip_box{};
 
-  [[nodiscard]] bool Any() const noexcept {
-    return !dut_layers.empty() || !disabled_layers.empty() || has_mount_rot ||
-           !hot_mask_spec.empty() || hot_strip_occ_limit > 0.0 || !clip_box.empty();
+  void AttachTo(CLI::App* cmd) {
+    cmd->add_option("--db,--conditions-db", db_path,
+                    "Read-only v3 conditions SQLite DB (SQLITE_OPEN_READONLY)")
+        ->envname("MUON_PIPE_CONDITIONS_DB");
+    cmd->add_option("--overlay", overlays, "Candidate overlay SQLite DB (repeatable)");
+    cmd->add_option("--bind", bind_file, "Conditions binding TOML path");
+    cmd->add_option("--conditions-package", conditions_package,
+                    "Portable conditions package directory (.cond.toml/.cond.ecsv)");
+    cmd->add_option("--condition-set", condition_set,
+                    "Condition set or timeline (e.g. LATEST_RECONCILED | LIVE_ONLINE)");
+    cmd->add_option("--eval-mode", eval_mode, "Conditions evaluation mode (step_hold|bracketed_interp)")
+        ->check(CLI::IsMember({"step_hold", "bracketed_interp"}));
+    cmd->add_option("--pre-iov-grace-s", pre_iov_grace_s,
+                    "Pre-IOV forward-clamp grace window in seconds (default 0 = strict fail-fast)");
+    cmd->add_flag("--allow-synthetic-defaults", allow_synthetic_defaults,
+                  "Allow deterministic synthetic defaults when a condition window is absent");
+    cmd->add_option("--override", overrides,
+                    "Ephemeral condition override `<type>=<file_or_inline>` (repeatable)");
+    cmd->add_option("--time-manifest", time_manifest,
+                    "CSV mapping source_file -> start_utc_ns/ISO-8601 UTC");
+    cmd->add_option("--tz-offset-hours", tz_offset_hours,
+                    "Timezone offset hours for path timestamp fallback");
+    cmd->add_flag("--allow-provenance-mismatch", allow_provenance_mismatch,
+                  "Override --from .edm upstream provenance guard");
+    cmd->add_option("--site-config", site_config_dir, "Legacy convenience -> --conditions-package")
+        ->envname("MUON_PIPE_SITE_CONFIG");
+    cmd->add_option("--detector", detector_model, "Detector model preset (shentie|nankeda|150only|150fullsys)")
+        ->envname("MUON_PIPE_DETECTOR");
+    cmd->add_option("--dut-layers", dut_layers_csv,
+                    "Comma-separated DUT chamber indices excluded from reference tracking");
+    cmd->add_option("--disable-layers", disabled_layers_csv,
+                    "Comma-separated disabled/HV-off chamber indices");
+    cmd->add_option("--mount-rotation", mount_rotation_csv,
+                    "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
+    cmd->add_option("--hot-mask", hot_mask_spec,
+                    "Explicit hot-strip mask CSV path or inline spec");
+    cmd->add_option("--hot-strip-occ-limit", hot_strip_occ_limit,
+                    "Dynamic ZeroSuppressor hot-strip occupancy limit (0=off)");
+    cmd->add_option("--clip-box", clip_box,
+                    "Spatial clipping box (readout|fiducial|calib_core)")
+        ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
+  }
+
+  [[nodiscard]] bool HasAnyOverride() const noexcept {
+    return !db_path.empty() || !overlays.empty() || !bind_file.empty() ||
+           !conditions_package.empty() || !condition_set.empty() || !eval_mode.empty() ||
+           allow_synthetic_defaults || !overrides.empty() || !site_config_dir.empty() ||
+           !detector_model.empty() || !mount_rotation_csv.empty();
+  }
+
+  [[nodiscard]] bool BuildBinding(const v3::ConditionsBindingConfig& base,
+                                  v3::ConditionsBindingConfig& out,
+                                  std::string& err_out) const {
+    out = base;
+    if (!bind_file.empty()) {
+      if (!v3::ParseConditionsBindingTomlFile(bind_file, out, err_out)) return false;
+    }
+    if (!db_path.empty()) {
+      out.db_path = db_path;
+      out.package_dir.reset();
+      if (!out.spec.defaults.source.empty()) {
+        out.spec.sources.erase(out.spec.defaults.source);
+        out.spec.defaults.source.clear();
+      }
+      out.spec.sources.erase("base");
+    }
+    const std::string eff_pkg = !conditions_package.empty() ? conditions_package : site_config_dir;
+    if (!eff_pkg.empty()) {
+      out.package_dir = eff_pkg;
+      out.db_path.reset();
+      if (!out.spec.defaults.source.empty()) {
+        out.spec.sources.erase(out.spec.defaults.source);
+        out.spec.defaults.source.clear();
+      }
+      out.spec.sources.erase("base");
+    } else if (!detector_model.empty() && !out.db_path.has_value()) {
+      const std::string def_pkg = ResolveDefaultConditionsDir(detector_model);
+      if (def_pkg.empty()) {
+        err_out = "unknown --detector conditions package preset: " + detector_model;
+        return false;
+      }
+      out.package_dir = def_pkg;
+      if (!out.spec.defaults.source.empty()) {
+        out.spec.sources.erase(out.spec.defaults.source);
+        out.spec.defaults.source.clear();
+      }
+      out.spec.sources.erase("base");
+    }
+    if (!overlays.empty()) {
+      out.candidate_overlay_paths.insert(
+          out.candidate_overlay_paths.end(), overlays.begin(), overlays.end());
+    }
+    if (!condition_set.empty()) out.spec.defaults.condition_set = condition_set;
+    if (!eval_mode.empty()) {
+      v3::ConditionsEvalMode em = v3::ConditionsEvalMode::kStepHold;
+      if (!v3::ParseConditionsEvalMode(eval_mode, em)) {
+        err_out = "invalid --eval-mode '" + eval_mode + "'";
+        return false;
+      }
+      out.spec.defaults.eval_mode = em;
+    }
+    if (allow_synthetic_defaults) {
+      out.spec.defaults.missing_policy = v3::MissingPolicy::kAllowSyntheticDefaults;
+    }
+    for (const auto& ov : overrides) out.cli_overrides.push_back(ov);
+
+    bool has_rot = false;
+    std::array<double, 3> rot{0.0, 0.0, 0.0};
+    if (!ParseMountRotationCsv(mount_rotation_csv, has_rot, rot, err_out)) return false;
+    if (has_rot) {
+      constexpr double kPi = 3.14159265358979323846;
+      const double r = rot[0] * (kPi / 180.0) * 0.5;
+      const double p = rot[1] * (kPi / 180.0) * 0.5;
+      const double y = rot[2] * (kPi / 180.0) * 0.5;
+      const double cr = std::cos(r), sr = std::sin(r);
+      const double cp = std::cos(p), sp = std::sin(p);
+      const double cy = std::cos(y), sy = std::sin(y);
+      const nlohmann::json ext_j{
+          {"parent_frame_id", "site_metric"},
+          {"child_frame_id", "detector_local"},
+          {"site_origin_id", detector_model.empty() ? "station" : detector_model},
+          {"position_source", "cli_mount_rotation"},
+          {"t_m", {0.0, 0.0, 0.0}},
+          {"q_xyzw",
+           {sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy,
+            cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy}},
+          {"cov_6x6", std::vector<double>(36U, 0.0)},
+      };
+      out.cli_overrides.push_back(std::string("station.extrinsics=") + ext_j.dump());
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool ApplyTuning(muon::pipeline::PipelineTuningConfig& t,
+                                 std::string& err_out) const {
+    if (!dut_layers_csv.empty()) t.dut_chambers = ParseChamberListCsv(dut_layers_csv);
+    if (!disabled_layers_csv.empty()) {
+      t.disabled_chambers = ParseChamberListCsv(disabled_layers_csv);
+    }
+    if (!hot_mask_spec.empty()) t.hot_mask_spec = hot_mask_spec;
+    if (hot_strip_occ_limit > 0.0) t.hot_strip_occupancy_limit = hot_strip_occ_limit;
+    if (!clip_box.empty()) t.clip_box = clip_box;
+    if (pre_iov_grace_s >= 0.0) t.pre_iov_grace_s = pre_iov_grace_s;
+    bool has_rot = false;
+    std::array<double, 3> rot{0.0, 0.0, 0.0};
+    if (!ParseMountRotationCsv(mount_rotation_csv, has_rot, rot, err_out)) return false;
+    if (has_rot) {
+      t.has_override_pose_deg = true;
+      t.override_pose_deg = rot;
+    }
+    return true;
   }
 };
 
-nlohmann::json ResolveIovProvenanceJson(const muon::pipeline::ConditionsBundle& conds,
-                                        std::int64_t query_ts_ns) {
-  nlohmann::json out = nlohmann::json::object();
-  const std::int64_t qts =
-      (query_ts_ns > 0)
-          ? query_ts_ns
-          : static_cast<std::int64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::system_clock::now().time_since_epoch())
-                    .count());
-  const std::array<const char*, 4> kSubsystems = {
-      "pedestal",
-      "detector_alignment",
-      "layer_tuning_profile",
-      "station_extrinsics",
-  };
-  for (const char* sub : kSubsystems) {
-    if (conds.conditions_store) {
-      std::optional<muon::conditions::IovRecord> iov_opt;
-      std::string err;
-      const char* tag =
-          (std::string_view(sub) == muon::conditions::kDetectorAlignmentSubsystem)
-              ? muon::conditions::kDetectorAlignmentDefaultTag
-              : "default";
-      if (conds.conditions_store->ResolveIovAt(sub, tag, qts, iov_opt, err) &&
-          iov_opt.has_value() && iov_opt->id > 0) {
-        const auto& iov = *iov_opt;
-        out[sub] = {
-            {"iov_id", iov.id},
-            {"tag", iov.tag},
-            {"valid_from_ns", iov.valid_from_ns},
-            {"blob_sha256", iov.blob_sha256},
-            {"source", "conditions_db"},
-        };
-        continue;
-      }
-    }
-    if (std::string_view(sub) == "pedestal" && !conds.pedestal_csv_path.empty()) {
-      out[sub] = {{"source", "file"}, {"path", conds.pedestal_csv_path}};
-    } else if (std::string_view(sub) == "layer_tuning_profile" &&
-               !conds.layer_tuning_json_path.empty()) {
-      out[sub] = {{"source", "file"}, {"path", conds.layer_tuning_json_path}};
-    } else if (std::string_view(sub) == "station_extrinsics" && conds.has_mount_rotation_deg) {
-      out[sub] = {{"source", "cli_mount_rotation"},
-                  {"mount_rotation_deg", conds.mount_rotation_deg}};
-    } else {
-      out[sub] = {{"source", "none"}};
-    }
+void ConfigureRawDatSourceTiming(const std::shared_ptr<muon::pipeline::IDataSource>& src,
+                                 const UniformCondCliFlags& flags) {
+  if (auto raw_src = std::dynamic_pointer_cast<muon::io::RawDatFileSource>(src)) {
+    if (!flags.time_manifest.empty()) raw_src->SetTimeManifestPath(flags.time_manifest);
+    if (flags.tz_offset_hours != 0.0) raw_src->SetTzOffsetHours(flags.tz_offset_hours);
   }
-  return out;
+}
+
+nlohmann::json ReceiptToSummaryJson(const v3::ConditionsReceipt& r) {
+  nlohmann::json entries = nlohmann::json::array();
+  for (const auto& e : r.entries) {
+    entries.push_back({
+        {"condition_type", e.condition_type},
+        {"authority_status", v3::ToString(e.authority_status)},
+        {"source_kind", e.source_kind},
+        {"source_target", e.source_target},
+        {"payload_sha256s", e.payload_sha256s},
+    });
+  }
+  return nlohmann::json{
+      {"query_utc_ns", r.query_utc_ns},
+      {"pre_iov_clamp_status", v3::ToString(r.pre_iov_clamp_status)},
+      {"reproducible_grade", r.reproducible_grade},
+      {"warnings", r.warnings},
+      {"entries", std::move(entries)},
+  };
 }
 
 int HandleRun(const std::string& config_path,
@@ -346,15 +482,7 @@ int HandleRun(const std::string& config_path,
               const std::vector<std::string>& plugins,
               const std::string& metrics_out,
               const std::string& metrics_mode_str,
-              const std::string& site_config_dir,
-              const std::string& detector_model,
-              const std::string& conditions_db_dir,
-              const std::string& dut_layers_csv,
-              const std::string& disabled_layers_csv,
-              const std::string& mount_rotation_csv,
-              const std::string& hot_mask_spec,
-              double hot_strip_occ_limit,
-              const std::string& clip_box,
+              const UniformCondCliFlags& cond_flags,
               std::uint32_t workers,
               const std::vector<std::string>& cli_taps) {
   std::string err;
@@ -398,9 +526,8 @@ int HandleRun(const std::string& config_path,
   opts.from_stage = from_stage;
   opts.keep_stages = SplitComma(keep_csv);
   opts.extra_plugins = plugins;
-  if (workers > 0U) {
-    opts.override_workers = workers;
-  }
+  opts.allow_provenance_mismatch = cond_flags.allow_provenance_mismatch;
+  if (workers > 0U) opts.override_workers = workers;
   if (!metrics_mode_str.empty()) {
     muon::pipeline::MetricsMode m;
     if (!muon::pipeline::ParseMetricsMode(metrics_mode_str, m)) {
@@ -409,62 +536,39 @@ int HandleRun(const std::string& config_path,
     }
     opts.override_metrics = m;
   }
-  const auto parsed_dut = ParseDutLayersCsv(dut_layers_csv);
-  const auto parsed_disabled = ParseDutLayersCsv(disabled_layers_csv);
-  bool has_mount_rot = false;
-  std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
-  if (!ParseMountRotationCsv(mount_rotation_csv, has_mount_rot, mount_rot, err)) {
+  if (cond_flags.HasAnyOverride()) {
+    v3::ConditionsBindingConfig bind;
+    if (!cond_flags.BuildBinding(cfg.conditions.binding, bind, err)) {
+      std::cerr << "error: " << err << "\n";
+      return 1;
+    }
+    opts.override_conditions_binding = std::move(bind);
+  }
+  auto tun = cfg.tuning;
+  if (!cond_flags.ApplyTuning(tun, err)) {
     std::cerr << "error: " << err << "\n";
     return 1;
   }
-  if (!site_config_dir.empty() || !detector_model.empty() || !conditions_db_dir.empty() ||
-      !parsed_dut.empty() || !parsed_disabled.empty() || has_mount_rot || !hot_mask_spec.empty() ||
-      hot_strip_occ_limit > 0.0 || !clip_box.empty()) {
-    auto cb = cfg.conditions;
-    if (!site_config_dir.empty()) {
-      cb.site_config_dir = site_config_dir;
-      cb.geometry.reset();
-      cb.channel_map.reset();
-    }
-    if (!detector_model.empty()) {
-      cb.detector_model = detector_model;
-      if (site_config_dir.empty()) {
-        cb.site_config_dir.clear();
-        cb.geometry.reset();
-        cb.channel_map.reset();
-      }
-    }
-    if (!conditions_db_dir.empty()) {
-      cb.conditions_db_path = conditions_db_dir;
-      cb.conditions_store.reset();
-    }
-    if (!parsed_dut.empty()) {
-      cb.dut_layers = parsed_dut;
-      cb.geometry.reset();
-    }
-    if (!parsed_disabled.empty()) {
-      cb.disabled_layers = parsed_disabled;
-      cb.geometry.reset();
-    }
-    if (has_mount_rot) {
-      cb.has_mount_rotation_deg = true;
-      cb.mount_rotation_deg = mount_rot;
-      cb.geometry.reset();
-    }
-    if (!hot_mask_spec.empty()) {
-      cb.hot_mask_spec = hot_mask_spec;
-    }
-    if (hot_strip_occ_limit > 0.0) {
-      cb.hot_strip_occupancy_limit = hot_strip_occ_limit;
-    }
-    if (!clip_box.empty()) {
-      cb.clip_box = clip_box;
-    }
-    opts.override_conditions = cb;
-  }
+  opts.override_tuning = tun;
 
-  if (!from_stage.empty() && !cfg.sources[0].path.empty()) {
-    opts.resume_source = std::make_shared<muon::io::EdmFileSource>(cfg.sources[0].path);
+  // Create and pre-attach sources BEFORE Compile so embedded `.mcap` bundles, `--from` provenance
+  // checks, and `RawDatFileSource` UTC manifests apply cleanly during Compile().
+  for (std::size_t idx = 0U; idx < cfg.sources.size(); ++idx) {
+    const auto& s = cfg.sources[idx];
+    if (s.path.empty()) continue;
+    std::shared_ptr<muon::pipeline::IDataSource> src;
+    if (idx == 0U && !from_stage.empty()) {
+      src = std::make_shared<muon::io::EdmFileSource>(s.path);
+      opts.resume_source = src;
+    } else {
+      src = muon::io::CreateDataSourceFromSpec(s, err);
+      if (!src) {
+        std::cerr << "source error (" << s.id << "): " << err << "\n";
+        return 1;
+      }
+      ConfigureRawDatSourceTiming(src, cond_flags);
+    }
+    opts.preattached_sources[s.id] = src;
   }
 
   std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
@@ -472,45 +576,22 @@ int HandleRun(const std::string& config_path,
     std::cerr << "compile error: " << err << "\n";
     return 1;
   }
-  if (!conditions_db_dir.empty() || pipe->resolved_conditions().conditions_store) {
-    const auto iovs = ResolveIovProvenanceJson(pipe->resolved_conditions(), 0);
-    std::cerr << "[muon-pipe run] resolved_iovs: " << iovs.dump() << "\n";
-  }
 
-  // Attach primary + auxiliary sources.
-  for (const auto& s : pipe->config().sources) {
-    if (!from_stage.empty() && s.id == pipe->config().sources[0].id && opts.resume_source) {
-      continue;  // already attached in Compile
-    }
-    auto src = muon::io::CreateDataSourceFromSpec(s, err);
-    if (!src) {
-      std::cerr << "source error (" << s.id << "): " << err << "\n";
-      return 1;
-    }
-    if (!pipe->AttachSource(s.id, src, err)) {
-      std::cerr << "attach source error: " << err << "\n";
-      return 1;
-    }
-  }
-
-  // Collect keep columns if --keep specified.
   std::vector<std::string> keep_cols;
   if (!opts.keep_stages.empty()) {
     for (const auto& sp : pipe->schema().specs()) {
       for (const auto& ks : opts.keep_stages) {
-        if (sp.owner_stage == ks) {
-          keep_cols.push_back(sp.tag);
-        }
+        if (sp.owner_stage == ks) keep_cols.push_back(sp.tag);
       }
     }
   }
 
-  // Attach outputs.
   const std::string run_id = pipe->resolved_conditions().run_id;
   const auto& outputs = pipe->config().outputs;
   if (outputs.empty()) {
     if (!output_path.empty()) {
       auto sink = MakeSinkForPath(output_path, "", run_id, keep_cols);
+      sink->SetProvenanceJson(pipe->provenance_json());
       if (!pipe->AttachSink("default", sink, err)) {
         std::cerr << "attach sink error: " << err << "\n";
         return 1;
@@ -520,12 +601,11 @@ int HandleRun(const std::string& config_path,
     for (std::size_t idx = 0; idx < outputs.size(); ++idx) {
       const auto& os = outputs[idx];
       const std::string resolved = ResolveSinkPath(os, idx, output_path, output_dir);
-      if (resolved.empty()) {
-        continue;
-      }
+      if (resolved.empty()) continue;
       const std::string kind_hint = (idx == 0U && !output_path.empty()) ? std::string{} : os.kind;
       const auto& cols = os.columns.empty() ? keep_cols : os.columns;
       auto sink = MakeSinkForPath(resolved, kind_hint, run_id, cols);
+      sink->SetProvenanceJson(pipe->provenance_json());
       if (!pipe->AttachSink(os.id, sink, err)) {
         std::cerr << "attach sink error (" << os.id << "): " << err << "\n";
         return 1;
@@ -533,7 +613,6 @@ int HandleRun(const std::string& config_path,
     }
   }
 
-  // Attach static TOML [[taps]] and CLI `--tap stage:hz:path`.
   struct TapOutputFile {
     std::mutex mu;
     std::ofstream ofs;
@@ -597,21 +676,17 @@ int HandleRun(const std::string& config_path,
       tf->ofs.close();
     }
   }
-
   if (metrics_sink && !metrics_sink->Flush(err)) {
     std::cerr << "metrics write error: " << err << "\n";
     return 1;
   }
 
   const auto dstats = pipe->DepotStats();
-  if (dstats.readout_active != 0U || dstats.event_active != 0U) {
-    std::cerr << "warning: active depot leases nonzero after Run: readout="
-              << dstats.readout_active << " event=" << dstats.event_active << "\n";
-  }
-
   nlohmann::json report{
       {"pipeline", pipe->config().name},
       {"stages_executed", pipe->execution_order()},
+      {"conditions_receipt", ReceiptToSummaryJson(pipe->conditions_receipt())},
+      {"exposure_epochs_count", pipe->exposure_epochs().size()},
       {"depot",
        {{"readout_acquired", dstats.readout_acquired},
         {"readout_recycled", dstats.readout_recycled},
@@ -620,6 +695,12 @@ int HandleRun(const std::string& config_path,
         {"event_recycled", dstats.event_recycled},
         {"event_active", dstats.event_active}}},
   };
+  try {
+    if (!pipe->provenance_json().empty()) {
+      report["provenance"] = nlohmann::json::parse(pipe->provenance_json());
+    }
+  } catch (...) {
+  }
   nlohmann::json st_arr = nlohmann::json::array();
   for (const auto& ms : pipe->MetricsSnapshots()) {
     nlohmann::json col_arr = nlohmann::json::array();
@@ -627,38 +708,32 @@ int HandleRun(const std::string& config_path,
       col_arr.push_back({{"tag", oc.tag}, {"type", oc.type_name}, {"rows", oc.rows}});
     }
     nlohmann::json cg_obj = nlohmann::json::object();
-    for (const auto& cg : ms.custom_gauges) {
-      cg_obj[cg.name] = cg.value;
-    }
+    for (const auto& cg : ms.custom_gauges) cg_obj[cg.name] = cg.value;
     nlohmann::json ph_arr = nlohmann::json::array();
     for (const auto& ph : ms.physics_hists) {
-      ph_arr.push_back({
-          {"name", ph.name},
-          {"min_val", ph.min_val},
-          {"max_val", ph.max_val},
-          {"entries", ph.entries},
-          {"underflow", ph.underflow},
-          {"overflow", ph.overflow},
-          {"bins", ph.bins},
-      });
+      ph_arr.push_back({{"name", ph.name},
+                        {"min_val", ph.min_val},
+                        {"max_val", ph.max_val},
+                        {"entries", ph.entries},
+                        {"underflow", ph.underflow},
+                        {"overflow", ph.overflow},
+                        {"bins", ph.bins}});
     }
-    st_arr.push_back({
-        {"stage_id", ms.stage_id},
-        {"stage_type", ms.stage_type},
-        {"frames_in", ms.frames_in},
-        {"frames_out", ms.frames_out},
-        {"rows_in", ms.rows_in},
-        {"rows_out", ms.rows_out},
-        {"p50_exec_us", ms.p50_exec_us},
-        {"p95_exec_us", ms.p95_exec_us},
-        {"p99_exec_us", ms.p99_exec_us},
-        {"custom_gauges", std::move(cg_obj)},
-        {"physics_hists", std::move(ph_arr)},
-        {"output_columns", std::move(col_arr)},
-        {"tap_received", ms.tap_received},
-        {"tap_delivered", ms.tap_delivered},
-        {"tap_dropped", ms.tap_dropped},
-    });
+    st_arr.push_back({{"stage_id", ms.stage_id},
+                      {"stage_type", ms.stage_type},
+                      {"frames_in", ms.frames_in},
+                      {"frames_out", ms.frames_out},
+                      {"rows_in", ms.rows_in},
+                      {"rows_out", ms.rows_out},
+                      {"p50_exec_us", ms.p50_exec_us},
+                      {"p95_exec_us", ms.p95_exec_us},
+                      {"p99_exec_us", ms.p99_exec_us},
+                      {"custom_gauges", std::move(cg_obj)},
+                      {"physics_hists", std::move(ph_arr)},
+                      {"output_columns", std::move(col_arr)},
+                      {"tap_received", ms.tap_received},
+                      {"tap_delivered", ms.tap_delivered},
+                      {"tap_dropped", ms.tap_dropped}});
   }
   report["metrics"] = std::move(st_arr);
   std::cout << report.dump(2) << '\n';
@@ -674,8 +749,7 @@ int HandleListStages(const std::vector<std::string>& plugins) {
       return 1;
     }
   }
-  const auto descs = reg.ListDescriptors();
-  for (const auto& d : descs) {
+  for (const auto& d : reg.ListDescriptors()) {
     std::cout << d.type << " [" << muon::pipeline::NodeKindName(d.kind) << "] - "
               << d.description << "\n";
   }
@@ -693,7 +767,9 @@ int HandleInspect(const std::string& file_path) {
     }
     nlohmann::json cols = nlohmann::json::array();
     for (const auto& c : info.columns) {
-      cols.push_back({{"slot", c.slot}, {"tag", c.tag}, {"type", c.type_name},
+      cols.push_back({{"slot", c.slot},
+                      {"tag", c.tag},
+                      {"type", c.type_name},
                       {"owner", c.owner_stage}});
     }
     nlohmann::json j{
@@ -702,8 +778,16 @@ int HandleInspect(const std::string& file_path) {
         {"byte_size", info.byte_size},
         {"version", info.format_version},
         {"frame_count", info.frame_count},
+        {"has_provenance", info.has_provenance},
         {"columns", std::move(cols)},
     };
+    if (info.has_provenance && !info.provenance_json.empty()) {
+      try {
+        j["provenance"] = nlohmann::json::parse(info.provenance_json);
+      } catch (...) {
+        j["provenance_raw"] = info.provenance_json;
+      }
+    }
     std::cout << j.dump(2) << '\n';
     return 0;
   }
@@ -721,10 +805,45 @@ int HandleInspect(const std::string& file_path) {
         {"run_id", info.run_id},
         {"total_messages", info.total_messages},
         {"raw_frame_messages", info.raw_frame_messages},
+        {"clock_corr_messages", info.clock_corr_messages},
         {"raw_bytes_total", info.raw_bytes_total},
         {"fx3_frames", info.fx3_frames},
+        {"has_conditions_bundle", info.has_conditions_bundle},
+        {"conditions_bundle_bytes", info.conditions_bundle_bytes},
         {"topics", info.topics},
     };
+    if (!info.provenance_json.empty()) {
+      try {
+        j["provenance"] = nlohmann::json::parse(info.provenance_json);
+      } catch (...) {
+        j["provenance_raw"] = info.provenance_json;
+      }
+    }
+    std::cout << j.dump(2) << '\n';
+    return 0;
+  }
+  if (ext == ".arrow" || ext == ".ipc" || ext == ".feather") {
+    muon::io::ArrowIpcInspectSummary info;
+    if (!muon::io::InspectArrowIpcFile(file_path, info, err)) {
+      std::cerr << "inspect error: " << err << "\n";
+      return 1;
+    }
+    nlohmann::json j{
+        {"format", "arrow"},
+        {"file", info.file_path},
+        {"byte_size", info.byte_size},
+        {"row_count", info.row_count},
+        {"coordinate_frame", info.coordinate_frame},
+        {"pose_source", info.pose_source},
+        {"columns", info.column_names},
+    };
+    if (!info.provenance_json.empty()) {
+      try {
+        j["provenance"] = nlohmann::json::parse(info.provenance_json);
+      } catch (...) {
+        j["provenance_raw"] = info.provenance_json;
+      }
+    }
     std::cout << j.dump(2) << '\n';
     return 0;
   }
@@ -750,9 +869,7 @@ int HandleInspect(const std::string& file_path) {
 }
 
 std::string ResolveDefaultTopologyConfig(const std::string& requested) {
-  if (!requested.empty()) {
-    return requested;
-  }
+  if (!requested.empty()) return requested;
   const char* candidates[] = {
       "core/configs/topologies/T1_standard_muon.toml",
       "configs/topologies/T1_standard_muon.toml",
@@ -763,9 +880,7 @@ std::string ResolveDefaultTopologyConfig(const std::string& requested) {
   };
   std::error_code ec;
   for (const char* c : candidates) {
-    if (c != nullptr && std::filesystem::exists(c, ec)) {
-      return c;
-    }
+    if (c != nullptr && std::filesystem::exists(c, ec)) return c;
   }
   return "core/configs/topologies/T1_standard_muon.toml";
 }
@@ -791,46 +906,19 @@ std::vector<std::string> CollectInputFiles(const std::string& input_path, std::s
   } else if (!input_path.empty()) {
     files.push_back(input_path);
   }
-  if (max_segments > 0U && files.size() > max_segments) {
-    files.resize(max_segments);
-  }
+  if (max_segments > 0U && files.size() > max_segments) files.resize(max_segments);
   return files;
 }
 
 bool CompileSingleFilePipeline(const std::string& config_path,
                                const std::string& file_path,
-                               const std::string& site_config_dir,
-                               const std::string& detector_model,
-                               const std::string& conditions_db_dir,
+                               const UniformCondCliFlags& cond_flags,
                                const std::string& until_stage,
                                std::unique_ptr<muon::pipeline::CompiledPipeline>& pipe_out,
-                               std::string& err_out,
-                               bool for_alignment = false,
-                               const PipelineOverrides& ov = {}) {
+                               std::string& err_out) {
   muon::pipeline::PipelineConfig cfg;
-  if (!muon::pipeline::LoadPipelineConfigFromToml(config_path, cfg, err_out)) {
-    return false;
-  }
-  if (for_alignment) {
-    cfg.conditions.max_track_rmse_mm = std::max(cfg.conditions.max_track_rmse_mm, 6.0);
-    for (auto& st : cfg.stages) {
-      if (st.type == "PlanarSpacePointBuilder" || st.type == "LayerSpacePointBuilder") {
-        st.params.Set("alignment_mode", "base_survey_only");
-      } else if (st.type == "RansacWeightedTrackFitter" ||
-                 st.type == "Coupled3dRansacTrackFitter" ||
-                 st.type == "LinearTrackFitter" ||
-                 st.type == "Decoupled2dLinearTrackFitter" ||
-                 st.type == "Decoupled2dRansacTrackFitter") {
-        st.params.Set("quality_scorer", "off");
-        if (st.params.GetDouble("inlier_threshold_mm", 5.0) < 6.0) {
-          st.params.Set("inlier_threshold_mm", "6.0");
-        }
-        if (st.params.GetDouble("max_rmse_mm", 3.0) < 6.0) {
-          st.params.Set("max_rmse_mm", "6.0");
-        }
-      }
-    }
-  }
+  if (!muon::pipeline::LoadPipelineConfigFromToml(config_path, cfg, err_out)) return false;
+
   const std::string ext = std::filesystem::path(file_path).extension().string();
   cfg.sources[0].path = file_path;
   if (ext == ".edm") {
@@ -843,81 +931,35 @@ bool CompileSingleFilePipeline(const std::string& config_path,
 
   muon::pipeline::CompileOptions opts;
   opts.until_stage = until_stage;
-  if (!site_config_dir.empty() || !detector_model.empty() || !conditions_db_dir.empty() ||
-      ov.Any()) {
-    auto cb = cfg.conditions;
-    if (!site_config_dir.empty()) {
-      cb.site_config_dir = site_config_dir;
-      cb.geometry.reset();
-      cb.channel_map.reset();
-    }
-    if (!detector_model.empty()) {
-      cb.detector_model = detector_model;
-      if (site_config_dir.empty()) {
-        cb.site_config_dir.clear();
-        cb.geometry.reset();
-        cb.channel_map.reset();
-      }
-    }
-    if (!conditions_db_dir.empty()) {
-      cb.conditions_db_path = conditions_db_dir;
-      cb.conditions_store.reset();
-    }
-    if (!ov.dut_layers.empty()) {
-      cb.dut_layers = ov.dut_layers;
-      cb.geometry.reset();
-    }
-    if (!ov.disabled_layers.empty()) {
-      cb.disabled_layers = ov.disabled_layers;
-      cb.geometry.reset();
-    }
-    if (ov.has_mount_rot) {
-      cb.has_mount_rotation_deg = true;
-      cb.mount_rotation_deg = ov.mount_rot;
-      cb.geometry.reset();
-    }
-    if (!ov.hot_mask_spec.empty()) {
-      cb.hot_mask_spec = ov.hot_mask_spec;
-    }
-    if (ov.hot_strip_occ_limit > 0.0) {
-      cb.hot_strip_occupancy_limit = ov.hot_strip_occ_limit;
-    }
-    if (!ov.clip_box.empty()) {
-      cb.clip_box = ov.clip_box;
-    }
-    opts.override_conditions = cb;
+  opts.allow_provenance_mismatch = cond_flags.allow_provenance_mismatch;
+  if (cond_flags.HasAnyOverride()) {
+    v3::ConditionsBindingConfig bind;
+    if (!cond_flags.BuildBinding(cfg.conditions.binding, bind, err_out)) return false;
+    opts.override_conditions_binding = std::move(bind);
+  }
+  auto tun = cfg.tuning;
+  if (!cond_flags.ApplyTuning(tun, err_out)) return false;
+  opts.override_tuning = tun;
+
+  for (const auto& s : cfg.sources) {
+    if (s.path.empty()) continue;
+    auto src = muon::io::CreateDataSourceFromSpec(s, err_out);
+    if (!src) return false;
+    ConfigureRawDatSourceTiming(src, cond_flags);
+    opts.preattached_sources[s.id] = src;
   }
 
-  if (!muon::pipeline::PipelineCompiler::Compile(cfg, opts, pipe_out, err_out)) {
-    return false;
-  }
-  for (const auto& s : pipe_out->config().sources) {
-    auto src = muon::io::CreateDataSourceFromSpec(s, err_out);
-    if (!src || !pipe_out->AttachSource(s.id, src, err_out)) {
-      return false;
-    }
-  }
-  return true;
+  return muon::pipeline::PipelineCompiler::Compile(cfg, opts, pipe_out, err_out);
 }
 
 int HandleAlign(const std::string& input_path,
                 const std::string& config_path,
                 const std::string& output_json,
-                const std::string& report_json,
-                const std::string& site_config_dir,
-                const std::string& detector_model,
-                const std::string& conditions_db_dir,
-                const std::string& contracts_dir,
-                const std::string& dut_layers_csv,
-                const std::string& disabled_layers_csv,
-                const std::string& mount_rotation_csv,
-                const std::string& hot_mask_spec,
-                double hot_strip_occ_limit,
-                const std::string& clip_box,
-                bool publish_conditions,
-                bool force_publish,
+                const std::string& out_candidate,
+                const UniformCondCliFlags& cond_flags,
                 const std::string& trigger_reason,
                 std::int64_t valid_from_utc_ns,
+                bool force_candidate,
                 std::size_t max_iterations,
                 std::size_t max_segments,
                 std::size_t target_tracks) {
@@ -925,66 +967,55 @@ int HandleAlign(const std::string& input_path,
   const auto all_files = CollectInputFiles(input_path, 0U);
   const std::size_t files_available = all_files.size();
   auto files = all_files;
-  if (max_segments > 0U && files.size() > max_segments) {
-    files.resize(max_segments);
-  }
+  if (max_segments > 0U && files.size() > max_segments) files.resize(max_segments);
   if (files.empty()) {
     std::cerr << "align error: no .mcap/.dat files found at '" << input_path << "'\n";
     return 1;
   }
-  const auto dut_layers = ParseDutLayersCsv(dut_layers_csv);
-  const auto disabled_layers = ParseDutLayersCsv(disabled_layers_csv);
-  bool has_mount_rot = false;
-  std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
-  std::string err;
-  if (!ParseMountRotationCsv(mount_rotation_csv, has_mount_rot, mount_rot, err)) {
-    std::cerr << "align error: " << err << "\n";
-    return 1;
-  }
 
+  std::string err;
   muon::calib::AlignmentCalibrationOptions opts{};
   opts.input_files = files;
   opts.config_path = cfg_path;
-  opts.site_config_dir = site_config_dir;
-  opts.detector_model = detector_model;
-  opts.conditions_db_dir = conditions_db_dir;
-  opts.contracts_dir = contracts_dir;
-  opts.dut_layers = dut_layers;
-  opts.disabled_layers = disabled_layers;
-  opts.hot_mask_spec = hot_mask_spec;
-  opts.hot_strip_occupancy_limit = hot_strip_occ_limit;
-  opts.clip_box = clip_box;
-  opts.has_mount_rotation_deg = has_mount_rot;
-  opts.mount_rotation_deg = mount_rot;
+  opts.detector_model = cond_flags.detector_model;
+  v3::ConditionsBindingConfig bind{};
+  if (!cond_flags.BuildBinding(v3::ConditionsBindingConfig{}, bind, err)) {
+    std::cerr << "align error: " << err << "\n";
+    return 1;
+  }
+  opts.conditions_binding = bind;
+  opts.dut_layers = ParseChamberListCsv(cond_flags.dut_layers_csv);
+  opts.disabled_layers = ParseChamberListCsv(cond_flags.disabled_layers_csv);
+  opts.hot_mask_spec = cond_flags.hot_mask_spec;
+  opts.hot_strip_occupancy_limit = cond_flags.hot_strip_occ_limit;
+  opts.clip_box = cond_flags.clip_box;
+  if (!ParseMountRotationCsv(
+          cond_flags.mount_rotation_csv, opts.has_mount_rotation_deg, opts.mount_rotation_deg,
+          err)) {
+    std::cerr << "align error: " << err << "\n";
+    return 1;
+  }
   opts.trigger_reason = trigger_reason.empty() ? "manual_calibration" : trigger_reason;
   opts.valid_from_utc_ns = valid_from_utc_ns;
   opts.max_iterations = max_iterations;
   opts.target_tracks = target_tracks;
-  opts.publish_conditions = publish_conditions;
-  opts.force_publish = force_publish;
-  opts.source_factory = [](const muon::pipeline::SourceSpec& s, std::string& e) {
-    return muon::io::CreateDataSourceFromSpec(s, e);
+  opts.out_candidate_file_or_dir = output_json;
+  opts.out_candidate_overlay_db = out_candidate;
+  opts.force_candidate = force_candidate;
+  opts.source_factory = [cond_flags](const muon::pipeline::SourceSpec& s, std::string& e) {
+    auto src = muon::io::CreateDataSourceFromSpec(s, e);
+    if (src) ConfigureRawDatSourceTiming(src, cond_flags);
+    return src;
   };
 
   const auto rep = muon::calib::RunAlignmentCalibration(opts);
-  if (!rep.error.empty() && (!rep.ok || (publish_conditions && !rep.published))) {
+  if (!rep.ok) {
     const nlohmann::json ej{{"ok", false}, {"command", "align"}, {"error", rep.error}};
-    if (!report_json.empty()) {
-      std::ofstream rfs(report_json, std::ios::out | std::ios::trunc);
-      if (rfs.is_open()) rfs << ej.dump(2) << "\n";
-    }
     std::cout << ej.dump(2) << "\n";
     std::cerr << "align error: " << rep.error << "\n";
     return 1;
   }
-  auto pay = rep.solution.payload;
-  if (pay.geometry_epoch_id == 0U) {
-    pay.geometry_epoch_id = 1U;
-  }
-  const bool published = rep.published;
-  const std::string& published_sha256 = rep.blob_sha256;
-  const std::int64_t published_iov_id = rep.iov_id;
-
+  const auto& pay = rep.solution.payload;
   nlohmann::json layers = nlohmann::json::array();
   for (const auto& le : pay.layers) {
     layers.push_back({
@@ -1003,11 +1034,6 @@ int HandleAlign(const std::string& input_path,
         {"mean_res_y_after_mm", le.mean_res_y_after_mm},
     });
   }
-  const double dx1_b = (pay.layers.size() > 1U) ? pay.layers[1].mean_res_x_before_mm : 0.0;
-  const double dx1_a = (pay.layers.size() > 1U) ? pay.layers[1].mean_res_x_after_mm : 0.0;
-  const double dy1_b = (pay.layers.size() > 1U) ? pay.layers[1].mean_res_y_before_mm : 0.0;
-  const double dy1_a = (pay.layers.size() > 1U) ? pay.layers[1].mean_res_y_after_mm : 0.0;
-
   const std::size_t files_processed =
       (rep.files_processed > 0U) ? rep.files_processed : files.size();
   std::string stop_reason = rep.stop_reason;
@@ -1015,7 +1041,7 @@ int HandleAlign(const std::string& input_path,
       files_available > files.size()) {
     stop_reason = "max_segments_reached";
   }
-  nlohmann::json j{
+  const nlohmann::json j{
       {"ok", pay.tracks_used > 0U},
       {"schema_version", pay.schema_version},
       {"detector_model", pay.detector_model},
@@ -1026,8 +1052,6 @@ int HandleAlign(const std::string& input_path,
       {"pinned_rotation_layers", pay.pinned_rotation_layers},
       {"files_available", files_available},
       {"files_processed", files_processed},
-      {"max_segments", max_segments},
-      {"target_tracks", target_tracks},
       {"stop_reason", stop_reason},
       {"tracks_used", pay.tracks_used},
       {"iterations_run", pay.iterations_run},
@@ -1035,43 +1059,25 @@ int HandleAlign(const std::string& input_path,
       {"shadow_canary_passed", pay.shadow_canary_passed},
       {"shadow_canary_reason", pay.shadow_canary_reason},
       {"condition_number", pay.condition_number},
-      {"twist_weak_mode_mrad_per_m", pay.twist_weak_mode_mrad_per_m},
-      {"z_sag_slope_mm", pay.z_sag_slope_mm},
       {"rms_residual_before_mm", pay.rms_residual_before_mm},
       {"rms_residual_after_mm", pay.rms_residual_after_mm},
-      {"mean_dx1_before_mm", dx1_b},
-      {"mean_dx1_after_mm", dx1_a},
-      {"mean_dy1_before_mm", dy1_b},
-      {"mean_dy1_after_mm", dy1_a},
-      {"published", published},
-      {"blob_sha256", published_sha256},
-      {"iov_id", published_iov_id},
-      {"published_to_conditions_db", published},
-      {"published_blob_sha256", published_sha256},
-      {"published_iov_id", published_iov_id},
+      {"quality_grade", rep.quality_grade},
+      {"candidate_written", rep.candidate_written},
+      {"written_file", rep.written_file},
+      {"payload_sha256", rep.blob_sha256},
+      {"upstream_conditions", rep.upstream_conditions},
       {"layers", std::move(layers)},
   };
-  const std::string dumped = j.dump(2) + "\n";
-  if (!output_json.empty()) {
-    std::ofstream ofs(output_json, std::ios::out | std::ios::trunc);
-    if (!ofs.is_open()) {
-      std::cerr << "align error: failed to open '" << output_json << "'\n";
-      return 1;
-    }
-    ofs << dumped;
-  }
-  if (!report_json.empty()) {
-    std::ofstream rfs(report_json, std::ios::out | std::ios::trunc);
-    if (rfs.is_open()) rfs << dumped;
-  }
-  std::cout << dumped;
+  std::cout << j.dump(2) << "\n";
   return pay.tracks_used > 0U ? 0 : 1;
 }
 
 class MemoryTrackExportCollector final : public muon::pipeline::IDataSink {
  public:
   explicit MemoryTrackExportCollector(std::vector<muon::edm::Track>& tracks) : tracks_(tracks) {}
-  [[nodiscard]] std::string_view Name() const noexcept override { return "MemoryTrackExportCollector"; }
+  [[nodiscard]] std::string_view Name() const noexcept override {
+    return "MemoryTrackExportCollector";
+  }
   [[nodiscard]] bool Open(const muon::edm::BatchSchema& schema, std::string& err) override {
     tr_slot_ = schema.FindSlot("tracks.world");
     if (tr_slot_ == muon::edm::kInvalidSlotId) tr_slot_ = schema.FindSlot("tracks");
@@ -1091,8 +1097,7 @@ class MemoryTrackExportCollector final : public muon::pipeline::IDataSink {
   }
   [[nodiscard]] bool Consume(const muon::edm::BatchFrame& frame, std::string&) override {
     if (!frame.SlotWritten(tr_slot_)) return true;
-    const auto& tbl = frame.ConstColumn<muon::edm::Track>(tr_slot_);
-    for (const auto& t : tbl.rows()) {
+    for (const auto& t : frame.ConstColumn<muon::edm::Track>(tr_slot_).rows()) {
       tracks_.push_back(t);
     }
     return true;
@@ -1104,21 +1109,9 @@ class MemoryTrackExportCollector final : public muon::pipeline::IDataSink {
   muon::edm::SlotId tr_slot_{muon::edm::kInvalidSlotId};
 };
 
-struct ExportTrackRow {
-  muon::edm::Track track{};
-  std::uint32_t file_index{0U};
-  std::string source_file{};
-  std::uint64_t utc_timestamp_ns{0U};
-  std::string timestamp_quality{"file_mtime_utc"};
-};
-
 std::string CsvEscape(std::string_view sv) {
-  if (sv.find_first_of(",\"\r\n") == std::string_view::npos) {
-    return std::string(sv);
-  }
-  std::string out;
-  out.reserve(sv.size() + 2U);
-  out.push_back('"');
+  if (sv.find_first_of(",\"\r\n") == std::string_view::npos) return std::string(sv);
+  std::string out = "\"";
   for (char c : sv) {
     if (c == '"') out.push_back('"');
     out.push_back(c);
@@ -1128,17 +1121,13 @@ std::string CsvEscape(std::string_view sv) {
 }
 
 std::uint64_t GetFileMtimeUtcNs(const std::string& path) noexcept {
-  struct stat st{};
-  if (::stat(path.c_str(), &st) != 0) {
-    return 0U;
-  }
-  if (st.st_mtim.tv_sec < 0) return 0U;
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0 || st.st_mtim.tv_sec < 0) return 0U;
   return static_cast<std::uint64_t>(st.st_mtim.tv_sec) * 1000000000ULL +
          static_cast<std::uint64_t>(std::max<long>(0L, st.st_mtim.tv_nsec));
 }
 
 bool ParseIso8601UtcNs(std::string_view sv, std::uint64_t& out_ns) noexcept {
-  // Supports YYYY-MM-DDTHH:MM:SS[Z] or YYYY-MM-DD HH:MM:SS[Z]
   if (sv.size() < 19U) return false;
   int yr = 0, mo = 0, dy = 0, hh = 0, mm = 0, ss = 0;
   char sep = 0;
@@ -1176,28 +1165,18 @@ bool LoadTimeManifestCsv(const std::string& path,
     std::size_t e = s.size();
     while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1U]))) --e;
     s = s.substr(b, e - b);
-    if (s.size() >= 2U && s.front() == '"' && s.back() == '"') {
-      s = s.substr(1U, s.size() - 2U);
-    }
+    if (s.size() >= 2U && s.front() == '"' && s.back() == '"') s = s.substr(1U, s.size() - 2U);
     return s;
   };
-  auto split_csv = [&](const std::string& line) {
-    std::vector<std::string> cols;
-    std::stringstream ss(line);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-      cols.push_back(trim(item));
-    }
-    return cols;
-  };
-
   std::string line;
-  int file_col = 0;
-  int ts_col = 1;
+  int file_col = 0, ts_col = 1;
   bool parsed_header = false;
   while (std::getline(ifs, line)) {
     if (line.empty() || line[0] == '#') continue;
-    auto cols = split_csv(line);
+    std::vector<std::string> cols;
+    std::stringstream ss(line);
+    std::string item;
+    while (std::getline(ss, item, ',')) cols.push_back(trim(item));
     if (cols.size() < 2U) continue;
     if (!parsed_header) {
       parsed_header = true;
@@ -1229,12 +1208,8 @@ bool LoadTimeManifestCsv(const std::string& path,
     if (!ParseIso8601UtcNs(val, ts_ns)) {
       try {
         ts_ns = std::stoull(val);
-        // Heuristic: if seconds (~1e9) or ms (~1e12), normalize to ns.
-        if (ts_ns > 1000000000ULL && ts_ns < 100000000000ULL) {
-          ts_ns *= 1000000000ULL;
-        } else if (ts_ns >= 1000000000000ULL && ts_ns < 1000000000000000ULL) {
-          ts_ns *= 1000000ULL;
-        }
+        if (ts_ns > 1000000000ULL && ts_ns < 100000000000ULL) ts_ns *= 1000000000ULL;
+        else if (ts_ns >= 1000000000000ULL && ts_ns < 1000000000000000ULL) ts_ns *= 1000000ULL;
       } catch (...) {
         err = "invalid timestamp '" + val + "' for '" + key + "' in --time-manifest";
         return false;
@@ -1245,182 +1220,12 @@ bool LoadTimeManifestCsv(const std::string& path,
   return true;
 }
 
-bool WriteTracksArrowIpcFile(const std::string& out_path,
-                             const std::vector<ExportTrackRow>& rows,
-                             const std::string& coordinate_frame,
-                             const std::string& pose_source,
-                             const std::array<double, 3>& mount_rotation_deg,
-                             std::string& err) {
-  nanoarrow::UniqueSchema schema;
-  ArrowSchemaInit(schema.get());
-  constexpr int64_t kCols = 20;
-  if (ArrowSchemaSetTypeStruct(schema.get(), kCols) != NANOARROW_OK) {
-    err = "ArrowSchemaSetTypeStruct failed";
-    return false;
-  }
-  struct ColDef {
-    const char* name;
-    ArrowType type;
-  };
-  static constexpr ColDef kDefs[kCols] = {
-      {"event_key", NANOARROW_TYPE_UINT64},
-      {"trigger_id", NANOARROW_TYPE_UINT32},
-      {"timestamp_ns", NANOARROW_TYPE_UINT64},
-      {"ref_z_mm", NANOARROW_TYPE_DOUBLE},
-      {"x0_mm", NANOARROW_TYPE_DOUBLE},
-      {"y0_mm", NANOARROW_TYPE_DOUBLE},
-      {"kx", NANOARROW_TYPE_DOUBLE},
-      {"ky", NANOARROW_TYPE_DOUBLE},
-      {"theta_deg", NANOARROW_TYPE_DOUBLE},
-      {"phi_deg", NANOARROW_TYPE_DOUBLE},
-      {"rmse_mm", NANOARROW_TYPE_DOUBLE},
-      {"chi2", NANOARROW_TYPE_DOUBLE},
-      {"ndf", NANOARROW_TYPE_UINT16},
-      {"n_planes", NANOARROW_TYPE_UINT16},
-      {"quality_flags", NANOARROW_TYPE_UINT8},
-      {"file_index", NANOARROW_TYPE_UINT32},
-      {"source_file", NANOARROW_TYPE_STRING},
-      {"utc_timestamp_ns", NANOARROW_TYPE_UINT64},
-      {"timestamp_quality", NANOARROW_TYPE_STRING},
-      {"frame_id", NANOARROW_TYPE_UINT8},
-  };
-  for (int64_t c = 0; c < kCols; ++c) {
-    if (ArrowSchemaSetType(schema->children[c], kDefs[c].type) != NANOARROW_OK ||
-        ArrowSchemaSetName(schema->children[c], kDefs[c].name) != NANOARROW_OK) {
-      err = std::string("failed initializing Arrow column ") + kDefs[c].name;
-      return false;
-    }
-  }
-  {
-    nanoarrow::UniqueBuffer meta_buf;
-    if (ArrowMetadataBuilderInit(meta_buf.get(), nullptr) == NANOARROW_OK) {
-      auto add_kv = [&](const char* k, const std::string& v) {
-        (void)ArrowMetadataBuilderAppend(
-            meta_buf.get(), ArrowCharView(k),
-            ArrowStringView{v.data(), static_cast<int64_t>(v.size())});
-      };
-      add_kv("muon.coordinate_frame", coordinate_frame);
-      add_kv("muon.pose_source", pose_source);
-      std::ostringstream mrot_ss;
-      mrot_ss << mount_rotation_deg[0] << ',' << mount_rotation_deg[1] << ','
-              << mount_rotation_deg[2];
-      add_kv("muon.mount_rotation_deg", mrot_ss.str());
-      (void)ArrowSchemaSetMetadata(schema.get(),
-                                   reinterpret_cast<const char*>(meta_buf->data));
-    }
-  }
-
-  FILE* fp = std::fopen(out_path.c_str(), "wb");
-  if (fp == nullptr) {
-    err = "failed to open output Arrow file '" + out_path + "'";
-    return false;
-  }
-  ArrowIpcOutputStream stream{};
-  if (ArrowIpcOutputStreamInitFile(&stream, fp, /*close_on_release=*/1) != NANOARROW_OK) {
-    std::fclose(fp);
-    err = "ArrowIpcOutputStreamInitFile failed";
-    return false;
-  }
-  nanoarrow::ipc::UniqueWriter writer;
-  if (ArrowIpcWriterInit(writer.get(), &stream) != NANOARROW_OK) {
-    err = "ArrowIpcWriterInit failed";
-    return false;
-  }
-  ArrowError aerr{};
-  if (ArrowIpcWriterStartFile(writer.get(), &aerr) != NANOARROW_OK ||
-      ArrowIpcWriterWriteSchema(writer.get(), schema.get(), &aerr) != NANOARROW_OK) {
-    err = std::string("Arrow IPC start/schema failed: ") + aerr.message;
-    return false;
-  }
-
-  constexpr std::size_t kBatchSize = 65536U;
-  for (std::size_t start = 0; start < rows.size(); start += kBatchSize) {
-    const std::size_t end = std::min(rows.size(), start + kBatchSize);
-    nanoarrow::UniqueArray array;
-    if (ArrowArrayInitFromSchema(array.get(), schema.get(), &aerr) != NANOARROW_OK ||
-        ArrowArrayStartAppending(array.get()) != NANOARROW_OK) {
-      err = std::string("ArrowArrayInit failed: ") + aerr.message;
-      return false;
-    }
-    for (std::size_t i = start; i < end; ++i) {
-      const auto& row = rows[i];
-      const auto& t = row.track;
-      const double rmse_tot = std::hypot(t.rmse_x_mm, t.rmse_y_mm);
-      const std::uint64_t n_planes =
-          static_cast<std::uint64_t>(t.n_layers_x) + static_cast<std::uint64_t>(t.n_layers_y);
-      int rc = ArrowArrayAppendUInt(array->children[0], t.event_key);
-      rc |= ArrowArrayAppendUInt(array->children[1], t.trigger_id);
-      rc |= ArrowArrayAppendUInt(array->children[2], t.t0_ns);
-      rc |= ArrowArrayAppendDouble(array->children[3], t.ref_z_mm);
-      rc |= ArrowArrayAppendDouble(array->children[4], t.x0_mm);
-      rc |= ArrowArrayAppendDouble(array->children[5], t.y0_mm);
-      rc |= ArrowArrayAppendDouble(array->children[6], t.kx);
-      rc |= ArrowArrayAppendDouble(array->children[7], t.ky);
-      rc |= ArrowArrayAppendDouble(array->children[8], t.theta_deg);
-      rc |= ArrowArrayAppendDouble(array->children[9], t.phi_deg);
-      rc |= ArrowArrayAppendDouble(array->children[10], rmse_tot);
-      rc |= ArrowArrayAppendDouble(array->children[11], t.chi2);
-      rc |= ArrowArrayAppendUInt(array->children[12], t.ndf);
-      rc |= ArrowArrayAppendUInt(array->children[13], n_planes);
-      rc |= ArrowArrayAppendUInt(array->children[14], t.quality_flags);
-      rc |= ArrowArrayAppendUInt(array->children[15], row.file_index);
-      rc |= ArrowArrayAppendString(
-          array->children[16],
-          ArrowStringView{row.source_file.data(), static_cast<int64_t>(row.source_file.size())});
-      rc |= ArrowArrayAppendUInt(array->children[17], row.utc_timestamp_ns);
-      rc |= ArrowArrayAppendString(
-          array->children[18],
-          ArrowStringView{row.timestamp_quality.data(),
-                          static_cast<int64_t>(row.timestamp_quality.size())});
-      rc |= ArrowArrayAppendUInt(array->children[19], t.frame_id);
-      rc |= ArrowArrayFinishElement(array.get());
-      if (rc != NANOARROW_OK) {
-        err = "ArrowArrayAppend failed";
-        return false;
-      }
-    }
-    if (ArrowArrayFinishBuildingDefault(array.get(), &aerr) != NANOARROW_OK) {
-      err = std::string("ArrowArrayFinishBuilding failed: ") + aerr.message;
-      return false;
-    }
-    ArrowArrayView view{};
-    if (ArrowArrayViewInitFromSchema(&view, schema.get(), &aerr) != NANOARROW_OK) {
-      err = std::string("ArrowArrayViewInit failed: ") + aerr.message;
-      return false;
-    }
-    if (ArrowArrayViewSetArray(&view, array.get(), &aerr) != NANOARROW_OK ||
-        ArrowIpcWriterWriteArrayView(writer.get(), &view, &aerr) != NANOARROW_OK) {
-      ArrowArrayViewReset(&view);
-      err = std::string("ArrowIpcWriterWriteArrayView failed: ") + aerr.message;
-      return false;
-    }
-    ArrowArrayViewReset(&view);
-  }
-
-  if (ArrowIpcWriterWriteArrayView(writer.get(), nullptr, &aerr) != NANOARROW_OK ||
-      ArrowIpcWriterFinalizeFile(writer.get(), &aerr) != NANOARROW_OK) {
-    err = std::string("ArrowIpcWriterFinalizeFile failed: ") + aerr.message;
-    return false;
-  }
-  return true;
-}
-
 int HandleExport(const std::string& input_path,
                  const std::string& config_path,
                  const std::string& output_path,
                  const std::string& format_arg,
-                 const std::string& site_config_dir,
-                 const std::string& detector_model,
-                 const std::string& conditions_db_dir,
-                 const std::string& working_point = "all",
-                 const std::string& dut_layers_csv = {},
-                 const std::string& disabled_layers_csv = {},
-                 const std::string& mount_rotation_csv = {},
-                 const std::string& hot_mask_spec = {},
-                 double hot_strip_occ_limit = 0.0,
-                 const std::string& clip_box = {},
-                 const std::string& time_manifest_csv = {},
-                 double tz_offset_hours = 0.0) {
+                 const UniformCondCliFlags& cond_flags,
+                 const std::string& working_point) {
   const auto t0 = std::chrono::steady_clock::now();
   const std::string cfg_path = ResolveDefaultTopologyConfig(config_path);
   const auto files = CollectInputFiles(input_path, 0U);
@@ -1430,8 +1235,7 @@ int HandleExport(const std::string& input_path,
   }
   if (working_point != "all" && working_point != "tight" && working_point != "mva" &&
       working_point != "mva_guarded") {
-    std::cerr << "export error: unsupported --working-point '" << working_point
-              << "' (expected all|tight|mva|mva_guarded)\n";
+    std::cerr << "export error: unsupported --working-point '" << working_point << "'\n";
     return 1;
   }
 
@@ -1446,19 +1250,8 @@ int HandleExport(const std::string& input_path,
   }
 
   std::string err;
-  PipelineOverrides ov{};
-  ov.dut_layers = ParseDutLayersCsv(dut_layers_csv);
-  ov.disabled_layers = ParseDutLayersCsv(disabled_layers_csv);
-  if (!ParseMountRotationCsv(mount_rotation_csv, ov.has_mount_rot, ov.mount_rot, err)) {
-    std::cerr << "export error: " << err << "\n";
-    return 1;
-  }
-  ov.hot_mask_spec = hot_mask_spec;
-  ov.hot_strip_occ_limit = hot_strip_occ_limit;
-  ov.clip_box = clip_box;
-
   std::unordered_map<std::string, std::uint64_t> time_manifest;
-  if (!LoadTimeManifestCsv(time_manifest_csv, time_manifest, err)) {
+  if (!LoadTimeManifestCsv(cond_flags.time_manifest, time_manifest, err)) {
     std::cerr << "export error: " << err << "\n";
     return 1;
   }
@@ -1467,73 +1260,23 @@ int HandleExport(const std::string& input_path,
   const std::filesystem::path base_in(input_path);
   const bool input_is_dir = std::filesystem::is_directory(base_in, rel_ec);
   const std::int64_t tz_offset_ns =
-      static_cast<std::int64_t>(std::llround(tz_offset_hours * 3600.0)) * 1000000000LL;
-  constexpr std::uint64_t kUtcEpochFloorNs = 1000000000000000000ULL;  // ~2001-09-09 UTC
+      static_cast<std::int64_t>(std::llround(cond_flags.tz_offset_hours * 3600.0)) * 1000000000LL;
+  constexpr std::uint64_t kUtcEpochFloorNs = 1000000000000000000ULL;
 
-  std::vector<ExportTrackRow> all_rows;
+  std::vector<muon::io::ArrowExportTrackRow> all_rows;
   nlohmann::json file_manifest_arr = nlohmann::json::array();
-  nlohmann::json resolved_iovs = nlohmann::json::object();
+  nlohmann::json receipt_json = nlohmann::json::object();
+  std::string provenance_json;
   std::array<double, 3> resolved_mount_rot{{0.0, 0.0, 0.0}};
   std::string pose_source = "identity";
-  bool iov_captured = false;
+  bool captured_meta = false;
+
   for (std::size_t fi = 0U; fi < files.size(); ++fi) {
     const auto& f = files[fi];
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
-    if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, conditions_db_dir,
-                                   "", pipe, err, /*for_alignment=*/false, ov)) {
+    if (!CompileSingleFilePipeline(cfg_path, f, cond_flags, "", pipe, err)) {
       std::cerr << "export compile error (" << f << "): " << err << "\n";
       return 1;
-    }
-    if (!iov_captured) {
-      const auto& rc = pipe->resolved_conditions();
-      // Resolve IOV provenance at manifest timestamp if available, else 0.
-      std::int64_t iov_query_ts = 0;
-      const std::filesystem::path fp_q(f);
-      const std::string q_base = fp_q.filename().string();
-      if (auto it = time_manifest.find(q_base); it != time_manifest.end()) {
-        iov_query_ts = static_cast<std::int64_t>(it->second);
-      }
-      resolved_iovs = ResolveIovProvenanceJson(rc, iov_query_ts);
-      if (rc.geometry) {
-        resolved_mount_rot = rc.geometry->site_rotation_deg();
-      }
-      if (ov.has_mount_rot) {
-        resolved_mount_rot = ov.mount_rot;
-        const bool is_zero = std::fabs(ov.mount_rot[0]) <= 1e-6 &&
-                             std::fabs(ov.mount_rot[1]) <= 1e-6 &&
-                             std::fabs(ov.mount_rot[2]) <= 1e-6;
-        pose_source = is_zero ? "identity" : "cli_mount_rotation";
-        resolved_iovs["station_extrinsics"] = {{"source", pose_source},
-                                               {"mount_rotation_deg", resolved_mount_rot}};
-      } else if (resolved_iovs.contains("station_extrinsics") &&
-                 resolved_iovs["station_extrinsics"].value("source", "") == "conditions_db") {
-        pose_source = "station_extrinsics_iov";
-        if (rc.conditions_store) {
-          muon::conditions::BlobRecord blob{};
-          std::string berr;
-          const std::string sha =
-              resolved_iovs["station_extrinsics"].value("blob_sha256", std::string{});
-          if (!sha.empty() && rc.conditions_store->GetBlob(sha, blob, berr)) {
-            try {
-              const auto pj = nlohmann::json::parse(blob.bytes);
-              if (pj.contains("site_rotation_deg") && pj["site_rotation_deg"].is_array() &&
-                  pj["site_rotation_deg"].size() == 3U) {
-                resolved_mount_rot = {pj["site_rotation_deg"][0].get<double>(),
-                                      pj["site_rotation_deg"][1].get<double>(),
-                                      pj["site_rotation_deg"][2].get<double>()};
-              }
-            } catch (...) {
-            }
-          }
-        }
-      } else if (std::fabs(resolved_mount_rot[0]) > 1e-6 ||
-                 std::fabs(resolved_mount_rot[1]) > 1e-6 ||
-                 std::fabs(resolved_mount_rot[2]) > 1e-6) {
-        pose_source = "system_json";
-      } else {
-        pose_source = "identity";
-      }
-      iov_captured = true;
     }
     std::vector<muon::edm::Track> file_tracks;
     auto sink = std::make_shared<MemoryTrackExportCollector>(file_tracks);
@@ -1541,27 +1284,39 @@ int HandleExport(const std::string& input_path,
       std::cerr << "export run error (" << f << "): " << err << "\n";
       return 1;
     }
+    if (!captured_meta) {
+      provenance_json = pipe->provenance_json();
+      receipt_json = ReceiptToSummaryJson(pipe->conditions_receipt());
+      bool has_rot = false;
+      std::array<double, 3> cli_rot{0.0, 0.0, 0.0};
+      if (ParseMountRotationCsv(cond_flags.mount_rotation_csv, has_rot, cli_rot, err) && has_rot) {
+        resolved_mount_rot = cli_rot;
+        pose_source = "cli_mount_rotation";
+      } else if (auto slice = pipe->initial_conditions_slice()) {
+        if (const auto fc = slice->GetDerived<v3::StationFrameChain>()) {
+          if (fc->has_extrinsics) pose_source = "station_extrinsics";
+        }
+      }
+      captured_meta = true;
+    }
 
     const std::filesystem::path fp(f);
     std::string rel_name = fp.filename().string();
     if (input_is_dir) {
       const auto r = std::filesystem::relative(fp, base_in, rel_ec);
-      if (!rel_ec && !r.empty()) {
-        rel_name = r.generic_string();
-      }
+      if (!rel_ec && !r.empty()) rel_name = r.generic_string();
     }
     const std::string ext = fp.extension().string();
     const bool is_native_container = (ext == ".mcap" || ext == ".edm");
 
-    // Determine per-file UTC anchor & quality precedence:
-    //   native_utc > manifest_utc > path_utc > file_mtime_utc
     std::uint64_t manifest_base_ns = 0U;
     bool has_manifest = false;
     if (!time_manifest.empty()) {
       if (auto it = time_manifest.find(rel_name); it != time_manifest.end()) {
         manifest_base_ns = it->second;
         has_manifest = true;
-      } else if (auto it2 = time_manifest.find(fp.filename().string()); it2 != time_manifest.end()) {
+      } else if (auto it2 = time_manifest.find(fp.filename().string());
+                 it2 != time_manifest.end()) {
         manifest_base_ns = it2->second;
         has_manifest = true;
       } else if (auto it3 = time_manifest.find(f); it3 != time_manifest.end()) {
@@ -1601,7 +1356,7 @@ int HandleExport(const std::string& input_path,
 
     all_rows.reserve(all_rows.size() + file_tracks.size());
     for (const auto& t : file_tracks) {
-      ExportTrackRow row{};
+      muon::io::ArrowExportTrackRow row{};
       row.track = t;
       row.file_index = static_cast<std::uint32_t>(fi);
       row.source_file = rel_name;
@@ -1616,19 +1371,15 @@ int HandleExport(const std::string& input_path,
       }
       all_rows.push_back(std::move(row));
     }
-    file_manifest_arr.push_back({
-        {"file_index", fi},
-        {"source_file", rel_name},
-        {"tracks_total", file_tracks.size()},
-        {"timestamp_quality", file_quality},
-        {"base_utc_ns", file_base_utc_ns},
-    });
+    file_manifest_arr.push_back({{"file_index", fi},
+                                 {"source_file", rel_name},
+                                 {"tracks_total", file_tracks.size()},
+                                 {"timestamp_quality", file_quality},
+                                 {"base_utc_ns", file_base_utc_ns}});
   }
 
-  std::size_t n_tier1_tight = 0U;
-  std::size_t n_tier2_mva = 0U;
-  std::size_t n_tier2_guarded = 0U;
-  std::vector<ExportTrackRow> rows;
+  std::size_t n_tier1_tight = 0U, n_tier2_mva = 0U, n_tier2_guarded = 0U;
+  std::vector<muon::io::ArrowExportTrackRow> rows;
   rows.reserve(all_rows.size());
   for (auto& r : all_rows) {
     const auto& t = r.track;
@@ -1646,19 +1397,14 @@ int HandleExport(const std::string& input_path,
 
   FineQuantileHist1D td_rmse(4000U, 0.0, 40.0);
   FineQuantileHist1D td_theta(1800U, 0.0, 90.0);
-  std::size_t n_6p = 0U;
-  std::size_t n_frame_det = 0U;
-  std::size_t n_frame_world = 0U;
+  std::size_t n_6p = 0U, n_frame_det = 0U, n_frame_world = 0U;
   for (const auto& r : rows) {
     const auto& t = r.track;
     td_rmse.update(std::hypot(t.rmse_x_mm, t.rmse_y_mm));
     td_theta.update(t.theta_deg);
     if (muon::edm::IsTrackFullPlane(t.quality_flags)) ++n_6p;
-    if (t.frame_id == muon::edm::kTrackFrameWorld) {
-      ++n_frame_world;
-    } else {
-      ++n_frame_det;
-    }
+    if (t.frame_id == muon::edm::kTrackFrameWorld) ++n_frame_world;
+    else ++n_frame_det;
   }
   const std::string coordinate_frame =
       (n_frame_world > 0U && n_frame_det == 0U)
@@ -1681,7 +1427,7 @@ int HandleExport(const std::string& input_path,
     }
     ofs << "event_key,trigger_id,timestamp_ns,ref_z_mm,x0_mm,y0_mm,kx,ky,theta_deg,phi_deg,"
            "rmse_mm,chi2,ndf,n_planes,quality_flags,file_index,source_file,utc_timestamp_ns,"
-           "timestamp_quality,frame_id\n";
+           "timestamp_quality,frame_id,exposure_epoch_idx\n";
     for (const auto& r : rows) {
       const auto& t = r.track;
       ofs << t.event_key << ',' << t.trigger_id << ',' << t.t0_ns << ',' << t.ref_z_mm << ','
@@ -1690,11 +1436,13 @@ int HandleExport(const std::string& input_path,
           << t.ndf << ',' << (t.n_layers_x + t.n_layers_y) << ','
           << static_cast<unsigned>(t.quality_flags) << ',' << r.file_index << ','
           << CsvEscape(r.source_file) << ',' << r.utc_timestamp_ns << ','
-          << r.timestamp_quality << ',' << static_cast<unsigned>(t.frame_id) << '\n';
+          << r.timestamp_quality << ',' << static_cast<unsigned>(t.frame_id) << ','
+          << t.exposure_epoch_idx << '\n';
     }
   } else {
-    if (!WriteTracksArrowIpcFile(output_path, rows, coordinate_frame, pose_source,
-                                 resolved_mount_rot, err)) {
+    if (!muon::io::WriteTracksArrowIpcFile(
+            output_path, rows, coordinate_frame, pose_source, resolved_mount_rot,
+            provenance_json, err)) {
       std::cerr << "export error: " << err << "\n";
       return 1;
     }
@@ -1704,14 +1452,14 @@ int HandleExport(const std::string& input_path,
   const std::uint64_t bytes_written = std::filesystem::file_size(output_path, ec);
   const double elapsed_s =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  nlohmann::json j{
+  const nlohmann::json j{
       {"ok", true},
       {"format", fmt},
       {"working_point", working_point},
       {"coordinate_frame", coordinate_frame},
       {"pose_source", pose_source},
       {"mount_rotation_deg", resolved_mount_rot},
-      {"resolved_iovs", std::move(resolved_iovs)},
+      {"conditions_receipt", std::move(receipt_json)},
       {"input", input_path},
       {"files_processed", files.size()},
       {"output", output_path},
@@ -1731,114 +1479,23 @@ int HandleExport(const std::string& input_path,
   return 0;
 }
 
-class MemoryQcCollector final : public muon::pipeline::IDataSink {
- public:
-  struct Stats {
-    std::uint64_t events{0};
-    std::uint64_t clusters{0};
-    std::uint64_t tracks{0};
-    std::uint64_t tracks_6p{0};
-    std::uint64_t tracks_5p{0};
-    std::array<std::array<std::uint64_t, 2>, 3> plane_clusters{};
-    std::array<std::uint64_t, 15> theta_bins{};  // 0..75 deg in 5 deg bins
-    std::map<std::uint32_t, std::uint64_t> strip_hits{};
-    FineQuantileHist1D rmse_td{4000U, 0.0, 40.0};
-    FineQuantileHist1D theta_td{1800U, 0.0, 90.0};
-  };
-  explicit MemoryQcCollector(Stats& st) : st_(st) {}
-  [[nodiscard]] std::string_view Name() const noexcept override { return "MemoryQcCollector"; }
-  [[nodiscard]] bool Open(const muon::edm::BatchSchema& schema, std::string&) override {
-    ev_slot_ = schema.FindSlot("events");
-    ev_cl_slot_ = schema.FindSlot("event.clusters");
-    cl_slot_ = schema.FindSlot("clusters");
-    hit_slot_ = schema.FindSlot("hits.strip");
-    if (hit_slot_ == muon::edm::kInvalidSlotId) hit_slot_ = schema.FindSlot("strip_hits");
-    tr_slot_ = schema.FindSlot("tracks.world");
-    if (tr_slot_ == muon::edm::kInvalidSlotId) tr_slot_ = schema.FindSlot("tracks");
-    return true;
-  }
-  [[nodiscard]] bool Consume(const muon::edm::BatchFrame& frame, std::string&) override {
-    using namespace muon::edm;
-    if (ev_slot_ != kInvalidSlotId && frame.SlotWritten(ev_slot_)) {
-      st_.events += frame.ConstColumn<EventHeader>(ev_slot_).size();
-    }
-    const bool has_strip_hits = (hit_slot_ != kInvalidSlotId && frame.SlotWritten(hit_slot_));
-    const SlotId active_cl_slot =
-        (ev_cl_slot_ != kInvalidSlotId && frame.SlotWritten(ev_cl_slot_))
-            ? ev_cl_slot_
-            : ((cl_slot_ != kInvalidSlotId && frame.SlotWritten(cl_slot_)) ? cl_slot_
-                                                                           : kInvalidSlotId);
-    if (active_cl_slot != kInvalidSlotId) {
-      const auto& cls = frame.ConstColumn<Cluster1D>(active_cl_slot);
-      st_.clusters += cls.size();
-      for (const auto& c : cls.rows()) {
-        if (c.layer >= 0 && c.layer < 3 && (c.axis == 'X' || c.axis == 'Y')) {
-          ++st_.plane_clusters[static_cast<std::size_t>(c.layer)][c.axis == 'Y' ? 1U : 0U];
-          if (!has_strip_hits && c.seed_strip >= 0) {
-            ++st_.strip_hits[MakeDetId32(c.layer, c.axis, c.seed_strip)];
-          }
-        }
-      }
-    }
-    if (has_strip_hits) {
-      for (const auto& h : frame.ConstColumn<StripHit>(hit_slot_).rows()) {
-        if (h.layer >= 0 && h.strip >= 0) {
-          ++st_.strip_hits[MakeDetId32(h.layer, h.axis, h.strip)];
-        }
-      }
-    }
-    if (tr_slot_ != kInvalidSlotId && frame.SlotWritten(tr_slot_)) {
-      for (const auto& t : frame.ConstColumn<Track>(tr_slot_).rows()) {
-        ++st_.tracks;
-        if (t.n_layers_x >= 3U && t.n_layers_y >= 3U) {
-          ++st_.tracks_6p;
-        } else {
-          ++st_.tracks_5p;
-        }
-        st_.rmse_td.update(std::hypot(t.rmse_x_mm, t.rmse_y_mm));
-        st_.theta_td.update(t.theta_deg);
-        if (t.theta_deg >= 0.0 && t.theta_deg < 75.0) {
-          const std::size_t bi = std::min<std::size_t>(14U, static_cast<std::size_t>(t.theta_deg / 5.0));
-          ++st_.theta_bins[bi];
-        }
-      }
-    }
-    return true;
-  }
-  [[nodiscard]] bool Close(std::string&) override { return true; }
-
- private:
-  Stats& st_;
-  muon::edm::SlotId ev_slot_{muon::edm::kInvalidSlotId};
-  muon::edm::SlotId ev_cl_slot_{muon::edm::kInvalidSlotId};
-  muon::edm::SlotId cl_slot_{muon::edm::kInvalidSlotId};
-  muon::edm::SlotId hit_slot_{muon::edm::kInvalidSlotId};
-  muon::edm::SlotId tr_slot_{muon::edm::kInvalidSlotId};
-};
-
 int HandleQc(const std::string& run_dir,
              const std::string& config_path,
              const std::string& output_json,
-             const std::string& site_config_dir,
-             const std::string& detector_model,
-             const std::string& conditions_db_dir,
-             const std::string& dut_layers_csv,
-             const std::string& disabled_layers_csv,
-             const std::string& mount_rotation_csv,
-             const std::string& hot_mask_spec,
-             double hot_strip_occ_limit,
-             const std::string& clip_box,
+             const UniformCondCliFlags& cond_flags,
              const std::string& emit_hot_mask_csv,
              const std::string& qc_profile_name,
              bool include_histograms,
              bool list_components,
              std::size_t max_segments,
-             bool auto_recalibrate = false,
-             const std::vector<std::string>& calib_search_dirs = {},
-             std::size_t max_calib_segments = 24U,
-             std::size_t min_calib_tracks = 200U,
-             bool fail_on_reject = false,
-             bool fail_on_warn = false) {
+             bool auto_recalibrate,
+             const std::vector<std::string>& calib_search_dirs,
+             std::size_t max_calib_segments,
+             std::size_t min_calib_tracks,
+             const std::string& out_candidate_overlay_db,
+             const std::string& out_candidate_dir,
+             bool fail_on_reject,
+             bool fail_on_warn) {
   muon::qc::RegisterBuiltinQcComponents();
   if (list_components) {
     for (const auto& id : muon::qc::QcComponentRegistry::Instance().ListIds()) {
@@ -1851,54 +1508,38 @@ int HandleQc(const std::string& run_dir,
     return 1;
   }
 
+  std::string err;
+  v3::ConditionsBindingConfig bind{};
+  if (!cond_flags.BuildBinding(v3::ConditionsBindingConfig{}, bind, err)) {
+    std::cerr << "qc error: " << err << "\n";
+    return 1;
+  }
+
   if (auto_recalibrate) {
-    std::string err;
-    const auto dut_layers = ParseDutLayersCsv(dut_layers_csv);
-    bool has_mount_rot = false;
-    std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
-    if (!ParseMountRotationCsv(mount_rotation_csv, has_mount_rot, mount_rot, err)) {
-      std::cerr << "qc error: " << err << "\n";
-      return 1;
-    }
-
-    std::filesystem::path ephem_db;
-    struct EphemGuard {
-      std::filesystem::path p;
-      ~EphemGuard() {
-        if (!p.empty()) {
-          std::error_code e;
-          std::filesystem::remove_all(p, e);
-        }
-      }
-    } guard{};
-
-    std::string eff_cond_db = conditions_db_dir;
-    if (eff_cond_db.empty()) {
-      const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-      ephem_db =
-          std::filesystem::temp_directory_path() / ("muon_qc_autorecal_db_" + std::to_string(stamp));
-      guard.p = ephem_db;
-      eff_cond_db = ephem_db.string();
-    }
-
     muon::calib::AutoRecalibrationOptions ropts{};
     ropts.target_run_dir = run_dir;
     ropts.max_target_segments = max_segments;
     ropts.config_path = ResolveDefaultTopologyConfig(config_path);
     ropts.qc_profile_name = qc_profile_name;
     ropts.qc_configs_dir = MUON_DEFAULT_QC_CONFIGS_DIR;
-    ropts.site_config_dir = site_config_dir;
-    ropts.detector_model = detector_model;
-    ropts.conditions_db_dir = eff_cond_db;
-    ropts.dut_layers = dut_layers;
-    ropts.has_mount_rotation_deg = has_mount_rot;
-    ropts.mount_rotation_deg = mount_rot;
+    ropts.detector_model = cond_flags.detector_model;
+    ropts.conditions_binding = bind;
+    ropts.out_candidate_overlay_db = out_candidate_overlay_db;
+    ropts.out_candidate_dir = out_candidate_dir;
+    ropts.dut_layers = ParseChamberListCsv(cond_flags.dut_layers_csv);
+    if (!ParseMountRotationCsv(cond_flags.mount_rotation_csv, ropts.has_mount_rotation_deg,
+                               ropts.mount_rotation_deg, err)) {
+      std::cerr << "qc error: " << err << "\n";
+      return 1;
+    }
     ropts.calib_search_dirs = calib_search_dirs;
     ropts.max_calib_segments = max_calib_segments;
     ropts.min_calib_tracks = min_calib_tracks;
     ropts.include_histograms = include_histograms;
-    ropts.source_factory = [](const muon::pipeline::SourceSpec& s, std::string& e) {
-      return muon::io::CreateDataSourceFromSpec(s, e);
+    ropts.source_factory = [cond_flags](const muon::pipeline::SourceSpec& s, std::string& e) {
+      auto src = muon::io::CreateDataSourceFromSpec(s, e);
+      if (src) ConfigureRawDatSourceTiming(src, cond_flags);
+      return src;
     };
 
     const auto ar = muon::calib::RunAutoRecalibration(ropts);
@@ -1906,43 +1547,17 @@ int HandleQc(const std::string& run_dir,
       std::cerr << "qc auto-recalibration error: " << ar.error << "\n";
       return 1;
     }
-
-    nlohmann::json qj =
-        nlohmann::json::parse(muon::qc::QcReportToJsonString(ar.final_qc, include_histograms));
-    qj["auto_recalibration"] = {
-        {"recalibration_needed", ar.recalibration_needed},
-        {"recalibration_attempted", ar.recalibration_attempted},
-        {"promoted", ar.promoted},
-        {"improved", ar.improved},
-        {"rolled_back", ar.rolled_back},
-        {"initial_usability_status",
-         muon::qc::UsabilityStatusName(ar.initial_qc.usability_status)},
-        {"final_usability_status", muon::qc::UsabilityStatusName(ar.final_qc.usability_status)},
-        {"trigger_checks", ar.trigger_checks},
-        {"selected_baseline_source", ar.selected_baseline_source},
-        {"pedestal_published", ar.pedestal_published},
-        {"selected_alignment_source", ar.selected_alignment_source},
-        {"alignment_published", ar.alignment_published},
-        {"alignment_tracks_used", ar.alignment_tracks_used},
-        {"selected_tuning_source", ar.selected_tuning_source},
-        {"tuning_published", ar.tuning_published},
-        {"tuning_tracks_used", ar.tuning_tracks_used},
-    };
-    const std::string dumped = qj.dump(2) + "\n";
+    const std::string dumped =
+        muon::calib::AutoRecalibrationReportToJsonString(ar, include_histograms) + "\n";
     if (!output_json.empty()) {
       std::ofstream ofs(output_json, std::ios::out | std::ios::trunc);
-      if (!ofs.is_open()) {
-        std::cerr << "qc error: failed to open '" << output_json << "'\n";
-        return 1;
-      }
-      ofs << dumped;
+      if (ofs.is_open()) ofs << dumped;
     }
     std::cout << dumped;
     return ar.final_qc.overall_pass ? 0 : 1;
   }
 
   muon::qc::QcProfile profile{};
-  std::string err;
   if (!muon::qc::LoadQcProfile(qc_profile_name, profile, err, MUON_DEFAULT_QC_CONFIGS_DIR)) {
     std::cerr << "qc profile error: " << err << "\n";
     return 1;
@@ -1955,28 +1570,17 @@ int HandleQc(const std::string& run_dir,
     return 1;
   }
 
-  PipelineOverrides ov{};
-  ov.dut_layers = ParseDutLayersCsv(dut_layers_csv);
-  ov.disabled_layers = ParseDutLayersCsv(disabled_layers_csv);
-  if (!ParseMountRotationCsv(mount_rotation_csv, ov.has_mount_rot, ov.mount_rot, err)) {
-    std::cerr << "qc error: " << err << "\n";
-    return 1;
-  }
-  ov.hot_mask_spec = hot_mask_spec;
-  ov.hot_strip_occ_limit = hot_strip_occ_limit;
-  ov.clip_box = clip_box;
   auto engine = std::make_shared<muon::qc::QcEngine>();
   bool engine_configured = false;
-  nlohmann::json resolved_iovs = nlohmann::json::object();
+  nlohmann::json receipt_json = nlohmann::json::object();
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
-    if (!CompileSingleFilePipeline(cfg_path, f, site_config_dir, detector_model, conditions_db_dir,
-                                   "", pipe, err, /*for_alignment=*/false, ov)) {
+    if (!CompileSingleFilePipeline(cfg_path, f, cond_flags, "", pipe, err)) {
       std::cerr << "qc compile error (" << f << "): " << err << "\n";
       return 1;
     }
     if (!engine_configured) {
-      resolved_iovs = ResolveIovProvenanceJson(pipe->resolved_conditions(), 0);
+      receipt_json = ReceiptToSummaryJson(pipe->conditions_receipt());
       if (!engine->Configure(profile, pipe->resolved_conditions(), pipe->schema(), err)) {
         std::cerr << "qc engine configure error: " << err << "\n";
         return 1;
@@ -2006,14 +1610,12 @@ int HandleQc(const std::string& run_dir,
 
   std::string manifest_run_id;
   std::error_code ec;
-  const std::filesystem::path run_p(run_dir);
-  const auto manifest_p = run_p / "run_manifest.json";
+  const auto manifest_p = std::filesystem::path(run_dir) / "run_manifest.json";
   if (std::filesystem::exists(manifest_p, ec)) {
     std::ifstream mfs(manifest_p);
     if (mfs.is_open()) {
       try {
-        const auto mj = nlohmann::json::parse(mfs);
-        manifest_run_id = mj.value("run_id", "");
+        manifest_run_id = nlohmann::json::parse(mfs).value("run_id", "");
       } catch (...) {
       }
     }
@@ -2023,10 +1625,7 @@ int HandleQc(const std::string& run_dir,
   const auto report = engine->BuildReport();
   if (!emit_hot_mask_csv.empty()) {
     const auto p_dir = std::filesystem::path(emit_hot_mask_csv).parent_path();
-    if (!p_dir.empty()) {
-      std::error_code mk_ec;
-      std::filesystem::create_directories(p_dir, mk_ec);
-    }
+    if (!p_dir.empty()) std::filesystem::create_directories(p_dir, ec);
     std::ofstream mfs(emit_hot_mask_csv, std::ios::out | std::ios::trunc);
     if (!mfs.is_open()) {
       std::cerr << "qc error: failed to open --emit-hot-mask '" << emit_hot_mask_csv << "'\n";
@@ -2040,7 +1639,7 @@ int HandleQc(const std::string& run_dir,
     }
   }
   nlohmann::json qj = nlohmann::json::parse(muon::qc::QcReportToJsonString(report, include_histograms));
-  qj["resolved_iovs"] = std::move(resolved_iovs);
+  qj["conditions_receipt"] = std::move(receipt_json);
   const std::string dumped = qj.dump(2) + "\n";
   if (!output_json.empty()) {
     std::ofstream ofs(output_json, std::ios::out | std::ios::trunc);
@@ -2051,11 +1650,8 @@ int HandleQc(const std::string& run_dir,
     ofs << dumped;
   }
   std::cout << dumped;
-  if (fail_on_warn && !report.overall_pass) {
-    return 2;
-  }
-  if (fail_on_reject &&
-      report.usability_status == muon::qc::UsabilityStatus::kRejectUnusable) {
+  if (fail_on_warn && !report.overall_pass) return 2;
+  if (fail_on_reject && report.usability_status == muon::qc::UsabilityStatus::kRejectUnusable) {
     return 2;
   }
   return 0;
@@ -2073,42 +1669,18 @@ int main(int argc, char** argv) {
       app, "--cli-config", "MUON_PIPE_CLI_CONFIG", "Read CLI11 options from TOML/INI file", argc,
       argv);
 
-  // 1. run subcommand
+  // 1. run
   auto* cmd_run = app.add_subcommand("run", "Execute a declarative TOML pipeline DAG");
-  std::string run_config;
-  std::string run_input;
-  std::string run_input_aux;
-  std::string run_output;
-  std::string run_output_dir;
-  std::string run_until;
-  std::string run_from;
-  std::string run_keep;
-  std::vector<std::string> run_plugins;
-  std::string run_metrics_out;
-  std::string run_metrics_mode;
-  std::string run_site_config;
-  std::string run_detector_model;
-  std::string run_cond_db;
-  std::string run_dut_layers;
-  std::string run_disabled_layers;
-  std::string run_mount_rot;
-  std::string run_hot_mask;
-  double run_hot_occ_limit = 0.0;
-  std::string run_clip_box;
+  std::string run_config, run_input, run_input_aux, run_output, run_output_dir, run_until,
+      run_from, run_keep, run_metrics_out, run_metrics_mode;
+  std::vector<std::string> run_plugins, run_taps;
   std::uint32_t run_workers = 0U;
-  std::vector<std::string> run_taps;
-  cmd_run->add_option("--config", run_config, "Pipeline TOML recipe")
-      ->required()
-      ->envname("MUON_PIPE_CONFIG");
-  cmd_run->add_option("--input", run_input, "Primary input (.dat, .mcap, .edm)")
-      ->envname("MUON_PIPE_INPUT");
-  cmd_run->add_option("--input-aux", run_input_aux, "Auxiliary sensor CSV input")
-      ->envname("MUON_PIPE_INPUT_AUX");
-  cmd_run->add_option("--output,-o", run_output, "Output file (.jsonl, .edm, .mcap)")
-      ->envname("MUON_PIPE_OUTPUT");
-  cmd_run->add_option("--output-dir", run_output_dir,
-                      "Directory for all [[outputs]] declared in the TOML pipeline")
-      ->envname("MUON_PIPE_OUTPUT_DIR");
+  UniformCondCliFlags run_cond{};
+  cmd_run->add_option("--config", run_config, "Pipeline TOML recipe")->required()->envname("MUON_PIPE_CONFIG");
+  cmd_run->add_option("--input", run_input, "Primary input (.dat, .mcap, .edm)")->envname("MUON_PIPE_INPUT");
+  cmd_run->add_option("--input-aux", run_input_aux, "Auxiliary sensor CSV input")->envname("MUON_PIPE_INPUT_AUX");
+  cmd_run->add_option("--output,-o", run_output, "Output file (.jsonl, .edm, .mcap)")->envname("MUON_PIPE_OUTPUT");
+  cmd_run->add_option("--output-dir", run_output_dir, "Directory for [[outputs]]")->envname("MUON_PIPE_OUTPUT_DIR");
   cmd_run->add_option("--until", run_until, "Truncate DAG execution at stage ID");
   cmd_run->add_option("--from", run_from, "Resume DAG execution from stage ID");
   cmd_run->add_option("--keep", run_keep, "Comma-separated stage outputs to keep in .edm");
@@ -2116,449 +1688,244 @@ int main(int argc, char** argv) {
   cmd_run->add_option("--metrics-out", run_metrics_out, "Write per-stage NodeMetrics CSV");
   cmd_run->add_option("--metrics", run_metrics_mode, "Metrics mode (off|basic|physics_hist)")
       ->check(CLI::IsMember({"off", "basic", "physics_hist"}));
-  cmd_run->add_option("--site-config", run_site_config, "Override detector config directory")
-      ->envname("MUON_PIPE_SITE_CONFIG");
-  cmd_run->add_option("--detector", run_detector_model, "Detector preset (shentie|nankeda)")
-      ->envname("MUON_PIPE_DETECTOR");
-  cmd_run->add_option("--conditions-db", run_cond_db, "Conditions SQLite store directory")
-      ->envname("MUON_PIPE_CONDITIONS_DB");
-  cmd_run->add_option("--dut-layers", run_dut_layers,
-                      "Comma-separated DUT layer indices excluded from reference tracking (e.g. 3)");
-  cmd_run->add_option("--disable-layers", run_disabled_layers,
-                      "Comma-separated disabled/HV-off layer indices excluded from tracking and QC (e.g. 0)");
-  cmd_run->add_option("--mount-rotation", run_mount_rot,
-                      "Physical mount Euler rotation 'roll,pitch,yaw' in deg (overrides system.json; station_extrinsics IOV takes precedence)");
-  cmd_run->add_option("--hot-mask", run_hot_mask,
-                      "Explicit hot-strip mask CSV path or inline spec (layer:X|Y:strip[-strip] or adm:chip:ch)");
-  cmd_run->add_option("--hot-strip-occ-limit", run_hot_occ_limit,
-                      "Enable dynamic ZeroSuppressor hot-strip quarantine above occupancy limit (0=off, e.g. 0.05)");
-  cmd_run->add_option("--clip-box", run_clip_box,
-                      "Spatial clipping box in PlanarSpacePointBuilder (readout|fiducial|calib_core)")
-      ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
-  cmd_run->add_option("--workers,-j", run_workers, "TBB worker threads (0=auto)")
-      ->envname("MUON_PIPE_WORKERS");
+  cmd_run->add_option("--workers,-j", run_workers, "TBB worker threads (0=auto)")->envname("MUON_PIPE_WORKERS");
   cmd_run->add_option("--tap", run_taps, "Intermediate tap spec `stage[:rate_hz[:out.jsonl]]`");
+  run_cond.AttachTo(cmd_run);
 
-  // 2. calibrate / extract subcommand (unified pedestal extraction + optional conditions.db IOV publish)
+  // 2a. calibrate / extract
   auto* cmd_cal = app.add_subcommand(
-      "calibrate", "Extract pedestal baselines from .dat/.mcap and optionally publish pedestal IOV");
+      "calibrate", "Extract pedestal baselines from .dat/.mcap -> planar.pedestal.cond.ecsv + optional --out-candidate");
   cmd_cal->alias("extract");
   muon::cli::ExtractCliOptions cal_opt{};
-  cmd_cal->add_option("-i,--input", cal_opt.input_path, "Baseline run dir, .mcap, or .dat")
-      ->required()
-      ->envname("MUON_CALIB_EXTRACT_INPUT");
-  cmd_cal->add_option("-o,--output,--out-csv", cal_opt.out_csv, "Output pedestal CSV path")
-      ->required()
-      ->envname("MUON_CALIB_EXTRACT_OUT_CSV");
-  cmd_cal->add_option("--out-meta", cal_opt.out_meta, "Output pedestal metadata JSON");
-  cmd_cal->add_option("--site-config,--channel-map", cal_opt.channel_map_path,
-                      "Site geometry/channel map legacy dir or CSV")
-      ->envname("MUON_CALIB_CHANNEL_MAP");
-  cmd_cal->add_option("--conditions-db", cal_opt.conditions_db_dir, "Conditions SQLite dir")
-      ->envname("MUON_CALIB_CONDITIONS_DB");
-  cmd_cal->add_option("--contracts-dir", cal_opt.contracts_dir, "Contracts JSON schema dir")
-      ->envname("MUON_CALIB_CONTRACTS_DIR");
-  cmd_cal->add_option("--regime", cal_opt.regime_str, "Operating regime (QUIET|EXCAVATING)")
-      ->envname("MUON_CALIB_REGIME");
-  cmd_cal->add_option("--hv", cal_opt.hv_str, "HV state (on_nominal|on_reduced|off|unknown)")
-      ->envname("MUON_CALIB_HV");
-  cmd_cal->add_option("--device-id", cal_opt.cfg.device_id, "Detector/device ID")
-      ->envname("MUON_CALIB_DEVICE_ID");
-  cmd_cal->add_option("--campaign-id", cal_opt.cfg.campaign_id, "Campaign ID")
-      ->envname("MUON_CALIB_CAMPAIGN_ID");
-  cmd_cal->add_option("--run-id", cal_opt.cfg.source_baseline_run_id_override,
-                      "Source baseline run ID");
-  cmd_cal->add_option("--snapshot-id", cal_opt.cfg.snapshot_id, "Snapshot ID")
-      ->envname("MUON_CALIB_SNAPSHOT_ID");
-  cmd_cal->add_option("--threads,-j", cal_opt.threads, "Worker thread count [1..64]")
-      ->check(CLI::Range(1ULL, 64ULL))
-      ->envname("MUON_CALIB_THREADS");
-  cmd_cal->add_option("--valid-from-utc-ns", cal_opt.valid_from_utc_ns,
-                      "Pedestal IOV start UTC ns (omitted=now/snapshot; explicit 0 honored literally)")
+  cmd_cal->add_option("-i,--input", cal_opt.input_path, "Baseline run dir, .mcap, or .dat")->required();
+  cmd_cal->add_option("-o,--output", cal_opt.out_file, "Output candidate planar.pedestal.cond.ecsv path");
+  cmd_cal->add_option("--out-csv", cal_opt.out_csv, "Optional raw pedestal CSV path");
+  cmd_cal->add_option("--out-meta", cal_opt.out_meta, "Optional pedestal metadata JSON");
+  cmd_cal->add_option("--out-candidate", cal_opt.out_candidate_db, "Optional candidate overlay SQLite DB");
+  cmd_cal->add_option("--channel-map,--site-config", cal_opt.channel_map_path, "Channel map .cond.ecsv or package dir");
+  cmd_cal->add_option("--db,--conditions-db", cal_opt.conditions_db_path, "Read-only v3 conditions SQLite DB");
+  cmd_cal->add_option("--conditions-package", cal_opt.conditions_package_dir, "Conditions package dir");
+  cmd_cal->add_option("--overlay", cal_opt.candidate_overlays, "Candidate overlay SQLite DB");
+  cmd_cal->add_option("--override", cal_opt.cli_overrides, "Ephemeral override <type>=<file_or_inline>");
+  cmd_cal->add_option("--bind", cal_opt.bind_file, "Conditions binding TOML path");
+  cmd_cal->add_option("--condition-set", cal_opt.condition_set, "Condition set");
+  cmd_cal->add_option("--detector", cal_opt.detector_model, "Detector model preset");
+  cmd_cal->add_option("--polarity", cal_opt.polarity, "Signal polarity (negative|positive)");
+  cmd_cal->add_option("--regime", cal_opt.regime_str, "Operating regime (QUIET|EXCAVATING)");
+  cmd_cal->add_option("--hv", cal_opt.hv_str, "HV state (on_nominal|on_reduced|off|unknown)");
+  cmd_cal->add_option("--device-id", cal_opt.cfg.device_id, "Detector/device ID");
+  cmd_cal->add_option("--campaign-id", cal_opt.cfg.campaign_id, "Campaign ID");
+  cmd_cal->add_option("--run-id", cal_opt.cfg.source_baseline_run_id_override, "Source baseline run ID");
+  cmd_cal->add_option("--snapshot-id", cal_opt.cfg.snapshot_id, "Snapshot ID");
+  cmd_cal->add_option("--threads,-j", cal_opt.threads, "Worker thread count [1..64]")->check(CLI::Range(1ULL, 64ULL));
+  cmd_cal->add_option("--valid-from-utc-ns", cal_opt.valid_from_utc_ns, "Valid-from UTC ns")
       ->check(CLI::NonNegativeNumber);
-  cmd_cal->add_option("--iov-tag", cal_opt.iov_tag, "Pedestal IOV tag");
 
-  // 2b. build-thresholds subcommand
+  // 2b. build-thresholds
   auto* cmd_build_th = app.add_subcommand(
-      "build-thresholds", "Generate DAQ trigger thresholds from pedestals & campaign config");
+      "build-thresholds", "Generate board-independent planar.trigger_threshold.cond.ecsv + DAQ CSV");
   muon::cli::BuildThresholdsCliOptions build_th_opt{};
-  cmd_build_th->add_option("--pedestal-csv", build_th_opt.pedestal_csv_path, "Input pedestal CSV")
-      ->required()
-      ->envname("MUON_CALIB_THRESHOLD_PEDESTAL_CSV");
-  cmd_build_th->add_option("--pedestal-meta", build_th_opt.pedestal_meta_path,
-                           "Input pedestal metadata JSON");
-  cmd_build_th->add_option("--campaign-config", build_th_opt.campaign_config_path,
-                           "Campaign config TOML/JSON")
-      ->required()
-      ->envname("MUON_CALIB_THRESHOLD_CAMPAIGN_CONFIG");
-  cmd_build_th->add_option("-o,--output,--out-csv", build_th_opt.out_csv,
-                           "Output threshold config CSV")
-      ->required()
-      ->envname("MUON_CALIB_THRESHOLD_OUT_CSV");
-  cmd_build_th->add_option("--out-meta", build_th_opt.out_meta, "Output threshold metadata JSON");
-  cmd_build_th->add_option("--daq-th-csv", build_th_opt.daq_th_csv,
-                           "Output DAQ wire threshold CSV");
-  cmd_build_th->add_option("--site-config,--channel-map", build_th_opt.channel_map_path,
-                           "Channel map legacy dir or CSV")
-      ->envname("MUON_CALIB_CHANNEL_MAP");
-  cmd_build_th->add_option("--conditions-db", build_th_opt.conditions_db_dir,
-                           "Conditions SQLite dir")
-      ->envname("MUON_CALIB_CONDITIONS_DB");
-  cmd_build_th->add_option("--contracts-dir", build_th_opt.contracts_dir,
-                           "Contracts JSON schema dir")
-      ->envname("MUON_CALIB_CONTRACTS_DIR");
-  cmd_build_th->add_option("--hot-mask", build_th_opt.hot_mask_arg,
-                           "Comma-separated adm:chip:ch hot strip mask");
-  cmd_build_th->add_option("--device-id", build_th_opt.opts.device_id, "Detector/device ID")
-      ->envname("MUON_CALIB_DEVICE_ID");
-  cmd_build_th->add_option("--snapshot-id", build_th_opt.opts.snapshot_id, "Snapshot ID")
-      ->envname("MUON_CALIB_SNAPSHOT_ID");
+  cmd_build_th->add_option("--pedestal,--pedestal-csv", build_th_opt.pedestal_path,
+                           "Input planar.pedestal.cond.ecsv or CSV")
+      ->required();
+  cmd_build_th->add_option("--policy", build_th_opt.policy_preset, "Policy preset (field_tbm_4sigma|lab_3sigma)");
+  cmd_build_th->add_option("--k-sigma", build_th_opt.k_sigma_override, "Optional k_sigma override");
+  cmd_build_th->add_option("-o,--output", build_th_opt.out_file,
+                           "Output candidate planar.trigger_threshold.cond.ecsv");
+  cmd_build_th->add_option("--out-csv", build_th_opt.out_csv, "Alias output path");
+  cmd_build_th->add_option("--out-meta", build_th_opt.out_meta, "Optional metadata JSON");
+  cmd_build_th->add_option("--daq-th-csv", build_th_opt.daq_th_csv, "Output 4-col DAQ wire CSV");
+  cmd_build_th->add_option("--out-candidate", build_th_opt.out_candidate_db,
+                           "Optional candidate overlay SQLite DB");
+  cmd_build_th->add_option("--channel-map,--site-config", build_th_opt.channel_map_path,
+                           "Channel map .cond.ecsv or package dir");
+  cmd_build_th->add_option("--db,--conditions-db", build_th_opt.conditions_db_path,
+                           "Read-only v3 conditions SQLite DB");
+  cmd_build_th->add_option("--conditions-package", build_th_opt.conditions_package_dir,
+                           "Conditions package dir");
+  cmd_build_th->add_option("--overlay", build_th_opt.candidate_overlays, "Candidate overlay DB");
+  cmd_build_th->add_option("--override", build_th_opt.cli_overrides, "Ephemeral override");
+  cmd_build_th->add_option("--bind", build_th_opt.bind_file, "Binding TOML");
+  cmd_build_th->add_option("--condition-set", build_th_opt.condition_set, "Condition set");
+  cmd_build_th->add_option("--detector", build_th_opt.detector_model, "Detector model");
+  cmd_build_th->add_option("--hot-mask", build_th_opt.hot_mask_arg, "Comma-separated adm:chip:ch");
+  cmd_build_th->add_option("--device-id", build_th_opt.opts.device_id, "Device ID");
+  cmd_build_th->add_option("--snapshot-id", build_th_opt.opts.snapshot_id, "Snapshot ID");
   cmd_build_th->add_option("--field-relative-mode", build_th_opt.field_relative_mode_str,
-                           "Threshold mode (legacy_two_sided|negative_going_exact)");
+                           "legacy_two_sided | negative_going_exact");
+  cmd_build_th->add_option("--valid-from-utc-ns", build_th_opt.valid_from_utc_ns, "Valid-from UTC ns")
+      ->check(CLI::NonNegativeNumber);
 
-  // 2c. publish-pose subcommand
+  // 2c. publish-pose
   auto* cmd_pose = app.add_subcommand(
-      "publish-pose",
-      "Publish station_extrinsics 6-DOF pose IOV (roll,pitch,yaw deg + origin m) to conditions.db");
+      "publish-pose", "Emit station.extrinsics.cond.toml / stage into --out-candidate overlay DB");
   muon::cli::PublishPoseCliOptions pose_opt{};
-  cmd_pose->add_option("--conditions-db", pose_opt.conditions_db_dir, "Conditions SQLite dir")
-      ->required();
-  cmd_pose->add_option("--mount-rotation", pose_opt.mount_rotation_csv,
-                       "Physical mount Euler rotation 'roll,pitch,yaw' in deg")
-      ->required();
-  cmd_pose->add_option("--origin-m", pose_opt.origin_m_csv,
-                       "Station origin 'x,y,z' in meters (default 0,0,0)");
-  cmd_pose->add_option("--tag,--iov-tag", pose_opt.iov_tag, "IOV tag (default 'default')");
-  cmd_pose->add_option("--source", pose_opt.source,
-                       "Pose provenance source (imu_survey|manual_survey|reconciled)");
-  cmd_pose->add_option("--valid-from-utc-ns", pose_opt.valid_from_utc_ns,
-                       "IOV valid_from UTC ns (omitted=now; explicit 0 honored literally)")
-      ->check(CLI::NonNegativeNumber);
-  cmd_pose->add_option("--valid-to-utc-ns", pose_opt.valid_to_utc_ns,
-                       "Optional IOV valid_to UTC ns (0=open-ended)")
+  cmd_pose->add_option("-o,--output", pose_opt.out_file, "Output station.extrinsics.cond.toml");
+  cmd_pose->add_option("--out-candidate", pose_opt.out_candidate_db, "Candidate overlay SQLite DB");
+  cmd_pose->add_option("--db,--conditions-db", pose_opt.conditions_db_path, "Read-only DB check");
+  cmd_pose->add_option("--mount-rotation", pose_opt.mount_rotation_csv, "roll,pitch,yaw deg")->required();
+  cmd_pose->add_option("--origin-m", pose_opt.origin_m_csv, "Origin x,y,z meters");
+  cmd_pose->add_option("--detector", pose_opt.detector_model, "Detector model");
+  cmd_pose->add_option("--source", pose_opt.source, "Position source");
+  cmd_pose->add_option("--author", pose_opt.author, "Author");
+  cmd_pose->add_option("--valid-from-utc-ns", pose_opt.valid_from_utc_ns, "Valid-from UTC ns")
       ->check(CLI::NonNegativeNumber);
 
-  // 2d. inspect-calib subcommand
+  // 2d. inspect-calib
   auto* cmd_inspect_calib = app.add_subcommand(
-      "inspect-calib", "Inspect and validate calibration CSV or metadata JSON artifact");
+      "inspect-calib", "Inspect and validate calibration .cond.ecsv/.cond.toml or CSV artifact");
   muon::cli::InspectCalibCliOptions inspect_calib_opt{};
-  cmd_inspect_calib->add_option("-i,--input", inspect_calib_opt.input_path,
-                                "Input calibration CSV or meta JSON path")
-      ->required();
-  cmd_inspect_calib->add_option("--contracts-dir", inspect_calib_opt.contracts_dir,
-                                "Contracts JSON schema dir");
+  cmd_inspect_calib->add_option("-i,--input", inspect_calib_opt.input_path, "Input artifact")->required();
 
-  // 3. list-stages subcommand
+  // 3. list-stages
   auto* cmd_list = app.add_subcommand("list-stages", "List registered built-in and plugin stages");
   std::vector<std::string> list_plugins;
   cmd_list->add_option("--plugin", list_plugins, "Load plugin .so before listing");
 
-  // 4. inspect subcommand
-  auto* cmd_insp = app.add_subcommand("inspect", "Inspect .dat, .mcap, or .edm file");
-  std::string inspect_file_pos;
-  std::string inspect_file_opt;
+  // 4. inspect
+  auto* cmd_insp = app.add_subcommand("inspect", "Inspect .dat, .mcap, .edm, or .arrow file (+ provenance)");
+  std::string inspect_file_pos, inspect_file_opt;
   cmd_insp->add_option("file", inspect_file_pos, "Input file to inspect");
   cmd_insp->add_option("-i,--input", inspect_file_opt, "Input file to inspect");
 
-  // 5. convert subcommand
+  // 5. convert
   auto* cmd_conv = app.add_subcommand("convert", "Convert raw .dat capture to Zstd MCAP");
-  std::string conv_in;
-  std::string conv_out;
-  std::string conv_run_id;
+  std::string conv_in, conv_out, conv_run_id;
   std::size_t conv_batch = 32U;
   cmd_conv->add_option("--input", conv_in, "Input raw .dat file")->required();
   cmd_conv->add_option("--output,-o", conv_out, "Output .mcap file")->required();
   cmd_conv->add_option("--run-id", conv_run_id, "Run provenance ID");
   cmd_conv->add_option("--frames-per-msg", conv_batch, "FX3 frames per MCAP message");
 
-  // 6. align subcommand (Eigen3 N-layer internal alignment + Shadow-Canary Gate)
+  // 6. align
   auto* cmd_align = app.add_subcommand(
-      "align", "Solve N-layer internal detector alignment with Eigen3 & Shadow-Canary Gate");
-  std::string align_input;
-  std::string align_config;
-  std::string align_output;
-  std::string align_report_json;
-  std::string align_site;
-  std::string align_detector;
-  std::string align_cond_db;
-  std::string align_contracts_dir;
-  std::string align_dut_layers;
-  std::string align_disabled_layers;
-  std::string align_mount_rot;
-  std::string align_hot_mask;
-  double align_hot_occ_limit = 0.0;
-  std::string align_clip_box;
-  std::string align_trigger_reason = "manual_calibration";
+      "align", "Solve N-layer internal detector alignment -> planar.alignment.cond.toml + --out-candidate");
+  std::string align_input, align_config, align_output, align_out_candidate,
+      align_trigger_reason = "manual_calibration";
   std::int64_t align_valid_from = -1;
-  bool align_publish = false;
-  bool align_force_publish = false;
-  std::size_t align_iters = 10U;
-  std::size_t align_max_segs = 4U;
-  std::size_t align_target_tracks = 0U;
+  bool align_force = false;
+  std::size_t align_iters = 10U, align_max_segs = 4U, align_target_tracks = 0U;
+  UniformCondCliFlags align_cond{};
   cmd_align->add_option("-i,--input", align_input, "Input .mcap/.dat file or run dir")->required();
-  cmd_align->add_option("-c,--config", align_config, "Pipeline TOML recipe (default T1_standard_muon.toml)");
-  cmd_align->add_option("-o,--output", align_output, "Output alignment JSON path");
-  cmd_align->add_option("--report-json", align_report_json, "Optional alignment report JSON path");
-  cmd_align->add_option("--site-config", align_site, "Override detector config directory");
-  cmd_align->add_option("--detector", align_detector, "Detector preset (shentie|nankeda)");
-  cmd_align->add_option("--conditions-db", align_cond_db, "Conditions store directory for IOV publication");
-  cmd_align->add_option("--contracts-dir", align_contracts_dir, "Contracts JSON schema directory");
-  cmd_align->add_option("--valid-from-utc-ns", align_valid_from,
-                        "IOV valid_from UTC ns (omitted=now; explicit 0 honored literally)")
+  cmd_align->add_option("-c,--config", align_config, "Pipeline TOML recipe");
+  cmd_align->add_option("-o,--output", align_output, "Output planar.alignment.cond.toml");
+  cmd_align->add_option("--out-candidate", align_out_candidate, "Candidate overlay SQLite DB");
+  cmd_align->add_flag("--force", align_force, "Write candidate even if Shadow-Canary gate warns");
+  cmd_align->add_option("--trigger-reason", align_trigger_reason, "Trigger reason");
+  cmd_align->add_option("--valid-from-utc-ns", align_valid_from, "Valid-from UTC ns")
       ->check(CLI::NonNegativeNumber);
-  cmd_align->add_option("--dut-layers", align_dut_layers,
-                        "Comma-separated DUT layer indices (pins all tracker layers to solve DUT pose)");
-  cmd_align->add_option("--disable-layers", align_disabled_layers,
-                        "Comma-separated disabled/HV-off layer indices excluded from alignment");
-  cmd_align->add_option("--mount-rotation", align_mount_rot,
-                        "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
-  cmd_align->add_option("--hot-mask", align_hot_mask,
-                        "Explicit hot-strip mask CSV path or inline spec");
-  cmd_align->add_option("--hot-strip-occ-limit", align_hot_occ_limit,
-                        "Dynamic hot-strip quarantine occupancy limit (0=off)");
-  cmd_align->add_option("--clip-box", align_clip_box,
-                        "Spatial clipping box (readout|fiducial|calib_core)")
-      ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
-  cmd_align->add_flag("--publish-conditions", align_publish,
-                      "Publish Shadow-Canary-qualified detector_alignment IOV to --conditions-db");
-  cmd_align->add_flag("--force-publish", align_force_publish,
-                      "Allow publishing alignment IOV even if Shadow-Canary Gate warns");
-  cmd_align->add_option("--trigger-reason", align_trigger_reason,
-                        "Trigger reason (initial_commission|pose_shift_settled|post_shock_settled|periodic_qc_drift|manual_calibration)");
   cmd_align->add_option("--max-iterations", align_iters, "Max alignment Gauss-Newton iterations");
-  cmd_align->add_option("--max-segments", align_max_segs, "Max segments when input is directory (0=all, default 4)");
-  cmd_align->add_option("--target-tracks", align_target_tracks,
-                        "Optional early-stop track cap across input files (0=no cap)");
+  cmd_align->add_option("--max-segments", align_max_segs, "Max segments (0=all)");
+  cmd_align->add_option("--target-tracks", align_target_tracks, "Early-stop track cap");
+  align_cond.AttachTo(cmd_align);
 
-  // 7. export subcommand (Apache Arrow IPC / CSV columnar track export)
+  // 7. export
   auto* cmd_export = app.add_subcommand("export", "Export reconstructed tracks to Arrow IPC (.arrow) or CSV");
-  std::string export_input;
-  std::string export_config;
-  std::string export_output;
-  std::string export_fmt = "auto";
-  std::string export_site;
-  std::string export_detector;
-  std::string export_cond_db;
-  std::string export_working_point = "all";
-  std::string export_dut_layers;
-  std::string export_disabled_layers;
-  std::string export_mount_rot;
-  std::string export_hot_mask;
-  double export_hot_occ_limit = 0.0;
-  std::string export_clip_box;
-  std::string export_time_manifest;
-  double export_tz_offset_hours = 0.0;
+  std::string export_input, export_config, export_output, export_fmt = "auto",
+                                                          export_working_point = "all";
+  UniformCondCliFlags export_cond{};
   cmd_export->add_option("-i,--input", export_input, "Input .mcap/.dat/.edm or dir")->required();
-  cmd_export->add_option("-c,--config", export_config, "Pipeline TOML recipe (default T1_standard_muon.toml)");
+  cmd_export->add_option("-c,--config", export_config, "Pipeline TOML recipe");
   cmd_export->add_option("-o,--output", export_output, "Output .arrow or .csv path")->required();
   cmd_export->add_option("--format", export_fmt, "Output format (auto|arrow|csv)");
-  cmd_export->add_option("--site-config", export_site, "Override detector config directory");
-  cmd_export->add_option("--detector", export_detector, "Detector preset (shentie|nankeda)");
-  cmd_export->add_option("--conditions-db", export_cond_db, "Conditions store directory");
   cmd_export->add_option("--working-point", export_working_point,
                          "Working-point filter (all|tight|mva|mva_guarded)")
       ->check(CLI::IsMember({"all", "tight", "mva", "mva_guarded"}));
-  cmd_export->add_option("--dut-layers", export_dut_layers,
-                         "Comma-separated DUT layer indices excluded from tracker fit");
-  cmd_export->add_option("--disable-layers", export_disabled_layers,
-                         "Comma-separated disabled/HV-off layer indices (enables degraded N-1 tracking)");
-  cmd_export->add_option("--mount-rotation", export_mount_rot,
-                         "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
-  cmd_export->add_option("--hot-mask", export_hot_mask,
-                         "Explicit hot-strip mask CSV path or inline spec");
-  cmd_export->add_option("--hot-strip-occ-limit", export_hot_occ_limit,
-                         "Dynamic hot-strip quarantine occupancy limit (0=off)");
-  cmd_export->add_option("--clip-box", export_clip_box,
-                         "Spatial clipping box (readout|fiducial|calib_core)")
-      ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
-  cmd_export->add_option("--time-manifest", export_time_manifest,
-                         "Optional CSV mapping source_file -> start_utc_ns/ISO-8601 UTC for legacy .dat archives");
-  cmd_export->add_option("--tz-offset-hours", export_tz_offset_hours,
-                         "Timezone offset in hours for path YYYYMMDD_HHMM fallback (e.g. 8 for UTC+8)");
+  export_cond.AttachTo(cmd_export);
 
-  // 8. qc subcommand (Modular Muon::Qc automated soak / run QA scorecard)
-  auto* cmd_qc = app.add_subcommand("qc", "Generate modular Muon::Qc QA scorecard over a run dir or MCAP file");
-  std::string qc_run_dir;
-  std::string qc_config;
-  std::string qc_output;
-  std::string qc_site;
-  std::string qc_detector;
-  std::string qc_cond_db;
-  std::string qc_dut_layers;
-  std::string qc_disabled_layers;
-  std::string qc_mount_rot;
-  std::string qc_hot_mask;
-  double qc_hot_occ_limit = 0.0;
-  std::string qc_clip_box;
-  std::string qc_emit_hot_mask;
-  std::string qc_profile = "open_sky_bench";
-  bool qc_include_hist = false;
-  bool qc_list_components = false;
-  bool qc_fail_on_reject = false;
-  bool qc_fail_on_warn = false;
-  bool qc_auto_recalibrate = false;
+  // 8. qc
+  auto* cmd_qc = app.add_subcommand("qc", "Generate modular Muon::Qc QA scorecard");
+  std::string qc_run_dir, qc_config, qc_output, qc_emit_hot_mask, qc_profile = "open_sky_bench",
+      qc_out_candidate, qc_out_candidate_dir;
+  bool qc_include_hist = false, qc_list_components = false, qc_fail_on_reject = false,
+       qc_fail_on_warn = false, qc_auto_recalibrate = false;
   std::vector<std::string> qc_calib_search_dirs;
-  std::size_t qc_max_segs = 0U;
-  std::size_t qc_max_calib_segs = 24U;
-  std::size_t qc_min_calib_tracks = 200U;
+  std::size_t qc_max_segs = 0U, qc_max_calib_segs = 24U, qc_min_calib_tracks = 200U;
+  UniformCondCliFlags qc_cond{};
   cmd_qc->add_option("-r,--run-dir", qc_run_dir, "Run directory or MCAP/.dat file");
-  cmd_qc->add_option("-c,--config", qc_config, "Pipeline TOML recipe (default T1_standard_muon.toml)");
+  cmd_qc->add_option("-c,--config", qc_config, "Pipeline TOML recipe");
   cmd_qc->add_option("-o,--output", qc_output, "Optional QC JSON report output path");
-  cmd_qc->add_option("--site-config", qc_site, "Override detector config directory");
-  cmd_qc->add_option("--detector", qc_detector, "Detector preset (shentie|nankeda)");
-  cmd_qc->add_option("--conditions-db", qc_cond_db, "Conditions store directory");
-  cmd_qc->add_option("--dut-layers", qc_dut_layers,
-                     "Comma-separated DUT layer indices for DutCalibrationQc (e.g. 3)");
-  cmd_qc->add_option("--disable-layers", qc_disabled_layers,
-                     "Comma-separated disabled/HV-off layer indices excluded from tracking and QC");
-  cmd_qc->add_option("--mount-rotation", qc_mount_rot,
-                     "Physical mount Euler rotation 'roll,pitch,yaw' in deg (overrides system.json; station_extrinsics IOV takes precedence)");
-  cmd_qc->add_option("--hot-mask", qc_hot_mask,
-                     "Explicit hot-strip mask CSV path or inline spec");
-  cmd_qc->add_option("--hot-strip-occ-limit", qc_hot_occ_limit,
-                     "Dynamic hot-strip quarantine occupancy limit (0=off)");
-  cmd_qc->add_option("--clip-box", qc_clip_box,
-                     "Spatial clipping box (readout|fiducial|calib_core)")
-      ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
-  cmd_qc->add_option("--emit-hot-mask", qc_emit_hot_mask,
-                     "Write detected hot strips above profile threshold to CSV for --hot-mask reuse");
-  cmd_qc->add_option("--profile", qc_profile,
-                     "QC profile preset or TOML path (field_target|open_sky_bench|tunnel_quiet|tunnel_excavating|canary_fast|mixed_testbench|dut_calibration_bench)");
-  cmd_qc->add_flag("--include-histograms", qc_include_hist,
-                   "Include exported 1D/2D Boost.Histogram arrays in JSON output");
-  cmd_qc->add_flag("--list-qc-components", qc_list_components,
-                   "List registered Muon::Qc components and exit");
-  cmd_qc->add_flag("--fail-on-reject", qc_fail_on_reject,
-                   "Exit with code 2 when QC verdict is REJECT_UNUSABLE / FAIL (default: exit 0 on clean report)");
-  cmd_qc->add_flag("--fail-on-warn", qc_fail_on_warn,
-                   "Exit with code 2 whenever overall_pass is false (WARN/DEGRADED/INCONCLUSIVE/REJECT)");
-  cmd_qc->add_option("--max-segments", qc_max_segs, "Max segments to sample (0=all)");
-  cmd_qc->add_flag("--auto-recalibrate", qc_auto_recalibrate,
-                   "Automatically search companion archive baseline/cosmic datasets and recalibrate when RECALIBRATION_NEEDED");
-  cmd_qc->add_option("--calib-search-dir", qc_calib_search_dirs,
-                     "Archive directory to search for companion baseline/cosmic calibration runs (repeatable)");
-  cmd_qc->add_option("--max-calib-segments", qc_max_calib_segs,
-                     "Max segments to sample from discovered cosmic calibration dataset (default 24)");
-  cmd_qc->add_option("--min-calib-tracks", qc_min_calib_tracks,
-                     "Minimum Shadow-Canary tracks required to accept a cosmic calibration candidate (default 200)");
+  cmd_qc->add_option("--emit-hot-mask", qc_emit_hot_mask, "Write hot-strip CSV");
+  cmd_qc->add_option("--profile", qc_profile, "QC profile preset or TOML path");
+  cmd_qc->add_flag("--include-histograms", qc_include_hist, "Include Boost.Histogram arrays");
+  cmd_qc->add_flag("--list-qc-components", qc_list_components, "List QC components and exit");
+  cmd_qc->add_flag("--fail-on-reject", qc_fail_on_reject, "Exit 2 on REJECT_UNUSABLE");
+  cmd_qc->add_flag("--fail-on-warn", qc_fail_on_warn, "Exit 2 unless overall_pass");
+  cmd_qc->add_option("--max-segments", qc_max_segs, "Max segments (0=all)");
+  cmd_qc->add_flag("--auto-recalibrate", qc_auto_recalibrate, "Trigger closed-loop candidate recalibration");
+  cmd_qc->add_option("--calib-search-dir", qc_calib_search_dirs, "Calibration archive search dir");
+  cmd_qc->add_option("--max-calib-segments", qc_max_calib_segs, "Max cosmic calib segments");
+  cmd_qc->add_option("--min-calib-tracks", qc_min_calib_tracks, "Min Shadow-Canary tracks");
+  cmd_qc->add_option("--out-candidate", qc_out_candidate, "Candidate overlay SQLite DB");
+  cmd_qc->add_option("--out-candidate-dir", qc_out_candidate_dir, "Candidate file output dir");
+  qc_cond.AttachTo(cmd_qc);
 
-  // 10. recalibrate subcommand (Closed-loop RECALIBRATION_NEEDED archive discovery & recovery)
+  // 9. recalibrate
   auto* cmd_recal = app.add_subcommand(
-      "recalibrate",
-      "Closed-loop RECALIBRATION_NEEDED diagnosis, archive calibration discovery, and Canary-gated IOV recovery");
-  std::string rec_run_dir;
-  std::string rec_config;
-  std::string rec_output;
-  std::string rec_site;
-  std::string rec_detector;
-  std::string rec_cond_db;
-  std::string rec_dut_layers;
-  std::string rec_mount_rot;
-  std::string rec_profile = "open_sky_bench";
+      "recalibrate", "Closed-loop QC diagnosis & candidate calibration generation");
+  std::string rec_run_dir, rec_config, rec_output, rec_profile = "open_sky_bench",
+      rec_out_candidate, rec_out_candidate_dir;
   std::vector<std::string> rec_calib_search_dirs;
-  std::size_t rec_max_segs = 0U;
-  std::size_t rec_max_calib_segs = 24U;
-  std::size_t rec_min_calib_tracks = 200U;
+  std::size_t rec_max_segs = 0U, rec_max_calib_segs = 24U, rec_min_calib_tracks = 200U;
   bool rec_include_hist = false;
-  cmd_recal->add_option("-r,--run-dir,-i,--input", rec_run_dir, "Target run directory or capture file")
-      ->required();
-  cmd_recal->add_option("-c,--config", rec_config, "Pipeline TOML recipe (default T1_standard_muon.toml)");
-  cmd_recal->add_option("-o,--output", rec_output, "Output AutoRecalibrationReport JSON path");
-  cmd_recal->add_option("--site-config", rec_site, "Override detector config directory");
-  cmd_recal->add_option("--detector", rec_detector, "Detector preset (shentie|nankeda)");
-  cmd_recal->add_option("--conditions-db", rec_cond_db, "Conditions store directory")->required();
-  cmd_recal->add_option("--dut-layers", rec_dut_layers, "Comma-separated DUT layer indices");
-  cmd_recal->add_option("--mount-rotation", rec_mount_rot, "Mount Euler rotation 'roll,pitch,yaw' in deg");
+  UniformCondCliFlags rec_cond{};
+  cmd_recal->add_option("-r,--run-dir,-i,--input", rec_run_dir, "Target run dir or capture")->required();
+  cmd_recal->add_option("-c,--config", rec_config, "Pipeline TOML recipe");
+  cmd_recal->add_option("-o,--output", rec_output, "Output AutoRecalibrationReport JSON");
   cmd_recal->add_option("--profile", rec_profile, "QC profile preset or TOML path");
-  cmd_recal->add_option("--calib-search-dir", rec_calib_search_dirs,
-                        "Archive directory to search for companion baseline/cosmic calibration runs (repeatable)");
-  cmd_recal->add_option("--max-segments", rec_max_segs, "Max target segments to evaluate (0=all)");
-  cmd_recal->add_option("--max-calib-segments", rec_max_calib_segs,
-                        "Max segments to sample from discovered cosmic calibration dataset (default 24)");
-  cmd_recal->add_option("--min-calib-tracks", rec_min_calib_tracks,
-                        "Minimum Shadow-Canary tracks required (default 200)");
-  cmd_recal->add_flag("--include-histograms", rec_include_hist,
-                      "Include exported 1D/2D Boost.Histogram arrays in final_qc JSON");
+  cmd_recal->add_option("--calib-search-dir", rec_calib_search_dirs, "Calibration archive dir");
+  cmd_recal->add_option("--max-segments", rec_max_segs, "Max target segments");
+  cmd_recal->add_option("--max-calib-segments", rec_max_calib_segs, "Max cosmic calib segments");
+  cmd_recal->add_option("--min-calib-tracks", rec_min_calib_tracks, "Min Shadow-Canary tracks");
+  cmd_recal->add_flag("--include-histograms", rec_include_hist, "Include Boost.Histogram arrays");
+  cmd_recal->add_option("--out-candidate", rec_out_candidate, "Candidate overlay SQLite DB");
+  cmd_recal->add_option("--out-candidate-dir", rec_out_candidate_dir, "Candidate file output dir");
+  rec_cond.AttachTo(cmd_recal);
 
-  // 9. tune subcommand (Offline/testbench 5-stage parameter tuning T1..T5)
+  // 10. tune
   auto* cmd_tune = app.add_subcommand(
-      "tune", "Offline/testbench 5-stage parameter tuning (T1..T5) -> layer_tuning_profile IOV");
-  std::string tune_input;
-  std::string tune_neg_input;
-  std::string tune_output;
-  std::string tune_dut_layers;
-  std::string tune_disabled_layers;
-  std::string tune_mount_rot;
+      "tune", "5-stage chamber response tuning -> planar.chamber_response.cond.toml + --out-candidate");
+  std::string tune_input, tune_neg_input, tune_output, tune_out_candidate;
   std::size_t tune_max_segs = 0U;
-  muon::calib::LayerTuningOptions tune_opts{};
+  muon::calib::ChamberResponseTuningOptions tune_opts{};
+  UniformCondCliFlags tune_cond{};
   cmd_tune->add_option("-i,--input", tune_input, "Cosmic commissioning file or dir")->required();
-  cmd_tune->add_option("--negative-control-input", tune_neg_input,
-                       "Optional HV-off / baseline negative-control file or dir");
+  cmd_tune->add_option("--negative-control-input", tune_neg_input, "Optional HV-off negative control");
   cmd_tune->add_option("-c,--config", tune_opts.config_path, "Pipeline TOML recipe");
-  cmd_tune->add_option("-o,--output", tune_output, "Output layer_tuning_profile JSON path");
-  cmd_tune->add_option("--site-config", tune_opts.site_config_dir, "Site config directory");
-  cmd_tune->add_option("--detector", tune_opts.detector_model, "Detector preset");
-  cmd_tune->add_option("--conditions-db", tune_opts.conditions_db_dir, "Conditions store directory");
-  cmd_tune->add_option("--contracts-dir", tune_opts.contracts_dir, "Contracts JSON schema directory");
-  cmd_tune->add_option("--valid-from-utc-ns", tune_opts.valid_from_utc_ns,
-                       "IOV valid_from UTC ns (omitted=now; explicit 0 honored literally)")
+  cmd_tune->add_option("-o,--output", tune_output, "Output planar.chamber_response.cond.toml");
+  cmd_tune->add_option("--out-candidate", tune_out_candidate, "Candidate overlay SQLite DB");
+  cmd_tune->add_option("--valid-from-utc-ns", tune_opts.valid_from_utc_ns, "Valid-from UTC ns")
       ->check(CLI::NonNegativeNumber);
-  cmd_tune->add_option("--dut-layers", tune_dut_layers,
-                       "Comma-separated DUT layer indices (protects DUT from T1 aperture trimming)");
-  cmd_tune->add_option("--disable-layers", tune_disabled_layers,
-                       "Comma-separated disabled/HV-off layer indices excluded from tuning");
-  cmd_tune->add_option("--mount-rotation", tune_mount_rot,
-                       "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
-  cmd_tune->add_option("--hot-mask", tune_opts.hot_mask_spec,
-                       "Explicit hot-strip mask CSV path or inline spec");
-  cmd_tune->add_option("--hot-strip-occ-limit", tune_opts.hot_strip_occupancy_limit,
-                       "Dynamic hot-strip quarantine occupancy limit (0=off)");
-  cmd_tune->add_option("--clip-box", tune_opts.clip_box,
-                       "Spatial clipping box (readout|fiducial|calib_core)")
-      ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
-  cmd_tune->add_option("--max-top-strip-occ", tune_opts.max_top_strip_occupancy,
-                       "T5 gate max top-strip occupancy (default 0.15; <=0 disables)");
-  cmd_tune->add_option("--min-tag-probe-eff", tune_opts.min_tag_probe_eff,
-                       "T5 gate min tracker-layer Tag-and-Probe efficiency (default 0.50; <=0 disables)");
+  cmd_tune->add_option("--max-top-strip-occ", tune_opts.max_top_strip_occupancy, "T5 max top-strip occ");
+  cmd_tune->add_option("--min-tag-probe-eff", tune_opts.min_tag_probe_eff, "T5 min Tag-and-Probe eff");
   cmd_tune->add_option("--max-vertical-spike-frac", tune_opts.max_vertical_spike_fraction,
-                       "T5 gate max vertical-spike fraction theta<2deg (default 0.15; <=0 disables)");
+                       "T5 max vertical-spike fraction");
   cmd_tune->add_option("--profile-id", tune_opts.profile_id, "Profile identifier");
-  cmd_tune->add_option("--scorer-mode", tune_opts.scorer_mode,
-                       "Recommended scorer/policy (analytic_baseline|gbdt_phys|gbdt_phys_guarded|dual_working_points|mlp_phys|svd_qda)");
+  cmd_tune->add_option("--scorer-mode", tune_opts.scorer_mode, "Scorer mode");
   cmd_tune->add_option("--max-segments", tune_max_segs, "Max segments (0=all)");
-  cmd_tune->add_flag("--publish-conditions", tune_opts.publish_conditions,
-                     "Publish qualified layer_tuning_profile IOV to --conditions-db");
-  cmd_tune->add_flag("--force-publish", tune_opts.force_publish,
-                     "Publish even if qualification fails");
+  cmd_tune->add_flag("--force", tune_opts.force_candidate, "Force candidate output even if unqualified");
+  tune_cond.AttachTo(cmd_tune);
+
+  // 11 & 12: conditions (8 verbs) & mcap pack-standalone
+  muon::cli::RegisterConditionsSubcommands(app);
+  muon::cli::RegisterMcapSubcommands(app);
 
   CLI11_PARSE(app, argc, argv);
 
   if (*cmd_run) {
     return HandleRun(run_config, run_input, run_input_aux, run_output, run_output_dir, run_until,
-                     run_from, run_keep, run_plugins, run_metrics_out, run_metrics_mode,
-                     run_site_config, run_detector_model, run_cond_db, run_dut_layers,
-                     run_disabled_layers, run_mount_rot, run_hot_mask, run_hot_occ_limit,
-                     run_clip_box, run_workers, run_taps);
+                     run_from, run_keep, run_plugins, run_metrics_out, run_metrics_mode, run_cond,
+                     run_workers, run_taps);
   }
-  if (*cmd_cal) {
-    return muon::cli::RunCalibExtract(cal_opt);
-  }
-  if (*cmd_build_th) {
-    return muon::cli::RunCalibBuildThresholds(build_th_opt);
-  }
-  if (*cmd_pose) {
-    return muon::cli::RunCalibPublishPose(pose_opt);
-  }
-  if (*cmd_inspect_calib) {
-    return muon::cli::RunCalibInspect(inspect_calib_opt);
-  }
-  if (*cmd_list) {
-    return HandleListStages(list_plugins);
-  }
+  if (*cmd_cal) return muon::cli::RunCalibExtract(cal_opt);
+  if (*cmd_build_th) return muon::cli::RunCalibBuildThresholds(build_th_opt);
+  if (*cmd_pose) return muon::cli::RunCalibPublishPose(pose_opt);
+  if (*cmd_inspect_calib) return muon::cli::RunCalibInspect(inspect_calib_opt);
+  if (*cmd_list) return HandleListStages(list_plugins);
   if (*cmd_insp) {
     const std::string resolved = !inspect_file_opt.empty() ? inspect_file_opt : inspect_file_pos;
     if (resolved.empty()) {
-      std::cerr << "inspect error: input file path required (positional <file> or --input)\n";
+      std::cerr << "inspect error: input file path required\n";
       return 1;
     }
     return HandleInspect(resolved);
@@ -2573,32 +1940,25 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (*cmd_align) {
-    return HandleAlign(align_input, align_config, align_output, align_report_json, align_site,
-                       align_detector, align_cond_db, align_contracts_dir, align_dut_layers,
-                       align_disabled_layers, align_mount_rot, align_hot_mask, align_hot_occ_limit,
-                       align_clip_box, align_publish, align_force_publish, align_trigger_reason,
-                       align_valid_from, align_iters, align_max_segs, align_target_tracks);
+    return HandleAlign(align_input, align_config, align_output, align_out_candidate, align_cond,
+                       align_trigger_reason, align_valid_from, align_force, align_iters,
+                       align_max_segs, align_target_tracks);
   }
   if (*cmd_export) {
-    return HandleExport(export_input, export_config, export_output, export_fmt, export_site,
-                        export_detector, export_cond_db, export_working_point, export_dut_layers,
-                        export_disabled_layers, export_mount_rot, export_hot_mask,
-                        export_hot_occ_limit, export_clip_box, export_time_manifest,
-                        export_tz_offset_hours);
+    return HandleExport(
+        export_input, export_config, export_output, export_fmt, export_cond, export_working_point);
   }
   if (*cmd_qc) {
-    return HandleQc(qc_run_dir, qc_config, qc_output, qc_site, qc_detector, qc_cond_db,
-                    qc_dut_layers, qc_disabled_layers, qc_mount_rot, qc_hot_mask,
-                    qc_hot_occ_limit, qc_clip_box, qc_emit_hot_mask, qc_profile, qc_include_hist,
-                    qc_list_components, qc_max_segs, qc_auto_recalibrate, qc_calib_search_dirs,
-                    qc_max_calib_segs, qc_min_calib_tracks, qc_fail_on_reject, qc_fail_on_warn);
+    return HandleQc(qc_run_dir, qc_config, qc_output, qc_cond, qc_emit_hot_mask, qc_profile,
+                    qc_include_hist, qc_list_components, qc_max_segs, qc_auto_recalibrate,
+                    qc_calib_search_dirs, qc_max_calib_segs, qc_min_calib_tracks, qc_out_candidate,
+                    qc_out_candidate_dir, qc_fail_on_reject, qc_fail_on_warn);
   }
   if (*cmd_recal) {
     muon::qc::RegisterBuiltinQcComponents();
     std::string m_err;
-    bool has_mount_rot = false;
-    std::array<double, 3> mount_rot{0.0, 0.0, 0.0};
-    if (!ParseMountRotationCsv(rec_mount_rot, has_mount_rot, mount_rot, m_err)) {
+    v3::ConditionsBindingConfig bind{};
+    if (!rec_cond.BuildBinding(v3::ConditionsBindingConfig{}, bind, m_err)) {
       std::cerr << "recalibrate error: " << m_err << "\n";
       return 1;
     }
@@ -2608,18 +1968,24 @@ int main(int argc, char** argv) {
     ropts.config_path = ResolveDefaultTopologyConfig(rec_config);
     ropts.qc_profile_name = rec_profile;
     ropts.qc_configs_dir = MUON_DEFAULT_QC_CONFIGS_DIR;
-    ropts.site_config_dir = rec_site;
-    ropts.detector_model = rec_detector;
-    ropts.conditions_db_dir = rec_cond_db;
-    ropts.dut_layers = ParseDutLayersCsv(rec_dut_layers);
-    ropts.has_mount_rotation_deg = has_mount_rot;
-    ropts.mount_rotation_deg = mount_rot;
+    ropts.detector_model = rec_cond.detector_model;
+    ropts.conditions_binding = bind;
+    ropts.out_candidate_overlay_db = rec_out_candidate;
+    ropts.out_candidate_dir = rec_out_candidate_dir;
+    ropts.dut_layers = ParseChamberListCsv(rec_cond.dut_layers_csv);
+    if (!ParseMountRotationCsv(rec_cond.mount_rotation_csv, ropts.has_mount_rotation_deg,
+                               ropts.mount_rotation_deg, m_err)) {
+      std::cerr << "recalibrate error: " << m_err << "\n";
+      return 1;
+    }
     ropts.calib_search_dirs = rec_calib_search_dirs;
     ropts.max_calib_segments = rec_max_calib_segs;
     ropts.min_calib_tracks = rec_min_calib_tracks;
     ropts.include_histograms = rec_include_hist;
-    ropts.source_factory = [](const muon::pipeline::SourceSpec& s, std::string& e) {
-      return muon::io::CreateDataSourceFromSpec(s, e);
+    ropts.source_factory = [rec_cond](const muon::pipeline::SourceSpec& s, std::string& e) {
+      auto src = muon::io::CreateDataSourceFromSpec(s, e);
+      if (src) ConfigureRawDatSourceTiming(src, rec_cond);
+      return src;
     };
     const auto rep = muon::calib::RunAutoRecalibration(ropts);
     if (!rep.ok) {
@@ -2636,32 +2002,42 @@ int main(int argc, char** argv) {
     return rep.final_qc.overall_pass ? 0 : 1;
   }
   if (*cmd_tune) {
+    std::string err;
+    v3::ConditionsBindingConfig bind{};
+    if (!tune_cond.BuildBinding(v3::ConditionsBindingConfig{}, bind, err)) {
+      std::cerr << "tune error: " << err << "\n";
+      return 1;
+    }
     tune_opts.config_path = ResolveDefaultTopologyConfig(tune_opts.config_path);
     tune_opts.input_files = CollectInputFiles(tune_input, tune_max_segs);
-    tune_opts.dut_layers = ParseDutLayersCsv(tune_dut_layers);
-    tune_opts.disabled_layers = ParseDutLayersCsv(tune_disabled_layers);
-    std::string m_err;
-    if (!ParseMountRotationCsv(tune_mount_rot, tune_opts.has_mount_rotation_deg,
-                               tune_opts.mount_rotation_deg, m_err)) {
-      std::cerr << "tune error: " << m_err << "\n";
+    tune_opts.detector_model = tune_cond.detector_model;
+    tune_opts.conditions_binding = bind;
+    tune_opts.dut_layers = ParseChamberListCsv(tune_cond.dut_layers_csv);
+    tune_opts.disabled_layers = ParseChamberListCsv(tune_cond.disabled_layers_csv);
+    tune_opts.hot_mask_spec = tune_cond.hot_mask_spec;
+    tune_opts.hot_strip_occupancy_limit = tune_cond.hot_strip_occ_limit;
+    tune_opts.clip_box = tune_cond.clip_box;
+    tune_opts.out_candidate_file_or_dir = tune_output;
+    tune_opts.out_candidate_overlay_db = tune_out_candidate;
+    if (!ParseMountRotationCsv(tune_cond.mount_rotation_csv, tune_opts.has_mount_rotation_deg,
+                               tune_opts.mount_rotation_deg, err)) {
+      std::cerr << "tune error: " << err << "\n";
       return 1;
     }
     if (!tune_neg_input.empty()) {
       tune_opts.negative_control_files = CollectInputFiles(tune_neg_input, tune_max_segs);
     }
-    tune_opts.source_factory = [](const muon::pipeline::SourceSpec& s, std::string& e) {
-      return muon::io::CreateDataSourceFromSpec(s, e);
+    tune_opts.source_factory = [tune_cond](const muon::pipeline::SourceSpec& s, std::string& e) {
+      auto src = muon::io::CreateDataSourceFromSpec(s, e);
+      if (src) ConfigureRawDatSourceTiming(src, tune_cond);
+      return src;
     };
-    const auto rep = muon::calib::RunOfflineLayerParameterTuning(tune_opts);
+    const auto rep = muon::calib::RunChamberResponseTuning(tune_opts);
     if (!rep.ok) {
       std::cerr << "tune error: " << rep.error << "\n";
       return 1;
     }
-    if (!tune_output.empty()) {
-      std::ofstream ofs(tune_output, std::ios::out | std::ios::trunc);
-      if (ofs.is_open()) ofs << rep.payload_json;
-    }
-    std::cout << rep.payload_json << "\n";
+    std::cout << rep.payload_toml << "\n";
     return rep.qualified ? 0 : 1;
   }
   return 0;

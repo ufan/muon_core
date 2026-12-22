@@ -1,9 +1,9 @@
 #pragma once
 
 #include <cstddef>
-#include <memory>
+#include <cstdint>
+#include <unordered_set>
 
-#include "muon/conditions/detector_geometry.hh"
 #include "muon/pipeline/stage.hh"
 #include "muon/recon/track_quality_scorer.hh"
 
@@ -28,6 +28,8 @@ class LinearTrackFitter final : public muon::pipeline::IStage {
   muon::edm::SlotId events_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId sp_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId tracks_slot_{muon::edm::kInvalidSlotId};
+  bool has_explicit_min_layers_{false};
+  bool has_explicit_fiducial_{false};
   std::size_t min_layers_{3U};
   std::size_t max_candidates_per_layer_{16U};
   std::size_t max_combinations_{4096U};
@@ -35,7 +37,9 @@ class LinearTrackFitter final : public muon::pipeline::IStage {
   bool exclude_dut_layers_{true};
   double max_rmse_mm_{10.0};
   double fiducial_half_width_mm_{215.0};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  double mcs_momentum_prior_gev_{3.0};
+  std::unordered_set<std::int32_t> dut_chambers_{};
+  std::unordered_set<std::int32_t> disabled_chambers_{};
   TrackWorkingPointEvaluator wp_eval_{};
 };
 

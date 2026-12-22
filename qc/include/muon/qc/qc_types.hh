@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "muon/conditions/v3/exposure.hh"
 #include "muon/pipeline/node_metrics.hh"
 
 namespace muon::qc {
@@ -255,6 +256,7 @@ struct QcReport {
   std::vector<DutCalibrationSummary> dut_calibrations{};
   std::vector<HotStripEntry> hot_strips{};
   std::vector<QcCheckFinding> findings{};
+  std::vector<muon::conditions::v3::ExposureEpochSummary> exposure_epochs{};
   std::vector<muon::pipeline::ExportedHist1D> histograms_1d{};
   std::vector<muon::pipeline::ExportedHist2D> histograms_2d{};
 };

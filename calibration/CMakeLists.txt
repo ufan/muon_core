@@ -1,5 +1,6 @@
 muon_provide_cli11()
 muon_provide_nlohmann_json()
+muon_provide_zstd()
 muon_provide_threads()
 
 add_library(muon_core_calibration SHARED
@@ -7,6 +8,7 @@ add_library(muon_core_calibration SHARED
   src/baseline_extractor.cc
   src/threshold_builder.cc
   src/alignment_calibrator.cc
+  src/chamber_response_tuner.cc
   src/layer_parameter_tuner.cc
   src/auto_recalibrator.cc
   src/stages/pedestal_calibrator.cc
@@ -35,6 +37,7 @@ target_link_libraries(muon_core_calibration
     Muon::Qc
   PRIVATE
     Muon::WireFx3
+    Muon::Zstd
     nlohmann_json::nlohmann_json
     Threads::Threads
 )
@@ -46,8 +49,7 @@ if(BUILD_TESTING)
   muon_apply_compile_options(muon_calibration_test)
   target_compile_definitions(muon_calibration_test
     PRIVATE
-      MUON_CONTRACTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../contracts"
-      MUON_LEGACY_SHENTIE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../legacy/config/shentie"
+      MUON_CORE_CONDITIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../configs/conditions"
       MUON_CORE_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures"
   )
   target_link_libraries(muon_calibration_test

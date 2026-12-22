@@ -1,0 +1,262 @@
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <map>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/inspector_editor.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/registry.hh"
+#include "muon/conditions/v3/store.hh"
+#include "muon/conditions/v3/types.hh"
+#include "muon/edm/sha256.hh"
+
+namespace muon::calibration::detail {
+
+inline std::string CurrentCoreGitSha() {
+#ifdef MUON_CORE_GIT_SHA
+  const std::string s(MUON_CORE_GIT_SHA);
+  return s.empty() ? std::string("unknown") : s;
+#else
+  return "unknown";
+#endif
+}
+
+inline std::string FormatUtcRfc3339Z(std::int64_t utc_ns) {
+  const std::time_t sec =
+      (utc_ns > 0)
+          ? static_cast<std::time_t>(utc_ns / 1000000000LL)
+          : std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm utc_tm{};
+  ::gmtime_r(&sec, &utc_tm);
+  std::ostringstream oss;
+  oss << std::put_time(&utc_tm, "%Y-%m-%dT%H:%M:%SZ");
+  return oss.str();
+}
+
+inline std::string ComputeFileSha256HexSafe(const std::string& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    return muon::edm::ComputeSha256Hex(path);
+  }
+  std::string bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  return muon::edm::ComputeSha256Hex(bytes);
+}
+
+inline muon::conditions::v3::CalibrationCertificate BuildCalibrationCertificate(
+    const std::vector<std::string>& source_files,
+    std::string_view run_id,
+    const std::map<std::string, std::string>& upstream_conditions,
+    std::string_view solver,
+    const nlohmann::json& solver_params,
+    std::string_view quality_grade,
+    const std::vector<std::string>& residual_warnings,
+    const nlohmann::json& diagnostics) {
+  namespace v3 = muon::conditions::v3;
+  v3::CalibrationCertificate cert{};
+  if (!source_files.empty()) {
+    v3::CalibrationSourceRun sr{};
+    sr.run_id = run_id.empty() ? std::string("offline-run") : std::string(run_id);
+    sr.segment_files = source_files;
+    sr.sha256 = ComputeFileSha256HexSafe(source_files.front());
+    cert.inputs.source_runs.push_back(std::move(sr));
+  }
+  for (const auto& [k, v] : upstream_conditions) {
+    if (!k.empty() && v.size() == 64U) {
+      cert.inputs.upstream_conditions[k] = v;
+    }
+  }
+  cert.method.solver = std::string(solver);
+  cert.method.core_git_sha = CurrentCoreGitSha();
+  cert.method.solver_params_json =
+      solver_params.is_object() ? solver_params.dump() : std::string("{}");
+  cert.quality_grade = std::string(quality_grade);
+  cert.residual_warnings = residual_warnings;
+  cert.diagnostics_json = diagnostics.is_object() ? diagnostics.dump() : std::string("{}");
+  return cert;
+}
+
+inline void PopulateUpstreamFromReceipt(
+    const muon::conditions::v3::ConditionsReceipt& receipt,
+    std::map<std::string, std::string>& out) {
+  for (const auto& e : receipt.entries) {
+    if (!e.payload_sha256s.empty() && e.payload_sha256s.front().size() == 64U) {
+      out[e.condition_type] = e.payload_sha256s.front();
+    }
+  }
+}
+
+inline bool WriteCandidateDocumentAndOverlay(
+    const muon::conditions::v3::ConditionDocument& doc,
+    const std::string& out_file_or_dir,
+    const std::string& out_candidate_overlay_db,
+    std::int64_t valid_from_utc_ns,
+    const std::string& detector_model,
+    std::string& written_file_out,
+    std::string& payload_sha256_out,
+    std::string& error_out) {
+  namespace v3 = muon::conditions::v3;
+  v3::RegisterBuiltinConditionTypes();
+  error_out.clear();
+  written_file_out.clear();
+
+  const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec(doc.condition_type());
+  if (!codec) {
+    error_out = "no registered v3 codec for condition_type '" + doc.condition_type() + "'";
+    return false;
+  }
+  if (!codec->Validate(doc, error_out)) {
+    error_out = "v3 schema validation failed for '" + doc.condition_type() + "': " + error_out;
+    return false;
+  }
+  if (!doc.ComputeParamsCanonicalSha256(payload_sha256_out, error_out)) {
+    return false;
+  }
+
+  if (!out_file_or_dir.empty()) {
+    std::error_code ec;
+    const std::filesystem::path p(out_file_or_dir);
+    std::filesystem::path target = p;
+    const bool is_tbl = (doc.repr_kind() == v3::ConditionReprKind::kArrowTable);
+    if (std::filesystem::is_directory(p, ec) ||
+        (!p.has_extension() && out_file_or_dir.back() == '/')) {
+      std::filesystem::create_directories(p, ec);
+      target = p / (doc.condition_type() + (is_tbl ? ".cond.ecsv" : ".cond.toml"));
+    } else if (!p.parent_path().empty()) {
+      std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    std::string text;
+    const bool ok = is_tbl ? v3::FormatCondEcsv(doc, text, error_out)
+                           : v3::FormatCondToml(doc, text, error_out);
+    if (!ok) {
+      return false;
+    }
+    std::ofstream ofs(target, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      error_out = "failed opening candidate file for write: " + target.string();
+      return false;
+    }
+    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+    ofs.flush();
+    if (!ofs.good()) {
+      error_out = "failed writing candidate file: " + target.string();
+      return false;
+    }
+    written_file_out = target.string();
+  }
+
+  if (!out_candidate_overlay_db.empty()) {
+    std::error_code ec;
+    const std::int64_t now_ns =
+        (valid_from_utc_ns >= 0)
+            ? valid_from_utc_ns
+            : static_cast<std::int64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count());
+    std::unique_ptr<v3::SqliteConditionsStoreV3> writer;
+    if (!std::filesystem::exists(out_candidate_overlay_db, ec)) {
+      v3::StationMetaRecord sm{};
+      sm.station_id = detector_model.empty() ? "shentie" : detector_model;
+      sm.db_instance_uuid =
+          muon::edm::ComputeSha256Hex(out_candidate_overlay_db + ":" + std::to_string(now_ns))
+              .substr(0, 32);
+      sm.detector_serial = detector_model.empty() ? "shentie" : detector_model;
+      sm.deployment_tier = "candidate_overlay";
+      sm.created_utc_ns = now_ns;
+      if (!v3::SqliteConditionsStoreV3::CreateEmptyWriter(
+              out_candidate_overlay_db, sm, writer, error_out)) {
+        return false;
+      }
+    } else {
+      if (!v3::SqliteConditionsStoreV3::OpenWriter(
+              out_candidate_overlay_db, writer, error_out)) {
+        return false;
+      }
+    }
+    const std::string author =
+        doc.meta().author.empty() ? std::string("muon-calibration") : doc.meta().author;
+    if (!writer->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, now_ns,
+                                      error_out)) {
+      return false;
+    }
+    v3::TimelineRecord tl_online{};
+    tl_online.condition_type = doc.condition_type();
+    tl_online.timeline = v3::kTimelineOnline;
+    tl_online.parent_timeline = std::nullopt;
+    tl_online.timeline_policy = "since_stream";
+    tl_online.description = "Online baseline";
+    tl_online.created_utc_ns = now_ns;
+    if (!writer->EnsureTimeline(tl_online, error_out)) {
+      return false;
+    }
+    v3::TimelineRecord tl{};
+    tl.condition_type = doc.condition_type();
+    tl.timeline = v3::kTimelineReconciled;
+    tl.parent_timeline = std::string(v3::kTimelineOnline);
+    tl.timeline_policy = "overlay_bounded";
+    tl.description = "Candidate calibration overlay";
+    tl.created_utc_ns = now_ns;
+    if (!writer->EnsureTimeline(tl, error_out)) {
+      return false;
+    }
+    const v3::PayloadFormat fmt =
+        (doc.repr_kind() == v3::ConditionReprKind::kArrowTable)
+            ? v3::PayloadFormat::kArrowZst
+            : v3::PayloadFormat::kJsonZst;
+    std::string stored_sha;
+    if (!writer->PutPayload(doc, fmt, now_ns, stored_sha, error_out)) {
+      return false;
+    }
+    std::string calib_json = "{}";
+    if (!doc.ExportCalibrationJsonString(calib_json, error_out)) {
+      calib_json = "{}";
+    }
+    v3::WindowInsertSpec ws{};
+    ws.condition_type = doc.condition_type();
+    ws.timeline = v3::kTimelineReconciled;
+    ws.valid_from_ns = now_ns;
+    ws.valid_to_ns = std::nullopt;
+    ws.is_epoch_promotion = true;
+    ws.epoch_id = 1U;
+    ws.payload_sha256 = stored_sha;
+    ws.clock_quality = v3::ClockQuality::kOfflineAuthored;
+    ws.committed_utc_ns = now_ns;
+    ws.author = author;
+    ws.calibration_json = std::move(calib_json);
+    std::uint64_t oseq = 0U;
+    std::uint64_t lseq = 0U;
+    if (!writer->InsertWindow(ws, oseq, lseq, error_out)) {
+      return false;
+    }
+    for (const char* set_name : {v3::kConditionSetLatestReconciled}) {
+      v3::ConditionSetRecord cs{};
+      cs.condition_set = set_name;
+      std::string ignore_err;
+      (void)writer->GetConditionSet(set_name, cs, ignore_err);
+      cs.condition_set = set_name;
+      cs.locked = false;
+      if (cs.description.empty()) cs.description = "Candidate staged calibration overlay";
+      if (cs.created_utc_ns == 0) cs.created_utc_ns = now_ns;
+      if (cs.author.empty()) cs.author = author;
+      cs.members[doc.condition_type()] = v3::kTimelineReconciled;
+      if (!writer->UpsertConditionSet(cs, /*lock_now=*/false, error_out)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace muon::calibration::detail

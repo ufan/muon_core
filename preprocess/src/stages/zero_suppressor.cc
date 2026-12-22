@@ -9,6 +9,8 @@
 #include <string>
 #include <string_view>
 
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/ids.hh"
@@ -184,36 +186,22 @@ bool ZeroSuppressor::Configure(const StageConfig& cfg,
   const auto desc = Describe();
   in_slot_ = ResolveConfiguredSlot(cfg, desc, "digis_in", schema, true, error_out);
   out_slot_ = ResolveConfiguredSlot(cfg, desc, "digis_out", schema, true, error_out);
-  cmap_ = conds.channel_map;
-  seed_sn_ = static_cast<float>(cfg.params.GetDouble("seed_sn", conds.seed_sn));
-  neighbor_sn_ = static_cast<float>(cfg.params.GetDouble("neighbor_sn", conds.neighbor_sn));
+  cmap_slot_ = muon::conditions::v3::ConditionTypeRegistry::Instance().SlotForType(
+      muon::conditions::v3::PlanarChannelMap::kTypeId);
+  seed_sn_ = static_cast<float>(cfg.params.GetDouble("seed_sn", conds.tuning.seed_sn));
+  neighbor_sn_ =
+      static_cast<float>(cfg.params.GetDouble("neighbor_sn", conds.tuning.neighbor_sn));
   min_signal_adc_ = static_cast<float>(
-      cfg.params.GetDouble("min_signal_adc", conds.min_signal_adc));
+      cfg.params.GetDouble("min_signal_adc", conds.tuning.min_signal_adc));
   layer_thresholds_.clear();
-  if (conds.layer_tuning && !conds.layer_tuning->layers.empty()) {
-    int max_layer = -1;
-    for (const auto& lt : conds.layer_tuning->layers) {
-      max_layer = std::max(max_layer, lt.layer);
-    }
-    if (max_layer >= 0 && max_layer < 64) {
-      layer_thresholds_.assign(static_cast<std::size_t>(max_layer + 1),
-                               LayerThresholds{seed_sn_, neighbor_sn_, min_signal_adc_});
-      for (const auto& lt : conds.layer_tuning->layers) {
-        if (lt.layer < 0 || lt.layer > max_layer) continue;
-        auto& dst = layer_thresholds_[static_cast<std::size_t>(lt.layer)];
-        if (lt.seed_sn > 0.0) dst.seed_sn = static_cast<float>(lt.seed_sn);
-        if (lt.neighbor_sn > 0.0) dst.neighbor_sn = static_cast<float>(lt.neighbor_sn);
-        if (lt.min_signal_adc > 0.0) dst.min_signal_adc = static_cast<float>(lt.min_signal_adc);
-      }
-    }
-  }
   neighbor_radius_ = static_cast<int>(
       std::max<std::int64_t>(1, cfg.params.GetInt("neighbor_radius", 1)));
   dense_chip_occupancy_ = static_cast<std::size_t>(
       std::max<std::int64_t>(16, cfg.params.GetInt("dense_chip_occupancy", 96)));
   passthrough_sparse_fallback_ = cfg.params.GetBool("passthrough_sparse_fallback", true);
   hot_strip_occupancy_limit_ = std::max(
-      0.0, cfg.params.GetDouble("hot_strip_occupancy_limit", conds.hot_strip_occupancy_limit));
+      0.0, cfg.params.GetDouble("hot_strip_occupancy_limit",
+                                conds.tuning.hot_strip_occupancy_limit));
   hot_strip_window_events_ = static_cast<std::size_t>(
       std::max<std::int64_t>(100, cfg.params.GetInt("hot_strip_window_events", 1000)));
   hot_strip_min_events_ = static_cast<std::size_t>(
@@ -222,7 +210,7 @@ bool ZeroSuppressor::Configure(const StageConfig& cfg,
       std::max<std::int64_t>(16, cfg.params.GetInt("coherent_burst_seed_threshold", 48)));
   static_masked_eids_.clear();
   static_masked_dids_.clear();
-  const std::string hot_mask_spec = cfg.params.GetString("hot_mask", conds.hot_mask_spec);
+  const std::string hot_mask_spec = cfg.params.GetString("hot_mask", conds.tuning.hot_mask_spec);
   if (!hot_mask_spec.empty() &&
       !LoadHotMaskSpec(hot_mask_spec, static_masked_eids_, static_masked_dids_, error_out)) {
     return false;
@@ -246,6 +234,12 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
   out.reserve(n_in);
   if (n_in == 0U) {
     return true;
+  }
+
+  const auto* slice = detail::ResolveSlicePtr(frame, ctx);
+  std::shared_ptr<const detail::DenseChannelMapCache> cmap;
+  if (slice != nullptr) {
+    cmap = cmap_cache_.Get(slice->Get<muon::conditions::v3::PlanarChannelMap>(cmap_slot_));
   }
 
   auto& scratch = tls_scratch_.local();
@@ -296,13 +290,14 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
   };
 
   auto is_static_masked = [&](std::uint32_t eid,
-                              const muon::conditions::ChannelMappingEntry* entry) noexcept -> bool {
+                              const detail::MappedChannelEntry* entry) noexcept -> bool {
     if (!static_masked_eids_.empty() && static_masked_eids_.count(eid) > 0U) {
       return true;
     }
     if (!static_masked_dids_.empty() && entry != nullptr && entry->connected &&
-        entry->layer >= 0 && entry->strip >= 0) {
-      const std::uint32_t did = MakeDetId32(entry->layer, entry->axis, entry->strip);
+        entry->chamber_id >= 0 && entry->strip >= 0) {
+      const std::uint32_t did =
+          MakeDetId32(static_cast<int>(entry->chamber_id), entry->axis, entry->strip);
       if (static_masked_dids_.count(did) > 0U) {
         return true;
       }
@@ -322,13 +317,13 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       const std::uint32_t eid =
           (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
       LayerThresholds th{seed_sn_, neighbor_sn_, min_signal_adc_};
-      const muon::conditions::ChannelMappingEntry* entry = nullptr;
-      if (cmap_) {
-        entry = cmap_->LookupByElecId(eid);
+      const detail::MappedChannelEntry* entry = nullptr;
+      if (cmap) {
+        entry = cmap->LookupByElecId(eid);
         if (entry == nullptr || !entry->connected) {
           continue;
         }
-        th = thresholds_for_layer(entry->layer);
+        th = thresholds_for_layer(static_cast<int>(entry->chamber_id));
       }
       if (is_static_masked(eid, entry)) {
         continue;
@@ -411,20 +406,21 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       continue;
     }
     const bool sparse_fb = is_sparse_hw_zs_fallback(d, eid);
-    if (cmap_) {
-      const auto* entry = cmap_->LookupByElecId(eid);
-      if (entry == nullptr || !entry->connected || entry->layer < 0 || entry->strip < 0) {
+    if (cmap) {
+      const auto* entry = cmap->LookupByElecId(eid);
+      if (entry == nullptr || !entry->connected || entry->chamber_id < 0 || entry->strip < 0) {
         continue;
       }
       if (is_static_masked(eid, entry)) {
         continue;
       }
-      const auto th = thresholds_for_layer(entry->layer);
+      const auto th = thresholds_for_layer(static_cast<int>(entry->chamber_id));
       const float eff_seed_sn = sparse_fb ? std::min(th.seed_sn, 2.5f) : th.seed_sn;
       if (d.signal_adc < th.min_signal_adc || d.sn_ratio < eff_seed_sn) {
         continue;
       }
-      const std::uint32_t did = MakeDetId32(entry->layer, entry->axis, entry->strip);
+      const std::uint32_t did =
+          MakeDetId32(static_cast<int>(entry->chamber_id), entry->axis, entry->strip);
       scratch.det_seeds.push_back(SeedKey{d.event_key, did});
     } else {
       if (is_static_masked(eid, nullptr)) {
@@ -471,18 +467,18 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
       continue;
     }
 
-    const muon::conditions::ChannelMappingEntry* entry = nullptr;
+    const detail::MappedChannelEntry* entry = nullptr;
     LayerThresholds th{seed_sn_, neighbor_sn_, min_signal_adc_};
-    if (cmap_) {
-      entry = cmap_->LookupByElecId(eid);
+    if (cmap) {
+      entry = cmap->LookupByElecId(eid);
       // Never rescue unconnected electronics channels via electronics-channel fallback (MED-04).
-      if (entry == nullptr || !entry->connected || entry->layer < 0 || entry->strip < 0) {
+      if (entry == nullptr || !entry->connected || entry->chamber_id < 0 || entry->strip < 0) {
         continue;
       }
       if (is_static_masked(eid, entry)) {
         continue;
       }
-      th = thresholds_for_layer(entry->layer);
+      th = thresholds_for_layer(static_cast<int>(entry->chamber_id));
     } else if (is_static_masked(eid, nullptr)) {
       continue;
     }
@@ -496,12 +492,13 @@ bool ZeroSuppressor::Process(BatchFrame& frame,
     const bool is_seed = (d.signal_adc >= th.min_signal_adc && d.sn_ratio >= eff_seed_sn);
     bool keep = is_seed;
     if (!keep) {
-      if (cmap_ && entry != nullptr) {
+      if (cmap && entry != nullptr) {
         for (int delta = -neighbor_radius_; delta <= neighbor_radius_; ++delta) {
           if (delta == 0) continue;
-          const std::int32_t adj_strip = static_cast<std::int32_t>(entry->strip) + delta;
+          const std::int32_t adj_strip = entry->strip + delta;
           if (adj_strip < 0) continue;
-          const std::uint32_t adj_did = MakeDetId32(entry->layer, entry->axis, adj_strip);
+          const std::uint32_t adj_did =
+              MakeDetId32(static_cast<int>(entry->chamber_id), entry->axis, adj_strip);
           if (std::binary_search(scratch.det_seeds.begin(), scratch.det_seeds.end(),
                                  SeedKey{d.event_key, adj_did})) {
             keep = true;

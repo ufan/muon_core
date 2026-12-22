@@ -1,4 +1,5 @@
 #include "muon/conditions/schema_validator.hh"
+#include "muon/conditions/v3/document.hh"
 
 #include <fstream>
 #include <mutex>
@@ -108,11 +109,17 @@ struct SchemaValidator::Impl {
       return &it->second;
     }
 
-    const std::string full_path = JoinPath(contracts_root, normalized_rel);
     std::string schema_text;
-    if (!ReadFileToString(full_path, schema_text, error_out)) {
-      error_out = "schema load error (" + normalized_rel + "): " + error_out;
-      return nullptr;
+    const std::string full_path = JoinPath(contracts_root, normalized_rel);
+    if (contracts_root.empty() || !ReadFileToString(full_path, schema_text, error_out)) {
+      std::string_view key = normalized_rel;
+      if (const auto emb = v3::LookupEmbeddedSchema(key)) {
+        schema_text.assign(emb->data(), emb->size());
+        error_out.clear();
+      } else {
+        error_out = "schema load error (" + normalized_rel + "): " + error_out;
+        return nullptr;
+      }
     }
 
     try {
@@ -138,9 +145,20 @@ struct SchemaValidator::Impl {
         const std::string target_path = JoinPath(contracts_root, rel_norm);
         std::string ref_text;
         std::string read_err;
-        if (!ReadFileToString(target_path, ref_text, read_err)) {
-          throw jsoncons::jsonschema::schema_error("Failed to resolve local schema URI " +
-                                                   uri_str + ": " + read_err);
+        if (contracts_root.empty() || !ReadFileToString(target_path, ref_text, read_err)) {
+          std::string_view rel_key = rel_norm;
+          constexpr std::string_view kCondPrefix = "system/conditions/";
+          if (rel_key.rfind(kCondPrefix.data(), 0, kCondPrefix.size()) == 0) {
+            rel_key.remove_prefix(kCondPrefix.size());
+          }
+          if (const auto emb = v3::LookupEmbeddedSchema(rel_key)) {
+            ref_text.assign(emb->data(), emb->size());
+          } else if (const auto emb2 = v3::LookupEmbeddedSchema(rel_norm)) {
+            ref_text.assign(emb2->data(), emb2->size());
+          } else {
+            throw jsoncons::jsonschema::schema_error("Failed to resolve local schema URI " +
+                                                     uri_str + ": " + read_err);
+          }
         }
         return jsoncons::json::parse(ref_text);
       };

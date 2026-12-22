@@ -145,16 +145,6 @@ muon_assert_targets_forbid_links(
   MESSAGE "ADR-015 / ADR-019 DAG purity violation: MuonCore must stay hardware-, network-, and protobuf-free"
 )
 
-# Allow hardware-free calibration/dqm/preprocess CLIs to consume .mcap inputs via Muon::Io
-# without introducing a cyclic shared-library dependency in libmuon_core_{calibration,monitoring,preprocess}.
-foreach(_cli_target IN ITEMS muon_dqm muon_preprocess)
-  if(TARGET ${_cli_target})
-    target_link_libraries(${_cli_target} PRIVATE Muon::Io)
-    target_include_directories(${_cli_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/io/include")
-    target_compile_definitions(${_cli_target} PRIVATE MUON_WITH_IO_MCAP=1)
-  endif()
-endforeach()
-
 # Stamp SONAME ABI versioning consistently across all exported MuonCore shared libraries.
 foreach(_core_shlib IN ITEMS
     muon_core_component
@@ -267,9 +257,8 @@ if(BUILD_TESTING)
       MUON_CORE_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
       MUON_CORE_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/topologies"
       MUON_LEGACY_SHENTIE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../legacy/config/shentie"
+      MUON_CORE_CONDITIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/conditions"
       MUON_PIPE_BIN="$<TARGET_FILE:muon-pipe>"
-      MUON_DQM_BIN="$<TARGET_FILE:muon_dqm>"
-      MUON_PREPROCESS_BIN="$<TARGET_FILE:muon_preprocess>"
   )
   target_link_libraries(muon_core_v2_features_test
     PRIVATE
@@ -323,6 +312,48 @@ if(BUILD_TESTING)
     COMMAND muon_core_mixed_variants_and_tuning_test
   )
   set_tests_properties(core.mixed_variants_and_tuning_test PROPERTIES LABELS "core:variants")
+
+  add_executable(muon_core_mcap_standalone_and_provenance_test
+    tests/mcap_standalone_and_provenance_test.cc
+  )
+  muon_apply_compile_options(muon_core_mcap_standalone_and_provenance_test)
+  target_compile_definitions(muon_core_mcap_standalone_and_provenance_test
+    PRIVATE
+      MUON_CORE_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+      MUON_CORE_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/topologies"
+      MUON_CORE_CONDITIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/conditions"
+      MUON_PIPE_BIN="$<TARGET_FILE:muon-pipe>"
+  )
+  target_link_libraries(muon_core_mcap_standalone_and_provenance_test
+    PRIVATE
+      Muon::Core
+      nlohmann_json::nlohmann_json
+      Catch2::Catch2WithMain
+  )
+  add_test(NAME core.mcap_standalone_and_provenance_test
+    COMMAND muon_core_mcap_standalone_and_provenance_test
+  )
+  set_tests_properties(core.mcap_standalone_and_provenance_test PROPERTIES LABELS "core:v3:w5")
+
+  add_executable(muon_core_imaging_exposure_parity_test
+    tests/imaging_exposure_parity_test.cc
+  )
+  muon_apply_compile_options(muon_core_imaging_exposure_parity_test)
+  target_compile_definitions(muon_core_imaging_exposure_parity_test
+    PRIVATE
+      MUON_CORE_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/topologies"
+      MUON_CORE_CONDITIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/conditions"
+  )
+  target_link_libraries(muon_core_imaging_exposure_parity_test
+    PRIVATE
+      Muon::Core
+      nlohmann_json::nlohmann_json
+      Catch2::Catch2WithMain
+  )
+  add_test(NAME core.imaging_exposure_parity_test
+    COMMAND muon_core_imaging_exposure_parity_test
+  )
+  set_tests_properties(core.imaging_exposure_parity_test PROPERTIES LABELS "core:v3:w5")
 
   add_test(NAME core.package_consumer
     COMMAND ${CMAKE_COMMAND}

@@ -3,12 +3,15 @@
 #include <algorithm>
 #include <cmath>
 
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/ids.hh"
 #include "muon/edm/readout_edm.hh"
 #include "muon/edm/tpc_edm.hh"
 #include "muon/pipeline/stage_registry.hh"
+#include "v3_recon_helpers.hh"
 
 namespace muon::recon {
 
@@ -29,13 +32,14 @@ StageDescriptor TpcDriftHitBuilder::Describe() const {
 }
 
 bool TpcDriftHitBuilder::Configure(const StageConfig& cfg,
-                                   const ConditionsBundle& conds,
+                                   const ConditionsBundle& /*conds*/,
                                    const BatchSchema& schema,
                                    std::string& error_out) {
   const auto desc = Describe();
   in_slot_ = ResolveConfiguredSlot(cfg, desc, "waveforms", schema, true, error_out);
   out_slot_ = ResolveConfiguredSlot(cfg, desc, "tpc_hits", schema, true, error_out);
-  cmap_ = conds.channel_map;
+  cmap_slot_ = muon::conditions::v3::ConditionTypeRegistry::Instance().SlotForType(
+      muon::conditions::v3::PlanarChannelMap::kTypeId);
   layer_ = static_cast<std::int8_t>(cfg.params.GetInt("layer", 3));
   v_drift_mm_per_ns_ = cfg.params.GetDouble("v_drift_mm_per_ns", 0.05);
   t0_ns_ = cfg.params.GetDouble("t0_ns", 0.0);
@@ -54,8 +58,12 @@ bool TpcDriftHitBuilder::Configure(const StageConfig& cfg,
 }
 
 bool TpcDriftHitBuilder::Process(BatchFrame& frame,
-                                 StageExecContext& /*ctx*/,
+                                 StageExecContext& ctx,
                                  std::string& /*error_out*/) {
+  const auto* slice = detail::ResolveSlicePtr(frame, ctx);
+  const auto cmap = slice ? slice->Get<muon::conditions::v3::PlanarChannelMap>(cmap_slot_)
+                          : nullptr;
+
   const auto& in = frame.ConstColumn<WaveformDigi>(in_slot_);
   auto& out = frame.MutableColumn<TpcHit3D>(out_slot_);
   out.clear_keep_capacity();
@@ -69,11 +77,11 @@ bool TpcDriftHitBuilder::Process(BatchFrame& frame,
     std::uint16_t pad_col = static_cast<std::uint16_t>(ef.channel % n_pad_cols_);
     std::uint16_t pad_row = static_cast<std::uint16_t>(
         (ef.group * n_pad_cols_ + ef.channel / n_pad_cols_) % n_pad_rows_);
-    if (cmap_) {
-      if (const auto* entry = cmap_->LookupByElecId(wf.elec_id);
-          entry != nullptr && entry->connected && entry->strip >= 0) {
-        pad_col = static_cast<std::uint16_t>(entry->strip % n_pad_cols_);
-        pad_row = static_cast<std::uint16_t>((entry->strip / n_pad_cols_) % n_pad_rows_);
+    if (cmap) {
+      if (const auto* entry = cmap->Lookup(ef.board, ef.group, static_cast<std::uint8_t>(ef.channel));
+          entry != nullptr && entry->connected && entry->channel_idx >= 0) {
+        pad_col = static_cast<std::uint16_t>(entry->channel_idx % n_pad_cols_);
+        pad_row = static_cast<std::uint16_t>((entry->channel_idx / n_pad_cols_) % n_pad_rows_);
       }
     }
 

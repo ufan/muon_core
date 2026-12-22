@@ -50,6 +50,8 @@ void BatchFrame::ResetForReuse() noexcept {
   timestamp_ns_ = 0U;
   source_stream_id_ = 0U;
   run_id_.clear();
+  conditions_slice_opaque_.reset();
+  exposure_epoch_idx_ = 0U;
   for (std::size_t i = 0; i < written_size_; ++i) {
     written_[i].store(0U, std::memory_order_relaxed);
     staged_[i].store(0U, std::memory_order_relaxed);

@@ -8,10 +8,15 @@ event_depot_capacity = 4
 max_inflight = 8
 metrics = "physics_hist"
 
-[conditions]
-detector_model = "shentie"
-site_config_dir = "legacy/config/shentie"
+[pipeline.tuning]
 signal_polarity = "negative"
+
+[conditions.sources.base]
+package = "shentie"
+
+[conditions.defaults]
+source = "base"
+set = "LIVE_ONLINE"
 
 [[sources]]
 id = "primary"

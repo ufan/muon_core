@@ -203,6 +203,8 @@ struct DqmAnalyzer::Impl {
   mutable std::mutex wake_mu;
   std::function<void()> wake_cb;
 
+  std::vector<ProjectedStrip> cmap_lut{};
+
   explicit Impl(DqmAnalyzerConfig config) : cfg(std::move(config)) {
     muon::mon::RegistryMeta meta{};
     meta.instance_id = cfg.instance_id;
@@ -211,18 +213,45 @@ struct DqmAnalyzer::Impl {
     meta.health = "ok";
     registry.SetMeta(std::move(meta));
 
-    // Precompute mapped strip counts per [layer][axis].
+    // Precompute mapped strip counts per [layer][axis] and flat O(1) LUT.
     for (std::size_t l = 0; l < kMaxLayers; ++l) {
       for (std::size_t a = 0; a < kAxesPerLayer; ++a) {
         mapped_strips[l][a] = 0U;
       }
     }
-    if (cfg.channel_map.has_value()) {
+    if (cfg.channel_map != nullptr) {
+      cmap_lut.resize(kMaxAdms * kMaxChipsPerAdm * 128U);
+      std::array<std::array<std::unordered_map<std::int32_t, bool>, kAxesPerLayer>, kMaxLayers>
+          seen{};
+      for (const auto& entry : cfg.channel_map->entries) {
+        if (!entry.connected || entry.chamber < 0 ||
+            static_cast<std::size_t>(entry.chamber) >= kMaxLayers) {
+          continue;
+        }
+        if (entry.view != "X" && entry.view != "Y") continue;
+        const std::size_t l = static_cast<std::size_t>(entry.chamber);
+        const std::size_t a = (entry.view == "X") ? 0U : 1U;
+        if (entry.channel_idx >= 0) {
+          seen[l][a][entry.channel_idx] = true;
+        }
+        if (entry.mux_idx == 0U && entry.adm < kMaxAdms && entry.chip < kMaxChipsPerAdm &&
+            entry.ch < 128U && entry.channel_idx >= 0) {
+          const std::size_t idx = (static_cast<std::size_t>(entry.adm) * kMaxChipsPerAdm +
+                                   static_cast<std::size_t>(entry.chip)) *
+                                      128U +
+                                  static_cast<std::size_t>(entry.ch);
+          ProjectedStrip ps{};
+          ps.valid = true;
+          ps.layer = static_cast<std::uint8_t>(l);
+          ps.axis_idx = static_cast<std::uint8_t>(a);
+          ps.strip = entry.channel_idx;
+          cmap_lut[idx] = ps;
+        }
+      }
       for (std::size_t l = 0; l < kMaxLayers; ++l) {
-        mapped_strips[l][0] = static_cast<std::uint32_t>(
-            cfg.channel_map->PlaneChannels(static_cast<std::int8_t>(l), 'X').size());
-        mapped_strips[l][1] = static_cast<std::uint32_t>(
-            cfg.channel_map->PlaneChannels(static_cast<std::int8_t>(l), 'Y').size());
+        for (std::size_t a = 0; a < kAxesPerLayer; ++a) {
+          mapped_strips[l][a] = static_cast<std::uint32_t>(seen[l][a].size());
+        }
       }
     } else {
       for (std::size_t l = 0; l < kMaxLayers; ++l) {
@@ -247,17 +276,17 @@ struct DqmAnalyzer::Impl {
                                 std::uint8_t chip,
                                 std::uint8_t ch0) const noexcept {
     ProjectedStrip out{};
-    if (cfg.channel_map.has_value()) {
-      const auto* entry = cfg.channel_map->Lookup(adm, chip, ch0);
-      if (entry == nullptr || !entry->connected || entry->layer < 0 ||
-          static_cast<std::size_t>(entry->layer) >= kMaxLayers ||
-          (entry->axis != 'X' && entry->axis != 'Y')) {
+    if (cfg.channel_map != nullptr) {
+      if (adm >= kMaxAdms || chip >= kMaxChipsPerAdm || ch0 >= 128U) {
         return out;
       }
-      out.valid = true;
-      out.layer = static_cast<std::uint8_t>(entry->layer);
-      out.axis_idx = (entry->axis == 'X') ? 0U : 1U;
-      out.strip = entry->strip;
+      const std::size_t idx =
+          (static_cast<std::size_t>(adm) * kMaxChipsPerAdm + static_cast<std::size_t>(chip)) *
+              128U +
+          static_cast<std::size_t>(ch0);
+      if (idx < cmap_lut.size()) {
+        return cmap_lut[idx];
+      }
       return out;
     }
 
@@ -464,8 +493,8 @@ struct DqmAnalyzer::Impl {
 
     registry.event().trigger_rate_hz.Set(latest_rate_1s_hz);
     registry.event().rolling_10s_rate_hz.Set(latest_rate_10s_hz);
-    if (cfg.campaign.rate_bands.abs_max_hz > 0.0 &&
-        latest_rate_1s_hz >= cfg.campaign.rate_bands.abs_max_hz) {
+    if (cfg.rate_bands.abs_max_hz > 0.0 &&
+        latest_rate_1s_hz >= cfg.rate_bands.abs_max_hz) {
       registry.event().burst_count.Inc();
     }
     if (has_first_seen_sec && bucket.sec >= first_seen_sec) {
@@ -474,7 +503,7 @@ struct DqmAnalyzer::Impl {
     }
 
     // 1. Coherent TBM microphonics regime classifier (QUIET <-> EXCAVATING) with hysteresis.
-    const auto& mp = cfg.campaign.microphonics;
+    const auto& mp = cfg.microphonics;
     const double burst_rate_thresh =
         (mp.excavating_burst_rate_hz > 0.0) ? mp.excavating_burst_rate_hz : 1.0;
     const bool sec_is_coherent_excavating =
@@ -675,7 +704,7 @@ struct DqmAnalyzer::Impl {
     }
 
     // 3. Two-layer regime-aware trigger-rate monitor (ignores brief 1 s sparks!).
-    const auto& rb = cfg.campaign.rate_bands;
+    const auto& rb = cfg.rate_bands;
     const std::uint32_t rate_hold_req =
         (cfg.rate_anomaly_hold_seconds > 0U)
             ? std::max<std::uint32_t>(2U, cfg.rate_anomaly_hold_seconds)
@@ -824,7 +853,7 @@ struct DqmAnalyzer::Impl {
     ++bucket.trigger_count;
 
     const std::uint32_t coh_thresh =
-        std::max<std::uint32_t>(1U, cfg.campaign.microphonics.coherent_strip_threshold);
+        std::max<std::uint32_t>(1U, cfg.microphonics.coherent_strip_threshold);
     bool is_coherent_burst = false;
     std::size_t total_event_strips = 0U;
 
@@ -1234,7 +1263,7 @@ DqmStatusSnapshot DqmAnalyzer::BuildStatusSnapshot() const {
   std::lock_guard<std::mutex> lock(d.state_mu);
   out.regime = d.regime;
   if (d.consecutive_runaway_secs > 0U ||
-      d.latest_rate_1s_hz >= d.cfg.campaign.rate_bands.runaway_hz) {
+      d.latest_rate_1s_hz >= d.cfg.rate_bands.runaway_hz) {
     out.muon_intrinsic_noise_level = "extreme";
   } else if (d.regime == MicrophonicsRegime::kExcavating) {
     out.muon_intrinsic_noise_level = "elevated_coherent";
@@ -1269,7 +1298,7 @@ std::vector<PlaneMetricsSnapshot> DqmAnalyzer::BuildPlaneSnapshots() const {
       const std::uint64_t hits = lm.hits.Load();
       const std::uint64_t trigs = lm.triggers_seen.Load();
       const std::uint64_t coh = lm.coherent_burst_count.Load();
-      const bool mapped = d.cfg.channel_map.has_value() && d.mapped_strips[l][a] > 0U;
+      const bool mapped = (d.cfg.channel_map != nullptr) && d.mapped_strips[l][a] > 0U;
       if (!mapped && hits == 0U && trigs == 0U && coh == 0U) {
         continue;
       }

@@ -16,8 +16,8 @@
 #include <vector>
 
 #include "muon/calibration/calibration_stages.hh"
-#include "muon/conditions/campaign_config.hh"
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/provider.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/column_schema.hh"
@@ -145,7 +145,6 @@ TEST_CASE("PIPE-001: T1, T2, M:1 EOF flush, MCAP parity, and --until/--keep/--fr
   auto run_t1 = [&](const std::string& path, bool is_mcap, CollectedOutputs& out_sink) {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     cfg.workers = 2U;
     std::unique_ptr<CompiledPipeline> pipe;
     REQUIRE(PipelineCompiler::Compile(cfg, {}, pipe, err));
@@ -175,7 +174,6 @@ TEST_CASE("PIPE-001: T1, T2, M:1 EOF flush, MCAP parity, and --until/--keep/--fr
   {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     CompileOptions opts;
     opts.until_stage = "centroid_fitter";
     opts.keep_stages = {"centroid_fitter"};
@@ -193,7 +191,6 @@ TEST_CASE("PIPE-001: T1, T2, M:1 EOF flush, MCAP parity, and --until/--keep/--fr
   {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     CompileOptions opts;
     opts.from_stage = "event_builder";
     opts.resume_source = std::make_shared<EdmFileSource>(edm_ckpt);
@@ -212,7 +209,6 @@ TEST_CASE("PIPE-001: T1, T2, M:1 EOF flush, MCAP parity, and --until/--keep/--fr
   {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t2_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     const std::string ped_out = scratch + "/t2_pedestals.csv";
     for (auto& st : cfg.stages) {
       if (st.id == "pedestal_calibrator") {
@@ -249,7 +245,6 @@ TEST_CASE("PIPE-002: Parallel branches (T3 == T1) and out-of-order 2-stream key_
   {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     CompileOptions opts;
     opts.until_stage = "track_fitter";
     std::unique_ptr<CompiledPipeline> pipe;
@@ -264,7 +259,6 @@ TEST_CASE("PIPE-002: Parallel branches (T3 == T1) and out-of-order 2-stream key_
   {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t3_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     std::unique_ptr<CompiledPipeline> pipe;
     REQUIRE(PipelineCompiler::Compile(cfg, {}, pipe, err));
     REQUIRE(pipe->AttachSource("primary", std::make_shared<RawDatFileSource>(f2_dat, 32U), err));
@@ -426,7 +420,6 @@ TEST_CASE("PIPE-003: Deterministic multi-worker parity (workers=1 vs workers=4)"
   auto run_with_workers = [&](std::uint32_t w, CollectedOutputs& out) {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     CompileOptions opts;
     opts.override_workers = w;
     std::unique_ptr<CompiledPipeline> pipe;
@@ -461,13 +454,13 @@ TEST_CASE("PIPE-004: 30 Hz slow intermediate NodeTap with LatestSlotMailbox drop
 
   PipelineConfig cfg;
   REQUIRE(LoadPipelineConfigFromToml(t4_toml, cfg, err));
-  cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
-  // Use 4-frame batches (~83 batches on f2_cosmic_t0.dat) so producer vastly outruns a slow tap!
-  cfg.sources[0].batch_frames = 4U;
+  // Use 2-frame batches (~165 batches on f2_cosmic_t0.dat) and a slow 150 ms UI tap
+  // so producer reliably outruns the tap even under 5-10x ThreadSanitizer slowdown.
+  cfg.sources[0].batch_frames = 2U;
 
   std::unique_ptr<CompiledPipeline> pipe;
   REQUIRE(PipelineCompiler::Compile(cfg, {}, pipe, err));
-  REQUIRE(pipe->AttachSource("primary", std::make_shared<RawDatFileSource>(f2_dat, 4U), err));
+  REQUIRE(pipe->AttachSource("primary", std::make_shared<RawDatFileSource>(f2_dat, 2U), err));
   CollectedOutputs out;
   REQUIRE(pipe->AttachSink("default",
                            std::shared_ptr<CollectedOutputs>(&out, [](CollectedOutputs*) {}), err));
@@ -478,7 +471,7 @@ TEST_CASE("PIPE-004: 30 Hz slow intermediate NodeTap with LatestSlotMailbox drop
       [&](std::string_view, const FrameLease& lease) {
         REQUIRE(lease.valid());
         slow_tap_calls.fetch_add(1U, std::memory_order_relaxed);
-        std::this_thread::sleep_for(std::chrono::milliseconds(33));  // 30 Hz slow UI sink!
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));  // Slow UI consumer
       },
       err));
 
@@ -522,7 +515,6 @@ TEST_CASE("PIPE-005: External plugin loading and T5 multi-source voxel pipeline"
   std::string err;
   PipelineConfig cfg;
   REQUIRE(LoadPipelineConfigFromToml(t5_toml, cfg, err));
-  cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
   cfg.sources[0].path = f2_dat;
   cfg.sources[1].path = aux_csv;
 
@@ -585,7 +577,6 @@ TEST_CASE("PIPE-006: Post-Phase-5 audit fixes (40-bin p99, per-stage rows_out, l
   {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     cfg.workers = 2U;
     std::unique_ptr<CompiledPipeline> pipe;
     REQUIRE(PipelineCompiler::Compile(cfg, {}, pipe, err));
@@ -613,7 +604,6 @@ TEST_CASE("PIPE-006: Post-Phase-5 audit fixes (40-bin p99, per-stage rows_out, l
   {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t2_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     const std::string ped_out = scratch + "/pipe006_t2_ped.csv";
     for (auto& st : cfg.stages) {
       if (st.id == "pedestal_calibrator") {
@@ -672,7 +662,6 @@ TEST_CASE("PIPE-006: Post-Phase-5 audit fixes (40-bin p99, per-stage rows_out, l
 
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     StageConfig zst;
     zst.id = "zero_out_reducer";
     zst.type = "TestZeroOutputReducer";
@@ -702,7 +691,6 @@ TEST_CASE("PIPE-006: Post-Phase-5 audit fixes (40-bin p99, per-stage rows_out, l
   {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     cfg.sources[0].batch_frames = 16U;
     cfg.workers = 2U;
 
@@ -781,38 +769,53 @@ TEST_CASE("PIPE-006: Post-Phase-5 audit fixes (40-bin p99, per-stage rows_out, l
     REQUIRE(!disp.enabled());
   }
 
-  // 5. P2-4a: ResolveConditions actually parses JSON fields from campaign_json_path.
+  // 5. P2-4a: v3 ConditionsProvider compiles binding + P3 file override cleanly & fails fast on invalid override.
   {
-    muon::conditions::CampaignConfig camp = muon::conditions::MakeDefaultFieldTbm4SigmaConfig();
-    camp.campaign_name = "pipe006_custom_campaign";
-    camp.thresholds.k_sigma = 4.75;
-    camp.canonical_json = muon::conditions::SerializeCampaignConfigToCanonicalJson(camp);
-
-    const std::string camp_path = scratch + "/campaign.json";
+    const std::string align_path = scratch + "/override.alignment.cond.toml";
     {
-      std::ofstream ofs(camp_path);
-      ofs << camp.canonical_json;
+      std::ofstream ofs(align_path);
+      ofs << "format = \"muon.condition.v1\"\n"
+             "condition_type = \"planar.alignment\"\n"
+             "schema_id = \"planar.alignment.v1\"\n"
+             "[meta]\n"
+             "author = \"pipe006\"\n"
+             "created_utc = \"2026-12-22T00:00:00Z\"\n"
+             "detector_model = \"shentie\"\n"
+             "pedigree = \"CALIBRATED\"\n"
+             "[params]\n"
+             "[[params.chambers]]\n"
+             "chamber_id = 0\n"
+             "dx_mm = 0.25\n"
+             "dy_mm = -0.10\n"
+             "dz_mm = 0.0\n"
+             "dtheta_x_rad = 0.0\n"
+             "dtheta_y_rad = 0.0\n"
+             "dphi_z_rad = 0.0\n";
     }
 
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
-    cfg.conditions.campaign_json_path = camp_path;
+    cfg.conditions.binding.spec.overrides["planar.alignment"] = align_path;
     std::unique_ptr<CompiledPipeline> pipe;
     REQUIRE(PipelineCompiler::Compile(cfg, {}, pipe, err));
-    REQUIRE(pipe->resolved_conditions().campaign != nullptr);
-    REQUIRE(pipe->resolved_conditions().campaign->campaign_name == "pipe006_custom_campaign");
-    REQUIRE(pipe->resolved_conditions().campaign->thresholds.k_sigma == Catch::Approx(4.75));
-    REQUIRE(pipe->resolved_conditions().campaign->deployment_profile ==
-            muon::conditions::DeploymentProfile::kFieldTbm);
+    REQUIRE(pipe->conditions_provider() != nullptr);
+    const auto slice = pipe->initial_conditions_slice();
+    REQUIRE(slice != nullptr);
+    const auto eff =
+        slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>();
+    REQUIRE(eff != nullptr);
+    const auto* ch0 = eff->FindChamber(0);
+    REQUIRE(ch0 != nullptr);
+    REQUIRE(ch0->dx_mm == Catch::Approx(0.25));
+    REQUIRE(ch0->dy_mm == Catch::Approx(-0.10));
 
-    // Invalid campaign_json fails compilation cleanly instead of silently using default.
-    const std::string bad_camp_path = scratch + "/bad_campaign.json";
+    // Invalid override file must fail compilation cleanly instead of silently ignoring.
+    const std::string bad_align_path = scratch + "/bad.alignment.cond.toml";
     {
-      std::ofstream ofs(bad_camp_path);
-      ofs << "{ not valid json";
+      std::ofstream ofs(bad_align_path);
+      ofs << "{ not valid toml";
     }
-    cfg.conditions.campaign_json_path = bad_camp_path;
+    cfg.conditions.binding.spec.overrides["planar.alignment"] = bad_align_path;
     std::unique_ptr<CompiledPipeline> bad_pipe;
     REQUIRE(!PipelineCompiler::Compile(cfg, {}, bad_pipe, err));
     REQUIRE(!err.empty());
@@ -823,7 +826,6 @@ TEST_CASE("PIPE-006: Post-Phase-5 audit fixes (40-bin p99, per-stage rows_out, l
   {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
     StageConfig voxel_st;
     voxel_st.id = "voxel_from_tracks";
     voxel_st.type = "DemoVoxelFusionStage";

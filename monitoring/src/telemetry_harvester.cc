@@ -17,7 +17,7 @@ using json = nlohmann::json;
 
 }  // namespace
 
-SqliteDqmSink::SqliteDqmSink(muon::conditions::IDqmStore* store,
+SqliteDqmSink::SqliteDqmSink(IDqmStore* store,
                              SqliteDqmSinkConfig config)
     : store_(store), config_(std::move(config)) {
   if (config_.snapshot_interval_ticks == 0U) {
@@ -88,7 +88,7 @@ void SqliteDqmSink::OnDqmSnapshot(const DqmStatusSnapshot& status,
       {"health", status.health},
   };
 
-  muon::conditions::DqmMetric10sRecord rec{};
+  DqmMetric10sRecord rec{};
   rec.source_id = config_.source_id.empty() ? status.instance_id : config_.source_id;
   rec.ts_utc_ns = ts_ns;
   rec.trigger_rate_hz =
@@ -110,7 +110,7 @@ void SqliteDqmSink::OnDqmEvent(const DqmCloudEvent& event) {
     return;
   }
 
-  muon::conditions::DqmAlertRecord alert{};
+  DqmAlertRecord alert{};
   alert.ts_utc_ns = event.ts_utc_ns;
   alert.severity = event.severity.empty() ? "info" : event.severity;
   alert.alarm_type = event.type;
@@ -131,7 +131,7 @@ void SqliteDqmSink::OnRegimeTransition(const RegimeTransition& transition) {
     return;
   }
 
-  muon::conditions::RegimeIntervalRecord rec{};
+  RegimeIntervalRecord rec{};
   rec.campaign_id =
       transition.campaign_id.empty() ? config_.campaign_id : transition.campaign_id;
   rec.regime = ToString(transition.to_regime);

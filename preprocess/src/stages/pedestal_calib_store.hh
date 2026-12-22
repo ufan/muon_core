@@ -7,8 +7,7 @@
 #include <string_view>
 #include <unordered_map>
 
-#include "muon/conditions/conditions_store.hh"
-#include "muon/conditions/tabular_csv.hh"
+#include "muon/conditions/v3/builtin_types.hh"
 #include "muon/edm/ids.hh"
 
 namespace muon::preprocess {
@@ -20,9 +19,9 @@ struct PedestalCalibEntry {
   bool masked{false};
 };
 
-// ElecID32-keyed pedestal & mask store supporting header-based 4/5-col and 11/13-col muon_calib
-// CSV / Zstd-CSV formats, with O(1) dense flat array lookup for standard FX3 channels
-// (adm < 8, chip < 8, ch < 128) and overflow hash-table fallback for arbitrary ElecID32s.
+// ElecID32-keyed pedestal & mask store supporting v3 PlanarPedestal / PlanarTriggerThreshold
+// payloads as well as standalone CSV files, with O(1) dense flat array lookup for standard
+// FX3 channels (adm < 8, chip < 8, ch < 128) and overflow hash-table fallback.
 class PedestalCalibStore {
  public:
   static constexpr std::size_t kDenseAdms = 8U;
@@ -35,12 +34,12 @@ class PedestalCalibStore {
   void Clear() noexcept;
   void SetDefaults(float default_mean, float default_sigma) noexcept;
 
-  [[nodiscard]] bool LoadFromTabularDoc(const muon::conditions::TabularCsvDocument& doc,
-                                        std::string& error_out);
+  void LoadFromPlanarPedestal(
+      const muon::conditions::v3::PlanarPedestal& ped,
+      const muon::conditions::v3::PlanarTriggerThreshold* thr = nullptr);
+
   [[nodiscard]] bool LoadFromCsvString(std::string_view csv_text, std::string& error_out);
   [[nodiscard]] bool LoadFromCsvFile(const std::string& path, std::string& error_out);
-  [[nodiscard]] bool LoadFromBlob(const muon::conditions::BlobRecord& blob,
-                                  std::string& error_out);
 
   [[nodiscard]] PedestalCalibEntry Lookup(std::uint32_t elec_id) const noexcept {
     const auto f = muon::edm::UnpackElecId32(elec_id);
@@ -65,6 +64,8 @@ class PedestalCalibStore {
   [[nodiscard]] std::size_t size() const noexcept { return count_; }
 
  private:
+  void InsertEntry(std::uint32_t elec_id, const PedestalCalibEntry& entry);
+
   float default_mean_{16384.0f};
   float default_sigma_{640.0f};
   std::size_t count_{0U};

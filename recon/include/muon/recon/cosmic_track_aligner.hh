@@ -6,8 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "muon/conditions/detector_alignment.hh"
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
 #include "muon/edm/canonical_tracks.hh"
 
 namespace muon::recon {
@@ -22,6 +21,44 @@ struct AlignmentTrackSample {
   std::vector<double> sigma_y_mm{};
 };
 
+struct CosmicAlignmentLayerDiag {
+  std::int32_t layer{0};
+  double dx_mm{0.0};
+  double dy_mm{0.0};
+  double dz_mm{0.0};
+  double dphi_rad{0.0};
+  double sigma_dx_mm{0.0};
+  double sigma_dy_mm{0.0};
+  double sigma_dphi_rad{0.0};
+  double mean_res_x_before_mm{0.0};
+  double mean_res_y_before_mm{0.0};
+  double mean_res_x_after_mm{0.0};
+  double mean_res_y_after_mm{0.0};
+};
+
+struct CosmicAlignmentDiagnosticsPayload {
+  int schema_version{1};
+  std::string detector_model{"shentie"};
+  std::uint64_t geometry_epoch_id{1U};
+  std::string base_geometry_sha256{};
+  std::string trigger_reason{"manual_calibration"};
+  std::uint32_t layer_count{3U};
+  std::uint64_t tracks_used{0U};
+  std::uint32_t iterations_run{0U};
+  bool converged{false};
+  bool shadow_canary_passed{false};
+  std::string shadow_canary_reason{};
+  double condition_number{0.0};
+  double rms_residual_before_mm{0.0};
+  double rms_residual_after_mm{0.0};
+  double twist_weak_mode_mrad_per_m{0.0};
+  double z_sag_slope_mm{0.0};
+  std::vector<double> covariance_row_major{};
+  std::vector<std::int32_t> pinned_translation_layers{};
+  std::vector<std::int32_t> pinned_rotation_layers{};
+  std::vector<CosmicAlignmentLayerDiag> layers{};
+};
+
 struct CosmicAlignmentOptions {
   std::size_t layer_count{3U};
   std::size_t max_iterations{10U};
@@ -32,8 +69,8 @@ struct CosmicAlignmentOptions {
   std::string base_geometry_sha256{};
   std::string trigger_reason{"manual_calibration"};
   std::uint64_t geometry_epoch_id{1U};
-  // Optional geometry for undistorted calib_core_box_mm track selection and Z-extremum pinning.
-  const muon::conditions::DetectorGeometry* geometry{nullptr};
+  const muon::conditions::v3::PlanarEffectiveGeometry* eff_geometry{nullptr};
+  std::vector<std::int32_t> dut_chambers{};
   bool restrict_to_calib_core{true};
 };
 
@@ -49,7 +86,12 @@ struct ShadowCanaryConfig {
 
 struct CosmicAlignmentSolution {
   bool ok{false};
-  muon::conditions::DetectorAlignmentPayload payload{};
+  bool converged{false};
+  bool shadow_canary_passed{false};
+  std::vector<std::int32_t> pinned_translation_layers{};
+  std::vector<std::int32_t> pinned_rotation_layers{};
+  muon::conditions::v3::PlanarAlignment alignment{};
+  CosmicAlignmentDiagnosticsPayload payload{};
 };
 
 // Generalized N-layer (N >= 3, e.g. 3-layer shentie, 4-layer nankeda) Schur-complement

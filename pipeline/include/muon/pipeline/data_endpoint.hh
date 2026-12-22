@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -36,6 +37,14 @@ class IDataSource {
 
   virtual void Close() noexcept = 0;
   [[nodiscard]] virtual std::uint64_t TotalBatchesRead() const noexcept = 0;
+
+  // Optional Tier P1b self-contained bundle (e.g., MCAP attachment or sibling .cond.db.zst)
+  // and embedded provenance JSON / file path for L0..L2 lineage & `--from` continuity guards.
+  [[nodiscard]] virtual std::optional<std::string> EmbeddedConditionsBundleZstd() const {
+    return std::nullopt;
+  }
+  [[nodiscard]] virtual std::string SourceProvenanceJson() const { return {}; }
+  [[nodiscard]] virtual std::string SourcePath() const { return {}; }
 };
 
 // Abstract sink consuming completed BatchFrames at terminal or --until/-o endpoints.
@@ -48,6 +57,7 @@ class IDataSink {
                                   std::string& error_out) = 0;
   [[nodiscard]] virtual bool Consume(const muon::edm::BatchFrame& frame,
                                      std::string& error_out) = 0;
+  virtual void SetProvenanceJson(std::string /*provenance_json*/) {}
   [[nodiscard]] virtual bool Close(std::string& error_out) = 0;
 };
 

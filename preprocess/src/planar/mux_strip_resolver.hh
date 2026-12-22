@@ -1,16 +1,14 @@
 #pragma once
 
-#include <memory>
 #include <unordered_set>
 
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/types.hh"
 #include "muon/pipeline/stage.hh"
+#include "v3_slice_lookup.hh"
 
 namespace muon::preprocess {
 
-// Multiplexed strip resolver: evaluates multi-candidate strip targets per multiplexed
-// electronics channel using neighbor strip adjacency and orthogonal-plane support scoring.
+// Multiplexed strip resolver backed by v3 ConditionsSlice.
 class MuxStripResolver final : public muon::pipeline::IStage {
  public:
   [[nodiscard]] muon::pipeline::StageDescriptor Describe() const override;
@@ -27,8 +25,8 @@ class MuxStripResolver final : public muon::pipeline::IStage {
  private:
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId out_slot_{muon::edm::kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::ChannelMap> cmap_{};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  muon::conditions::v3::CondSlotId cmap_slot_{muon::conditions::v3::kInvalidCondSlotId};
+  detail::EpochChannelMapHolder cmap_cache_{};
   std::unordered_set<int> chip_filter_{};
   int max_neighbor_dist_{3};
   int mux_factor_{1};
