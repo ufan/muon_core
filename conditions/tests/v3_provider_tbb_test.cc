@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -14,8 +15,11 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 #include "muon/conditions/v3/builtin_types.hh"
 #include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/inspector_editor.hh"
 #include "muon/conditions/v3/provider.hh"
 #include "muon/conditions/v3/registry.hh"
 #include "muon/conditions/v3/store.hh"
@@ -592,4 +596,183 @@ TEST_CASE("Std::thread 4-thread concurrent AcquireSlice, ProbeNow, ExplainReceip
     th.join();
   }
   REQUIRE(all_ok.load(std::memory_order_acquire));
+}
+
+TEST_CASE("ConditionsProvider pre_iov_grace_s slice upper bound and LRU cache isolation",
+          "[v3][provider][pre_iov_grace]") {
+  RegisterBuiltinConditionTypes();
+
+  const std::int64_t kT0 = 100LL * 1'000'000'000LL;
+  const std::int64_t kTPre = 90LL * 1'000'000'000LL;
+  const std::int64_t kTPre2 = 92LL * 1'000'000'000LL;
+
+  const auto gas_codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+  REQUIRE(gas_codec != nullptr);
+  GasOperatingState g{};
+  g.box_temp_c = 22.5;
+  g.ambient_baro_kpa = 101.2;
+  g.chamber_mesh_hv_v = {530.0};
+  g.chamber_mesh_current_na = {10.0};
+  g.hv_state = "on";
+  ConditionDocument gas_doc;
+  std::string err;
+  REQUIRE(gas_codec->Decompile(&g, MakeMeta(), gas_doc, err));
+
+  auto store = std::make_shared<MockConditionsStore>();
+  store->AddWindow(GasOperatingState::kTypeId, kTimelineOnline, kT0, kOpenEndedValidToNs,
+                   std::nullopt, gas_doc);
+
+  ConditionsBindingConfig cfg{};
+  cfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+  cfg.spec.defaults.missing_policy = MissingPolicy::kFailFastProduction;
+
+  std::unique_ptr<ConditionsProvider> prov;
+  REQUIRE(ConditionsProvider::OpenFromStores(cfg, store, nullptr, prov, err));
+
+  // 1. Pre-IOV query at t=90s with pre_iov_grace_s=60s -> CLAMPED_FORWARD and slice_to_ns <= kT0.
+  std::shared_ptr<const ConditionsSlice> s_clamped;
+  REQUIRE(prov->AcquireSlice(kTPre, s_clamped, err, /*pre_iov_grace_s=*/60.0));
+  REQUIRE(s_clamped != nullptr);
+  REQUIRE(s_clamped->pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+  REQUIRE(s_clamped->slice_to_ns <= kT0);
+  REQUIRE_FALSE(s_clamped->Covers(kT0));
+
+  // 2. Subsequent in-IOV query at t=kT0 on the SAME provider MUST NOT inherit CLAMPED_FORWARD!
+  std::shared_ptr<const ConditionsSlice> s_in_iov;
+  REQUIRE(prov->AcquireSlice(kT0, s_in_iov, err, /*pre_iov_grace_s=*/0.0));
+  REQUIRE(s_in_iov != nullptr);
+  REQUIRE(s_in_iov->pre_iov_clamp_status == PreIovClampStatus::kNone);
+  REQUIRE(s_in_iov->receipt.pre_iov_clamp_status == PreIovClampStatus::kNone);
+
+  // 3. Subsequent pre-IOV query at t=90s with pre_iov_grace_s=0.0 MUST fail fast despite cached entry!
+  std::shared_ptr<const ConditionsSlice> s_zero_grace;
+  REQUIRE_FALSE(prov->AcquireSlice(kTPre, s_zero_grace, err, /*pre_iov_grace_s=*/0.0));
+
+  // 4. Subsequent pre-IOV query at t=92s (gap 8s) with pre_iov_grace_s=3.0 MUST fail fast!
+  std::shared_ptr<const ConditionsSlice> s_tight_grace;
+  REQUIRE_FALSE(prov->AcquireSlice(kTPre2, s_tight_grace, err, /*pre_iov_grace_s=*/3.0));
+
+  // 5. Subsequent pre-IOV query at t=92s (gap 8s) with pre_iov_grace_s=10.0 hits clamped cache!
+  std::shared_ptr<const ConditionsSlice> s_ok_grace;
+  REQUIRE(prov->AcquireSlice(kTPre2, s_ok_grace, err, /*pre_iov_grace_s=*/10.0));
+  REQUIRE(s_ok_grace->pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+}
+
+TEST_CASE("Repeatable overlays and ExplainAt pre_iov_grace_s across Provider and Inspector",
+          "[v3][provider][inspector][overlay]") {
+  RegisterBuiltinConditionTypes();
+  namespace fs = std::filesystem;
+  const fs::path tmp = fs::temp_directory_path() /
+                       ("muon_v3_ovl_insp_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+
+  const std::string base_db = (tmp / "base.cond.db").string();
+  const std::string ovl1_db = (tmp / "ovl1.cond.db").string();
+  const std::string ovl2_db = (tmp / "ovl2.cond.db").string();
+
+  const std::int64_t kT0 = 100LL * 1'000'000'000LL;
+  const std::int64_t kTPre = 90LL * 1'000'000'000LL;
+  std::string err;
+
+  const auto gas_codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+  REQUIRE(gas_codec != nullptr);
+  auto make_gas_doc = [&](double temp_c) {
+    GasOperatingState g{};
+    g.box_temp_c = temp_c;
+    g.ambient_baro_kpa = 101.2;
+    g.chamber_mesh_hv_v = {530.0};
+    g.chamber_mesh_current_na = {10.0};
+    g.hv_state = "on";
+    ConditionDocument d;
+    REQUIRE(gas_codec->Decompile(&g, MakeMeta(), d, err));
+    return d;
+  };
+  auto seed_db = [&](const std::string& path, double temp_c, std::string& sha_out) {
+    StationMetaRecord sm{};
+    sm.station_id = "ovl-station";
+    sm.db_instance_uuid = path;
+    sm.created_utc_ns = kT0;
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(path, sm, w, err));
+    const auto d = make_gas_doc(temp_c);
+    const auto codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+    REQUIRE(codec != nullptr);
+    REQUIRE(w->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, kT0, err));
+    REQUIRE(w->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", kT0}, err));
+    REQUIRE(w->PutPayload(d, PayloadFormat::kJsonZst, kT0, sha_out, err));
+    WindowInsertSpec ws{};
+    ws.condition_type = GasOperatingState::kTypeId;
+    ws.timeline = kTimelineOnline;
+    ws.valid_from_ns = kT0;
+    ws.payload_sha256 = sha_out;
+    ws.clock_quality = ClockQuality::kOfflineAuthored;
+    ws.committed_utc_ns = kT0;
+    ws.author = "ovl-test";
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->InsertWindow(ws, os, ls, err));
+    ConditionSetRecord cs{};
+    cs.condition_set = kConditionSetLiveOnline;
+    cs.members[GasOperatingState::kTypeId] = kTimelineOnline;
+    cs.created_utc_ns = kT0;
+    cs.author = "ovl-test";
+    REQUIRE(w->UpsertConditionSet(cs, false, err));
+  };
+
+  std::string sha_base, sha_ovl1, sha_ovl2;
+  seed_db(base_db, 20.0, sha_base);
+  seed_db(ovl1_db, 25.0, sha_ovl1);
+  seed_db(ovl2_db, 30.0, sha_ovl2);
+
+  ConditionsBindingConfig cfg{};
+  cfg.db_path = base_db;
+  cfg.candidate_overlay_paths = {ovl1_db, ovl2_db};
+  cfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+  cfg.spec.defaults.missing_policy = MissingPolicy::kFailFastProduction;
+
+  // 1. ConditionsProvider resolves last overlay (ovl2_db -> 30.0 C)
+  std::unique_ptr<ConditionsProvider> prov;
+  REQUIRE(ConditionsProvider::Open(cfg, prov, err));
+  std::shared_ptr<const ConditionsSlice> slice;
+  REQUIRE(prov->AcquireSlice(kT0, slice, err));
+  const auto gas = slice->Get<GasOperatingState>(prov->ResolveSlot(GasOperatingState::kTypeId));
+  REQUIRE(gas != nullptr);
+  REQUIRE_THAT(gas->box_temp_c, WithinAbs(30.0, 1e-9));
+
+  // 2. ConditionsInspector::ExplainAt resolves the SAME last overlay (ovl2_db) AND honors pre_iov_grace_s
+  std::unique_ptr<SqliteConditionsStoreV3> base_ro, ovl1_ro, ovl2_ro;
+  REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(base_db, base_ro, err));
+  REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(ovl1_db, ovl1_ro, err));
+  REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(ovl2_db, ovl2_ro, err));
+  ConditionsInspector insp(std::shared_ptr<const IConditionsStore>(std::move(base_ro)));
+
+  ConditionsReceipt rec_in{};
+  REQUIRE(insp.ExplainAt(cfg, kT0, rec_in, err));
+  REQUIRE(rec_in.entries.size() == 1U);
+  REQUIRE(rec_in.entries[0].authority_status == AuthorityStatus::kCandidateOverlay);
+  REQUIRE(rec_in.entries[0].payload_sha256s[0] == sha_ovl2);
+
+  ConditionsReceipt rec_fail{};
+  REQUIRE_FALSE(insp.ExplainAt(cfg, kTPre, rec_fail, err, /*pre_iov_grace_s=*/0.0));
+
+  ConditionsReceipt rec_grace{};
+  REQUIRE(insp.ExplainAt(cfg, kTPre, rec_grace, err, /*pre_iov_grace_s=*/30.0));
+  REQUIRE(rec_grace.pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+  REQUIRE(rec_grace.entries[0].payload_sha256s[0] == sha_ovl2);
+
+  // 3. ConditionsInspector::QuerySwimlanes agrees with last-overlay-wins precedence
+  std::vector<SwimlaneSeries> lanes;
+  REQUIRE(insp.QuerySwimlanes(
+      {GasOperatingState::kTypeId}, kConditionSetLiveOnline, kT0, kT0 + 1000LL, 50U, lanes, err,
+      std::vector<std::shared_ptr<const IConditionsStore>>{
+          std::shared_ptr<const IConditionsStore>(std::move(ovl1_ro)),
+          std::shared_ptr<const IConditionsStore>(std::move(ovl2_ro)),
+      }));
+  REQUIRE(lanes.size() == 1U);
+  REQUIRE(lanes[0].spans.size() == 1U);
+  REQUIRE(lanes[0].spans[0].payload_sha256 == sha_ovl2);
+
+  fs::remove_all(tmp, ec);
 }

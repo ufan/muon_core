@@ -464,6 +464,7 @@ struct ConditionsProvider::Impl {
     std::shared_ptr<const ConditionsSlice> slice{};
     bool exact_ts_only{false};
     std::int64_t exact_ts_ns{0};
+    std::int64_t max_clamped_target_from_ns{0};
   };
 
   static constexpr std::size_t kMaxLruEpochs = 4U;
@@ -471,7 +472,7 @@ struct ConditionsProvider::Impl {
 
   ConditionsBindingConfig config{};
   std::shared_ptr<const IConditionsStore> base_store{};
-  std::shared_ptr<const IConditionsStore> overlay_store{};
+  std::vector<std::shared_ptr<const IConditionsStore>> overlay_stores{};
   std::map<std::string, std::shared_ptr<const IConditionsStore>> source_stores{};
   std::map<std::string, EphemeralOverride> ephemeral_overrides{};
   std::vector<std::string> active_types{};
@@ -480,7 +481,7 @@ struct ConditionsProvider::Impl {
   mutable std::mutex mu{};
   std::list<CachedEpoch> lru{};
   std::int64_t last_base_data_version{0};
-  std::int64_t last_overlay_data_version{0};
+  std::vector<std::int64_t> last_overlay_data_versions{};
   std::chrono::steady_clock::time_point last_wal_poll{};
   bool wal_poll_initialized{false};
   bool probe_forced{false};
@@ -573,11 +574,16 @@ struct ConditionsProvider::Impl {
       for (const auto& t : ts) type_set.insert(t.condition_type);
       last_base_data_version = base_store->DataVersion();
     }
-    if (overlay_store) {
-      std::vector<ConditionTypeTraits> ts;
-      if (!overlay_store->ListRegisteredTypes(ts, error_out)) return false;
-      for (const auto& t : ts) type_set.insert(t.condition_type);
-      last_overlay_data_version = overlay_store->DataVersion();
+    last_overlay_data_versions.clear();
+    for (const auto& ovl : overlay_stores) {
+      if (ovl) {
+        std::vector<ConditionTypeTraits> ts;
+        if (!ovl->ListRegisteredTypes(ts, error_out)) return false;
+        for (const auto& t : ts) type_set.insert(t.condition_type);
+        last_overlay_data_versions.push_back(ovl->DataVersion());
+      } else {
+        last_overlay_data_versions.push_back(0);
+      }
     }
     for (const auto& kv : source_stores) {
       if (kv.second) {
@@ -641,10 +647,15 @@ struct ConditionsProvider::Impl {
         changed = true;
       }
     }
-    if (overlay_store) {
-      const std::int64_t dv = overlay_store->DataVersion();
-      if (dv != last_overlay_data_version) {
-        last_overlay_data_version = dv;
+    for (std::size_t oi = 0U; oi < overlay_stores.size(); ++oi) {
+      const auto& ovl = overlay_stores[oi];
+      if (!ovl) continue;
+      const std::int64_t dv = ovl->DataVersion();
+      if (oi >= last_overlay_data_versions.size()) {
+        last_overlay_data_versions.resize(oi + 1U, 0);
+      }
+      if (dv != last_overlay_data_versions[oi]) {
+        last_overlay_data_versions[oi] = dv;
         changed = true;
       }
     }
@@ -668,6 +679,7 @@ struct ConditionsProvider::Impl {
     slice->receipt.reproducible_grade = true;
 
     bool any_bracket_interpolated = false;
+    std::int64_t max_clamped_target_from_ns = 0;
     auto& reg = ConditionTypeRegistry::Instance();
 
     if (active_types.empty() &&
@@ -873,7 +885,10 @@ struct ConditionsProvider::Impl {
               slice->pre_iov_clamp_status = PreIovClampStatus::kClampedForward;
               slice->receipt.pre_iov_clamp_status = PreIovClampStatus::kClampedForward;
               slice->slice_from_ns = std::max(slice->slice_from_ns, utc_ns);
-              slice->slice_to_ns = std::min(slice->slice_to_ns, win->to_ns);
+              // Cap clamped slice strictly before win->from_ns so in-IOV queries at t >= win->from_ns
+              // never reuse a CLAMPED_FORWARD cached slice.
+              slice->slice_to_ns = std::min(slice->slice_to_ns, win->from_ns);
+              max_clamped_target_from_ns = std::max(max_clamped_target_from_ns, win->from_ns);
             }
           }
         }
@@ -898,17 +913,21 @@ struct ConditionsProvider::Impl {
       };
 
       bool resolved = false;
-      // Tier P2: Sparse Candidate Overlay
-      if (overlay_store) {
-        if (!try_resolve_store(*overlay_store, AuthorityStatus::kCandidateOverlay, resolved)) {
+      // Tier P2: Sparse Candidate Overlays (later entry has higher precedence).
+      for (auto oit_s = overlay_stores.rbegin(); oit_s != overlay_stores.rend(); ++oit_s) {
+        if (!*oit_s) continue;
+        if (!try_resolve_store(**oit_s, AuthorityStatus::kCandidateOverlay, resolved)) {
           return false;
         }
         if (resolved) {
           slice->receipt.reproducible_grade = false;
           query_base_for_overridden();
           slice->receipt.entries.push_back(std::move(entry));
-          continue;
+          break;
         }
+      }
+      if (resolved) {
+        continue;
       }
 
       // Tier P1: Base Store
@@ -1006,6 +1025,7 @@ struct ConditionsProvider::Impl {
     ce.slice = slice;
     ce.exact_ts_only = any_bracket_interpolated;
     ce.exact_ts_ns = utc_ns;
+    ce.max_clamped_target_from_ns = max_clamped_target_from_ns;
     lru.push_front(std::move(ce));
     while (lru.size() > kMaxLruEpochs) {
       lru.pop_back();
@@ -1029,7 +1049,7 @@ bool ConditionsProvider::Open(const ConditionsBindingConfig& config,
   RegisterBuiltinConditionTypes();
 
   std::shared_ptr<const IConditionsStore> base;
-  std::shared_ptr<const IConditionsStore> overlay;
+  std::vector<std::shared_ptr<const IConditionsStore>> overlays;
   std::map<std::string, std::shared_ptr<const IConditionsStore>> extra_stores;
 
   if (config.db_path.has_value() && !config.db_path->empty()) {
@@ -1073,16 +1093,20 @@ bool ConditionsProvider::Open(const ConditionsBindingConfig& config,
     }
   }
 
-  if (!config.candidate_overlay_paths.empty()) {
-    if (!detail::OpenSqliteReadOnly(config.candidate_overlay_paths.back(), overlay, error_out)) {
+  overlays.reserve(config.candidate_overlay_paths.size());
+  for (const auto& ovl_path : config.candidate_overlay_paths) {
+    if (ovl_path.empty()) continue;
+    std::shared_ptr<const IConditionsStore> ovl;
+    if (!detail::OpenSqliteReadOnly(ovl_path, ovl, error_out)) {
       return false;
     }
+    overlays.push_back(std::move(ovl));
   }
 
   auto prov = std::make_unique<ConditionsProvider>();
   prov->impl_->config = config;
   prov->impl_->base_store = std::move(base);
-  prov->impl_->overlay_store = std::move(overlay);
+  prov->impl_->overlay_stores = std::move(overlays);
   prov->impl_->source_stores = std::move(extra_stores);
   if (!prov->impl_->InitAndValidate(error_out)) {
     return false;
@@ -1098,10 +1122,24 @@ bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& config,
                                         std::string& error_out) {
   error_out.clear();
   out.reset();
+  std::vector<std::shared_ptr<const IConditionsStore>> overlays;
+  if (overlay_store != nullptr) {
+    overlays.push_back(std::move(overlay_store));
+  } else {
+    overlays.reserve(config.candidate_overlay_paths.size());
+    for (const auto& ovl_path : config.candidate_overlay_paths) {
+      if (ovl_path.empty()) continue;
+      std::shared_ptr<const IConditionsStore> ovl;
+      if (!detail::OpenSqliteReadOnly(ovl_path, ovl, error_out)) {
+        return false;
+      }
+      overlays.push_back(std::move(ovl));
+    }
+  }
   auto prov = std::make_unique<ConditionsProvider>();
   prov->impl_->config = config;
   prov->impl_->base_store = std::move(base_store);
-  prov->impl_->overlay_store = std::move(overlay_store);
+  prov->impl_->overlay_stores = std::move(overlays);
   if (!prov->impl_->InitAndValidate(error_out)) {
     return false;
   }
@@ -1127,14 +1165,24 @@ bool ConditionsProvider::AcquireSlice(std::int64_t utc_ns,
   std::lock_guard<std::mutex> lock(impl_->mu);
   (void)impl_->CheckWalVersionChangedLocked();
 
+  const std::int64_t query_grace_ns =
+      (pre_iov_grace_s > 0.0) ? static_cast<std::int64_t>(std::llround(pre_iov_grace_s * 1e9)) : 0;
+
   for (auto it = impl_->lru.begin(); it != impl_->lru.end(); ++it) {
     const bool hit = it->exact_ts_only ? (it->exact_ts_ns == utc_ns) : it->slice->Covers(utc_ns);
-    if (hit) {
-      ++impl_->hits;
-      slice_out = it->slice;
-      impl_->lru.splice(impl_->lru.begin(), impl_->lru, it);
-      return true;
+    if (!hit) {
+      continue;
     }
+    if (it->slice->pre_iov_clamp_status == PreIovClampStatus::kClampedForward) {
+      if (pre_iov_grace_s <= 0.0 ||
+          (it->max_clamped_target_from_ns - utc_ns) > query_grace_ns) {
+        continue;
+      }
+    }
+    ++impl_->hits;
+    slice_out = it->slice;
+    impl_->lru.splice(impl_->lru.begin(), impl_->lru, it);
+    return true;
   }
 
   ++impl_->misses;
@@ -1155,9 +1203,10 @@ bool ConditionsProvider::ProbeNow(std::string& error_out) {
 
 bool ConditionsProvider::ExplainReceipt(std::int64_t utc_ns,
                                         ConditionsReceipt& receipt_out,
-                                        std::string& error_out) {
+                                        std::string& error_out,
+                                        double pre_iov_grace_s) {
   std::shared_ptr<const ConditionsSlice> slice;
-  if (!AcquireSlice(utc_ns, slice, error_out)) {
+  if (!AcquireSlice(utc_ns, slice, error_out, pre_iov_grace_s)) {
     return false;
   }
   receipt_out = slice->receipt;

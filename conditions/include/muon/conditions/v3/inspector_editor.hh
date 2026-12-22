@@ -60,6 +60,16 @@ class ConditionsInspector {
       std::string& error_out,
       const std::shared_ptr<const IConditionsStore>& overlay_store = nullptr) const;
 
+  [[nodiscard]] bool QuerySwimlanes(
+      const std::vector<std::string>& condition_types,
+      std::string_view condition_set,
+      std::int64_t from_ns,
+      std::int64_t to_ns,
+      std::size_t max_buckets_per_type,
+      std::vector<SwimlaneSeries>& out,
+      std::string& error_out,
+      const std::vector<std::shared_ptr<const IConditionsStore>>& overlay_stores) const;
+
   [[nodiscard]] bool QueryPromotions(std::size_t limit,
                                      std::vector<PromotionRecord>& out,
                                      std::string& error_out) const;
@@ -83,7 +93,8 @@ class ConditionsInspector {
   [[nodiscard]] bool ExplainAt(const ConditionsBindingConfig& config,
                                std::int64_t utc_ns,
                                ConditionsReceipt& receipt_out,
-                               std::string& error_out) const;
+                               std::string& error_out,
+                               double pre_iov_grace_s = 0.0) const;
 
  private:
   std::shared_ptr<const IConditionsStore> store_{};

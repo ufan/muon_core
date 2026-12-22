@@ -197,7 +197,9 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       ->required();
   sub_init->add_option("--station-id", init_o->station_id, "Station identifier");
   sub_init->add_option("--author", init_o->author, "Author name");
-  sub_init->add_option("--tier", init_o->tier, "Deployment tier (standalone|edge|cloud)");
+  sub_init->add_option(
+      "--tier", init_o->tier,
+      "Deployment tier (standalone|appliance|fleet_edge|fleet_center|candidate_overlay|portable_bundle)");
   sub_init->callback([init_o]() {
     std::string err;
     if (!v3::ConditionsEditor::InitStore(
@@ -264,14 +266,15 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       std::exit(1);
     }
     std::shared_ptr<const v3::IConditionsStore> base(std::move(raw_base));
-    std::shared_ptr<const v3::IConditionsStore> overlay;
-    if (!insp_o->overlays.empty()) {
+    std::vector<std::shared_ptr<const v3::IConditionsStore>> overlays;
+    overlays.reserve(insp_o->overlays.size());
+    for (const auto& ovl_path : insp_o->overlays) {
       std::unique_ptr<v3::SqliteConditionsStoreV3> raw_ovl;
-      if (!v3::SqliteConditionsStoreV3::OpenReadOnly(insp_o->overlays.back(), raw_ovl, err)) {
+      if (!v3::SqliteConditionsStoreV3::OpenReadOnly(ovl_path, raw_ovl, err)) {
         std::cerr << "conditions inspect overlay error: " << err << "\n";
         std::exit(1);
       }
-      overlay = std::shared_ptr<const v3::IConditionsStore>(std::move(raw_ovl));
+      overlays.emplace_back(std::shared_ptr<const v3::IConditionsStore>(std::move(raw_ovl)));
     }
     const v3::ConditionsInspector inspector(base);
 
@@ -302,7 +305,7 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
         std::exit(1);
       }
       v3::ConditionsReceipt receipt{};
-      if (!inspector.ExplainAt(cfg, at_ns, receipt, err)) {
+      if (!inspector.ExplainAt(cfg, at_ns, receipt, err, insp_o->pre_iov_grace_s)) {
         std::cerr << "conditions inspect --explain error: " << err << "\n";
         std::exit(1);
       }
@@ -353,7 +356,7 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       }
       std::vector<v3::SwimlaneSeries> series;
       if (!inspector.QuerySwimlanes(
-              types, insp_o->condition_set, from_ns, to_ns, 200U, series, err, overlay)) {
+              types, insp_o->condition_set, from_ns, to_ns, 200U, series, err, overlays)) {
         std::cerr << "conditions inspect --timeline error: " << err << "\n";
         std::exit(1);
       }

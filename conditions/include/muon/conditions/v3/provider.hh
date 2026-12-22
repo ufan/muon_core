@@ -148,7 +148,8 @@ class ConditionsProvider {
 
   [[nodiscard]] bool ExplainReceipt(std::int64_t utc_ns,
                                     ConditionsReceipt& receipt_out,
-                                    std::string& error_out);
+                                    std::string& error_out,
+                                    double pre_iov_grace_s = 0.0);
 
   [[nodiscard]] std::uint64_t cache_hits() const noexcept;
   [[nodiscard]] std::uint64_t cache_misses() const noexcept;

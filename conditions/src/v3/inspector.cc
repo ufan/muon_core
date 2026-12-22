@@ -154,13 +154,14 @@ std::string ComputeCalibrationDiffJson(std::string_view lhs_calib_json,
   }
 }
 
-bool ResolveTargetTimelineForType(const IConditionsStore& store,
-                                  const std::shared_ptr<const IConditionsStore>& overlay_store,
-                                  std::string_view condition_type,
-                                  std::string_view condition_set,
-                                  const ConditionSetRecord* cs_opt,
-                                  std::string& timeline_out,
-                                  std::optional<std::string>& parent_timeline_out) {
+bool ResolveTargetTimelineForType(
+    const IConditionsStore& store,
+    const std::vector<std::shared_ptr<const IConditionsStore>>& overlay_stores,
+    std::string_view condition_type,
+    std::string_view condition_set,
+    const ConditionSetRecord* cs_opt,
+    std::string& timeline_out,
+    std::optional<std::string>& parent_timeline_out) {
   if (cs_opt != nullptr) {
     const auto it = cs_opt->members.find(std::string(condition_type));
     if (it != cs_opt->members.end()) {
@@ -194,8 +195,10 @@ bool ResolveTargetTimelineForType(const IConditionsStore& store,
     return false;
   };
 
-  if (overlay_store != nullptr && check_timelines(*overlay_store)) {
-    return true;
+  for (auto oit = overlay_stores.rbegin(); oit != overlay_stores.rend(); ++oit) {
+    if (*oit != nullptr && check_timelines(**oit)) {
+      return true;
+    }
   }
   if (check_timelines(store)) {
     return true;
@@ -226,6 +229,23 @@ bool ConditionsInspector::QuerySwimlanes(
     std::vector<SwimlaneSeries>& out,
     std::string& error_out,
     const std::shared_ptr<const IConditionsStore>& overlay_store) const {
+  std::vector<std::shared_ptr<const IConditionsStore>> ovls;
+  if (overlay_store != nullptr) {
+    ovls.push_back(overlay_store);
+  }
+  return QuerySwimlanes(condition_types, condition_set, from_ns, to_ns,
+                        max_buckets_per_type, out, error_out, ovls);
+}
+
+bool ConditionsInspector::QuerySwimlanes(
+    const std::vector<std::string>& condition_types,
+    std::string_view condition_set,
+    std::int64_t from_ns,
+    std::int64_t to_ns,
+    std::size_t max_buckets_per_type,
+    std::vector<SwimlaneSeries>& out,
+    std::string& error_out,
+    const std::vector<std::shared_ptr<const IConditionsStore>>& overlay_stores) const {
   error_out.clear();
   out.clear();
   RegisterBuiltinConditionTypes();
@@ -271,13 +291,19 @@ bool ConditionsInspector::QuerySwimlanes(
   const std::map<std::string, std::uint64_t>* vector_cut = nullptr;
   {
     std::string cs_err;
-    if (overlay_store != nullptr && overlay_store->IsOpen() &&
-        overlay_store->GetConditionSet(condition_set, cs_rec, cs_err)) {
-      cs_ptr = &cs_rec;
-      if (cs_rec.locked) {
-        vector_cut = &cs_rec.cuts;
+    bool cs_found = false;
+    for (auto oit = overlay_stores.rbegin(); oit != overlay_stores.rend(); ++oit) {
+      if (*oit != nullptr && (*oit)->IsOpen() &&
+          (*oit)->GetConditionSet(condition_set, cs_rec, cs_err)) {
+        cs_ptr = &cs_rec;
+        if (cs_rec.locked) {
+          vector_cut = &cs_rec.cuts;
+        }
+        cs_found = true;
+        break;
       }
-    } else if (store_->GetConditionSet(condition_set, cs_rec, cs_err)) {
+    }
+    if (!cs_found && store_->GetConditionSet(condition_set, cs_rec, cs_err)) {
       cs_ptr = &cs_rec;
       if (cs_rec.locked) {
         vector_cut = &cs_rec.cuts;
@@ -292,7 +318,7 @@ bool ConditionsInspector::QuerySwimlanes(
 
     std::string target_tl;
     std::optional<std::string> parent_tl;
-    ResolveTargetTimelineForType(*store_, overlay_store, ctype, condition_set, cs_ptr,
+    ResolveTargetTimelineForType(*store_, overlay_stores, ctype, condition_set, cs_ptr,
                                  target_tl, parent_tl);
 
     std::vector<CandidateWindow> candidates;
@@ -323,10 +349,14 @@ bool ConditionsInspector::QuerySwimlanes(
       return true;
     };
 
-    if (overlay_store != nullptr && overlay_store->IsOpen()) {
-      collect_from(*overlay_store, 2, target_tl, 1, nullptr);
-      if (parent_tl.has_value() && *parent_tl != target_tl) {
-        collect_from(*overlay_store, 2, *parent_tl, 0, nullptr);
+    for (std::size_t oi = 0U; oi < overlay_stores.size(); ++oi) {
+      const auto& ovl = overlay_stores[oi];
+      if (ovl != nullptr && ovl->IsOpen()) {
+        const int tier_id = 2 + static_cast<int>(oi);
+        collect_from(*ovl, tier_id, target_tl, 1, nullptr);
+        if (parent_tl.has_value() && *parent_tl != target_tl) {
+          collect_from(*ovl, tier_id, *parent_tl, 0, nullptr);
+        }
       }
     }
     collect_from(*store_, 1, target_tl, 1, vector_cut);
@@ -378,8 +408,10 @@ bool ConditionsInspector::QuerySwimlanes(
       }
       return lhs < rhs;
     };
-    std::set<std::size_t, decltype(cmp_idx)> ovl_leaf(cmp_idx);
-    std::set<std::size_t, decltype(cmp_idx)> ovl_parent(cmp_idx);
+    std::vector<std::set<std::size_t, decltype(cmp_idx)>> ovl_leaf_sets(
+        overlay_stores.size(), std::set<std::size_t, decltype(cmp_idx)>(cmp_idx));
+    std::vector<std::set<std::size_t, decltype(cmp_idx)>> ovl_parent_sets(
+        overlay_stores.size(), std::set<std::size_t, decltype(cmp_idx)>(cmp_idx));
     std::set<std::size_t, decltype(cmp_idx)> base_leaf(cmp_idx);
     std::set<std::size_t, decltype(cmp_idx)> base_parent(cmp_idx);
 
@@ -396,8 +428,12 @@ bool ConditionsInspector::QuerySwimlanes(
     for (std::size_t pi = 0; pi + 1U < pts.size(); ++pi) {
       for (const auto& ev : events[pi]) {
         const auto& cw = candidates[ev.cand_idx];
-        auto& target_set = (cw.tier == 2) ? ((cw.hop_rank == 1) ? ovl_leaf : ovl_parent)
-                                          : ((cw.hop_rank == 1) ? base_leaf : base_parent);
+        auto& target_set =
+            (cw.tier >= 2)
+                ? ((cw.hop_rank == 1)
+                       ? ovl_leaf_sets[static_cast<std::size_t>(cw.tier - 2)]
+                       : ovl_parent_sets[static_cast<std::size_t>(cw.tier - 2)])
+                : ((cw.hop_rank == 1) ? base_leaf : base_parent);
         if (ev.add) {
           target_set.insert(ev.cand_idx);
         } else {
@@ -414,11 +450,14 @@ bool ConditionsInspector::QuerySwimlanes(
       const CandidateWindow* winner = nullptr;
       bool via_tombstone = false;
 
-      if (const CandidateWindow* ol = pick_from(ovl_leaf)) {
-        if (ol->is_tombstone) {
-          via_tombstone = true;
-        } else {
-          winner = ol;
+      for (std::size_t oi = ovl_leaf_sets.size(); oi-- > 0;) {
+        if (const CandidateWindow* ol = pick_from(ovl_leaf_sets[oi])) {
+          if (ol->is_tombstone) {
+            via_tombstone = true;
+          } else {
+            winner = ol;
+          }
+          break;
         }
       }
       if (winner == nullptr && !via_tombstone) {
@@ -431,9 +470,12 @@ bool ConditionsInspector::QuerySwimlanes(
         }
       }
       if (winner == nullptr && parent_tl.has_value()) {
-        if (const CandidateWindow* op = pick_from(ovl_parent)) {
-          if (!op->is_tombstone) {
-            winner = op;
+        for (std::size_t oi = ovl_parent_sets.size(); oi-- > 0;) {
+          if (const CandidateWindow* op = pick_from(ovl_parent_sets[oi])) {
+            if (!op->is_tombstone) {
+              winner = op;
+              break;
+            }
           }
         }
         if (winner == nullptr) {
@@ -714,25 +756,16 @@ bool ConditionsInspector::DiffConditionSets(std::string_view lhs_set,
 bool ConditionsInspector::ExplainAt(const ConditionsBindingConfig& config,
                                     std::int64_t utc_ns,
                                     ConditionsReceipt& receipt_out,
-                                    std::string& error_out) const {
+                                    std::string& error_out,
+                                    double pre_iov_grace_s) const {
   error_out.clear();
   receipt_out = ConditionsReceipt{};
   RegisterBuiltinConditionTypes();
 
-  std::shared_ptr<const IConditionsStore> overlay_store;
-  if (!config.candidate_overlay_paths.empty()) {
-    std::unique_ptr<SqliteConditionsStoreV3> ovl;
-    if (!SqliteConditionsStoreV3::OpenReadOnly(
-            config.candidate_overlay_paths.front(), ovl, error_out)) {
-      return false;
-    }
-    overlay_store = std::shared_ptr<const IConditionsStore>(std::move(ovl));
-  }
-
   std::unique_ptr<ConditionsProvider> provider;
   if (store_ != nullptr && store_->IsOpen()) {
     if (!ConditionsProvider::OpenFromStores(
-            config, store_, overlay_store, provider, error_out)) {
+            config, store_, nullptr, provider, error_out)) {
       return false;
     }
   } else {
@@ -740,7 +773,7 @@ bool ConditionsInspector::ExplainAt(const ConditionsBindingConfig& config,
       return false;
     }
   }
-  return provider->ExplainReceipt(utc_ns, receipt_out, error_out);
+  return provider->ExplainReceipt(utc_ns, receipt_out, error_out, pre_iov_grace_s);
 }
 
 }  // namespace muon::conditions::v3

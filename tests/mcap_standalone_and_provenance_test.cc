@@ -353,7 +353,7 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
 
   auto run_cmd = [](const std::string& cmd, std::string& stdout_str) -> int {
     stdout_str.clear();
-    FILE* pipe = ::popen((cmd + " 2>&1").c_str(), "r");
+    FILE* pipe = ::popen(cmd.c_str(), "r");
     if (!pipe) return -1;
     char buf[4096];
     while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
@@ -445,6 +445,100 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
     REQUIRE(got_def_sha == expected_shentie_sha);
     REQUIRE(got_ovr_sha == expected_150_sha);
     REQUIRE(got_ovr_sha != got_def_sha);
+  }
+
+  // 3. `conditions init --tier` help, `--pre-iov-grace-s` on `--explain`, and repeatable `--overlay`.
+  {
+    std::string out_help;
+    REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " conditions init --help", out_help) == 0);
+    REQUIRE(out_help.find("standalone|appliance|fleet_edge|fleet_center|candidate_overlay|portable_bundle") !=
+            std::string::npos);
+
+    const std::string base_db = scratch + "/cond_base.db";
+    const std::string ovl1_db = scratch + "/cond_ovl1.db";
+    const std::string ovl2_db = scratch + "/cond_ovl2.db";
+    const std::int64_t kT0 = 100LL * 1'000'000'000LL;
+    const std::int64_t kTPre = 90LL * 1'000'000'000LL;
+    std::string err;
+
+    const auto gas_codec =
+        v3::ConditionTypeRegistry::Instance().FindCodec(v3::GasOperatingState::kTypeId);
+    REQUIRE(gas_codec != nullptr);
+    auto seed_gas_db = [&](const std::string& dbp, double temp_c, std::string& sha_out) {
+      v3::ConditionMeta m{};
+      m.author = "CliTester";
+      m.created_utc = "2026-12-22T08:00:00Z";
+      m.detector_model = "mm-planar-3c6v-400";
+      m.pedigree = "CALIBRATED";
+      v3::GasOperatingState g{};
+      g.box_temp_c = temp_c;
+      g.ambient_baro_kpa = 101.2;
+      g.chamber_mesh_hv_v = {530.0};
+      g.chamber_mesh_current_na = {10.0};
+      g.hv_state = "on";
+      v3::ConditionDocument doc;
+      REQUIRE(gas_codec->Decompile(&g, m, doc, err));
+
+      v3::StationMetaRecord sm{};
+      sm.station_id = "cli-ovl-station";
+      sm.db_instance_uuid = dbp;
+      sm.created_utc_ns = kT0;
+      std::unique_ptr<v3::SqliteConditionsStoreV3> w;
+      REQUIRE(v3::SqliteConditionsStoreV3::CreateEmptyWriter(dbp, sm, w, err));
+      REQUIRE(w->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, kT0, err));
+      REQUIRE(w->EnsureTimeline(
+          {v3::GasOperatingState::kTypeId, v3::kTimelineOnline, std::nullopt, "since_stream", "", kT0},
+          err));
+      REQUIRE(w->PutPayload(doc, v3::PayloadFormat::kJsonZst, kT0, sha_out, err));
+      v3::WindowInsertSpec ws{};
+      ws.condition_type = v3::GasOperatingState::kTypeId;
+      ws.timeline = v3::kTimelineOnline;
+      ws.valid_from_ns = kT0;
+      ws.payload_sha256 = sha_out;
+      ws.clock_quality = v3::ClockQuality::kOfflineAuthored;
+      ws.committed_utc_ns = kT0;
+      ws.author = "cli-ovl-test";
+      std::uint64_t os = 0, ls = 0;
+      REQUIRE(w->InsertWindow(ws, os, ls, err));
+      v3::ConditionSetRecord cs{};
+      cs.condition_set = v3::kConditionSetLiveOnline;
+      cs.members[v3::GasOperatingState::kTypeId] = v3::kTimelineOnline;
+      cs.created_utc_ns = kT0;
+      cs.author = "cli-ovl-test";
+      REQUIRE(w->UpsertConditionSet(cs, false, err));
+    };
+
+    std::string sha_base, sha_ovl1, sha_ovl2;
+    seed_gas_db(base_db, 20.0, sha_base);
+    seed_gas_db(ovl1_db, 25.0, sha_ovl1);
+    seed_gas_db(ovl2_db, 30.0, sha_ovl2);
+
+    std::string out_exp_grace;
+    const int rc_grace = run_cmd(
+        std::string(MUON_PIPE_BIN) + " conditions inspect --db \"" + base_db + "\" --overlay \"" +
+            ovl1_db + "\" --overlay \"" + ovl2_db + "\" --condition-set LIVE_ONLINE --explain" +
+            " --at-utc " + std::to_string(kTPre) + " --pre-iov-grace-s 30.0",
+        out_exp_grace);
+    INFO("inspect --explain grace stdout:\n" << out_exp_grace);
+    REQUIRE(rc_grace == 0);
+    const auto j_grace = nlohmann::json::parse(out_exp_grace);
+    REQUIRE(j_grace.value("pre_iov_clamp_status", "") == "CLAMPED_FORWARD");
+    REQUIRE(j_grace["entries"].size() == 1U);
+    REQUIRE(j_grace["entries"][0]["payload_sha256s"][0] == sha_ovl2);
+
+    std::string out_tl;
+    const int rc_tl = run_cmd(
+        std::string(MUON_PIPE_BIN) + " conditions inspect --db \"" + base_db + "\" --overlay \"" +
+            ovl1_db + "\" --overlay \"" + ovl2_db + "\" --condition-set LIVE_ONLINE --timeline" +
+            " --from-utc " + std::to_string(kT0) + " --to-utc " +
+            std::to_string(kT0 + 1'000'000'000LL),
+        out_tl);
+    INFO("inspect --timeline stdout:\n" << out_tl);
+    REQUIRE(rc_tl == 0);
+    const auto j_tl = nlohmann::json::parse(out_tl);
+    REQUIRE(j_tl["series"].size() == 1U);
+    REQUIRE(j_tl["series"][0]["spans"].size() == 1U);
+    REQUIRE(j_tl["series"][0]["spans"][0]["payload_sha256"] == sha_ovl2);
   }
 
   std::error_code ec;
