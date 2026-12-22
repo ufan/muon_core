@@ -1,0 +1,17 @@
+format = "muon.condition.v1"
+condition_type = "station.imu_mount"
+schema_id = "station.imu_mount.v1"
+
+[meta]
+author = "muon-legacy-convert"
+created_utc = "2026-12-22T00:00:00Z"
+detector_model = "150only"
+pedigree = "CONVERTED_LEGACY"
+label = "150only-imu-mount"
+description = "Nominal identity chassis tare between detector_local and inclinometer_body"
+
+[params]
+parent_frame_id = "inclinometer_body"
+child_frame_id = "detector_local"
+q_xyzw = [0.0, 0.0, 0.0, 1.0]
+t_mm = [0.0, 0.0, 0.0]

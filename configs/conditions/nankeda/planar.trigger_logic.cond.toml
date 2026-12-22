@@ -1,0 +1,17 @@
+format = "muon.condition.v1"
+condition_type = "planar.trigger_logic"
+schema_id = "planar.trigger_logic.v1"
+
+[meta]
+author = "muon-legacy-convert"
+created_utc = "2026-12-22T00:00:00Z"
+detector_model = "nankeda"
+pedigree = "CONVERTED_LEGACY"
+label = "nankeda-trigger-logic"
+description = "Default legacy coincidence trigger logic"
+
+[params]
+trigger_chambers_min = 3
+fired_strips_min = 1
+window_ticks = 16
+deadtime_ticks = 0

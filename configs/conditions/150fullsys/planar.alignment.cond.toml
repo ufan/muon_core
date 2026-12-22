@@ -1,0 +1,66 @@
+format = "muon.condition.v1"
+condition_type = "planar.alignment"
+schema_id = "planar.alignment.v1"
+
+[meta]
+author = "muon-legacy-convert"
+created_utc = "2026-12-22T00:00:00Z"
+detector_model = "150fullsys"
+pedigree = "CONVERTED_LEGACY"
+label = "150fullsys-alignment"
+description = "Nominal zero internal alignment (legacy alignmentbase ignored)"
+
+[calibration]
+[calibration.inputs]
+source_runs = []
+[calibration.inputs.upstream_conditions]
+
+[calibration.method]
+solver = "LegacyConvert"
+core_git_sha = "legacy-convert"
+[calibration.method.solver_params]
+ignored_legacy_alignmentbase = true
+
+[calibration.diagnostics]
+chambers = 4
+quality_grade = "PASS"
+residual_warnings = []
+
+[params]
+
+[[params.chambers]]
+chamber_id = 0
+dx_mm = 0.0
+dy_mm = 0.0
+dz_mm = 0.0
+dtheta_x_rad = 0.0
+dtheta_y_rad = 0.0
+dphi_z_rad = 0.0
+
+[[params.chambers]]
+chamber_id = 1
+dx_mm = 0.0
+dy_mm = 0.0
+dz_mm = 0.0
+dtheta_x_rad = 0.0
+dtheta_y_rad = 0.0
+dphi_z_rad = 0.0
+
+[[params.chambers]]
+chamber_id = 2
+dx_mm = 0.0
+dy_mm = 0.0
+dz_mm = 0.0
+dtheta_x_rad = 0.0
+dtheta_y_rad = 0.0
+dphi_z_rad = 0.0
+
+[[params.chambers]]
+chamber_id = 3
+dx_mm = 0.0
+dy_mm = 0.0
+dz_mm = 0.0
+dtheta_x_rad = 0.0
+dtheta_y_rad = 0.0
+dphi_z_rad = 0.0
+

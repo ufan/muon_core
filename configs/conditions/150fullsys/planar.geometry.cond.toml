@@ -1,0 +1,115 @@
+format = "muon.condition.v1"
+condition_type = "planar.geometry"
+schema_id = "planar.geometry.v1"
+
+[meta]
+author = "muon-legacy-convert"
+created_utc = "2026-12-22T00:00:00Z"
+detector_model = "150fullsys"
+pedigree = "CONVERTED_LEGACY"
+label = "150fullsys-geometry"
+description = "Converted mechanical planar geometry from legacy site config"
+
+[params]
+frame_id = "detector_local"
+
+[[params.chambers]]
+chamber_id = 0
+z_center_mm = -70.0
+drift_gap_mm = 5.0
+[params.chambers.apertures]
+readout = [-76.8, 76.8, -76.8, 76.8]
+fiducial = [-73.0, 73.0, -73.0, 73.0]
+calib_core = [-61.8, 61.8, -61.8, 61.8]
+[[params.chambers.views]]
+view_id = "X"
+kind = "strip_1d"
+z_offset_mm = 0.0
+angle_deg = 0.0
+n_channels = 384
+pitch_mm = 0.4
+offset_mm = -76.8
+[[params.chambers.views]]
+view_id = "Y"
+kind = "strip_1d"
+z_offset_mm = 0.0
+angle_deg = 90.0
+n_channels = 384
+pitch_mm = 0.4
+offset_mm = -76.8
+
+[[params.chambers]]
+chamber_id = 1
+z_center_mm = 0.0
+drift_gap_mm = 5.0
+[params.chambers.apertures]
+readout = [-76.8, 76.8, -76.8, 76.8]
+fiducial = [-73.0, 73.0, -73.0, 73.0]
+calib_core = [-61.8, 61.8, -61.8, 61.8]
+[[params.chambers.views]]
+view_id = "X"
+kind = "strip_1d"
+z_offset_mm = 0.0
+angle_deg = 0.0
+n_channels = 384
+pitch_mm = 0.4
+offset_mm = -76.8
+[[params.chambers.views]]
+view_id = "Y"
+kind = "strip_1d"
+z_offset_mm = 0.0
+angle_deg = 90.0
+n_channels = 384
+pitch_mm = 0.4
+offset_mm = -76.8
+
+[[params.chambers]]
+chamber_id = 2
+z_center_mm = 70.0
+drift_gap_mm = 5.0
+[params.chambers.apertures]
+readout = [-76.8, 76.8, -76.8, 76.8]
+fiducial = [-73.0, 73.0, -73.0, 73.0]
+calib_core = [-61.8, 61.8, -61.8, 61.8]
+[[params.chambers.views]]
+view_id = "X"
+kind = "strip_1d"
+z_offset_mm = 0.0
+angle_deg = 0.0
+n_channels = 384
+pitch_mm = 0.4
+offset_mm = -76.8
+[[params.chambers.views]]
+view_id = "Y"
+kind = "strip_1d"
+z_offset_mm = 0.0
+angle_deg = 90.0
+n_channels = 384
+pitch_mm = 0.4
+offset_mm = -76.8
+
+[[params.chambers]]
+chamber_id = 3
+z_center_mm = -174.3
+drift_gap_mm = 5.0
+[params.chambers.apertures]
+readout = [-204.8, 204.8, -204.8, 204.8]
+fiducial = [-200.0, 200.0, -200.0, 200.0]
+calib_core = [-189.8, 189.8, -189.8, 189.8]
+[[params.chambers.views]]
+view_id = "X"
+kind = "strip_1d"
+z_offset_mm = 0.0
+angle_deg = 180.0
+n_channels = 256
+pitch_mm = 1.6
+offset_mm = -204.8
+[[params.chambers.views]]
+view_id = "Y"
+kind = "strip_1d"
+z_offset_mm = 0.0
+angle_deg = 270.0
+n_channels = 256
+pitch_mm = 1.6
+offset_mm = -204.8
+

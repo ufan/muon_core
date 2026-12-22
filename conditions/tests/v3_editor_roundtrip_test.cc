@@ -1,0 +1,372 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/inspector_editor.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/registry.hh"
+#include "muon/conditions/v3/store.hh"
+
+using namespace muon::conditions::v3;
+
+namespace {
+
+struct TempDirGuard {
+  std::filesystem::path path;
+  explicit TempDirGuard(std::string prefix) {
+    path = std::filesystem::temp_directory_path() /
+           (prefix + "_" + std::to_string(static_cast<long>(::getpid())));
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+    std::filesystem::create_directories(path, ec);
+  }
+  ~TempDirGuard() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
+void WriteFile(const std::filesystem::path& p, const std::string& content) {
+  std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+  REQUIRE(ofs.is_open());
+  ofs << content;
+  REQUIRE(ofs.good());
+}
+
+}  // namespace
+
+TEST_CASE("Full ConditionsEditor roundtrip: InitStore -> Checkout -> Branch -> Revert+Put -> Plan -> ApplyOverlay -> Diff -> Promote -> RevertPromotion",
+          "[v3][editor][roundtrip]") {
+  RegisterBuiltinConditionTypes();
+  TempDirGuard tmp("v3_editor_roundtrip");
+
+  const std::string pkg_dir =
+      (std::filesystem::path(MUON_CORE_CONFIGS_DIR) / "conditions" / "shentie").string();
+  const std::string db_path = (tmp.path / "conditions.db").string();
+  const std::string checkout_dir = (tmp.path / "checkout").string();
+  const std::string overlay_path = (tmp.path / "trial.cond.db").string();
+  std::string err;
+
+  // 1. InitStore (t = 0 nominal station.* & gas.operating_state seeding)
+  REQUIRE(ConditionsEditor::InitStore(db_path, pkg_dir, "shentie-test-1", "J. Zhang", err));
+
+  {
+    std::unique_ptr<SqliteConditionsStoreV3> ro_store;
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(db_path, ro_store, err));
+    std::optional<EffectiveWindow> att_w;
+    REQUIRE(ro_store->Resolve(StationAttitude::kTypeId, kConditionSetLiveOnline, true, 1000LL,
+                              att_w, err));
+    REQUIRE(att_w.has_value());
+    REQUIRE(att_w->raw_valid_from_ns == 0);
+    std::optional<EffectiveWindow> gas_w;
+    REQUIRE(ro_store->Resolve(GasOperatingState::kTypeId, kConditionSetLiveOnline, true, 1000LL,
+                              gas_w, err));
+    REQUIRE(gas_w.has_value());
+
+    // 2. Checkout to human-editable .cond.toml + .cond.ecsv + starter patch.toml
+    REQUIRE(ConditionsEditor::Checkout(*ro_store, kConditionSetLiveOnline, 1000LL, checkout_dir,
+                                       err));
+    REQUIRE(std::filesystem::is_regular_file(std::filesystem::path(checkout_dir) /
+                                             "payloads/planar.alignment.cond.toml"));
+    REQUIRE(std::filesystem::is_regular_file(std::filesystem::path(checkout_dir) /
+                                             "payloads/planar.channel_map.cond.ecsv"));
+    REQUIRE(std::filesystem::is_regular_file(std::filesystem::path(checkout_dir) / "patch.toml"));
+  }
+
+  // 3. Direct BranchTimeline + PutWindow + RevertRange roundtrip (Backfill o Revert == Identity)
+  {
+    std::unique_ptr<SqliteConditionsStoreV3> rw_store;
+    REQUIRE(SqliteConditionsStoreV3::OpenWriter(db_path, rw_store, err));
+    REQUIRE(ConditionsEditor::BranchTimeline(*rw_store, StationExtrinsics::kTypeId,
+                                             "survey_scratch", kTimelineReconciled, 1000LL, err));
+
+    ConditionDocument ext_doc;
+    ConditionMeta meta{};
+    meta.author = "J. Zhang";
+    meta.created_utc = "2026-12-22T00:00:00Z";
+    meta.detector_model = "shentie";
+    meta.pedigree = "SURVEY";
+    const std::string ext_params = R"({
+      "parent_frame_id": "site_metric",
+      "child_frame_id": "detector_local",
+      "site_origin_id": "shentie_ring100",
+      "position_source": "static_survey",
+      "t_m": [1.0, 2.0, -35.0],
+      "q_xyzw": [0.0, 0.0, 0.0, 1.0],
+      "cov_6x6": [0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0]
+    })";
+    REQUIRE(ConditionDocument::FromJsonTreeString(
+        StationExtrinsics::kTypeId, "station.extrinsics.v1", meta, std::nullopt, ext_params,
+        ext_doc, err));
+
+    const std::int64_t t_a = 1777593600000000000LL;  // 2026-05-01T00:00:00Z
+    const std::int64_t t_b = 1777680000000000000LL;  // 2026-05-02T00:00:00Z
+    REQUIRE(ConditionsEditor::PutWindow(*rw_store, StationExtrinsics::kTypeId, "survey_scratch",
+                                        t_a, t_b, ext_doc, 2U, "J. Zhang", "test put", err));
+    REQUIRE(ConditionsEditor::RevertRange(*rw_store, StationExtrinsics::kTypeId, "survey_scratch",
+                                          t_a, t_b, "J. Zhang", "test revert", err));
+
+    std::optional<EffectiveWindow> res_after;
+    REQUIRE(rw_store->Resolve(StationExtrinsics::kTypeId, "survey_scratch", false, t_a + 1000LL,
+                              res_after, err));
+    REQUIRE(res_after.has_value());
+    REQUIRE(res_after->timeline == kTimelineOnline);
+  }
+
+  // 4. Write edited alignment payload + patch.toml -> Parse -> PlanPatch -> ApplyOverlay -> DiffConditionSets -> Promote -> RevertPromotion
+  const std::filesystem::path edited_align = std::filesystem::path(checkout_dir) / "align_v2.cond.toml";
+  WriteFile(edited_align, R"toml(
+format = "muon.condition.v1"
+condition_type = "planar.alignment"
+schema_id = "planar.alignment.v1"
+
+[meta]
+author = "J. Zhang"
+created_utc = "2026-12-22T01:00:00Z"
+detector_model = "shentie"
+pedigree = "CALIBRATED"
+label = "align-v2"
+
+[calibration]
+[calibration.inputs]
+source_runs = []
+[calibration.inputs.upstream_conditions]
+
+[calibration.method]
+solver = "MillepedeAligner"
+core_git_sha = "dev0000"
+[calibration.method.solver_params]
+iterations = 4
+
+[calibration.diagnostics]
+quality_grade = "PASS"
+residual_warnings = []
+rms_residual_after_mm = 0.085
+
+[params]
+[[params.chambers]]
+chamber_id = 0
+dx_mm = 0.0
+dy_mm = 0.0
+dz_mm = 0.0
+dtheta_x_rad = 0.0
+dtheta_y_rad = 0.0
+dphi_z_rad = 0.0
+
+[[params.chambers]]
+chamber_id = 1
+dx_mm = 0.25
+dy_mm = -0.15
+dz_mm = 0.0
+dtheta_x_rad = 0.0
+dtheta_y_rad = 0.0
+dphi_z_rad = 0.0005
+
+[[params.chambers]]
+chamber_id = 2
+dx_mm = 0.0
+dy_mm = 0.0
+dz_mm = 0.0
+dtheta_x_rad = 0.0
+dtheta_y_rad = 0.0
+dphi_z_rad = 0.0
+)toml");
+
+  const std::string patch_toml = R"toml(
+[patch]
+station_id = "shentie-test-1"
+author = "J. Zhang"
+reason = "Promote calibrated chamber 1 alignment"
+
+[[timelines]]
+name = "calib_study_2026"
+condition_type = "planar.alignment"
+parent_timeline = "online"
+copy_from = "reconciled"
+
+[[edits]]
+op = "put_window"
+condition_type = "planar.alignment"
+timeline = "calib_study_2026"
+valid_from = "2026-05-01T00:00:00Z"
+valid_to = "2026-05-08T00:00:00Z"
+payload_path = "./align_v2.cond.toml"
+epoch_id = 2
+
+[condition_set]
+name = "SHENTIE_V2"
+base_set = "LIVE_ONLINE"
+lock_on_promote = true
+description = "Curated May alignment set"
+
+[condition_set.members]
+"planar.alignment" = "calib_study_2026"
+)toml";
+
+  ConditionsPatchSpec patch;
+  REQUIRE(ParseConditionsPatchToml(patch_toml, patch, err));
+
+  {
+    std::unique_ptr<SqliteConditionsStoreV3> ro_base;
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(db_path, ro_base, err));
+    std::shared_ptr<const IConditionsStore> base_shared(std::move(ro_base));
+
+    PatchPlanReport plan_report;
+    REQUIRE(ConditionsEditor::PlanPatch(*base_shared, patch, checkout_dir, plan_report, err));
+    REQUIRE(plan_report.valid);
+    REQUIRE(plan_report.planned_diffs.size() == 1U);
+
+    // ApplyOverlay creates isolated single-file trial.cond.db (unlocked Condition Set)
+    REQUIRE(ConditionsEditor::ApplyOverlay(*base_shared, patch, checkout_dir, overlay_path, err));
+
+    std::unique_ptr<SqliteConditionsStoreV3> ro_ovl;
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(overlay_path, ro_ovl, err));
+    ConditionSetRecord ovl_cs;
+    REQUIRE(ro_ovl->GetConditionSet("SHENTIE_V2", ovl_cs, err));
+    REQUIRE_FALSE(ovl_cs.locked);
+    std::shared_ptr<const IConditionsStore> ovl_shared(std::move(ro_ovl));
+
+    // QuerySwimlanes with overlay_store sees the candidate window
+    ConditionsInspector inspector(base_shared);
+    const std::int64_t t_start = 1777593600000000000LL;
+    const std::int64_t t_end = 1778198400000000000LL;
+    std::vector<SwimlaneSeries> lanes;
+    REQUIRE(inspector.QuerySwimlanes({PlanarAlignment::kTypeId}, "SHENTIE_V2", t_start, t_end,
+                                     100U, lanes, err, ovl_shared));
+    REQUIRE(lanes.size() == 1U);
+    REQUIRE(lanes[0].spans.size() == 1U);
+    REQUIRE(lanes[0].spans[0].epoch_id == 2U);
+  }
+
+  // 5. Promote (Gate 4 check + locked Condition Set) -> DiffConditionSets -> RevertPromotion
+  const std::string qc_sha(64U, 'a');
+  std::string promo_id;
+  {
+    std::unique_ptr<SqliteConditionsStoreV3> rw_store;
+    REQUIRE(SqliteConditionsStoreV3::OpenWriter(db_path, rw_store, err));
+
+    // Gate 4 must reject empty qc_evidence_sha256 when forced_manual == false
+    std::string bad_promo_id;
+    REQUIRE_FALSE(ConditionsEditor::Promote(*rw_store, patch, checkout_dir, "", false, bad_promo_id,
+                                            err));
+
+    // Valid promotion succeeds and locks SHENTIE_V2
+    REQUIRE(ConditionsEditor::Promote(*rw_store, patch, checkout_dir, qc_sha, false, promo_id,
+                                      err));
+    REQUIRE(promo_id.size() >= 16U);
+
+    ConditionSetRecord cs_locked;
+    REQUIRE(rw_store->GetConditionSet("SHENTIE_V2", cs_locked, err));
+    REQUIRE(cs_locked.locked);
+    REQUIRE_FALSE(cs_locked.cuts.empty());
+  }
+
+  {
+    std::unique_ptr<SqliteConditionsStoreV3> ro_store;
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(db_path, ro_store, err));
+    std::shared_ptr<const IConditionsStore> shared_ro(std::move(ro_store));
+    ConditionsInspector inspector(shared_ro);
+
+    const std::int64_t t_start = 1777593600000000000LL;
+    const std::int64_t t_end = 1778198400000000000LL;
+    std::vector<SetDiffSpanEntry> set_diffs;
+    DiffQueryOpts dopts{};
+    REQUIRE(inspector.DiffConditionSets("LIVE_ONLINE", "SHENTIE_V2", t_start, t_end, dopts,
+                                          set_diffs, err));
+    REQUIRE(set_diffs.size() == 1U);
+    REQUIRE(set_diffs[0].condition_type == PlanarAlignment::kTypeId);
+    REQUIRE(set_diffs[0].semantic_diff.has_value());
+    REQUIRE(set_diffs[0].semantic_diff->total_changes >= 1U);
+  }
+
+  // RevertPromotion appends tombstones and restores online baseline on calib_study_2026
+  std::string revert_id;
+  {
+    std::unique_ptr<SqliteConditionsStoreV3> rw_store;
+    REQUIRE(SqliteConditionsStoreV3::OpenWriter(db_path, rw_store, err));
+    REQUIRE(ConditionsEditor::RevertPromotion(*rw_store, promo_id, "J. Zhang",
+                                              "Revert test promotion", revert_id, err));
+    REQUIRE(revert_id.size() >= 16U);
+
+    std::optional<EffectiveWindow> after_rev;
+    REQUIRE(rw_store->Resolve(PlanarAlignment::kTypeId, "calib_study_2026", false,
+                              1777600000000000000LL, after_rev, err));
+    REQUIRE(after_rev.has_value());
+    REQUIRE(after_rev->timeline == kTimelineOnline);
+    REQUIRE(after_rev->epoch_id == 1U);
+  }
+}
+
+TEST_CASE("InitStore rejects channel_map referencing non-existent chamber or channel",
+          "[v3][editor][genesis_validation]") {
+  RegisterBuiltinConditionTypes();
+  TempDirGuard tmp("v3_init_bad_pkg");
+  const std::filesystem::path bad_pkg = tmp.path / "bad_pkg";
+  std::filesystem::create_directories(bad_pkg);
+
+  WriteFile(bad_pkg / "condition_package.toml", R"toml(
+[package]
+package_id = "bad_pkg"
+detector_model = "test"
+
+[generator.planar]
+z_chambers_mm = [0.0]
+variants = ["1.6x256"]
+wiring = [
+  { adm = 0, chips = [0, 1], chamber = 0, view = "X", polarity = "direct" },
+  { adm = 0, chips = [2, 3], chamber = 0, view = "Y", polarity = "direct" },
+]
+
+[[payloads]]
+condition_type = "planar.channel_map"
+file = "bad_cmap.cond.ecsv"
+)toml");
+
+  WriteFile(bad_pkg / "bad_cmap.cond.ecsv", R"csv(# %ECSV 1.0
+# ---
+# {
+#   "datatype": [
+#     {"name": "adm", "datatype": "uint8"},
+#     {"name": "chip", "datatype": "uint8"},
+#     {"name": "ch", "datatype": "uint8"},
+#     {"name": "mux_idx", "datatype": "uint8"},
+#     {"name": "connected", "datatype": "bool"},
+#     {"name": "chamber", "datatype": "int8"},
+#     {"name": "view", "datatype": "string"},
+#     {"name": "channel_idx", "datatype": "int16"}
+#   ],
+#   "meta": {
+#     "format": "muon.condition.v1",
+#     "condition_type": "planar.channel_map",
+#     "schema_id": "planar.channel_map.v1",
+#     "meta": {
+#       "author": "test",
+#       "created_utc": "2026-12-22T00:00:00Z",
+#       "detector_model": "test",
+#       "pedigree": "COMMISSIONED"
+#     },
+#     "params": {
+#       "adm_count": 1,
+#       "chips_per_adm_list": [6],
+#       "channels_per_chip": 128,
+#       "adc_fc_per_lsb": [0.004758]
+#     }
+#   }
+# }
+adm,chip,ch,mux_idx,connected,chamber,view,channel_idx
+0,0,0,0,true,9,X,0
+)csv");
+
+  std::string err;
+  REQUIRE_FALSE(ConditionsEditor::InitStore((tmp.path / "bad.cond.db").string(), bad_pkg.string(),
+                                            "bad-station", "test", err));
+}
