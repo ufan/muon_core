@@ -541,6 +541,51 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
     REQUIRE(j_tl["series"][0]["spans"][0]["payload_sha256"] == sha_ovl2);
   }
 
+  // 4. P1-1: `muon-pipe run --mount-rotation 0,30,0` must emit schema-valid station.extrinsics
+  //    (exit 0) and actually rotate world-frame tracks.
+  {
+    const std::string base_jsonl = scratch + "/tracks_norot.jsonl";
+    const std::string rot_jsonl = scratch + "/tracks_rot0300.jsonl";
+    std::string out_base, out_rot;
+    const int rc_base =
+        run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                    dat_path + "\" --output \"" + base_jsonl + "\"",
+                out_base);
+    INFO("base run stdout:\n" << out_base);
+    REQUIRE(rc_base == 0);
+
+    const int rc_rot =
+        run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                    dat_path + "\" --output \"" + rot_jsonl + "\" --mount-rotation 0,30,0",
+                out_rot);
+    INFO("mount-rotation run stdout:\n" << out_rot);
+    REQUIRE(rc_rot == 0);
+
+    auto read_first_world_track = [](const std::string& p, double& kx_out,
+                                       double& theta_out) -> bool {
+      std::ifstream ifs(p);
+      std::string line;
+      while (std::getline(ifs, line)) {
+        if (line.empty()) continue;
+        const auto j = nlohmann::json::parse(line, nullptr, false);
+        if (j.contains("columns") && j["columns"].contains("tracks.world") &&
+            j["columns"]["tracks.world"].contains("rows") &&
+            j["columns"]["tracks.world"]["rows"].is_array() &&
+            !j["columns"]["tracks.world"]["rows"].empty()) {
+          const auto& tr = j["columns"]["tracks.world"]["rows"][0];
+          kx_out = tr.value("kx", 0.0);
+          theta_out = tr.value("theta_deg", 0.0);
+          return true;
+        }
+      }
+      return false;
+    };
+    double kx0 = 0.0, th0 = 0.0, kx_r = 0.0, th_r = 0.0;
+    REQUIRE(read_first_world_track(base_jsonl, kx0, th0));
+    REQUIRE(read_first_world_track(rot_jsonl, kx_r, th_r));
+    REQUIRE(std::abs(kx_r - kx0) + std::abs(th_r - th0) > 1e-3);
+  }
+
   std::error_code ec;
   fs::remove_all(scratch, ec);
 }

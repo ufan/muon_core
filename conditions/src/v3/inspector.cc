@@ -271,9 +271,29 @@ bool ConditionsInspector::QuerySwimlanes(
     return false;
   }
   std::map<std::string, std::int64_t> max_age_s_by_type;
-  for (const auto& t : registered_types) {
-    max_age_s_by_type[t.condition_type] = t.recommended_max_age_s;
+  std::set<std::string> seen_types;
+  std::vector<std::string> union_types;
+  auto absorb_registered = [&](const std::vector<ConditionTypeTraits>& rtypes) {
+    for (const auto& t : rtypes) {
+      if (max_age_s_by_type.find(t.condition_type) == max_age_s_by_type.end() ||
+          max_age_s_by_type[t.condition_type] == 0) {
+        max_age_s_by_type[t.condition_type] = t.recommended_max_age_s;
+      }
+      if (seen_types.insert(t.condition_type).second) {
+        union_types.push_back(t.condition_type);
+      }
+    }
+  };
+  absorb_registered(registered_types);
+  for (const auto& ovl : overlay_stores) {
+    if (ovl == nullptr || !ovl->IsOpen()) continue;
+    std::vector<ConditionTypeTraits> ovl_types;
+    if (!ovl->ListRegisteredTypes(ovl_types, error_out)) {
+      return false;
+    }
+    absorb_registered(ovl_types);
   }
+  std::sort(union_types.begin(), union_types.end());
   for (const auto& t : ConditionTypeRegistry::Instance().ListTypes()) {
     if (max_age_s_by_type.find(t.condition_type) == max_age_s_by_type.end() ||
         max_age_s_by_type[t.condition_type] == 0) {
@@ -283,9 +303,7 @@ bool ConditionsInspector::QuerySwimlanes(
 
   std::vector<std::string> types_to_query = condition_types;
   if (types_to_query.empty()) {
-    for (const auto& t : registered_types) {
-      types_to_query.push_back(t.condition_type);
-    }
+    types_to_query = std::move(union_types);
   }
 
   ConditionSetRecord cs_rec{};

@@ -1733,3 +1733,315 @@ TEST_CASE("S4 Round 3 P0-1 P0-2 P1-1 P1-2 P1-3 P1-4: Locked sets, overlay tombst
 
   fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("S4 Round 4 P1-2 P1-3 P1-4 P1-5: Grace tombstones/puts, QuerySwimlanes package+overlay, ExplainAt multi-source",
+          "[v3][provider][s4_round4]") {
+  namespace fs = std::filesystem;
+  using Catch::Matchers::WithinAbs;
+  RegisterBuiltinConditionTypes();
+  const fs::path tmp = fs::temp_directory_path() /
+                       ("muon_v3_s4_r4_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+
+  const auto gas_codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+  const auto ctx_codec = ConditionTypeRegistry::Instance().FindCodec(StationContext::kTypeId);
+  REQUIRE(gas_codec != nullptr);
+  REQUIRE(ctx_codec != nullptr);
+
+  std::string err;
+  auto make_gas = [&](double temp_c) {
+    GasOperatingState g{};
+    g.box_temp_c = temp_c;
+    g.ambient_baro_kpa = 101.2;
+    g.chamber_mesh_hv_v = {530.0};
+    g.chamber_mesh_current_na = {10.0};
+    g.hv_state = "on";
+    ConditionDocument d;
+    REQUIRE(gas_codec->Decompile(&g, MakeMeta(), d, err));
+    return d;
+  };
+  auto make_ctx = [&](const std::string& label) {
+    StationContext c{};
+    c.noise_level = "quiet";
+    c.motion_state = "stationary";
+    c.regime_label = label;
+    c.origin_tier = "commissioned";
+    ConditionDocument d;
+    REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), d, err));
+    return d;
+  };
+
+  // P1-2: pre_iov_grace_s > 0 MUST NOT leak reverted base_store/reconciled windows!
+  {
+    const std::string base_db = (tmp / "base_r4_p12.cond.db").string();
+    const std::string ovl_db = (tmp / "ovl_r4_p12.cond.db").string();
+    StationMetaRecord sm{};
+    sm.station_id = "r4-p12";
+    sm.db_instance_uuid = "r4-p12-base-uuid-0001";
+    sm.created_utc_ns = 0;
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(base_db, sm, w, err));
+    REQUIRE(w->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, 0, err));
+    REQUIRE(w->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+    REQUIRE(w->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineReconciled, std::string(kTimelineOnline),
+         "overlay_bounded", "", 0},
+        err));
+
+    const std::int64_t kT90 = 90LL * 1'000'000'000LL;
+    const std::int64_t kT92 = 92LL * 1'000'000'000LL;
+    const std::int64_t kT95 = 95LL * 1'000'000'000LL;
+    const std::int64_t kT105 = 105LL * 1'000'000'000LL;
+    const std::int64_t kT200 = 200LL * 1'000'000'000LL;
+    std::string sha_rec, sha_on;
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->PutPayload(make_gas(99.0), PayloadFormat::kJsonZst, 0, sha_rec, err));
+    REQUIRE(w->PutPayload(make_gas(20.0), PayloadFormat::kJsonZst, 0, sha_on, err));
+    REQUIRE(w->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineReconciled, kT95, kT200, false, false, 1U, sha_rec,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(w->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineOnline, kT105, std::nullopt, false, false, 1U, sha_on,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(w->CheckpointWal(true, err));
+    w->Close();
+
+    StationMetaRecord om = sm;
+    om.db_instance_uuid = "r4-p12-ovl-uuid-00001";
+    om.deployment_tier = "candidate_overlay";
+    std::unique_ptr<SqliteConditionsStoreV3> ow;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(ovl_db, om, ow, err));
+    REQUIRE(ow->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, 0, err));
+    REQUIRE(ow->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+    REQUIRE(ow->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineReconciled, std::string(kTimelineOnline),
+         "overlay_bounded", "", 0},
+        err));
+    // Tombstone reverts reconciled across [92s, 200s) (does NOT cover utc_ns=90s, DOES cover 95s!).
+    REQUIRE(ow->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineReconciled, kT92, kT200, false, true, 1U, "",
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(ow->CheckpointWal(true, err));
+    ow->Close();
+
+    ConditionsBindingConfig bcfg{};
+    bcfg.db_path = base_db;
+    bcfg.candidate_overlay_paths = {ovl_db};
+    bcfg.spec.defaults.condition_set = kConditionSetLatestReconciled;
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE(ConditionsProvider::Open(bcfg, prov, err));
+    const auto gas_slot = prov->ResolveSlot(GasOperatingState::kTypeId);
+
+    std::shared_ptr<const ConditionsSlice> s90;
+    REQUIRE(prov->AcquireSlice(kT90, s90, err, /*pre_iov_grace_s=*/30.0));
+    REQUIRE(s90->pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+    REQUIRE_THAT(s90->Get<GasOperatingState>(gas_slot)->box_temp_c, WithinAbs(20.0, 1e-9));
+  }
+
+  // P1-3: pre_iov_grace_s > 0 MUST NOT skip overlay put_window when revert_range covers utc_ns!
+  {
+    const std::string base_db = (tmp / "base_r4_p13.cond.db").string();
+    const std::string ovl_db = (tmp / "ovl_r4_p13.cond.db").string();
+    StationMetaRecord sm{};
+    sm.station_id = "r4-p13";
+    sm.db_instance_uuid = "r4-p13-base-uuid-0001";
+    sm.created_utc_ns = 0;
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(base_db, sm, w, err));
+    REQUIRE(w->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, 0, err));
+    REQUIRE(w->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+    REQUIRE(w->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineReconciled, std::string(kTimelineOnline),
+         "overlay_bounded", "", 0},
+        err));
+
+    const std::int64_t kT90 = 90LL * 1'000'000'000LL;
+    const std::int64_t kT102 = 102LL * 1'000'000'000LL;
+    const std::int64_t kT110 = 110LL * 1'000'000'000LL;
+    const std::int64_t kT200 = 200LL * 1'000'000'000LL;
+    std::string sha_on, sha_put;
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->PutPayload(make_gas(20.0), PayloadFormat::kJsonZst, 0, sha_on, err));
+    REQUIRE(w->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineOnline, kT110, std::nullopt, false, false, 1U, sha_on,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(w->CheckpointWal(true, err));
+    w->Close();
+
+    StationMetaRecord om = sm;
+    om.db_instance_uuid = "r4-p13-ovl-uuid-00001";
+    om.deployment_tier = "candidate_overlay";
+    std::unique_ptr<SqliteConditionsStoreV3> ow;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(ovl_db, om, ow, err));
+    REQUIRE(ow->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, 0, err));
+    REQUIRE(ow->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+    REQUIRE(ow->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineReconciled, std::string(kTimelineOnline),
+         "overlay_bounded", "", 0},
+        err));
+    REQUIRE(ow->PutPayload(make_gas(77.0), PayloadFormat::kJsonZst, 0, sha_put, err));
+    REQUIRE(ow->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineReconciled, 0, kT200, false, true, 1U, "",
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(ow->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineReconciled, kT102, kT200, false, false, 1U, sha_put,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(ow->CheckpointWal(true, err));
+    ow->Close();
+
+    ConditionsBindingConfig bcfg{};
+    bcfg.db_path = base_db;
+    bcfg.candidate_overlay_paths = {ovl_db};
+    bcfg.spec.defaults.condition_set = kConditionSetLatestReconciled;
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE(ConditionsProvider::Open(bcfg, prov, err));
+    const auto gas_slot = prov->ResolveSlot(GasOperatingState::kTypeId);
+
+    std::shared_ptr<const ConditionsSlice> s90;
+    REQUIRE(prov->AcquireSlice(kT90, s90, err, /*pre_iov_grace_s=*/30.0));
+    REQUIRE(s90->pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+    REQUIRE(s90->slice_to_ns <= kT102);
+    REQUIRE_THAT(s90->Get<GasOperatingState>(gas_slot)->box_temp_c, WithinAbs(77.0, 1e-9));
+  }
+
+  // P1-4: QuerySwimlanes({}) must include overlay-only types over a planar-only store!
+  {
+    const std::string ovl_db = (tmp / "ovl_r4_p14.cond.db").string();
+    const std::string planar_base = (tmp / "planar_only_r4.cond.db").string();
+
+    StationMetaRecord om{};
+    om.station_id = "r4-p14";
+    om.db_instance_uuid = "r4-p14-ovl-uuid-00001";
+    om.deployment_tier = "candidate_overlay";
+    std::unique_ptr<SqliteConditionsStoreV3> ow;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(ovl_db, om, ow, err));
+    REQUIRE(ow->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, 0, err));
+    REQUIRE(ow->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+    REQUIRE(ow->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineReconciled, std::string(kTimelineOnline),
+         "overlay_bounded", "", 0},
+        err));
+    std::string sha_g;
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(ow->PutPayload(make_gas(31.5), PayloadFormat::kJsonZst, 0, sha_g, err));
+    REQUIRE(ow->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineReconciled, 100LL * 1'000'000'000LL,
+         200LL * 1'000'000'000LL, false, false, 1U, sha_g, std::nullopt, std::nullopt, 0,
+         ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(ow->CheckpointWal(true, err));
+    ow->Close();
+
+    StationMetaRecord psm{};
+    psm.station_id = "r4-p14-planar";
+    psm.db_instance_uuid = "r4-p14-base-uuid-0001";
+    std::unique_ptr<SqliteConditionsStoreV3> pw;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(planar_base, psm, pw, err));
+    const auto geom_codec = ConditionTypeRegistry::Instance().FindCodec(PlanarGeometry::kTypeId);
+    REQUIRE(geom_codec != nullptr);
+    REQUIRE(pw->EnsureTypeRegistered(geom_codec->Traits(), geom_codec->Traits().schema_json, 0, err));
+    pw->Close();
+
+    std::unique_ptr<SqliteConditionsStoreV3> base_u, ovl_u;
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(planar_base, base_u, err));
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(ovl_db, ovl_u, err));
+    std::shared_ptr<const IConditionsStore> base_ro(std::move(base_u));
+    std::shared_ptr<const IConditionsStore> ovl_ro(std::move(ovl_u));
+    ConditionsInspector insp(base_ro);
+    std::vector<SwimlaneSeries> sw;
+    REQUIRE(insp.QuerySwimlanes({}, kConditionSetLatestReconciled, 50LL * 1'000'000'000LL,
+                                250LL * 1'000'000'000LL, 0U, sw, err, ovl_ro));
+    bool saw_gas = false;
+    for (const auto& s : sw) {
+      if (s.condition_type == GasOperatingState::kTypeId && !s.spans.empty()) {
+        saw_gas = true;
+      }
+    }
+    REQUIRE(saw_gas);
+  }
+
+  // P1-5: ConditionsInspector::ExplainAt honors multi-source [conditions.sources] bindings!
+  {
+    const std::string base_db = (tmp / "base_r4_p15.cond.db").string();
+    const std::string aux_db = (tmp / "aux_r4_p15.cond.db").string();
+    const std::int64_t kT0 = 100LL * 1'000'000'000LL;
+
+    StationMetaRecord sm{};
+    sm.station_id = "r4-p15";
+    sm.db_instance_uuid = "r4-p15-base-uuid-0001";
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(base_db, sm, w, err));
+    REQUIRE(w->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, 0, err));
+    REQUIRE(w->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+    std::string sha_g;
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->PutPayload(make_gas(21.0), PayloadFormat::kJsonZst, 0, sha_g, err));
+    REQUIRE(w->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineOnline, kT0, std::nullopt, false, false, 1U, sha_g,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    w->Close();
+
+    StationMetaRecord am = sm;
+    am.db_instance_uuid = "r4-p15-aux-uuid-00001";
+    std::unique_ptr<SqliteConditionsStoreV3> aw;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(aux_db, am, aw, err));
+    REQUIRE(aw->EnsureTypeRegistered(ctx_codec->Traits(), ctx_codec->Traits().schema_json, 0, err));
+    REQUIRE(aw->EnsureTimeline(
+        {StationContext::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+    std::string sha_c;
+    REQUIRE(aw->PutPayload(make_ctx("AUX_SRC"), PayloadFormat::kJsonZst, 0, sha_c, err));
+    REQUIRE(aw->InsertWindow(
+        {StationContext::kTypeId, kTimelineOnline, kT0, std::nullopt, false, false, 1U, sha_c,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    aw->Close();
+
+    ConditionsBindingConfig bcfg{};
+    bcfg.db_path = base_db;
+    bcfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+    bcfg.spec.defaults.source = "base";
+    bcfg.spec.sources["base"] = ConditionsBindingSource{"base", "db", base_db};
+    bcfg.spec.sources["aux"] = ConditionsBindingSource{"aux", "db", aux_db};
+    ConditionsBindingRule ctb{};
+    ctb.condition_type = StationContext::kTypeId;
+    ctb.source_alias = "aux";
+    bcfg.spec.bindings[StationContext::kTypeId] = ctb;
+
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE(ConditionsProvider::Open(bcfg, prov, err));
+    ConditionsReceipt prov_rec{};
+    REQUIRE(prov->ExplainReceipt(kT0, prov_rec, err));
+
+    std::unique_ptr<SqliteConditionsStoreV3> base_u;
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(base_db, base_u, err));
+    std::shared_ptr<const IConditionsStore> base_ro(std::move(base_u));
+    ConditionsInspector insp(base_ro);
+    ConditionsReceipt insp_rec{};
+    REQUIRE(insp.ExplainAt(bcfg, kT0, insp_rec, err));
+
+    std::string got_ctx_sha;
+    for (const auto& e : insp_rec.entries) {
+      if (e.condition_type == StationContext::kTypeId && !e.payload_sha256s.empty()) {
+        got_ctx_sha = e.payload_sha256s[0];
+      }
+    }
+    REQUIRE(got_ctx_sha == sha_c);
+  }
+
+  fs::remove_all(tmp, ec);
+}

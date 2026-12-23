@@ -410,7 +410,7 @@ struct UniformCondCliFlags {
           {"parent_frame_id", "site_metric"},
           {"child_frame_id", "detector_local"},
           {"site_origin_id", detector_model.empty() ? "station" : detector_model},
-          {"position_source", "cli_mount_rotation"},
+          {"position_source", "static_survey"},
           {"t_m", {0.0, 0.0, 0.0}},
           {"q_xyzw",
            {sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy,
