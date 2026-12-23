@@ -448,3 +448,71 @@ hv_state = "on"
       *base_ro, patch_ok, base_dir.string(), (tmp.path / "ovl_ok.db").string(), err,
       /*confine_payload_paths_to_base_dir=*/true));
 }
+
+TEST_CASE("P1-1: EnsureOverlayTimelineCoW preserves Lamport logical_seq precedence over valid_from_ns",
+          "[v3][editor][cow][p1_1]") {
+  TempDirGuard tmp("v3_editor_cow_lamport");
+  const std::string pkg_dir =
+      (std::filesystem::path(MUON_CORE_CONFIGS_DIR) / "conditions" / "shentie").string();
+  const std::string db_path = (tmp.path / "cow_lamport.cond.db").string();
+  std::string err;
+  REQUIRE(ConditionsEditor::InitStore(db_path, pkg_dir, "shentie-cow", "tester", err));
+
+  std::unique_ptr<SqliteConditionsStoreV3> writer;
+  REQUIRE(SqliteConditionsStoreV3::OpenWriter(db_path, writer, err));
+
+  const auto gas_codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+  REQUIRE(gas_codec != nullptr);
+  ConditionMeta meta{};
+  meta.author = "tester";
+  meta.created_utc = "2026-12-22T08:00:00Z";
+  meta.detector_model = "shentie";
+  meta.pedigree = "CALIBRATED";
+
+  GasOperatingState g_on{};
+  g_on.box_temp_c = 20.0;
+  g_on.chamber_mesh_hv_v = {880.0, 880.0, 880.0};
+  g_on.chamber_mesh_current_na = {10.0, 10.0, 10.0};
+  g_on.hv_state = "on";
+  ConditionDocument doc_on;
+  REQUIRE(gas_codec->Decompile(&g_on, meta, doc_on, err));
+
+  GasOperatingState g_rec = g_on;
+  g_rec.box_temp_c = 99.0;
+  ConditionDocument doc_rec;
+  REQUIRE(gas_codec->Decompile(&g_rec, meta, doc_rec, err));
+
+  const std::int64_t kT50 = 50LL * 1'000'000'000LL;
+  const std::int64_t kT100 = 100LL * 1'000'000'000LL;
+  const std::int64_t kT125 = 125LL * 1'000'000'000LL;
+  const std::int64_t kT150 = 150LL * 1'000'000'000LL;
+  const std::int64_t kT200 = 200LL * 1'000'000'000LL;
+
+  std::string sha_on;
+  std::uint64_t oseq_on = 0U;
+  REQUIRE(writer->AppendStreamWindow(
+      GasOperatingState::kTypeId, doc_on, 0, 0, 0, ClockQuality::kOfflineAuthored, 1U, sha_on,
+      oseq_on, err));
+
+  // Older PutWindow starting LATER ([100s, 200s)), followed by newer RevertRange starting EARLIER ([50s, 150s)).
+  REQUIRE(ConditionsEditor::PutWindow(
+      *writer, GasOperatingState::kTypeId, kTimelineReconciled, kT100, kT200, doc_rec, 1U,
+      "tester", "bad window", err));
+  REQUIRE(ConditionsEditor::RevertRange(
+      *writer, GasOperatingState::kTypeId, kTimelineReconciled, kT50, kT150, "tester",
+      "revert overlapping start", err));
+
+  std::optional<EffectiveWindow> ew_src;
+  REQUIRE(writer->Resolve(GasOperatingState::kTypeId, kTimelineReconciled, false, kT125, ew_src, err));
+  REQUIRE(ew_src.has_value());
+  REQUIRE(ew_src->payload_sha256 == sha_on);
+
+  // Branch study_cow from reconciled -> must preserve logical_seq precedence (revert > put)!
+  REQUIRE(ConditionsEditor::BranchTimeline(
+      *writer, GasOperatingState::kTypeId, "study_cow", kTimelineReconciled, 1000LL, err));
+
+  std::optional<EffectiveWindow> ew_cow;
+  REQUIRE(writer->Resolve(GasOperatingState::kTypeId, "study_cow", false, kT125, ew_cow, err));
+  REQUIRE(ew_cow.has_value());
+  REQUIRE(ew_cow->payload_sha256 == sha_on);
+}

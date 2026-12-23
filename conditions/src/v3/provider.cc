@@ -847,12 +847,98 @@ struct ConditionsProvider::Impl {
         continue;
       }
 
+      // Shared pre-IOV grace forward-clamp helper (respects locked cond_set_cuts & tombstones;
+      // works for both step_hold and bracketed_interp).
+      auto find_grace_forward_window = [&](const IConditionsStore& st,
+                                           const std::string& st_target,
+                                           bool st_is_set,
+                                           std::optional<EffectiveWindow>& win_out) {
+        win_out.reset();
+        if (pre_iov_grace_s <= 0.0) {
+          return;
+        }
+        const std::int64_t grace_ns =
+            static_cast<std::int64_t>(std::llround(pre_iov_grace_s * 1e9));
+        std::string tl_to_scan = st_target;
+        std::optional<std::string> parent_to_scan;
+        ConditionSetRecord cs{};
+        const std::map<std::string, std::uint64_t>* cut_ptr = nullptr;
+        if (st_is_set) {
+          std::string cs_err;
+          if (st.GetConditionSet(st_target, cs, cs_err)) {
+            if (cs.locked) {
+              cut_ptr = &cs.cuts;
+            }
+            const auto mit = cs.members.find(ctype);
+            if (mit == cs.members.end()) {
+              return;
+            }
+            tl_to_scan = mit->second;
+          } else if (st_target == kConditionSetLiveOnline) {
+            tl_to_scan = kTimelineOnline;
+          } else if (st_target == kConditionSetLatestReconciled) {
+            tl_to_scan = kTimelineReconciled;
+          }
+        }
+        std::vector<TimelineRecord> tls;
+        std::string tl_err;
+        if (st.ListTimelines(ctype, tls, tl_err)) {
+          for (const auto& t : tls) {
+            if (t.timeline == tl_to_scan && t.parent_timeline.has_value()) {
+              parent_to_scan = t.parent_timeline;
+              break;
+            }
+          }
+        }
+        if (!parent_to_scan.has_value() && st_is_set &&
+            st_target == kConditionSetLatestReconciled &&
+            tl_to_scan != kTimelineOnline) {
+          parent_to_scan = std::string(kTimelineOnline);
+        }
+
+        std::vector<std::int64_t> cand_ts;
+        auto collect_cand_ts = [&](const std::string& tl_name) {
+          std::vector<EffectiveWindow> fwd;
+          std::string lerr;
+          if (st.ListWindowsInRange(ctype, tl_name, utc_ns, utc_ns + grace_ns + 1, cut_ptr,
+                                    fwd, lerr)) {
+            for (const auto& w : fwd) {
+              const std::int64_t wf = std::max(w.from_ns, w.raw_valid_from_ns);
+              if (wf > utc_ns && wf <= utc_ns + grace_ns) {
+                cand_ts.push_back(wf);
+              }
+              if (w.raw_valid_to_ns.has_value() && *w.raw_valid_to_ns > utc_ns &&
+                  *w.raw_valid_to_ns <= utc_ns + grace_ns) {
+                cand_ts.push_back(*w.raw_valid_to_ns);
+              }
+            }
+          }
+        };
+        collect_cand_ts(tl_to_scan);
+        if (parent_to_scan.has_value() && *parent_to_scan != tl_to_scan) {
+          collect_cand_ts(*parent_to_scan);
+        }
+        std::sort(cand_ts.begin(), cand_ts.end());
+        cand_ts.erase(std::unique(cand_ts.begin(), cand_ts.end()), cand_ts.end());
+
+        for (std::int64_t t_cand : cand_ts) {
+          std::optional<EffectiveWindow> cand_win;
+          std::string rerr;
+          if (st.Resolve(ctype, st_target, st_is_set, t_cand, cand_win, rerr) &&
+              cand_win.has_value() && !cand_win->payload_sha256.empty()) {
+            win_out = std::move(cand_win);
+            return;
+          }
+        }
+      };
+
       // Helper to resolve from a store (either Tier P2 overlay or Tier P1 base).
       auto try_resolve_store = [&](const IConditionsStore& st, AuthorityStatus auth,
                                    const std::string& st_target, bool st_is_set,
-                                   bool& resolved_out) -> bool {
+                                   bool allow_grace, bool& resolved_out) -> bool {
         resolved_out = false;
-        if (eval_mode == ConditionsEvalMode::kBracketedInterp && codec->Traits().supports_interp) {
+        if (eval_mode == ConditionsEvalMode::kBracketedInterp && codec->Traits().supports_interp &&
+            !allow_grace) {
           std::optional<BracketedWindows> bw;
           if (!st.ResolveBracketed(ctype, st_target, st_is_set, utc_ns, max_gap_ns, bw,
                                    error_out)) {
@@ -900,96 +986,20 @@ struct ConditionsProvider::Impl {
           return true;
         }
 
-        // step_hold resolution
+        // step_hold exact or grace forward-clamped (covers both step_hold & bracketed_interp when allow_grace=true)
         std::optional<EffectiveWindow> win;
-        if (!st.Resolve(ctype, st_target, st_is_set, utc_ns, win, error_out)) {
-          return false;
-        }
-        if (!win.has_value() && pre_iov_grace_s > 0.0) {
-          const std::int64_t grace_ns =
-              static_cast<std::int64_t>(std::llround(pre_iov_grace_s * 1e9));
-          // CS-03: Respect locked ConditionSet vector cuts AND never return tombstones.
-          std::string tl_to_scan = st_target;
-          std::optional<std::string> parent_to_scan;
-          ConditionSetRecord cs{};
-          const std::map<std::string, std::uint64_t>* cut_ptr = nullptr;
-          bool cs_missing_member = false;
-          if (st_is_set) {
-            std::string cs_err;
-            if (st.GetConditionSet(st_target, cs, cs_err)) {
-              if (cs.locked) {
-                cut_ptr = &cs.cuts;
-              }
-              const auto mit = cs.members.find(ctype);
-              if (mit != cs.members.end()) {
-                tl_to_scan = mit->second;
-              } else {
-                cs_missing_member = true;
-              }
-            } else if (st_target == kConditionSetLiveOnline) {
-              tl_to_scan = kTimelineOnline;
-            } else if (st_target == kConditionSetLatestReconciled) {
-              tl_to_scan = kTimelineReconciled;
-            }
+        if (!allow_grace) {
+          if (!st.Resolve(ctype, st_target, st_is_set, utc_ns, win, error_out)) {
+            return false;
           }
-          if (!cs_missing_member) {
-            std::vector<TimelineRecord> tls;
-            std::string tl_err;
-            if (st.ListTimelines(ctype, tls, tl_err)) {
-              for (const auto& t : tls) {
-                if (t.timeline == tl_to_scan && t.parent_timeline.has_value()) {
-                  parent_to_scan = t.parent_timeline;
-                  break;
-                }
-              }
-            }
-            if (!parent_to_scan.has_value() && st_is_set &&
-                st_target == kConditionSetLatestReconciled &&
-                tl_to_scan != kTimelineOnline) {
-              parent_to_scan = std::string(kTimelineOnline);
-            }
-
-            std::vector<std::int64_t> cand_ts;
-            auto collect_cand_ts = [&](const std::string& tl_name) {
-              std::vector<EffectiveWindow> fwd;
-              std::string lerr;
-              if (st.ListWindowsInRange(ctype, tl_name, utc_ns, utc_ns + grace_ns + 1, cut_ptr,
-                                        fwd, lerr)) {
-                for (const auto& w : fwd) {
-                  const std::int64_t wf = std::max(w.from_ns, w.raw_valid_from_ns);
-                  if (wf > utc_ns && wf <= utc_ns + grace_ns) {
-                    cand_ts.push_back(wf);
-                  }
-                  if (w.raw_valid_to_ns.has_value() && *w.raw_valid_to_ns > utc_ns &&
-                      *w.raw_valid_to_ns <= utc_ns + grace_ns) {
-                    cand_ts.push_back(*w.raw_valid_to_ns);
-                  }
-                }
-              }
-            };
-            collect_cand_ts(tl_to_scan);
-            if (parent_to_scan.has_value() && *parent_to_scan != tl_to_scan) {
-              collect_cand_ts(*parent_to_scan);
-            }
-            std::sort(cand_ts.begin(), cand_ts.end());
-            cand_ts.erase(std::unique(cand_ts.begin(), cand_ts.end()), cand_ts.end());
-
-            for (std::int64_t t_cand : cand_ts) {
-              std::optional<EffectiveWindow> cand_win;
-              std::string rerr;
-              if (st.Resolve(ctype, st_target, st_is_set, t_cand, cand_win, rerr) &&
-                  cand_win.has_value() && !cand_win->payload_sha256.empty()) {
-                win = std::move(cand_win);
-                slice->pre_iov_clamp_status = PreIovClampStatus::kClampedForward;
-                slice->receipt.pre_iov_clamp_status = PreIovClampStatus::kClampedForward;
-                slice->slice_from_ns = std::max(slice->slice_from_ns, utc_ns);
-                // Cap clamped slice strictly before win->from_ns so in-IOV queries at t >= win->from_ns
-                // never reuse a CLAMPED_FORWARD cached slice.
-                slice->slice_to_ns = std::min(slice->slice_to_ns, win->from_ns);
-                max_clamped_target_from_ns = std::max(max_clamped_target_from_ns, win->from_ns);
-                break;
-              }
-            }
+        } else {
+          find_grace_forward_window(st, st_target, st_is_set, win);
+          if (win.has_value()) {
+            slice->pre_iov_clamp_status = PreIovClampStatus::kClampedForward;
+            slice->receipt.pre_iov_clamp_status = PreIovClampStatus::kClampedForward;
+            slice->slice_from_ns = std::max(slice->slice_from_ns, utc_ns);
+            slice->slice_to_ns = std::min(slice->slice_to_ns, win->from_ns);
+            max_clamped_target_from_ns = std::max(max_clamped_target_from_ns, win->from_ns);
           }
         }
         if (!win.has_value()) {
@@ -1064,6 +1074,13 @@ struct ConditionsProvider::Impl {
                 p1_target = parent_tl.value_or(std::string(kTimelineOnline));
                 p1_is_set = false;
               }
+            } else {
+              // P2-1: Partial overlay ConditionSet omitting `ctype` falls back to `reconciled`,
+              // matching ConditionsInspector::QuerySwimlanes.
+              ovl_fallback_tl = kTimelineReconciled;
+              ovl_fallback_is_set = false;
+              p1_target = kTimelineReconciled;
+              p1_is_set = false;
             }
           }
         }
@@ -1175,26 +1192,33 @@ struct ConditionsProvider::Impl {
         }
       };
 
-      bool resolved = false;
-      bool reverted_to_parent = false;
-      // Tier P2: Sparse Candidate Overlays (later entry has higher precedence).
-      std::size_t winning_or_reverted_rev_idx = overlay_stores.size();
-      std::size_t rev_idx = 0U;
-      for (auto oit_s = overlay_stores.rbegin(); oit_s != overlay_stores.rend(); ++oit_s, ++rev_idx) {
-        if (!*oit_s) continue;
-        std::string st_target = target_name;
-        bool st_is_set = is_set;
+      auto effective_ovl_target = [&](const IConditionsStore& ovl, std::string& st_target,
+                                      bool& st_is_set) {
+        st_target = target_name;
+        st_is_set = is_set;
         if (is_set && target_name != kConditionSetLiveOnline &&
             target_name != kConditionSetLatestReconciled) {
           ConditionSetRecord dummy_cs{};
           std::string ignore_err;
-          if (!(*oit_s)->GetConditionSet(target_name, dummy_cs, ignore_err)) {
+          if (!ovl.GetConditionSet(target_name, dummy_cs, ignore_err)) {
             st_target = ovl_fallback_tl;
             st_is_set = ovl_fallback_is_set;
           }
         }
+      };
+
+      bool resolved = false;
+      bool reverted_to_parent = false;
+      // Pass 1 (P1-2): Strict in-IOV resolution across Tier P2 overlays -> Tier P1 base first.
+      std::size_t winning_or_reverted_rev_idx = overlay_stores.size();
+      std::size_t rev_idx = 0U;
+      for (auto oit_s = overlay_stores.rbegin(); oit_s != overlay_stores.rend(); ++oit_s, ++rev_idx) {
+        if (!*oit_s) continue;
+        std::string st_target;
+        bool st_is_set = is_set;
+        effective_ovl_target(**oit_s, st_target, st_is_set);
         if (!try_resolve_store(**oit_s, AuthorityStatus::kCandidateOverlay, st_target, st_is_set,
-                               resolved)) {
+                               /*allow_grace=*/false, resolved)) {
           return false;
         }
         if (resolved) {
@@ -1225,34 +1249,61 @@ struct ConditionsProvider::Impl {
         for (auto oit_s = overlay_stores.rbegin();
              oit_s != overlay_stores.rend() && k < winning_or_reverted_rev_idx; ++oit_s, ++k) {
           if (!*oit_s) continue;
-          std::string st_target = target_name;
+          std::string st_target;
           bool st_is_set = is_set;
-          if (is_set && target_name != kConditionSetLiveOnline &&
-              target_name != kConditionSetLatestReconciled) {
-            ConditionSetRecord dummy_cs{};
-            std::string ignore_err;
-            if (!(*oit_s)->GetConditionSet(target_name, dummy_cs, ignore_err)) {
-              st_target = ovl_fallback_tl;
-              st_is_set = ovl_fallback_is_set;
-            }
-          }
+          effective_ovl_target(**oit_s, st_target, st_is_set);
           clamp_against_overlay_bounds(**oit_s, st_target, st_is_set);
         }
       }
       if (resolved) {
         continue;
       }
-      (void)reverted_to_parent;
 
-      // Tier P1: Base Store
+      // Tier P1 strict in-IOV check
       if (p1_store) {
         if (!try_resolve_store(*p1_store, AuthorityStatus::kAuthoritativeStore, p1_target,
-                               p1_is_set, resolved)) {
+                               p1_is_set, /*allow_grace=*/false, resolved)) {
           return false;
         }
         if (resolved) {
           slice->receipt.entries.push_back(std::move(entry));
           continue;
+        }
+      }
+
+      // Pass 2 (P1-2 & P1-3): Only if NO store matched strictly in-IOV, apply pre_iov_grace_s
+      // across Tier P2 overlays -> Tier P1 base (under both step_hold & bracketed_interp).
+      if (!resolved && pre_iov_grace_s > 0.0) {
+        if (!reverted_to_parent) {
+          for (auto oit_s = overlay_stores.rbegin(); oit_s != overlay_stores.rend(); ++oit_s) {
+            if (!*oit_s) continue;
+            std::string st_target;
+            bool st_is_set = is_set;
+            effective_ovl_target(**oit_s, st_target, st_is_set);
+            if (!try_resolve_store(**oit_s, AuthorityStatus::kCandidateOverlay, st_target,
+                                   st_is_set, /*allow_grace=*/true, resolved)) {
+              return false;
+            }
+            if (resolved) {
+              slice->receipt.reproducible_grade = false;
+              query_base_for_overridden();
+              slice->receipt.entries.push_back(std::move(entry));
+              break;
+            }
+          }
+          if (resolved) {
+            continue;
+          }
+        }
+        if (p1_store) {
+          if (!try_resolve_store(*p1_store, AuthorityStatus::kAuthoritativeStore, p1_target,
+                                 p1_is_set, /*allow_grace=*/true, resolved)) {
+            return false;
+          }
+          if (resolved) {
+            slice->receipt.entries.push_back(std::move(entry));
+            continue;
+          }
         }
       }
 

@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -361,6 +362,13 @@ bool EnsureOverlayTimelineCoW(SqliteConditionsStoreV3& target_store,
     std::string lerr;
     if (copy_source->ListWindowsInRange(condition_type, copy_from_timeline, 0,
                                         kOpenEndedValidToNs, nullptr, src_windows, lerr)) {
+      std::stable_sort(src_windows.begin(), src_windows.end(),
+                       [](const EffectiveWindow& a, const EffectiveWindow& b) {
+                         return std::tie(a.logical_seq, a.origin_db_uuid, a.origin_seq,
+                                         a.raw_valid_from_ns) <
+                                std::tie(b.logical_seq, b.origin_db_uuid, b.origin_seq,
+                                         b.raw_valid_from_ns);
+                       });
       for (const auto& w : src_windows) {
         WindowInsertSpec ins{};
         ins.condition_type = std::string(condition_type);
