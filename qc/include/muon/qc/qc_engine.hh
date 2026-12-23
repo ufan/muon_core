@@ -77,6 +77,7 @@ class QcEngine {
   muon::edm::BatchSchema schema_{};
   bool configured_{false};
   std::shared_ptr<const muon::conditions::v3::ConditionsSlice> initial_slice_{};
+  std::shared_ptr<const muon::conditions::v3::ConditionsSlice> latest_slice_{};
   std::shared_ptr<const muon::conditions::v3::PlanarEffectiveGeometry> eff_geom_{};
   std::unique_ptr<muon::conditions::v3::IAcceptanceModel> acceptance_model_{};
   std::vector<muon::conditions::v3::ExposureEpochSummary> epochs_{};

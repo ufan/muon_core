@@ -1097,4 +1097,26 @@ TEST_CASE("Round 12 P1-1: AttachAndMergeBundle rejects cross-station, anti-rollb
     INFO("ignore_anti_rollback=true err=" << err);
     REQUIRE(w->AttachAndMergeBundle(p_rb, err, true));
   }
+
+  // (h) Round 13 P1-1: bundle_seq == 0 and missing cond_bundle_meta MUST both be rejected
+  //     against last_applied_bundle_seq > 0 when ignore_anti_rollback == false,
+  //     while ignore_anti_rollback == true still permits explicit recovery/merge.
+  {
+    BundleMetaRecord bm0{};
+    bm0.bundle_seq = 0U;
+    bm0.target_station_id = "ST-1";
+    bm0.activation_policy = "auto";
+    const std::string p_seq0 =
+        make_bundle_file("bad_seq0.db", "ST-1", "st1-seq0-uuid-000009", 26.0, bm0);
+    REQUIRE_FALSE(w->AttachAndMergeBundle(p_seq0, err, false));
+
+    const std::string p_nobmeta_st1 =
+        make_bundle_file("bad_nobmeta_st1.db", "ST-1", "st1-nobm-uuid-000010", 27.0, std::nullopt);
+    REQUIRE_FALSE(w->AttachAndMergeBundle(p_nobmeta_st1, err, false));
+
+    INFO("ignore_anti_rollback=true on seq=0 err=" << err);
+    REQUIRE(w->AttachAndMergeBundle(p_seq0, err, true));
+    INFO("ignore_anti_rollback=true on missing bundle_meta err=" << err);
+    REQUIRE(w->AttachAndMergeBundle(p_nobmeta_st1, err, true));
+  }
 }

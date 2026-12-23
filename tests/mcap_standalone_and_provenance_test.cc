@@ -808,6 +808,93 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
     const auto j_ovr = nlohmann::json::parse(out_ovr);
     REQUIRE(j_ovr["entries"][0]["condition_set_or_timeline"] == "LATEST_RECONCILED");
     REQUIRE(j_ovr["entries"][0]["eval_mode"] == "step_hold");
+
+    // 11. Round 13 P2-2: `conditions inspect --bind` supplies db_path, defaults, and per-type
+    //     source resolution for --timeline, --log, and --explain even when --db is omitted.
+    const std::string r13_aux_db = scratch + "/r13_aux.cond.db";
+    {
+      const auto ctx_codec =
+          v3::ConditionTypeRegistry::Instance().FindCodec(v3::StationContext::kTypeId);
+      REQUIRE(ctx_codec != nullptr);
+      v3::StationContext ctx{};
+      ctx.noise_level = "quiet";
+      ctx.motion_state = "stationary";
+      ctx.regime_label = "R13_AUX_CTX";
+      ctx.origin_tier = "commissioned";
+      v3::ConditionDocument cdoc;
+      REQUIRE(ctx_codec->Decompile(&ctx, m, cdoc, err));
+      v3::StationMetaRecord am{};
+      am.station_id = "r13-aux-station";
+      am.db_instance_uuid = "r13-aux-inspect-uuid-001";
+      std::unique_ptr<v3::SqliteConditionsStoreV3> aw;
+      REQUIRE(v3::SqliteConditionsStoreV3::CreateEmptyWriter(r13_aux_db, am, aw, err));
+      REQUIRE(aw->EnsureTypeRegistered(ctx_codec->Traits(), ctx_codec->Traits().schema_json, 0,
+                                       err));
+      REQUIRE(aw->EnsureTimeline(
+          {v3::StationContext::kTypeId, v3::kTimelineOnline, std::nullopt, "since_stream", "", 0},
+          err));
+      std::string csha;
+      REQUIRE(aw->PutPayload(cdoc, v3::PayloadFormat::kJsonZst, 0, csha, err));
+      REQUIRE(aw->InsertWindow(
+          {v3::StationContext::kTypeId, v3::kTimelineOnline, 0, std::nullopt, false, false, 1U,
+           csha, std::nullopt, std::nullopt, 0, v3::ClockQuality::kOfflineAuthored, 0, "", "",
+           "t", "{}"},
+          os, ls, err));
+      aw->Close();
+    }
+    const std::string bind_r13 = scratch + "/bind_r13_full.toml";
+    {
+      std::ofstream bf(bind_r13);
+      bf << "[conditions.sources.base]\ndb = \"" << r11_db << "\"\n"
+         << "[conditions.sources.aux]\ndb = \"" << r13_aux_db << "\"\n"
+         << "[conditions.defaults]\nsource = \"base\"\nset = \"LIVE_ONLINE\"\n"
+         << "eval_mode = \"bracketed_interp\"\n"
+         << "[conditions.bindings.\"station.context\"]\n"
+         << "source = \"aux\"\nset = \"LIVE_ONLINE\"\n";
+    }
+
+    // --timeline without --db uses --bind sources, defaults.set, and per-type source ("aux")
+    std::string out_tl;
+    const int rc_tl = run_cmd(std::string(MUON_PIPE_BIN) + " conditions inspect --bind \"" +
+                                  bind_r13 + "\" --timeline --from-utc 0 --to-utc 2000000000",
+                              out_tl);
+    INFO("r13 --timeline stdout:\n" << out_tl);
+    REQUIRE(rc_tl == 0);
+    const auto j_tl = nlohmann::json::parse(out_tl);
+    REQUIRE(j_tl["condition_set"] == "LIVE_ONLINE");
+    bool saw_gas = false;
+    bool saw_ctx = false;
+    for (const auto& s : j_tl["series"]) {
+      if (s["condition_type"] == "gas.operating_state" && !s["spans"].empty()) saw_gas = true;
+      if (s["condition_type"] == "station.context" && !s["spans"].empty()) saw_ctx = true;
+    }
+    REQUIRE(saw_gas);
+    REQUIRE(saw_ctx);
+
+    // --log without --db succeeds via --bind
+    std::string out_log;
+    const int rc_log =
+        run_cmd(std::string(MUON_PIPE_BIN) + " conditions inspect --bind \"" + bind_r13 + "\" --log",
+                out_log);
+    INFO("r13 --log stdout:\n" << out_log);
+    REQUIRE(rc_log == 0);
+    REQUIRE(nlohmann::json::parse(out_log).value("ok", false));
+
+    // --explain without --db succeeds via --bind
+    std::string out_exp13;
+    const int rc_exp13 = run_cmd(std::string(MUON_PIPE_BIN) + " conditions inspect --bind \"" +
+                                     bind_r13 + "\" --explain --at-utc 1000000000",
+                                 out_exp13);
+    INFO("r13 --explain stdout:\n" << out_exp13);
+    REQUIRE(rc_exp13 == 0);
+    const auto j_exp13 = nlohmann::json::parse(out_exp13);
+    bool exp_saw_ctx_aux = false;
+    for (const auto& e : j_exp13["entries"]) {
+      if (e["condition_type"] == "station.context" && e["source_target"] == r13_aux_db) {
+        exp_saw_ctx_aux = true;
+      }
+    }
+    REQUIRE(exp_saw_ctx_aux);
   }
 
   std::error_code ec;

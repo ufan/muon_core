@@ -174,6 +174,7 @@ bool QcEngine::Configure(const QcProfile& profile,
   schema_ = schema;
   configured_ = false;
   initial_slice_ = conds.initial_slice;
+  latest_slice_ = initial_slice_;
   eff_geom_ = initial_slice_
                   ? initial_slice_->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
                   : nullptr;
@@ -295,7 +296,9 @@ void QcEngine::Observe(const muon::edm::BatchFrame& frame) {
 
   auto frame_slice = std::static_pointer_cast<const muon::conditions::v3::ConditionsSlice>(
       frame.conditions_slice_opaque());
-  if (!frame_slice) {
+  if (frame_slice) {
+    latest_slice_ = frame_slice;
+  } else {
     frame_slice = initial_slice_;
   }
   if (frame_slice) {
@@ -377,7 +380,7 @@ QcReport QcEngine::BuildReport() const {
   report.tracks_total = total_tracks_;
   report.exposure_epochs = epochs_;
 
-  const auto* slice = initial_slice_.get();
+  const auto* slice = latest_slice_ ? latest_slice_.get() : initial_slice_.get();
   const auto* eg = eff_geom_.get();
   if (eg != nullptr && !eg->chambers.empty()) {
     double min_wx = std::numeric_limits<double>::max();
@@ -465,6 +468,10 @@ QcReport QcEngine::BuildReport() const {
 
 void QcEngine::Reset() {
   std::lock_guard<std::mutex> lk(mu_);
+  latest_slice_ = initial_slice_;
+  eff_geom_ = initial_slice_
+                  ? initial_slice_->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                  : nullptr;
   total_events_ = 0U;
   total_clusters_ = 0U;
   total_tracks_ = 0U;

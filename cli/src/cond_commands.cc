@@ -1,5 +1,6 @@
 #include "cond_commands.hh"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -240,8 +242,7 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
   auto insp_o = std::make_shared<InspectOpts>();
   auto* sub_insp = cmd_cond->add_subcommand(
       "inspect", "Read-only inspection: metadata, --timeline swimlanes, --log promotions, --explain at UTC");
-  sub_insp->add_option("--db", insp_o->db_path, "Conditions SQLite DB path (opened READONLY)")
-      ->required();
+  sub_insp->add_option("--db", insp_o->db_path, "Conditions SQLite DB path (opened READONLY)");
   sub_insp->add_option("--overlay", insp_o->overlays, "Candidate overlay SQLite DB (repeatable)");
   sub_insp->add_option("--bind", insp_o->bind_file, "Optional conditions binding TOML");
   CLI::Option* opt_insp_set =
@@ -262,15 +263,159 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
   sub_insp->add_option("--type", insp_o->types, "Filter condition types (repeatable)");
   sub_insp->callback([insp_o, opt_insp_set, opt_insp_eval]() {
     std::string err;
-    std::unique_ptr<v3::SqliteConditionsStoreV3> raw_base;
-    if (!v3::SqliteConditionsStoreV3::OpenReadOnly(insp_o->db_path, raw_base, err)) {
-      std::cerr << "conditions inspect error: " << err << "\n";
-      std::exit(1);
+    v3::ConditionsBindingConfig cfg{};
+    if (!insp_o->bind_file.empty()) {
+      if (!v3::ParseConditionsBindingTomlFile(insp_o->bind_file, cfg, err)) {
+        std::cerr << "conditions inspect bind error: " << err << "\n";
+        std::exit(1);
+      }
     }
-    std::shared_ptr<const v3::IConditionsStore> base(std::move(raw_base));
+    if (!insp_o->db_path.empty()) {
+      cfg.db_path = insp_o->db_path;
+      cfg.package_dir.reset();
+    }
+    if (!insp_o->overlays.empty()) {
+      cfg.candidate_overlay_paths.insert(
+          cfg.candidate_overlay_paths.end(), insp_o->overlays.begin(), insp_o->overlays.end());
+    }
+    cfg.cli_overrides = insp_o->overrides;
+    if (opt_insp_set->count() > 0U || cfg.spec.defaults.condition_set.empty()) {
+      cfg.spec.defaults.condition_set = insp_o->condition_set;
+    }
+    if (opt_insp_eval->count() > 0U) {
+      v3::ConditionsEvalMode em = v3::ConditionsEvalMode::kStepHold;
+      if (!v3::ParseConditionsEvalMode(insp_o->eval_mode, em)) {
+        std::cerr << "conditions inspect invalid --eval-mode: " << insp_o->eval_mode << "\n";
+        std::exit(1);
+      }
+      cfg.spec.defaults.eval_mode = em;
+    }
+    if (insp_o->allow_synthetic) {
+      cfg.spec.defaults.missing_policy = v3::MissingPolicy::kAllowSyntheticDefaults;
+    }
+
+    auto open_pkg_mem = [&](const std::string& pkg_dir,
+                            std::shared_ptr<const v3::IConditionsStore>& out_store,
+                            std::string& oerr) -> bool {
+      std::vector<v3::ConditionDocument> docs;
+      if (!v3::BaselineGenerator::ExpandPlanarPackage(pkg_dir, docs, oerr)) return false;
+      v3::StationMetaRecord sm{};
+      sm.station_id = cfg.station_id.empty() ? "package_station" : cfg.station_id;
+      sm.db_instance_uuid = "00000000-0000-4000-8000-000000000001";
+      sm.deployment_tier = "standalone";
+      sm.created_utc_ns = 1;
+      std::unique_ptr<v3::SqliteConditionsStoreV3> w;
+      if (!v3::SqliteConditionsStoreV3::CreateInMemoryWriter(sm, w, oerr)) return false;
+      v3::ConditionSetRecord cs_live{};
+      cs_live.condition_set = v3::kConditionSetLiveOnline;
+      cs_live.created_utc_ns = 1;
+      cs_live.author = "package";
+      v3::ConditionSetRecord cs_rec{};
+      cs_rec.condition_set = v3::kConditionSetLatestReconciled;
+      cs_rec.created_utc_ns = 1;
+      cs_rec.author = "package";
+      for (const auto& doc : docs) {
+        const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec(doc.condition_type());
+        if (!codec) {
+          oerr = "package contains unregistered condition_type '" + doc.condition_type() + "'";
+          return false;
+        }
+        if (!w->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, 1, oerr)) {
+          return false;
+        }
+        v3::TimelineRecord tl{};
+        tl.condition_type = doc.condition_type();
+        tl.timeline = v3::kTimelineOnline;
+        tl.timeline_policy = "since_stream";
+        tl.created_utc_ns = 1;
+        if (!w->EnsureTimeline(tl, oerr)) return false;
+        const v3::PayloadFormat fmt = (doc.repr_kind() == v3::ConditionReprKind::kArrowTable)
+                                          ? v3::PayloadFormat::kArrowZst
+                                          : v3::PayloadFormat::kJsonZst;
+        std::string sha;
+        if (!w->PutPayload(doc, fmt, 1, sha, oerr)) return false;
+        v3::WindowInsertSpec ws{};
+        ws.condition_type = doc.condition_type();
+        ws.timeline = v3::kTimelineOnline;
+        ws.valid_from_ns = 0;
+        ws.is_epoch_promotion = true;
+        ws.epoch_id = 1U;
+        ws.payload_sha256 = sha;
+        ws.clock_quality = v3::ClockQuality::kOfflineAuthored;
+        ws.committed_utc_ns = 1;
+        ws.author = "package";
+        std::uint64_t os = 0, ls = 0;
+        if (!w->InsertWindow(ws, os, ls, oerr)) return false;
+        cs_live.members[doc.condition_type()] = v3::kTimelineOnline;
+        cs_rec.members[doc.condition_type()] = v3::kTimelineOnline;
+      }
+      if (!w->UpsertConditionSet(cs_live, false, oerr) ||
+          !w->UpsertConditionSet(cs_rec, false, oerr)) {
+        return false;
+      }
+      out_store = std::shared_ptr<const v3::IConditionsStore>(std::move(w));
+      return true;
+    };
+
+    std::shared_ptr<const v3::IConditionsStore> base;
+    if (cfg.db_path.has_value() && !cfg.db_path->empty()) {
+      std::unique_ptr<v3::SqliteConditionsStoreV3> raw_base;
+      if (!v3::SqliteConditionsStoreV3::OpenReadOnly(*cfg.db_path, raw_base, err)) {
+        std::cerr << "conditions inspect error: " << err << "\n";
+        std::exit(1);
+      }
+      base = std::shared_ptr<const v3::IConditionsStore>(std::move(raw_base));
+    }
+
+    std::map<std::string, std::shared_ptr<const v3::IConditionsStore>> source_stores;
+    auto is_eff_default = [&](const std::string& alias) -> bool {
+      if (!cfg.spec.defaults.source.empty()) return alias == cfg.spec.defaults.source;
+      return cfg.spec.sources.size() <= 1U && alias == "base";
+    };
+    for (const auto& kv : cfg.spec.sources) {
+      const auto& src = kv.second;
+      const bool matches_explicit_base =
+          src.path.empty() ||
+          (cfg.db_path.has_value() && !cfg.db_path->empty() && src.path == *cfg.db_path);
+      if (base != nullptr && is_eff_default(src.alias) && matches_explicit_base) {
+        source_stores[src.alias] = base;
+        continue;
+      }
+      std::shared_ptr<const v3::IConditionsStore> s;
+      if (src.kind == "db") {
+        std::unique_ptr<v3::SqliteConditionsStoreV3> rs;
+        if (!v3::SqliteConditionsStoreV3::OpenReadOnly(src.path, rs, err)) {
+          std::cerr << "conditions inspect source error: " << err << "\n";
+          std::exit(1);
+        }
+        s = std::shared_ptr<const v3::IConditionsStore>(std::move(rs));
+        source_stores[src.alias] = s;
+      } else if (src.kind == "package") {
+        if (!open_pkg_mem(src.path, s, err)) {
+          std::cerr << "conditions inspect source package error: " << err << "\n";
+          std::exit(1);
+        }
+        source_stores[src.alias] = s;
+      }
+      if (!base && (cfg.spec.defaults.source == src.alias ||
+                    (cfg.spec.defaults.source.empty() && cfg.spec.sources.size() == 1U))) {
+        base = s;
+      }
+    }
+    if (!base && !cfg.spec.defaults.source.empty()) {
+      const auto it = source_stores.find(cfg.spec.defaults.source);
+      if (it != source_stores.end()) base = it->second;
+    }
+
+    if (!insp_o->explain && base == nullptr && source_stores.empty()) {
+      std::cerr << "conditions inspect requires --db or --bind with at least one source\n";
+      std::exit(2);
+    }
+
     std::vector<std::shared_ptr<const v3::IConditionsStore>> overlays;
-    overlays.reserve(insp_o->overlays.size());
-    for (const auto& ovl_path : insp_o->overlays) {
+    overlays.reserve(cfg.candidate_overlay_paths.size());
+    for (const auto& ovl_path : cfg.candidate_overlay_paths) {
+      if (ovl_path.empty()) continue;
       std::unique_ptr<v3::SqliteConditionsStoreV3> raw_ovl;
       if (!v3::SqliteConditionsStoreV3::OpenReadOnly(ovl_path, raw_ovl, err)) {
         std::cerr << "conditions inspect overlay error: " << err << "\n";
@@ -281,30 +426,6 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
     const v3::ConditionsInspector inspector(base);
 
     if (insp_o->explain) {
-      v3::ConditionsBindingConfig cfg{};
-      if (!insp_o->bind_file.empty()) {
-        if (!v3::ParseConditionsBindingTomlFile(insp_o->bind_file, cfg, err)) {
-          std::cerr << "conditions inspect bind error: " << err << "\n";
-          std::exit(1);
-        }
-      }
-      cfg.db_path = insp_o->db_path;
-      cfg.candidate_overlay_paths = insp_o->overlays;
-      cfg.cli_overrides = insp_o->overrides;
-      if (opt_insp_set->count() > 0U || cfg.spec.defaults.condition_set.empty()) {
-        cfg.spec.defaults.condition_set = insp_o->condition_set;
-      }
-      if (opt_insp_eval->count() > 0U) {
-        v3::ConditionsEvalMode em = v3::ConditionsEvalMode::kStepHold;
-        if (!v3::ParseConditionsEvalMode(insp_o->eval_mode, em)) {
-          std::cerr << "conditions inspect invalid --eval-mode: " << insp_o->eval_mode << "\n";
-          std::exit(1);
-        }
-        cfg.spec.defaults.eval_mode = em;
-      }
-      if (insp_o->allow_synthetic) {
-        cfg.spec.defaults.missing_policy = v3::MissingPolicy::kAllowSyntheticDefaults;
-      }
       std::int64_t at_ns = 0;
       if (!ParseTimeSpecNs(insp_o->at_utc, at_ns, err)) {
         std::cerr << "conditions inspect error: " << err << "\n";
@@ -353,18 +474,88 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
         std::cerr << "conditions inspect error: " << err << "\n";
         std::exit(1);
       }
+
+      auto resolve_store_for_type =
+          [&](const std::string& ctype,
+              std::shared_ptr<const v3::IConditionsStore>& out_s) -> bool {
+        const auto bit = cfg.spec.bindings.find(ctype);
+        const std::string src_alias =
+            (bit != cfg.spec.bindings.end() && !bit->second.source_alias.empty())
+                ? bit->second.source_alias
+                : cfg.spec.defaults.source;
+        if (src_alias.empty()) {
+          out_s = base;
+          return out_s != nullptr;
+        }
+        const auto sit = source_stores.find(src_alias);
+        if (sit != source_stores.end() && sit->second) {
+          out_s = sit->second;
+          return true;
+        }
+        if (src_alias == "base" && base != nullptr && cfg.spec.sources.empty()) {
+          out_s = base;
+          return true;
+        }
+        err = "unknown source alias '" + src_alias + "' for condition_type '" + ctype + "'";
+        return false;
+      };
+
       std::vector<std::string> types = insp_o->types;
       if (types.empty()) {
-        std::vector<v3::ConditionTypeTraits> reg;
-        if (base->ListRegisteredTypes(reg, err)) {
-          for (const auto& t : reg) types.push_back(t.condition_type);
+        std::set<std::string> tset;
+        if (base) {
+          std::vector<v3::ConditionTypeTraits> reg;
+          if (base->ListRegisteredTypes(reg, err)) {
+            for (const auto& t : reg) tset.insert(t.condition_type);
+          }
         }
+        for (const auto& kv : cfg.spec.bindings) {
+          tset.insert(kv.first);
+        }
+        for (const auto& ovl : overlays) {
+          if (!ovl) continue;
+          std::vector<v3::ConditionTypeTraits> reg;
+          if (ovl->ListRegisteredTypes(reg, err)) {
+            for (const auto& t : reg) {
+              std::vector<v3::TimelineRecord> tls;
+              std::string ierr;
+              if (ovl->ListTimelines(t.condition_type, tls, ierr) && !tls.empty()) {
+                tset.insert(t.condition_type);
+              }
+            }
+          }
+        }
+        types.assign(tset.begin(), tset.end());
       }
+
       std::vector<v3::SwimlaneSeries> series;
-      if (!inspector.QuerySwimlanes(
-              types, insp_o->condition_set, from_ns, to_ns, 200U, series, err, overlays)) {
-        std::cerr << "conditions inspect --timeline error: " << err << "\n";
-        std::exit(1);
+      for (const auto& ctype : types) {
+        std::shared_ptr<const v3::IConditionsStore> target_store;
+        if (!resolve_store_for_type(ctype, target_store)) {
+          std::cerr << "conditions inspect --timeline error: " << err << "\n";
+          std::exit(1);
+        }
+        const auto bit = cfg.spec.bindings.find(ctype);
+        std::string target_set_or_tl = cfg.spec.defaults.condition_set;
+        if (opt_insp_set->count() > 0U) {
+          target_set_or_tl = insp_o->condition_set;
+        } else if (bit != cfg.spec.bindings.end() && !bit->second.timeline.empty()) {
+          target_set_or_tl = bit->second.timeline;
+        } else if (bit != cfg.spec.bindings.end() && !bit->second.condition_set.empty()) {
+          target_set_or_tl = bit->second.condition_set;
+        } else if (!cfg.spec.defaults.timeline.empty()) {
+          target_set_or_tl = cfg.spec.defaults.timeline;
+        }
+        std::vector<v3::SwimlaneSeries> one_series;
+        const v3::ConditionsInspector type_insp(target_store);
+        if (!type_insp.QuerySwimlanes(
+                {ctype}, target_set_or_tl, from_ns, to_ns, 200U, one_series, err, overlays)) {
+          std::cerr << "conditions inspect --timeline error: " << err << "\n";
+          std::exit(1);
+        }
+        for (auto& s : one_series) {
+          series.push_back(std::move(s));
+        }
       }
       nlohmann::json sarr = nlohmann::json::array();
       for (const auto& s : series) {
@@ -386,7 +577,7 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       const nlohmann::json out{
           {"ok", true},
           {"command", "conditions inspect --timeline"},
-          {"condition_set", insp_o->condition_set},
+          {"condition_set", cfg.spec.defaults.condition_set},
           {"series", std::move(sarr)},
       };
       std::cout << out.dump(2) << "\n";
@@ -395,10 +586,34 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
 
     if (insp_o->log) {
       std::vector<v3::PromotionRecord> promos;
-      if (!inspector.QueryPromotions(200U, promos, err)) {
+      std::set<std::string> seen_pids;
+      auto collect_promos = [&](const std::shared_ptr<const v3::IConditionsStore>& st) -> bool {
+        if (!st) return true;
+        std::vector<v3::PromotionRecord> part;
+        const v3::ConditionsInspector sinsp(st);
+        if (!sinsp.QueryPromotions(200U, part, err)) return false;
+        for (auto& p : part) {
+          if (seen_pids.insert(p.promotion_id).second) {
+            promos.push_back(std::move(p));
+          }
+        }
+        return true;
+      };
+      if (!collect_promos(base)) {
         std::cerr << "conditions inspect --log error: " << err << "\n";
         std::exit(1);
       }
+      for (const auto& kv : source_stores) {
+        if (kv.second == base) continue;
+        if (!collect_promos(kv.second)) {
+          std::cerr << "conditions inspect --log error: " << err << "\n";
+          std::exit(1);
+        }
+      }
+      std::sort(promos.begin(), promos.end(),
+                [](const v3::PromotionRecord& a, const v3::PromotionRecord& b) {
+                  return a.committed_utc_ns > b.committed_utc_ns;
+                });
       nlohmann::json parr = nlohmann::json::array();
       for (const auto& p : promos) {
         parr.push_back({
@@ -417,12 +632,13 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       return;
     }
 
+    const auto summary_store = base ? base : source_stores.begin()->second;
     v3::StationMetaRecord sm{};
-    (void)base->ReadStationMeta(sm, err);
+    (void)summary_store->ReadStationMeta(sm, err);
     std::vector<v3::ConditionTypeTraits> types;
-    (void)base->ListRegisteredTypes(types, err);
+    (void)summary_store->ListRegisteredTypes(types, err);
     std::vector<v3::ConditionSetRecord> sets;
-    (void)base->ListConditionSets(sets, err);
+    (void)summary_store->ListConditionSets(sets, err);
     nlohmann::json tnames = nlohmann::json::array();
     for (const auto& t : types) tnames.push_back(t.condition_type);
     nlohmann::json snames = nlohmann::json::array();

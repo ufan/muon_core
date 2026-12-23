@@ -3251,5 +3251,45 @@ TEST_CASE("S4 Round 11 P1: Unknown source_alias in defaults or bindings fails fa
                WithinAbs(22.0, 1e-9));
   }
 
+  // (6) Round 13 P2-1: kAllowSyntheticDefaults caches SynthesizeDefaultCompiled across repeated
+  //     misses & concurrent std::thread calls and preserves identical immutable R2 pointers/SHAs.
+  {
+    ConditionsBindingConfig cfg{};
+    cfg.db_path = db_main;
+    cfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+    cfg.spec.defaults.missing_policy = MissingPolicy::kAllowSyntheticDefaults;
+    cfg.spec.bindings[PlanarPedestal::kTypeId] =
+        ConditionsBindingRule{PlanarPedestal::kTypeId, "", "", "", "", std::nullopt, std::nullopt,
+                              true};
+
+    std::unique_ptr<ConditionsProvider> prov1, prov2;
+    REQUIRE(ConditionsProvider::Open(cfg, prov1, err));
+    REQUIRE(ConditionsProvider::Open(cfg, prov2, err));
+    const auto ped_slot = prov1->ResolveSlot(PlanarPedestal::kTypeId);
+
+    std::shared_ptr<const ConditionsSlice> s1, s2;
+    REQUIRE(prov1->AcquireSlice(kT0 + 1'000'000'000LL, s1, err));
+    REQUIRE(prov2->AcquireSlice(kT0 + 2'000'000'000LL, s2, err));
+    const auto p1 = s1->GetRaw(ped_slot);
+    const auto p2 = s2->GetRaw(ped_slot);
+    REQUIRE(p1 != nullptr);
+    REQUIRE(p1.get() == p2.get());
+
+    std::vector<std::thread> ths;
+    for (int ti = 0; ti < 4; ++ti) {
+      ths.emplace_back([&, ti]() {
+        std::unique_ptr<ConditionsProvider> lp;
+        std::string lerr;
+        REQUIRE(ConditionsProvider::Open(cfg, lp, lerr));
+        for (int k = 0; k < 5; ++k) {
+          std::shared_ptr<const ConditionsSlice> ls;
+          REQUIRE(lp->AcquireSlice(kT0 + static_cast<std::int64_t>(ti * 10 + k), ls, lerr));
+          REQUIRE(ls->GetRaw(ped_slot).get() == p1.get());
+        }
+      });
+    }
+    for (auto& t : ths) t.join();
+  }
+
   fs::remove_all(tmp, ec);
 }

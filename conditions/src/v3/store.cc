@@ -2249,7 +2249,7 @@ bool SqliteConditionsStoreV3::AttachAndMergeBundle(const std::string& bundle_db_
                     "', got '" + target_station_id + "'";
         return false;
       }
-      if (!ignore_anti_rollback && bdl_seq > 0U && bdl_seq <= main_last_applied_seq) {
+      if (!ignore_anti_rollback && main_last_applied_seq > 0U && bdl_seq <= main_last_applied_seq) {
         error_out = "anti-rollback rejected bundle_seq=" + std::to_string(bdl_seq) +
                     " <= last_applied_bundle_seq=" + std::to_string(main_last_applied_seq);
         return false;
@@ -2297,6 +2297,12 @@ bool SqliteConditionsStoreV3::AttachAndMergeBundle(const std::string& bundle_db_
           return false;
         }
       }
+    }
+    if (!ignore_anti_rollback && main_last_applied_seq > 0U && !has_bundle_meta) {
+      error_out = "anti-rollback rejected bundle missing cond_bundle_meta against "
+                  "last_applied_bundle_seq=" +
+                  std::to_string(main_last_applied_seq);
+      return false;
     }
     if (!has_bundle_meta || target_station_id.empty()) {
       if (!bdl_station_id.empty() && !main_station_id.empty() &&

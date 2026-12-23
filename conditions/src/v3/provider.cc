@@ -224,6 +224,19 @@ bool SynthesizeDefaultCompiled(std::string_view condition_type,
                                std::string& error_out) {
   out.reset();
   sha_out.clear();
+
+  static std::mutex s_synth_cache_mu;
+  static std::map<std::string, std::pair<CompiledPayloadPtr, std::string>> s_synth_cache;
+  {
+    std::lock_guard<std::mutex> lk(s_synth_cache_mu);
+    const auto it = s_synth_cache.find(std::string(condition_type));
+    if (it != s_synth_cache.end() && it->second.first) {
+      out = it->second.first;
+      sha_out = it->second.second;
+      return true;
+    }
+  }
+
   ConditionMeta meta{};
   meta.author = "synthetic";
   meta.created_utc = "1970-01-01T00:00:00Z";
@@ -296,7 +309,12 @@ bool SynthesizeDefaultCompiled(std::string_view condition_type,
   }
 
   if (!doc.ComputeParamsCanonicalSha256(sha_out, error_out)) return false;
-  return codec->Compile(doc, out, error_out);
+  if (!codec->Compile(doc, out, error_out)) return false;
+  {
+    std::lock_guard<std::mutex> lk(s_synth_cache_mu);
+    s_synth_cache.emplace(std::string(condition_type), std::make_pair(out, sha_out));
+  }
+  return true;
 }
 
 std::map<std::string, std::string> ExtractUpstreamMap(std::string_view calib_json_str) {

@@ -1351,6 +1351,86 @@ int main() {
                std::to_string(rep.detector_lever_arm_z_mm));
   }
 
+  // 12. Round 13 P1-2: QcEngine::BuildReport() & builtin components handle
+  //     initial_slice == nullptr and mid-run slice transitions (adc_clip_charge_fc,
+  //     detector_pitch_tilt_deg, lever_arm_z_mm, and PlanarChannelMap/DUT setup).
+  {
+    std::string err;
+    const auto cmap_slot =
+        v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChannelMap::kTypeId);
+
+    auto make_cmap = [&](double fc_per_lsb) {
+      auto cm = std::make_shared<v3::PlanarChannelMap>();
+      cm->adm_count = 1U;
+      cm->chips_per_adm_list = {1U};
+      cm->adc_fc_per_lsb = {fc_per_lsb};
+      return cm;
+    };
+
+    auto geom_ep1 = MakeEffGeom({
+        {0, 0.0, 1.6, 256U, true},
+        {1, 148.5, 1.6, 256U, true},
+        {2, 297.0, 1.6, 256U, true},
+    });
+    auto geom_ep2 = MakeEffGeom({
+        {0, 0.0, 1.6, 256U, true},
+        {1, 297.0, 1.6, 256U, true},
+        {2, 594.0, 1.6, 256U, true},
+    });
+
+    auto s_ep1 = MakeSlice(geom_ep1, {0.0, 15.0, 0.0}, true, nullptr, "r13_ep1");
+    s_ep1->SetSlotPayload(cmap_slot, make_cmap(0.05));
+
+    auto s_ep2 = MakeSlice(geom_ep2, {0.0, 35.0, 0.0}, true, nullptr, "r13_ep2");
+    s_ep2->SetSlotPayload(cmap_slot, make_cmap(0.10));
+
+    auto f1 = MakeSyntheticFrame(schema, *geom_ep1, 20U, -1, -1, 0.0);
+    f1->set_timestamp_ns(10'000'000'000ULL);
+    f1->SetConditionsSliceOpaque(s_ep1);
+
+    auto f2 = MakeSyntheticFrame(schema, *geom_ep2, 20U, -1, -1, 0.0);
+    f2->set_timestamp_ns(20'000'000'000ULL);
+    f2->SetConditionsSliceOpaque(s_ep2);
+
+    QcProfile p{};
+    p.enabled_components = {"readout_integrity_qc", "calibration_health_qc", "plane_cluster_qc",
+                            "tracking_statistical_qc", "alignment_residual_qc"};
+
+    // (a) initial_slice == nullptr at Configure(), s_ep1 arrives on frame 1
+    QcEngine eng_null;
+    muon::pipeline::ConditionsBundle cb_null{};
+    Expect(eng_null.Configure(p, cb_null, schema, err), err);
+    eng_null.Observe(*f1);
+    const auto rep_null = eng_null.BuildReport();
+    Expect(std::fabs(rep_null.detector_lever_arm_z_mm - 297.0) < 1e-6,
+           "R13 null initial_slice lever_arm mismatch: " +
+               std::to_string(rep_null.detector_lever_arm_z_mm));
+    Expect(std::fabs(rep_null.adc_clip_charge_fc - (16384.0 * 0.05)) < 1e-4,
+           "R13 null initial_slice adc_clip_charge_fc mismatch: " +
+               std::to_string(rep_null.adc_clip_charge_fc));
+    Expect(std::fabs(rep_null.detector_pitch_tilt_deg - 15.0) < 1e-4,
+           "R13 null initial_slice detector_pitch_tilt_deg mismatch: " +
+               std::to_string(rep_null.detector_pitch_tilt_deg));
+
+    // (b) mid-run epoch transition s_ep1 -> s_ep2 updates latest_slice_ in BuildReport()
+    QcEngine eng_mid;
+    muon::pipeline::ConditionsBundle cb_ep1{};
+    cb_ep1.initial_slice = s_ep1;
+    Expect(eng_mid.Configure(p, cb_ep1, schema, err), err);
+    eng_mid.Observe(*f1);
+    eng_mid.Observe(*f2);
+    const auto rep_mid = eng_mid.BuildReport();
+    Expect(std::fabs(rep_mid.detector_lever_arm_z_mm - 594.0) < 1e-6,
+           "R13 mid-run lever_arm mismatch: " +
+               std::to_string(rep_mid.detector_lever_arm_z_mm));
+    Expect(std::fabs(rep_mid.adc_clip_charge_fc - (16384.0 * 0.10)) < 1e-4,
+           "R13 mid-run adc_clip_charge_fc mismatch: " +
+               std::to_string(rep_mid.adc_clip_charge_fc));
+    Expect(std::fabs(rep_mid.detector_pitch_tilt_deg - 35.0) < 1e-4,
+           "R13 mid-run detector_pitch_tilt_deg mismatch: " +
+               std::to_string(rep_mid.detector_pitch_tilt_deg));
+  }
+
   if (g_failures > 0) {
     std::cerr << g_failures << " test failure(s)\n";
     return EXIT_FAILURE;

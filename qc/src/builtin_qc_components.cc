@@ -523,6 +523,14 @@ class CalibrationHealthQc final : public IQcComponent {
   }
 
   void Observe(const BatchFrame& frame) override {
+    if (!has_pedestal_source_) {
+      if (const auto fs = muon::pipeline::BatchFrameConditionsSlice(frame)) {
+        const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+        has_pedestal_source_ = static_cast<bool>(
+            fs->Get<muon::conditions::v3::PlanarPedestal>(
+                reg.SlotForType(muon::conditions::v3::PlanarPedestal::kTypeId)));
+      }
+    }
     if (digis_slot_ != kInvalidSlotId && frame.SlotWritten(digis_slot_)) {
       const auto& dg = frame.ConstColumn<CalibDigi>(digis_slot_);
       for (const auto& d : dg.rows()) {
@@ -551,10 +559,17 @@ class CalibrationHealthQc final : public IQcComponent {
     f.check_id = "pedestal_fallback_fraction";
     f.observed_value = fb_frac;
     f.threshold_expr = "<= " + std::to_string(ctx.profile->max_ped_fallback_fraction);
+    bool has_ped = has_pedestal_source_;
+    if (!has_ped && ctx.slice != nullptr) {
+      const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+      has_ped = static_cast<bool>(
+          ctx.slice->Get<muon::conditions::v3::PlanarPedestal>(
+              reg.SlotForType(muon::conditions::v3::PlanarPedestal::kTypeId)));
+    }
     if (fb_frac <= ctx.profile->max_ped_fallback_fraction) {
       f.severity = QcSeverity::kPass;
       f.message = "Pedestal calibration active across channels";
-    } else if (!from_digis && !has_pedestal_source_ && fb_frac > 0.99) {
+    } else if (!from_digis && !has_ped && fb_frac > 0.99) {
       f.severity = QcSeverity::kInfo;
       f.message = "No pedestal calibration source configured; operating in hardware-ZS fallback mode";
     } else if (fb_frac <= 0.15) {
@@ -610,6 +625,16 @@ class StripHealthQc final : public IQcComponent {
   }
 
   void Observe(const BatchFrame& frame) override {
+    if (const auto fs = muon::pipeline::BatchFrameConditionsSlice(frame)) {
+      if (const auto eg = fs->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()) {
+        eff_geom_ = eg;
+      }
+      const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+      if (const auto cm = fs->Get<muon::conditions::v3::PlanarChannelMap>(
+              reg.SlotForType(muon::conditions::v3::PlanarChannelMap::kTypeId))) {
+        cmap_ = cm;
+      }
+    }
     if (hits_slot_ != kInvalidSlotId && frame.SlotWritten(hits_slot_)) {
       const auto& hits = frame.ConstColumn<StripHit>(hits_slot_);
       for (const auto& h : hits.rows()) {
@@ -751,6 +776,19 @@ class PlaneClusterQc final : public IQcComponent {
   }
 
   void Observe(const BatchFrame& frame) override {
+    if (const auto fs = muon::pipeline::BatchFrameConditionsSlice(frame)) {
+      if (const auto eg = fs->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()) {
+        eff_geom_ = eg;
+        const std::size_t new_n = GeomChamberCount(eff_geom_.get());
+        if (new_n > n_layers_) {
+          for (std::size_t l = n_layers_; l < new_n; ++l) {
+            plane_counts_.try_emplace("L" + std::to_string(l) + "X", 0U);
+            plane_counts_.try_emplace("L" + std::to_string(l) + "Y", 0U);
+          }
+          n_layers_ = new_n;
+        }
+      }
+    }
     if (clusters_slot_ == kInvalidSlotId || !frame.SlotWritten(clusters_slot_)) return;
     const auto& cls = frame.ConstColumn<Cluster1D>(clusters_slot_);
     for (const auto& c : cls.rows()) {
@@ -907,6 +945,18 @@ class TagAndProbeEfficiencyQc final : public IQcComponent {
   }
 
   void Observe(const BatchFrame& frame) override {
+    if (const auto fs = muon::pipeline::BatchFrameConditionsSlice(frame)) {
+      if (const auto eg = fs->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()) {
+        eff_geom_ = eg;
+        const std::size_t new_n = GeomChamberCount(eff_geom_.get());
+        if (new_n != n_layers_) {
+          n_layers_ = new_n;
+          if (stats_.size() < n_layers_) {
+            stats_.resize(n_layers_);
+          }
+        }
+      }
+    }
     if (n_layers_ < 3U || sp_slot_ == kInvalidSlotId || !frame.SlotWritten(sp_slot_)) return;
     const auto& sp_tbl = frame.ConstColumn<SpacePoint>(sp_slot_);
     if (sp_tbl.empty()) return;
@@ -1269,6 +1319,32 @@ class TrackingStatisticalQc final : public IQcComponent {
   }
 
   void Observe(const BatchFrame& frame) override {
+    if (const auto fs = muon::pipeline::BatchFrameConditionsSlice(frame)) {
+      if (const auto eg = fs->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()) {
+        eff_geom_ = eg;
+        const std::size_t new_n = GeomChamberCount(eff_geom_.get());
+        has_dut_ = !roles_.DutChambers(eff_geom_.get()).empty();
+        const std::size_t tracker_n = roles_.TrackerCount(eff_geom_.get());
+        n_ref_layers_ = (has_dut_ && tracker_n > 0U) ? tracker_n : new_n;
+        if (new_n > n_layers_) {
+          const std::size_t old_n = n_layers_;
+          n_layers_ = new_n;
+          pulls_x_.resize(n_layers_);
+          pulls_y_.resize(n_layers_);
+          for (std::size_t l = old_n; l < n_layers_; ++l) {
+            pulls_x_[l].Reset(kPullWindowCap);
+            pulls_y_[l].Reset(kPullWindowCap);
+          }
+          best_sp_scratch_.assign(n_layers_, nullptr);
+          best_d2_scratch_.assign(n_layers_, 25.0);
+        }
+      }
+      const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+      if (const auto cm = fs->Get<muon::conditions::v3::PlanarChannelMap>(
+              reg.SlotForType(muon::conditions::v3::PlanarChannelMap::kTypeId))) {
+        cmap_ = cm;
+      }
+    }
     if (tracks_slot_ == kInvalidSlotId || !frame.SlotWritten(tracks_slot_)) return;
     const auto& tr_tbl = frame.ConstColumn<Track>(tracks_slot_);
     if (tr_tbl.empty()) return;
@@ -1782,6 +1858,39 @@ class AlignmentResidualQc final : public IQcComponent {
   }
 
   void Observe(const BatchFrame& frame) override {
+    if (const auto fs = muon::pipeline::BatchFrameConditionsSlice(frame)) {
+      if (const auto eg = fs->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()) {
+        eff_geom_ = eg;
+        const std::size_t new_n = GeomChamberCount(eff_geom_.get());
+        has_dut_ = !roles_.DutChambers(eff_geom_.get()).empty();
+        const std::size_t tracker_n = roles_.TrackerCount(eff_geom_.get());
+        n_ref_layers_ = (has_dut_ && tracker_n > 0U) ? tracker_n : new_n;
+        if (new_n > profiles_.size()) {
+          profiles_.reserve(new_n);
+          for (std::size_t l = profiles_.size(); l < new_n; ++l) {
+            double half_x = 200.0;
+            double half_y = 200.0;
+            if (eff_geom_) {
+              if (const auto* ch = eff_geom_->FindChamber(static_cast<std::int32_t>(l))) {
+                const double sx = ch->apertures.readout.max_x_mm - ch->apertures.readout.min_x_mm;
+                const double sy = ch->apertures.readout.max_y_mm - ch->apertures.readout.min_y_mm;
+                if (sx > 1.0) half_x = 0.5 * sx;
+                if (sy > 1.0) half_y = 0.5 * sy;
+              }
+            }
+            LayerProf p;
+            p.res_x_vs_y = bh::make_histogram_with(
+                bh::dense_storage<bh::accumulators::mean<double>>(),
+                bh::axis::regular<double>(8, -half_y, half_y));
+            p.res_y_vs_x = bh::make_histogram_with(
+                bh::dense_storage<bh::accumulators::mean<double>>(),
+                bh::axis::regular<double>(8, -half_x, half_x));
+            profiles_.push_back(std::move(p));
+          }
+          n_layers_ = new_n;
+        }
+      }
+    }
     if (tracks_slot_ == kInvalidSlotId || sp_slot_ == kInvalidSlotId ||
         !frame.SlotWritten(tracks_slot_) || !frame.SlotWritten(sp_slot_)) {
       return;
@@ -2330,6 +2439,42 @@ class DutCalibrationQc final : public IQcComponent {
   }
 
   void Observe(const BatchFrame& frame) override {
+    if (duts_.empty() && !eff_geom_) {
+      if (const auto fs = muon::pipeline::BatchFrameConditionsSlice(frame)) {
+        if (const auto eg = fs->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()) {
+          eff_geom_ = eg;
+          const auto dut_indices = roles_.DutChambers(eff_geom_.get());
+          if (!dut_indices.empty()) {
+            n_tracker_layers_ = roles_.TrackerCount(eff_geom_.get());
+            duts_.reserve(dut_indices.size());
+            for (std::int32_t dl : dut_indices) {
+              const auto* ch = eff_geom_->FindChamber(dl);
+              if (ch == nullptr) continue;
+              const auto* vx = ch->FindView("X");
+              const auto* vy = ch->FindView("Y");
+              DutAccum da{};
+              da.layer = static_cast<std::int8_t>(dl);
+              da.n_strips_x = std::max<std::uint32_t>(1U, vx ? vx->n_channels : 256U);
+              da.n_strips_y = std::max<std::uint32_t>(1U, vy ? vy->n_channels : 256U);
+              da.variant_id = "dut_" + std::to_string(da.n_strips_x) + "ch";
+              da.z_mm = ch->z_center_mm + ch->dz_mm;
+              if (!ComputeTrackerIlluminatedBox(*eff_geom_, roles_, dl, da.illum_box)) {
+                da.illum_box = ch->apertures.fiducial;
+              }
+              da.expected_strip_x.assign(da.n_strips_x, 0U);
+              da.hit_strip_x.assign(da.n_strips_x, 0U);
+              da.total_strip_x.assign(da.n_strips_x, 0U);
+              da.expected_strip_y.assign(da.n_strips_y, 0U);
+              da.hit_strip_y.assign(da.n_strips_y, 0U);
+              da.total_strip_y.assign(da.n_strips_y, 0U);
+              da.res_x.Reset(kPullWindowCap);
+              da.res_y.Reset(kPullWindowCap);
+              duts_.push_back(std::move(da));
+            }
+          }
+        }
+      }
+    }
     if (duts_.empty()) return;
     const FlatTable<Cluster1D>* cl_tbl =
         (clusters_slot_ != kInvalidSlotId && frame.SlotWritten(clusters_slot_))
