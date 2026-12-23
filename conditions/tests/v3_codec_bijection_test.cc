@@ -407,3 +407,21 @@ TEST_CASE("Embedded schema rejects blacklisted keys, invalid timestamps, and FX3
       {{"planar.channel_map", std::string(64, 'a')}, {"planar.pedestal", std::string(64, 'b')}},
       err));
 }
+
+TEST_CASE("P2-1: CanonicalizeJcsJson and ConditionDocument reject overflowing JSON numbers",
+          "[v3][jcs][negative][s4_round3]") {
+  RegisterBuiltinConditionTypes();
+  std::string jcs_out;
+  std::string err;
+  CHECK_FALSE(CanonicalizeJcsJson(R"({"x":1e999})", jcs_out, err));
+  CHECK_FALSE(CanonicalizeJcsJson(R"({"x":-1e999})", jcs_out, err));
+  CHECK_FALSE(CanonicalizeJcsJson(R"({"x":1e400})", jcs_out, err));
+  CHECK_FALSE(CanonicalizeJcsJson(
+      R"({"x":9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999})",
+      jcs_out, err));
+
+  ConditionDocument bad_num;
+  CHECK_FALSE(ConditionDocument::FromJsonTreeString(
+      "custom.test", "custom.test.v1", MakeTestMeta(), std::nullopt, R"({"x":1e999})", bad_num,
+      err));
+}

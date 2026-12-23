@@ -2,6 +2,7 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <string>
@@ -305,4 +306,74 @@ TEST_CASE("CS-06: PlanarAcceptanceModel ray intersection checks aperture bounds 
   CHECK(acc_model->EvaluateRayAcceptance(snap, {-1.5, 0.5, 0.0}, {0.0, 0.0, 1.0}) == 0.0);
   // Ray missing readout aperture (x=+5.0, y=0.0) MUST return 0.0!
   CHECK(acc_model->EvaluateRayAcceptance(snap, {5.0, 0.0, 0.0}, {0.0, 0.0, 1.0}) == 0.0);
+}
+
+TEST_CASE("P1-5: PlanarAcceptanceModel::ComputeAcceptance scales O(N) (<15 ms for 9216 channels)",
+          "[v3][acceptance][perf][s4_round3]") {
+  RegisterBuiltinConditionTypes();
+  RegisterBuiltinAcceptanceModels();
+  auto& reg = ConditionTypeRegistry::Instance();
+
+  constexpr std::uint32_t kStrips = 768U;  // 6 chambers * 2 views * 768 = 9,216 channels
+  auto geom = std::make_shared<PlanarGeometry>();
+  auto cmap = std::make_shared<PlanarChannelMap>();
+  auto ped = std::make_shared<PlanarPedestal>();
+  auto thr = std::make_shared<PlanarTriggerThreshold>();
+
+  std::uint8_t adm = 0U;
+  for (std::int32_t ch_id = 0; ch_id < 6; ++ch_id) {
+    PlanarChamberGeom c{};
+    c.chamber_id = ch_id;
+    c.z_center_mm = static_cast<double>(ch_id) * 100.0;
+    c.apertures.readout = Box2dMm{-153.6, 153.6, -153.6, 153.6};
+    c.views = {
+        PlanarViewGeom{"X", "strip_1d", 0.0, 0.0, kStrips, 0.4, -153.6},
+        PlanarViewGeom{"Y", "strip_1d", 1.0, 90.0, kStrips, 0.4, -153.6},
+    };
+    geom->chambers.push_back(std::move(c));
+
+    for (std::uint32_t v = 0U; v < 2U; ++v) {
+      const char* vname = (v == 0U) ? "X" : "Y";
+      for (std::uint32_t s = 0U; s < kStrips; ++s) {
+        const std::uint8_t chip = static_cast<std::uint8_t>(v * 6U + (s / 128U));
+        const std::uint8_t ch = static_cast<std::uint8_t>(s % 128U);
+        cmap->entries.push_back(
+            PlanarChannelMapEntry{adm, chip, ch, 0, true, static_cast<std::int16_t>(ch_id), vname,
+                                  static_cast<std::int16_t>(s)});
+        ped->entries.push_back(PlanarPedestalEntry{adm, chip, ch, 16384.0, 3.0, "ok"});
+        thr->entries.push_back(PlanarTriggerThresholdEntry{adm, chip, ch, 16384.0, 128.0, false, ""});
+      }
+    }
+    ++adm;
+  }
+
+  ConditionsSlice slice;
+  slice.SetSlotPayload(reg.SlotForType(PlanarGeometry::kTypeId), geom);
+  slice.SetSlotPayload(reg.SlotForType(PlanarChannelMap::kTypeId), cmap);
+  slice.SetSlotPayload(reg.SlotForType(PlanarPedestal::kTypeId), ped);
+  slice.SetSlotPayload(reg.SlotForType(PlanarTriggerThreshold::kTypeId), thr);
+
+  auto acc_model = AcceptanceModelRegistry::Instance().Create("planar.acceptance");
+  REQUIRE(acc_model != nullptr);
+  AcceptanceSnapshot snap{};
+  std::string err;
+  const auto t0 = std::chrono::steady_clock::now();
+  REQUIRE(acc_model->ComputeAcceptance(slice, snap, err));
+  const double ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  INFO("ComputeAcceptance(9216 channels) elapsed_ms=" << ms);
+  REQUIRE(snap.view_states.size() == 12U);
+  REQUIRE(snap.view_states[0].active_channels == kStrips);
+#if defined(__has_feature)
+#define MUON_FC_HAS_FEATURE(x) __has_feature(x)
+#else
+#define MUON_FC_HAS_FEATURE(x) 0
+#endif
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
+    !MUON_FC_HAS_FEATURE(address_sanitizer) && !MUON_FC_HAS_FEATURE(thread_sanitizer)
+  REQUIRE(ms < 15.0);
+#else
+  REQUIRE(ms < 60.0);
+#endif
+#undef MUON_FC_HAS_FEATURE
 }

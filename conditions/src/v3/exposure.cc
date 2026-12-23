@@ -62,23 +62,78 @@ bool PlanarAcceptanceModel::ComputeAcceptance(const ConditionsSlice& slice,
       slice.Get<PlanarTriggerThreshold>(reg.SlotForType(PlanarTriggerThreshold::kTypeId));
   const auto gain_tbl = slice.GetDerived<PlanarGasGainTable>();
 
-  auto is_channel_healthy = [&](std::uint8_t adm, std::uint8_t chip, std::uint8_t ch) -> bool {
+  auto hw_key = [](std::uint8_t adm, std::uint8_t chip, std::uint8_t ch) noexcept -> std::uint32_t {
+    return (static_cast<std::uint32_t>(adm) << 16U) |
+           (static_cast<std::uint32_t>(chip) << 8U) |
+           static_cast<std::uint32_t>(ch);
+  };
+
+  // Pre-index unhealthy channels from PlanarPedestal and PlanarTriggerThreshold in O(N log N)
+  // preserving PlanarPedestal::Lookup / PlanarTriggerThreshold::Lookup first-match semantics.
+  std::vector<std::uint32_t> unhealthy_keys;
+  {
+    std::vector<std::uint64_t> ped_records;
     if (ped) {
-      if (const auto* pe = ped->Lookup(adm, chip, ch)) {
-        if (pe->status == "dead" || pe->status == "open_bond" || pe->status == "masked") {
-          return false;
+      ped_records.reserve(ped->entries.size());
+      for (std::size_t i = 0U; i < ped->entries.size(); ++i) {
+        const auto& pe = ped->entries[i];
+        const bool bad = (pe.status == "dead" || pe.status == "open_bond" || pe.status == "masked");
+        ped_records.push_back((static_cast<std::uint64_t>(hw_key(pe.adm, pe.chip, pe.ch)) << 40U) |
+                              (static_cast<std::uint64_t>(i) << 1U) | (bad ? 1ULL : 0ULL));
+      }
+      std::sort(ped_records.begin(), ped_records.end());
+      std::uint32_t prev_k = 0xFFFFFFFFU;
+      for (const std::uint64_t rec : ped_records) {
+        const std::uint32_t k = static_cast<std::uint32_t>(rec >> 40U);
+        if (k != prev_k) {
+          prev_k = k;
+          if ((rec & 1ULL) != 0ULL) {
+            unhealthy_keys.push_back(k);
+          }
         }
       }
     }
     if (thresh) {
-      if (const auto* te = thresh->Lookup(adm, chip, ch)) {
-        if (te->masked) {
-          return false;
+      std::vector<std::uint64_t> thr_records;
+      thr_records.reserve(thresh->entries.size());
+      for (std::size_t i = 0U; i < thresh->entries.size(); ++i) {
+        const auto& te = thresh->entries[i];
+        thr_records.push_back((static_cast<std::uint64_t>(hw_key(te.adm, te.chip, te.ch)) << 40U) |
+                              (static_cast<std::uint64_t>(i) << 1U) | (te.masked ? 1ULL : 0ULL));
+      }
+      std::sort(thr_records.begin(), thr_records.end());
+      std::uint32_t prev_k = 0xFFFFFFFFU;
+      for (const std::uint64_t rec : thr_records) {
+        const std::uint32_t k = static_cast<std::uint32_t>(rec >> 40U);
+        if (k != prev_k) {
+          prev_k = k;
+          if ((rec & 1ULL) != 0ULL) {
+            unhealthy_keys.push_back(k);
+          }
         }
       }
     }
-    return true;
+    std::sort(unhealthy_keys.begin(), unhealthy_keys.end());
+    unhealthy_keys.erase(std::unique(unhealthy_keys.begin(), unhealthy_keys.end()),
+                         unhealthy_keys.end());
+  }
+
+  auto is_channel_healthy = [&](std::uint32_t k) noexcept -> bool {
+    return !std::binary_search(unhealthy_keys.begin(), unhealthy_keys.end(), k);
   };
+
+  struct CmapViewRef {
+    std::int32_t channel_idx{0};
+    std::uint32_t key{0U};
+  };
+  std::map<std::pair<std::int32_t, std::string_view>, std::vector<CmapViewRef>> cmap_by_view;
+  if (cmap) {
+    for (const auto& e : cmap->entries) {
+      if (!e.connected || e.channel_idx < 0) continue;
+      cmap_by_view[{e.chamber, std::string_view(e.view)}].push_back(
+          CmapViewRef{e.channel_idx, hw_key(e.adm, e.chip, e.ch)});
+    }
+  }
 
   auto gctx = std::make_shared<PlanarAcceptanceGeomContext>();
 
@@ -103,15 +158,15 @@ bool PlanarAcceptanceModel::ComputeAcceptance(const ConditionsSlice& slice,
     vs.view_efficiency = std::clamp(eff, 0.0, 1.0);
     if (cmap) {
       vs.active_channel_mask.assign(n_channels, 0U);
-      for (const auto& e : cmap->entries) {
-        if (!e.connected || e.chamber != chamber_id || e.view != view_id) {
-          continue;
-        }
-        if (e.channel_idx < 0 || static_cast<std::uint32_t>(e.channel_idx) >= n_channels) {
-          continue;
-        }
-        if (is_channel_healthy(e.adm, e.chip, e.ch)) {
-          vs.active_channel_mask[static_cast<std::size_t>(e.channel_idx)] = 1U;
+      const auto it = cmap_by_view.find({chamber_id, std::string_view(view_id)});
+      if (it != cmap_by_view.end()) {
+        for (const auto& cref : it->second) {
+          if (static_cast<std::uint32_t>(cref.channel_idx) >= n_channels) {
+            continue;
+          }
+          if (is_channel_healthy(cref.key)) {
+            vs.active_channel_mask[static_cast<std::size_t>(cref.channel_idx)] = 1U;
+          }
         }
       }
     } else {

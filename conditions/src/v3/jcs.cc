@@ -130,6 +130,12 @@ bool Utf8ToUtf16(std::string_view utf8, std::u16string& utf16_out, std::string& 
 bool SerializeJcsValue(const jsoncons::ojson& val,
                        std::string& out,
                        std::string& error_out) {
+  if (val.tag() == jsoncons::semantic_tag::bigint ||
+      val.tag() == jsoncons::semantic_tag::bigdec ||
+      val.tag() == jsoncons::semantic_tag::float128) {
+    error_out = "RFC 8785 JCS rejects overflowing/bignum JSON numeric literals";
+    return false;
+  }
   if (val.is_null()) {
     error_out = "RFC 8785 JCS forbids null values in canonical condition payloads";
     return false;
@@ -357,7 +363,9 @@ bool CanonicalizeJcsJson(std::string_view json_text,
   jcs_out.clear();
   error_out.clear();
   try {
-    const jsoncons::ojson parsed = jsoncons::ojson::parse(json_text);
+    jsoncons::json_options opts;
+    opts.lossless_bignum(false);
+    const jsoncons::ojson parsed = jsoncons::ojson::parse(json_text, opts);
     return detail::SerializeJcsValue(parsed, jcs_out, error_out);
   } catch (const std::exception& ex) {
     error_out = std::string("JSON parse error in CanonicalizeJcsJson: ") + ex.what();

@@ -203,8 +203,10 @@ bool ResolveTargetTimelineForType(
   if (check_timelines(store)) {
     return true;
   }
-  // If `reconciled` was requested as fallback for LATEST_RECONCILED and not created yet, fall back to online.
-  if (timeline_out == kTimelineReconciled && condition_set == kConditionSetLatestReconciled) {
+  // If `reconciled` was requested (either via LATEST_RECONCILED or default member fallback on a
+  // partial overlay ConditionSet) and does not exist in any store yet (e.g. conditions package),
+  // fall back cleanly to `online`.
+  if (timeline_out == kTimelineReconciled) {
     timeline_out = kTimelineOnline;
     parent_timeline_out.reset();
     return true;

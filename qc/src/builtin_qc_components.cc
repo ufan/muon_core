@@ -1980,13 +1980,16 @@ class AngularExposureQc final : public IQcComponent {
                     ? conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
                     : nullptr;
     has_site_mat_ = false;
+    has_acc_snap_ = false;
+    last_acc_slice_.reset();
+    last_acc_digest_.clear();
     site_mat_ = {{
         1.0, 0.0, 0.0, 0.0,
         0.0, 1.0, 0.0, 0.0,
         0.0, 0.0, 1.0, 0.0,
         0.0, 0.0, 0.0, 1.0,
     }};
-    UpdateChainFromSlice(conds.initial_slice.get());
+    UpdateChainFromSlice(conds.initial_slice);
 
     double max_half = 200.0;
     if (eff_geom_ && !eff_geom_->chambers.empty()) {
@@ -2012,7 +2015,7 @@ class AngularExposureQc final : public IQcComponent {
 
   void Observe(const BatchFrame& frame) override {
     if (const auto frame_slice = muon::pipeline::BatchFrameConditionsSlice(frame)) {
-      UpdateChainFromSlice(frame_slice.get());
+      UpdateChainFromSlice(frame_slice);
     }
     if (tracks_slot_ == kInvalidSlotId || !frame.SlotWritten(tracks_slot_)) return;
     const auto& tr_tbl = frame.ConstColumn<Track>(tracks_slot_);
@@ -2193,8 +2196,9 @@ class AngularExposureQc final : public IQcComponent {
   }
 
  private:
-  void UpdateChainFromSlice(const muon::conditions::v3::ConditionsSlice* slice) noexcept {
-    if (slice == nullptr) return;
+  void UpdateChainFromSlice(
+      const std::shared_ptr<const muon::conditions::v3::ConditionsSlice>& slice) noexcept {
+    if (!slice) return;
     if (const auto fc = slice->GetDerived<muon::conditions::v3::StationFrameChain>()) {
       if (!has_override_pose_deg_ || fc->has_extrinsics) {
         site_mat_ = fc->T_site_from_det.matrix_4x4;
@@ -2202,11 +2206,21 @@ class AngularExposureQc final : public IQcComponent {
       }
     }
     if (eff_geom_) {
+      const auto cached_owner = last_acc_slice_.lock();
+      const bool same_slice =
+          has_acc_snap_ &&
+          ((cached_owner && cached_owner.get() == slice.get()) ||
+           (!last_acc_digest_.empty() && slice->slice_digest_sha256 == last_acc_digest_));
+      if (same_slice) {
+        return;
+      }
       std::string aerr;
       muon::conditions::v3::AcceptanceSnapshot snap;
       if (acc_model_.ComputeAcceptance(*slice, snap, aerr)) {
         acc_snap_ = std::move(snap);
         has_acc_snap_ = true;
+        last_acc_slice_ = slice;
+        last_acc_digest_ = slice->slice_digest_sha256;
       }
     }
   }
@@ -2217,6 +2231,8 @@ class AngularExposureQc final : public IQcComponent {
   muon::conditions::v3::PlanarAcceptanceModel acc_model_{};
   muon::conditions::v3::AcceptanceSnapshot acc_snap_{};
   bool has_acc_snap_{false};
+  std::weak_ptr<const muon::conditions::v3::ConditionsSlice> last_acc_slice_{};
+  std::string last_acc_digest_{};
   bool has_override_pose_deg_{false};
   std::array<double, 3> override_pose_deg_{{0.0, 0.0, 0.0}};
   bool has_site_mat_{false};
