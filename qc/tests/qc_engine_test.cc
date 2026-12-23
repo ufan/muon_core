@@ -1310,6 +1310,47 @@ int main() {
                " vs direct=" + std::to_string(rep_direct.angular_tvd_vs_cos2));
   }
 
+  // 11. Round 12 P1-2: QcEngine::Observe refreshes eff_geom_ across epoch transitions
+  {
+    std::string err;
+    auto geom_ep1 = MakeEffGeom({
+        {0, 0.0, 1.6, 256U, true},
+        {1, 148.5, 1.6, 256U, true},
+        {2, 297.0, 1.6, 256U, true},
+    });
+    auto geom_ep2 = MakeEffGeom({
+        {0, 0.0, 1.6, 256U, true},
+        {1, 297.0, 1.6, 256U, true},
+        {2, 594.0, 1.6, 256U, true},
+    });
+    auto s_ep1 = MakeSlice(geom_ep1, {0.0, 0.0, 0.0}, false, nullptr, "r12_ep1");
+    auto s_ep2 = MakeSlice(geom_ep2, {0.0, 0.0, 0.0}, false, nullptr, "r12_ep2");
+
+    auto f1 = MakeSyntheticFrame(schema, *geom_ep1, 20U, -1, -1, 0.0);
+    f1->set_timestamp_ns(10'000'000'000ULL);
+    f1->SetConditionsSliceOpaque(s_ep1);
+
+    auto f2 = MakeSyntheticFrame(schema, *geom_ep2, 20U, -1, -1, 0.0);
+    f2->set_timestamp_ns(20'000'000'000ULL);
+    f2->SetConditionsSliceOpaque(s_ep2);
+
+    QcProfile p{};
+    p.enabled_components = {"readout_integrity_qc"};
+    QcEngine eng;
+    muon::pipeline::ConditionsBundle cb{};
+    cb.initial_slice = s_ep1;
+    Expect(eng.Configure(p, cb, schema, err), err);
+    eng.Observe(*f1);
+    eng.Observe(*f2);
+
+    const auto epochs = eng.BuildExposureEpochs();
+    Expect(epochs.size() == 2U, "expected 2 exposure epochs in R12 P1-2");
+    const auto rep = eng.BuildReport();
+    Expect(std::fabs(rep.detector_lever_arm_z_mm - 594.0) < 1e-6,
+           "QcEngine::BuildReport().detector_lever_arm_z_mm must refresh from 297.0 to 594.0, got " +
+               std::to_string(rep.detector_lever_arm_z_mm));
+  }
+
   if (g_failures > 0) {
     std::cerr << g_failures << " test failure(s)\n";
     return EXIT_FAILURE;

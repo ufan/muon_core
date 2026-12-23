@@ -2115,7 +2115,8 @@ bool SqliteConditionsStoreV3::ExportZstdBundleToFile(
 }
 
 bool SqliteConditionsStoreV3::AttachAndMergeBundle(const std::string& bundle_db_path,
-                                                    std::string& error_out) {
+                                                    std::string& error_out,
+                                                    bool ignore_anti_rollback) {
   error_out.clear();
   if (bundle_db_path.empty()) {
     error_out = "AttachAndMergeBundle requires non-empty bundle_db_path";
@@ -2172,6 +2173,139 @@ bool SqliteConditionsStoreV3::AttachAndMergeBundle(const std::string& bundle_db_
   if (bdl_ver != 3) {
     error_out = "bundle user_version mismatch (expected 3)";
     return false;
+  }
+
+  // Round 12 P1-1 preflight: validate station identity, anti-rollback, expiry, and expected SHAs.
+  {
+    std::string main_station_id;
+    std::uint64_t main_last_applied_seq = 0U;
+    {
+      detail::UniqueSqliteStmt st;
+      if (!detail::PrepareStmt(
+              impl_->db.get(),
+              "SELECT station_id, last_applied_bundle_seq FROM main.cond_station_meta "
+              "WHERE singleton_id = 1;",
+              st,
+              error_out)) {
+        return false;
+      }
+      if (sqlite3_step(st.get()) == SQLITE_ROW) {
+        main_station_id = detail::ColText(st.get(), 0);
+        main_last_applied_seq = static_cast<std::uint64_t>(sqlite3_column_int64(st.get(), 1));
+      }
+    }
+
+    std::string bdl_station_id;
+    {
+      detail::UniqueSqliteStmt st;
+      if (!detail::PrepareStmt(
+              impl_->db.get(),
+              "SELECT station_id FROM bdl.cond_station_meta WHERE singleton_id = 1;",
+              st,
+              error_out)) {
+        return false;
+      }
+      if (sqlite3_step(st.get()) == SQLITE_ROW) {
+        bdl_station_id = detail::ColText(st.get(), 0);
+      }
+    }
+
+    bool has_bundle_meta = false;
+    std::uint64_t bdl_seq = 0U;
+    std::string target_station_id;
+    std::string exp_ch_sha;
+    std::string exp_geo_sha;
+    std::optional<std::int64_t> expires_utc_ns;
+    {
+      detail::UniqueSqliteStmt st;
+      if (!detail::PrepareStmt(
+              impl_->db.get(),
+              "SELECT bundle_seq, target_station_id, expected_channel_map_sha256, "
+              "expected_geometry_sha256, expires_utc_ns "
+              "FROM bdl.cond_bundle_meta WHERE singleton_id = 1;",
+              st,
+              error_out)) {
+        return false;
+      }
+      const int rc = sqlite3_step(st.get());
+      if (rc == SQLITE_ROW) {
+        has_bundle_meta = true;
+        bdl_seq = static_cast<std::uint64_t>(sqlite3_column_int64(st.get(), 0));
+        target_station_id = detail::ColText(st.get(), 1);
+        exp_ch_sha = detail::ColText(st.get(), 2);
+        exp_geo_sha = detail::ColText(st.get(), 3);
+        expires_utc_ns = detail::ColOptionalInt64(st.get(), 4);
+      } else if (rc != SQLITE_DONE) {
+        error_out = std::string("bundle metadata preflight query failed: ") +
+                    sqlite3_errmsg(impl_->db.get());
+        return false;
+      }
+    }
+
+    if (has_bundle_meta) {
+      if (!target_station_id.empty() && !main_station_id.empty() &&
+          target_station_id != main_station_id) {
+        error_out = "bundle target_station_id mismatch: expected '" + main_station_id +
+                    "', got '" + target_station_id + "'";
+        return false;
+      }
+      if (!ignore_anti_rollback && bdl_seq > 0U && bdl_seq <= main_last_applied_seq) {
+        error_out = "anti-rollback rejected bundle_seq=" + std::to_string(bdl_seq) +
+                    " <= last_applied_bundle_seq=" + std::to_string(main_last_applied_seq);
+        return false;
+      }
+      if (expires_utc_ns.has_value() && *expires_utc_ns > 0 &&
+          detail::NowUtcNs() > *expires_utc_ns) {
+        error_out = "bundle expired at expires_utc_ns=" + std::to_string(*expires_utc_ns);
+        return false;
+      }
+      auto current_main_online_sha = [&](const char* ctype, std::string& sha_out) -> bool {
+        sha_out.clear();
+        detail::UniqueSqliteStmt st;
+        if (!detail::PrepareStmt(
+                impl_->db.get(),
+                "SELECT payload_sha256 FROM main.cond_validity_windows "
+                "WHERE condition_type = ?1 AND timeline = 'online' AND is_revert_to_parent = 0 "
+                "ORDER BY valid_from_ns DESC, logical_seq DESC LIMIT 1;",
+                st,
+                error_out)) {
+          return false;
+        }
+        if (!detail::BindText(st.get(), 1, ctype)) {
+          return false;
+        }
+        if (sqlite3_step(st.get()) == SQLITE_ROW) {
+          sha_out = detail::ColText(st.get(), 0);
+        }
+        return true;
+      };
+      if (!exp_ch_sha.empty()) {
+        std::string cur_ch_sha;
+        if (!current_main_online_sha("planar.channel_map", cur_ch_sha)) return false;
+        if (!cur_ch_sha.empty() && cur_ch_sha != exp_ch_sha) {
+          error_out = "bundle expected_channel_map_sha256 mismatch: expected '" + exp_ch_sha +
+                      "', main='" + cur_ch_sha + "'";
+          return false;
+        }
+      }
+      if (!exp_geo_sha.empty()) {
+        std::string cur_geo_sha;
+        if (!current_main_online_sha("planar.geometry", cur_geo_sha)) return false;
+        if (!cur_geo_sha.empty() && cur_geo_sha != exp_geo_sha) {
+          error_out = "bundle expected_geometry_sha256 mismatch: expected '" + exp_geo_sha +
+                      "', main='" + cur_geo_sha + "'";
+          return false;
+        }
+      }
+    }
+    if (!has_bundle_meta || target_station_id.empty()) {
+      if (!bdl_station_id.empty() && !main_station_id.empty() &&
+          bdl_station_id != main_station_id) {
+        error_out = "bundle station_id mismatch: expected '" + main_station_id +
+                    "', got '" + bdl_station_id + "'";
+        return false;
+      }
+    }
   }
 
   // CS-08 preflight: reject any bundle payload whose payload_format violates its type's payload_encoding.
@@ -2387,7 +2521,8 @@ bool SqliteConditionsStoreV3::AttachAndMergeBundle(const std::string& bundle_db_
 }
 
 bool SqliteConditionsStoreV3::AttachAndMergeBundleZstd(std::string_view zstd_bytes,
-                                                        std::string& error_out) {
+                                                        std::string& error_out,
+                                                        bool ignore_anti_rollback) {
   error_out.clear();
   std::vector<unsigned char> raw;
   if (!detail::DecompressZstdBounded(zstd_bytes, kMaxBundleDecompressedBytes, raw, error_out)) {
@@ -2409,7 +2544,7 @@ bool SqliteConditionsStoreV3::AttachAndMergeBundleZstd(std::string_view zstd_byt
   if (!detail::AtomicWriteFile(tmp_path, raw.data(), raw.size(), error_out)) {
     return false;
   }
-  return AttachAndMergeBundle(tmp_path, error_out);
+  return AttachAndMergeBundle(tmp_path, error_out, ignore_anti_rollback);
 }
 
 bool SqliteConditionsStoreV3::EnsureTypeRegistered(const ConditionTypeTraits& traits,

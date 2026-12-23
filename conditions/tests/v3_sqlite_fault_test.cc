@@ -818,3 +818,283 @@ TEST_CASE("Round 7 P1-1: AttachAndMergeBundle rejects corrupt arrow.zst bytes an
   StoredPayloadInfo pinfo{};
   REQUIRE_FALSE(w->GetPayloadInfo(kForgedSha, pinfo, err));
 }
+
+TEST_CASE("Round 12 P1-1: AttachAndMergeBundle rejects cross-station, anti-rollback, expired, and SHA-mismatched bundles",
+          "[v3][sqlite][bundle_preflight][s4_round12]") {
+  TempDirGuard tmp("v3_bundle_preflight_r12");
+  const std::string db_p = (tmp.dir / "main.db").string();
+  std::string err;
+
+  RegisterBuiltinConditionTypes();
+  const auto cmap_codec = ConditionTypeRegistry::Instance().FindCodec(PlanarChannelMap::kTypeId);
+  const auto geom_codec = ConditionTypeRegistry::Instance().FindCodec(PlanarGeometry::kTypeId);
+  const auto gas_codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+  REQUIRE(cmap_codec != nullptr);
+  REQUIRE(geom_codec != nullptr);
+  REQUIRE(gas_codec != nullptr);
+
+  ConditionMeta cm{};
+  cm.author = "r12";
+  cm.created_utc = "2026-12-23T00:00:00Z";
+  cm.detector_model = "shentie";
+  cm.pedigree = "CALIBRATED";
+
+  auto make_cmap = [&](std::int32_t chip_base) {
+    PlanarChannelMap m{};
+    m.adm_count = 1U;
+    m.chips_per_adm_list = {1U};
+    m.adc_fc_per_lsb = {0.05};
+    PlanarChannelMapEntry e{};
+    e.adm = 0;
+    e.chip = static_cast<std::uint8_t>(chip_base);
+    e.ch = 0;
+    e.connected = true;
+    e.chamber = 0;
+    e.view = "X";
+    e.channel_idx = 0;
+    m.entries.push_back(e);
+    ConditionDocument d;
+    REQUIRE(cmap_codec->Decompile(&m, cm, d, err));
+    return d;
+  };
+  auto make_geom = [&](double pitch) {
+    PlanarGeometry g{};
+    PlanarChamberGeom ch{};
+    ch.chamber_id = 0;
+    ch.z_center_mm = 0.0;
+    ch.drift_gap_mm = 5.0;
+    ch.apertures.readout = {-100.0, 100.0, -100.0, 100.0};
+    ch.apertures.fiducial = {-95.0, 95.0, -95.0, 95.0};
+    ch.apertures.calib_core = {-90.0, 90.0, -90.0, 90.0};
+    PlanarViewGeom v{};
+    v.view_id = "X";
+    v.kind = "strip";
+    v.z_offset_mm = 0.0;
+    v.n_channels = 128;
+    v.pitch_mm = pitch;
+    v.offset_mm = -100.0;
+    ch.views.push_back(v);
+    g.chambers.push_back(ch);
+    ConditionDocument d;
+    REQUIRE(geom_codec->Decompile(&g, cm, d, err));
+    return d;
+  };
+  auto make_gas = [&](double temp_c) {
+    GasOperatingState g{};
+    g.box_temp_c = temp_c;
+    g.ambient_baro_kpa = 101.2;
+    g.chamber_mesh_hv_v = {530.0};
+    g.chamber_mesh_current_na = {10.0};
+    g.hv_state = "on";
+    ConditionDocument d;
+    REQUIRE(gas_codec->Decompile(&g, cm, d, err));
+    return d;
+  };
+
+  StationMetaRecord st1_meta{};
+  st1_meta.station_id = "ST-1";
+  st1_meta.db_instance_uuid = "st1-main-uuid-00000001";
+  std::unique_ptr<SqliteConditionsStoreV3> w;
+  REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(db_p, st1_meta, w, err));
+  for (const auto& c : {cmap_codec, geom_codec, gas_codec}) {
+    REQUIRE(w->EnsureTypeRegistered(c->Traits(), c->Traits().schema_json, 1000, err));
+    REQUIRE(w->EnsureTimeline(
+        {c->Traits().condition_type, kTimelineOnline, std::nullopt, "since_stream", "", 1000},
+        err));
+  }
+  std::string main_cmap_sha, main_geom_sha;
+  REQUIRE(w->PutPayload(make_cmap(0), PayloadFormat::kArrowZst, 1000, main_cmap_sha, err));
+  REQUIRE(w->PutPayload(make_geom(1.6), PayloadFormat::kJsonZst, 1000, main_geom_sha, err));
+  std::uint64_t oseq = 0, lseq = 0;
+  REQUIRE(w->InsertWindow(
+      {PlanarChannelMap::kTypeId, kTimelineOnline, 1000, std::nullopt, true, false, 1U,
+       main_cmap_sha, std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 1000, "",
+       "", "r12", "{}"},
+      oseq, lseq, err));
+  REQUIRE(w->InsertWindow(
+      {PlanarGeometry::kTypeId, kTimelineOnline, 1000, std::nullopt, true, false, 1U,
+       main_geom_sha, std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 1000, "",
+       "", "r12", "{}"},
+      oseq, lseq, err));
+
+  // Bump main's last_applied_bundle_seq to 5 via a valid seq=5 bundle for ST-1.
+  const std::string seed5_zst = (tmp.dir / "seed5.cond.db.zst").string();
+  {
+    const std::string bdb = (tmp.dir / "seed5_src.db").string();
+    StationMetaRecord bm_st = st1_meta;
+    bm_st.db_instance_uuid = "st1-seed5-uuid-0000002";
+    std::unique_ptr<SqliteConditionsStoreV3> bw;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(bdb, bm_st, bw, err));
+    REQUIRE(bw->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, 1000, err));
+    REQUIRE(bw->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 1000},
+        err));
+    std::string gsha;
+    REQUIRE(bw->PutPayload(make_gas(20.0), PayloadFormat::kJsonZst, 2000, gsha, err));
+    REQUIRE(bw->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineOnline, 2000, std::nullopt, false, false, 1U,
+         gsha, std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 2000, "", "",
+         "r12", "{}"},
+        oseq, lseq, err));
+    BundleMetaRecord bm{};
+    bm.bundle_seq = 5U;
+    bm.target_station_id = "ST-1";
+    bm.activation_policy = "auto";
+    bm.created_utc_ns = 2000;
+    REQUIRE(bw->ExportZstdBundleToFile(seed5_zst, err, bm));
+    bw->Close();
+  }
+  {
+    std::ifstream ifs(seed5_zst, std::ios::binary);
+    const std::string zbytes((std::istreambuf_iterator<char>(ifs)),
+                             std::istreambuf_iterator<char>());
+    REQUIRE(w->AttachAndMergeBundleZstd(zbytes, err));
+  }
+  StationMetaRecord after5{};
+  REQUIRE(w->ReadStationMeta(after5, err));
+  REQUIRE(after5.last_applied_bundle_seq == 5U);
+
+  auto make_bundle_file = [&](const std::string& name,
+                              const std::string& src_station_id,
+                              const std::string& uuid,
+                              double gas_temp,
+                              const std::optional<BundleMetaRecord>& bmeta_opt) {
+    const std::string p = (tmp.dir / name).string();
+    StationMetaRecord sm{};
+    sm.station_id = src_station_id;
+    sm.db_instance_uuid = uuid;
+    std::unique_ptr<SqliteConditionsStoreV3> bw;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(p, sm, bw, err));
+    REQUIRE(bw->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, 1000, err));
+    REQUIRE(bw->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 1000},
+        err));
+    std::string gsha;
+    REQUIRE(bw->PutPayload(make_gas(gas_temp), PayloadFormat::kJsonZst, 3000, gsha, err));
+    std::uint64_t bo = 0, bl = 0;
+    REQUIRE(bw->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineOnline, 3000, std::nullopt, false, false, 1U,
+         gsha, std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 3000, "", "",
+         "r12", "{}"},
+        bo, bl, err));
+    bw->Close();
+    if (bmeta_opt.has_value()) {
+      sqlite3* raw = nullptr;
+      REQUIRE(sqlite3_open_v2(p.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+      sqlite3_stmt* ins = nullptr;
+      REQUIRE(sqlite3_prepare_v2(
+                  raw,
+                  "INSERT INTO cond_bundle_meta (singleton_id, bundle_seq, target_station_id, "
+                  "expected_channel_map_sha256, expected_geometry_sha256, activation_policy, "
+                  "created_utc_ns, expires_utc_ns, key_id, signature_envelope) "
+                  "VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '');",
+                  -1, &ins, nullptr) == SQLITE_OK);
+      sqlite3_bind_int64(ins, 1, static_cast<sqlite3_int64>(bmeta_opt->bundle_seq));
+      sqlite3_bind_text(ins, 2, bmeta_opt->target_station_id.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(ins, 3, bmeta_opt->expected_channel_map_sha256.c_str(), -1,
+                        SQLITE_TRANSIENT);
+      sqlite3_bind_text(ins, 4, bmeta_opt->expected_geometry_sha256.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_text(ins, 5, bmeta_opt->activation_policy.c_str(), -1, SQLITE_TRANSIENT);
+      sqlite3_bind_int64(ins, 6, 3000);
+      if (bmeta_opt->expires_utc_ns.has_value()) {
+        sqlite3_bind_int64(ins, 7, static_cast<sqlite3_int64>(*bmeta_opt->expires_utc_ns));
+      } else {
+        sqlite3_bind_null(ins, 7);
+      }
+      REQUIRE(sqlite3_step(ins) == SQLITE_DONE);
+      sqlite3_finalize(ins);
+      sqlite3_close(raw);
+    }
+    return p;
+  };
+
+  // (a) Cross-station ST-OTHER without cond_bundle_meta -> MUST reject!
+  const std::string bad_no_bmeta =
+      make_bundle_file("bad_no_bmeta.db", "ST-OTHER", "stother-uuid-00000001", 81.0, std::nullopt);
+  REQUIRE_FALSE(w->AttachAndMergeBundle(bad_no_bmeta, err));
+
+  // (b) Cross-station target_station_id = ST-OTHER with cond_bundle_meta (seq=6) -> MUST reject!
+  {
+    BundleMetaRecord bm{};
+    bm.bundle_seq = 6U;
+    bm.target_station_id = "ST-OTHER";
+    bm.activation_policy = "auto";
+    const std::string p =
+        make_bundle_file("bad_target.db", "ST-OTHER", "stother-uuid-00000002", 82.0, bm);
+    REQUIRE_FALSE(w->AttachAndMergeBundle(p, err));
+  }
+
+  // (c) Anti-rollback bundle_seq = 5 <= last_applied_bundle_seq = 5 -> MUST reject!
+  {
+    BundleMetaRecord bm{};
+    bm.bundle_seq = 5U;
+    bm.target_station_id = "ST-1";
+    bm.activation_policy = "auto";
+    const std::string p =
+        make_bundle_file("bad_seq5.db", "ST-1", "st1-badseq-uuid-000003", 83.0, bm);
+    REQUIRE_FALSE(w->AttachAndMergeBundle(p, err));
+  }
+
+  // (d) Expired expires_utc_ns = 1000 (< now) -> MUST reject!
+  {
+    BundleMetaRecord bm{};
+    bm.bundle_seq = 6U;
+    bm.target_station_id = "ST-1";
+    bm.activation_policy = "auto";
+    bm.expires_utc_ns = 1000LL;
+    const std::string p =
+        make_bundle_file("bad_expired.db", "ST-1", "st1-exp-uuid-00000004", 84.0, bm);
+    REQUIRE_FALSE(w->AttachAndMergeBundle(p, err));
+  }
+
+  // (e) Mismatched expected_channel_map_sha256 / expected_geometry_sha256 -> MUST reject!
+  {
+    BundleMetaRecord bm{};
+    bm.bundle_seq = 6U;
+    bm.target_station_id = "ST-1";
+    bm.activation_policy = "auto";
+    bm.expected_channel_map_sha256 =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const std::string p1 =
+        make_bundle_file("bad_ch_sha.db", "ST-1", "st1-chsha-uuid-000005", 85.0, bm);
+    REQUIRE_FALSE(w->AttachAndMergeBundle(p1, err));
+
+    bm.expected_channel_map_sha256 = main_cmap_sha;
+    bm.expected_geometry_sha256 =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const std::string p2 =
+        make_bundle_file("bad_geo_sha.db", "ST-1", "st1-geosha-uuid-000006", 86.0, bm);
+    REQUIRE_FALSE(w->AttachAndMergeBundle(p2, err));
+  }
+
+  // (f) Valid seq=6 bundle matching ST-1, matching SHAs, non-expired -> MUST succeed!
+  {
+    BundleMetaRecord bm{};
+    bm.bundle_seq = 6U;
+    bm.target_station_id = "ST-1";
+    bm.activation_policy = "auto";
+    bm.expected_channel_map_sha256 = main_cmap_sha;
+    bm.expected_geometry_sha256 = main_geom_sha;
+    bm.expires_utc_ns = 4000000000000000000LL;
+    const std::string p_ok =
+        make_bundle_file("ok_seq6.db", "ST-1", "st1-ok-uuid-000000007", 25.0, bm);
+    INFO("valid AttachAndMergeBundle err=" << err);
+    REQUIRE(w->AttachAndMergeBundle(p_ok, err));
+    StationMetaRecord after6{};
+    REQUIRE(w->ReadStationMeta(after6, err));
+    REQUIRE(after6.last_applied_bundle_seq == 6U);
+  }
+
+  // (g) Explicit ignore_anti_rollback=true allows force_downgrade / LKG rollback bundle_seq <= 6
+  {
+    BundleMetaRecord bm{};
+    bm.bundle_seq = 5U;
+    bm.target_station_id = "ST-1";
+    bm.activation_policy = "auto";
+    const std::string p_rb =
+        make_bundle_file("ok_rb_seq5.db", "ST-1", "st1-rb-uuid-00000008", 24.0, bm);
+    REQUIRE_FALSE(w->AttachAndMergeBundle(p_rb, err, false));
+    INFO("ignore_anti_rollback=true err=" << err);
+    REQUIRE(w->AttachAndMergeBundle(p_rb, err, true));
+  }
+}

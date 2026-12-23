@@ -773,6 +773,41 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
     REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " conditions inspect --db \"" + r11_db +
                         "\" --bind \"" + bind_bad_def + "\" --explain --at-utc 1000000000",
                     out_bad) != 0);
+
+    // 10. Round 12 P1-3: `conditions inspect --explain --bind` preserves [conditions.defaults]
+    //     set & eval_mode unless explicitly overridden by --condition-set / --eval-mode.
+    const std::string bind_r12 = scratch + "/bind_r12_defaults.toml";
+    {
+      std::ofstream bf(bind_r12);
+      bf << "[conditions.sources.base]\ndb = \"" << r11_db << "\"\n"
+         << "[conditions.defaults]\nsource = \"base\"\nset = \"LIVE_ONLINE\"\n"
+         << "eval_mode = \"bracketed_interp\"\n";
+    }
+    std::string out_r12;
+    const int rc_r12 = run_cmd(std::string(MUON_PIPE_BIN) + " conditions inspect --db \"" + r11_db +
+                                   "\" --bind \"" + bind_r12 + "\" --explain --at-utc 1000000000",
+                               out_r12);
+    INFO("r12 inspect --bind stdout:\n" << out_r12);
+    REQUIRE(rc_r12 == 0);
+    const auto j_r12 = nlohmann::json::parse(out_r12);
+    REQUIRE(j_r12["entries"].is_array());
+    REQUIRE(j_r12["entries"].size() == 1U);
+    REQUIRE(j_r12["entries"][0]["condition_set_or_timeline"] == "LIVE_ONLINE");
+    REQUIRE(j_r12["entries"][0]["eval_mode"] == "bracketed_interp");
+
+    // Explicit CLI overrides must still win over --bind defaults.
+    std::string out_ovr;
+    const int rc_ovr =
+        run_cmd(std::string(MUON_PIPE_BIN) + " conditions inspect --db \"" + r11_db +
+                    "\" --bind \"" + bind_r12 +
+                    "\" --condition-set LATEST_RECONCILED --eval-mode step_hold --explain "
+                    "--at-utc 1000000000",
+                out_ovr);
+    INFO("r12 inspect --bind override stdout:\n" << out_ovr);
+    REQUIRE(rc_ovr == 0);
+    const auto j_ovr = nlohmann::json::parse(out_ovr);
+    REQUIRE(j_ovr["entries"][0]["condition_set_or_timeline"] == "LATEST_RECONCILED");
+    REQUIRE(j_ovr["entries"][0]["eval_mode"] == "step_hold");
   }
 
   std::error_code ec;

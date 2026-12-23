@@ -314,9 +314,11 @@ class SqliteConditionsStoreV3 final : public IConditionsStore {
       std::string& error_out,
       const std::optional<BundleMetaRecord>& bundle_meta = std::nullopt) const;
   [[nodiscard]] bool AttachAndMergeBundle(const std::string& bundle_db_path,
-                                          std::string& error_out);
+                                          std::string& error_out,
+                                          bool ignore_anti_rollback = false);
   [[nodiscard]] bool AttachAndMergeBundleZstd(std::string_view zstd_bytes,
-                                              std::string& error_out);
+                                              std::string& error_out,
+                                              bool ignore_anti_rollback = false);
 
   // Writer mutations.
   [[nodiscard]] bool EnsureTypeRegistered(const ConditionTypeTraits& traits,

@@ -298,8 +298,11 @@ void QcEngine::Observe(const muon::edm::BatchFrame& frame) {
   if (!frame_slice) {
     frame_slice = initial_slice_;
   }
-  if (frame_slice && !eff_geom_) {
-    eff_geom_ = frame_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>();
+  if (frame_slice) {
+    if (const auto eg =
+            frame_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()) {
+      eff_geom_ = eg;
+    }
   }
   UpdateExposureEpochLocked(frame_slice, t_min, t_max);
 

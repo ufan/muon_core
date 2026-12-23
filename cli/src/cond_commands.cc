@@ -244,9 +244,11 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       ->required();
   sub_insp->add_option("--overlay", insp_o->overlays, "Candidate overlay SQLite DB (repeatable)");
   sub_insp->add_option("--bind", insp_o->bind_file, "Optional conditions binding TOML");
-  sub_insp->add_option("--condition-set", insp_o->condition_set, "Condition set or timeline");
-  sub_insp->add_option("--eval-mode", insp_o->eval_mode, "step_hold | bracketed_interp")
-      ->check(CLI::IsMember({"step_hold", "bracketed_interp"}));
+  CLI::Option* opt_insp_set =
+      sub_insp->add_option("--condition-set", insp_o->condition_set, "Condition set or timeline");
+  CLI::Option* opt_insp_eval =
+      sub_insp->add_option("--eval-mode", insp_o->eval_mode, "step_hold | bracketed_interp")
+          ->check(CLI::IsMember({"step_hold", "bracketed_interp"}));
   sub_insp->add_option("--pre-iov-grace-s", insp_o->pre_iov_grace_s, "Pre-IOV forward clamp grace (s)");
   sub_insp->add_flag("--allow-synthetic-defaults", insp_o->allow_synthetic,
                      "Allow synthetic defaults for missing condition types");
@@ -258,7 +260,7 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
   sub_insp->add_flag("--log", insp_o->log, "Print promotion audit history");
   sub_insp->add_flag("--explain", insp_o->explain, "Explain resolution receipt at --at-utc");
   sub_insp->add_option("--type", insp_o->types, "Filter condition types (repeatable)");
-  sub_insp->callback([insp_o]() {
+  sub_insp->callback([insp_o, opt_insp_set, opt_insp_eval]() {
     std::string err;
     std::unique_ptr<v3::SqliteConditionsStoreV3> raw_base;
     if (!v3::SqliteConditionsStoreV3::OpenReadOnly(insp_o->db_path, raw_base, err)) {
@@ -289,13 +291,17 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       cfg.db_path = insp_o->db_path;
       cfg.candidate_overlay_paths = insp_o->overlays;
       cfg.cli_overrides = insp_o->overrides;
-      cfg.spec.defaults.condition_set = insp_o->condition_set;
-      v3::ConditionsEvalMode em = v3::ConditionsEvalMode::kStepHold;
-      if (!v3::ParseConditionsEvalMode(insp_o->eval_mode, em)) {
-        std::cerr << "conditions inspect invalid --eval-mode: " << insp_o->eval_mode << "\n";
-        std::exit(1);
+      if (opt_insp_set->count() > 0U || cfg.spec.defaults.condition_set.empty()) {
+        cfg.spec.defaults.condition_set = insp_o->condition_set;
       }
-      cfg.spec.defaults.eval_mode = em;
+      if (opt_insp_eval->count() > 0U) {
+        v3::ConditionsEvalMode em = v3::ConditionsEvalMode::kStepHold;
+        if (!v3::ParseConditionsEvalMode(insp_o->eval_mode, em)) {
+          std::cerr << "conditions inspect invalid --eval-mode: " << insp_o->eval_mode << "\n";
+          std::exit(1);
+        }
+        cfg.spec.defaults.eval_mode = em;
+      }
       if (insp_o->allow_synthetic) {
         cfg.spec.defaults.missing_policy = v3::MissingPolicy::kAllowSyntheticDefaults;
       }

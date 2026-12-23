@@ -671,3 +671,28 @@ file = ")") + file_entry + "\"\n";
     REQUIRE(!docs.empty());
   }
 }
+
+TEST_CASE("Round 12 P2-1: PutWindowEdit accepts optional reason property in patch manifest",
+          "[v3][editor][s4_round12]") {
+  const std::string patch_toml = R"(
+[patch]
+station_id = "shentie-r12"
+author = "tester"
+reason = "r12 put_window reason schema test"
+
+[[edits]]
+op = "put_window"
+condition_type = "gas.operating_state"
+timeline = "reconciled"
+valid_from = "2026-12-23T00:00:00Z"
+valid_to = "inf"
+payload_path = "payloads/gas.cond.json"
+reason = "optional per-edit reason on PutWindowEdit"
+)";
+  ConditionsPatchSpec spec{};
+  std::string err;
+  INFO("ParseConditionsPatchToml err=" << err);
+  REQUIRE(ParseConditionsPatchToml(patch_toml, spec, err));
+  REQUIRE(spec.edits.size() == 1U);
+  REQUIRE(spec.edits[0].reason == "optional per-edit reason on PutWindowEdit");
+}
