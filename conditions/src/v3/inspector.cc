@@ -307,27 +307,34 @@ bool ConditionsInspector::QuerySwimlanes(
   }
 
   ConditionSetRecord cs_rec{};
+  ConditionSetRecord base_cs_rec{};
+  bool base_has_cs = false;
   const ConditionSetRecord* cs_ptr = nullptr;
-  const std::map<std::string, std::uint64_t>* vector_cut = nullptr;
+  const std::map<std::string, std::uint64_t>* base_vector_cut = nullptr;
+  std::vector<ConditionSetRecord> ovl_cs_recs(overlay_stores.size());
+  std::vector<bool> ovl_has_cs(overlay_stores.size(), false);
   {
     std::string cs_err;
+    base_has_cs = store_->GetConditionSet(condition_set, base_cs_rec, cs_err);
+    if (base_has_cs && base_cs_rec.locked) {
+      base_vector_cut = &base_cs_rec.cuts;
+    }
     bool cs_found = false;
-    for (auto oit = overlay_stores.rbegin(); oit != overlay_stores.rend(); ++oit) {
-      if (*oit != nullptr && (*oit)->IsOpen() &&
-          (*oit)->GetConditionSet(condition_set, cs_rec, cs_err)) {
-        cs_ptr = &cs_rec;
-        if (cs_rec.locked) {
-          vector_cut = &cs_rec.cuts;
+    for (std::size_t oi = overlay_stores.size(); oi-- > 0U;) {
+      const auto& ovl = overlay_stores[oi];
+      if (ovl != nullptr && ovl->IsOpen() &&
+          ovl->GetConditionSet(condition_set, ovl_cs_recs[oi], cs_err)) {
+        ovl_has_cs[oi] = true;
+        if (!cs_found) {
+          cs_rec = ovl_cs_recs[oi];
+          cs_ptr = &cs_rec;
+          cs_found = true;
         }
-        cs_found = true;
-        break;
       }
     }
-    if (!cs_found && store_->GetConditionSet(condition_set, cs_rec, cs_err)) {
+    if (!cs_found && base_has_cs) {
+      cs_rec = base_cs_rec;
       cs_ptr = &cs_rec;
-      if (cs_rec.locked) {
-        vector_cut = &cs_rec.cuts;
-      }
     }
   }
 
@@ -373,15 +380,17 @@ bool ConditionsInspector::QuerySwimlanes(
       const auto& ovl = overlay_stores[oi];
       if (ovl != nullptr && ovl->IsOpen()) {
         const int tier_id = 2 + static_cast<int>(oi);
-        collect_from(*ovl, tier_id, target_tl, 1, nullptr);
+        const std::map<std::string, std::uint64_t>* ovl_cut =
+            (ovl_has_cs[oi] && ovl_cs_recs[oi].locked) ? &ovl_cs_recs[oi].cuts : nullptr;
+        collect_from(*ovl, tier_id, target_tl, 1, ovl_cut);
         if (parent_tl.has_value() && *parent_tl != target_tl) {
-          collect_from(*ovl, tier_id, *parent_tl, 0, nullptr);
+          collect_from(*ovl, tier_id, *parent_tl, 0, ovl_cut);
         }
       }
     }
-    collect_from(*store_, 1, target_tl, 1, vector_cut);
+    collect_from(*store_, 1, target_tl, 1, base_vector_cut);
     if (parent_tl.has_value() && *parent_tl != target_tl) {
-      collect_from(*store_, 1, *parent_tl, 0, vector_cut);
+      collect_from(*store_, 1, *parent_tl, 0, base_vector_cut);
     }
 
     if (candidates.empty()) {
@@ -789,9 +798,7 @@ bool ConditionsInspector::ExplainAt(const ConditionsBindingConfig& config,
       [&]() {
         for (const auto& kv : config.spec.sources) {
           const auto& src = kv.second;
-          if (!src.path.empty() &&
-              (src.alias == config.spec.defaults.source || src.alias == "base" ||
-               config.spec.sources.size() == 1U)) {
+          if (!src.path.empty() || src.kind == "memory") {
             return true;
           }
         }

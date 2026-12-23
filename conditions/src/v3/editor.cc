@@ -336,6 +336,44 @@ bool EnsureOverlayTimelineCoW(SqliteConditionsStoreV3& target_store,
     error_out = "cannot branch or target reserved timeline '" + std::string(timeline) + "'";
     return false;
   }
+  if (copy_from_timeline == kTimelineStaged) {
+    error_out = "cannot branch from reserved staging timeline 'staged'";
+    return false;
+  }
+  if (!copy_from_timeline.empty() && copy_from_timeline != kTimelineOnline) {
+    if (copy_source == nullptr) {
+      error_out = "branching from '" + std::string(copy_from_timeline) +
+                  "' requires an open copy_source store";
+      return false;
+    }
+    std::vector<TimelineRecord> src_tls;
+    if (!copy_source->ListTimelines(condition_type, src_tls, error_out)) {
+      return false;
+    }
+    const TimelineRecord* found_src = nullptr;
+    for (const auto& t : src_tls) {
+      if (t.timeline == copy_from_timeline) {
+        found_src = &t;
+        break;
+      }
+    }
+    if (found_src == nullptr) {
+      error_out = "unknown copy_from_timeline '" + std::string(copy_from_timeline) +
+                  "' for condition_type '" + std::string(condition_type) + "'";
+      return false;
+    }
+    if (found_src->timeline_policy == "staged_candidate") {
+      error_out = "cannot branch from staging timeline '" + std::string(copy_from_timeline) + "'";
+      return false;
+    }
+    if (found_src->timeline != kTimelineReconciled &&
+        (found_src->timeline_policy == "overlay_bounded" ||
+         found_src->parent_timeline.has_value())) {
+      error_out = "1-hop CoW rule forbids branching from overlay timeline '" +
+                  std::string(copy_from_timeline) + "'";
+      return false;
+    }
+  }
   TimelineRecord online_tl{};
   online_tl.condition_type = std::string(condition_type);
   online_tl.timeline = kTimelineOnline;
@@ -697,6 +735,39 @@ bool LoadAndValidatePatchEdits(const IConditionsStore& ref_store,
     if (tl.parent_timeline != kTimelineOnline) {
       report_out.errors.push_back("1-hop rule requires parent_timeline = 'online' for '" +
                                   tl.name + "'");
+    }
+    if (tl.copy_from.has_value() && !tl.copy_from->empty() &&
+        *tl.copy_from != kTimelineOnline) {
+      if (*tl.copy_from == kTimelineStaged) {
+        report_out.errors.push_back("cannot copy_from reserved staging timeline 'staged' for '" +
+                                    tl.name + "'");
+        continue;
+      }
+      std::vector<TimelineRecord> src_tls;
+      std::string lerr;
+      if (!ref_store.ListTimelines(tl.condition_type, src_tls, lerr)) {
+        report_out.errors.push_back("failed listing timelines for '" + tl.condition_type +
+                                    "': " + lerr);
+        continue;
+      }
+      const TimelineRecord* found_src = nullptr;
+      for (const auto& rec : src_tls) {
+        if (rec.timeline == *tl.copy_from) {
+          found_src = &rec;
+          break;
+        }
+      }
+      if (found_src == nullptr) {
+        report_out.errors.push_back("unknown copy_from timeline '" + *tl.copy_from + "' for '" +
+                                    tl.condition_type + "'");
+      } else if (found_src->timeline_policy == "staged_candidate") {
+        report_out.errors.push_back("cannot copy_from staging timeline '" + *tl.copy_from + "'");
+      } else if (found_src->timeline != kTimelineReconciled &&
+                 (found_src->timeline_policy == "overlay_bounded" ||
+                  found_src->parent_timeline.has_value())) {
+        report_out.errors.push_back("1-hop CoW rule forbids copy_from overlay timeline '" +
+                                    *tl.copy_from + "'");
+      }
     }
   }
 

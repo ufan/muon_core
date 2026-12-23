@@ -1885,10 +1885,11 @@ bool ConditionsProvider::Open(const ConditionsBindingConfig& config,
     }
   }
 
+  const std::string eff_default =
+      config.spec.defaults.source.empty() ? std::string("base") : config.spec.defaults.source;
   for (const auto& kv : config.spec.sources) {
     const auto& src = kv.second;
-    if (base != nullptr &&
-        (src.alias == config.spec.defaults.source || src.alias == "base")) {
+    if (base != nullptr && src.alias == eff_default) {
       extra_stores[src.alias] = base;
       continue;
     }
@@ -1896,7 +1897,8 @@ bool ConditionsProvider::Open(const ConditionsBindingConfig& config,
     if (src.kind == "db") {
       if (!detail::OpenSqliteReadOnly(src.path, s, error_out)) return false;
       extra_stores[src.alias] = s;
-      if (!base && (config.spec.defaults.source == src.alias || config.spec.sources.size() == 1U)) {
+      if (!base && (config.spec.defaults.source == src.alias ||
+                    (config.spec.defaults.source.empty() && config.spec.sources.size() == 1U))) {
         base = s;
       }
     } else if (src.kind == "package") {
@@ -1904,7 +1906,8 @@ bool ConditionsProvider::Open(const ConditionsBindingConfig& config,
         return false;
       }
       extra_stores[src.alias] = s;
-      if (!base && (config.spec.defaults.source == src.alias || config.spec.sources.size() == 1U)) {
+      if (!base && (config.spec.defaults.source == src.alias ||
+                    (config.spec.defaults.source.empty() && config.spec.sources.size() == 1U))) {
         base = s;
       }
     }
@@ -1948,11 +1951,12 @@ bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& config,
       (config.mcap_bundle_zstd_bytes.has_value() && !config.mcap_bundle_zstd_bytes->empty()) ||
       (config.package_dir.has_value() && !config.package_dir->empty());
 
+  const std::string eff_default =
+      config.spec.defaults.source.empty() ? std::string("base") : config.spec.defaults.source;
   for (const auto& kv : config.spec.sources) {
     const auto& src = kv.second;
-    const bool is_default_or_base =
-        (src.alias == config.spec.defaults.source || src.alias == "base");
-    if (base != nullptr && is_default_or_base &&
+    const bool is_default_alias = (src.alias == eff_default);
+    if (base != nullptr && is_default_alias &&
         (has_explicit_base_override || src.path.empty())) {
       extra_stores[src.alias] = base;
       continue;
@@ -1961,8 +1965,12 @@ bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& config,
     if (src.kind == "db") {
       if (!detail::OpenSqliteReadOnly(src.path, s, error_out)) return false;
       extra_stores[src.alias] = s;
-      if ((!base || (!has_explicit_base_override && !src.path.empty())) &&
-          (config.spec.defaults.source == src.alias || config.spec.sources.size() == 1U)) {
+      const bool should_set_base =
+          (!base && (config.spec.defaults.source == src.alias ||
+                     (config.spec.defaults.source.empty() && config.spec.sources.size() == 1U))) ||
+          (base != nullptr && !has_explicit_base_override && !src.path.empty() &&
+           is_default_alias);
+      if (should_set_base) {
         base = s;
       }
     } else if (src.kind == "package") {
@@ -1970,8 +1978,12 @@ bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& config,
         return false;
       }
       extra_stores[src.alias] = s;
-      if ((!base || (!has_explicit_base_override && !src.path.empty())) &&
-          (config.spec.defaults.source == src.alias || config.spec.sources.size() == 1U)) {
+      const bool should_set_base =
+          (!base && (config.spec.defaults.source == src.alias ||
+                     (config.spec.defaults.source.empty() && config.spec.sources.size() == 1U))) ||
+          (base != nullptr && !has_explicit_base_override && !src.path.empty() &&
+           is_default_alias);
+      if (should_set_base) {
         base = s;
       }
     }

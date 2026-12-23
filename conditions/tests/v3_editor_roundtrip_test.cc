@@ -516,3 +516,64 @@ TEST_CASE("P1-1: EnsureOverlayTimelineCoW preserves Lamport logical_seq preceden
   REQUIRE(ew_cow.has_value());
   REQUIRE(ew_cow->payload_sha256 == sha_on);
 }
+
+TEST_CASE("S4 Round 6 P1-4: EnsureOverlayTimelineCoW and PlanPatch reject nonexistent, staged, and 2-hop CoW branches",
+          "[v3][editor][s4_round6]") {
+  TempDirGuard tmp("v3_editor_r6_p14");
+  const std::string pkg_dir =
+      (std::filesystem::path(MUON_CORE_CONFIGS_DIR) / "conditions" / "shentie").string();
+  const std::string db_path = (tmp.path / "r6_p14.cond.db").string();
+  std::string err;
+  REQUIRE(ConditionsEditor::InitStore(db_path, pkg_dir, "shentie-cow2", "tester", err));
+
+  std::unique_ptr<SqliteConditionsStoreV3> writer;
+  REQUIRE(SqliteConditionsStoreV3::OpenWriter(db_path, writer, err));
+
+  auto has_timeline = [&](std::string_view tl_name) {
+    std::vector<TimelineRecord> tls;
+    std::string lerr;
+    if (!writer->ListTimelines(GasOperatingState::kTypeId, tls, lerr)) return false;
+    for (const auto& t : tls) {
+      if (t.timeline == tl_name) return true;
+    }
+    return false;
+  };
+
+  // Nonexistent copy_from_timeline -> must fail and NOT create branch!
+  REQUIRE_FALSE(ConditionsEditor::BranchTimeline(
+      *writer, GasOperatingState::kTypeId, "bad_missing", "does_not_exist", 1000LL, err));
+  REQUIRE_FALSE(has_timeline("bad_missing"));
+
+  // Reserved staged copy_from_timeline -> must fail and NOT create branch!
+  REQUIRE_FALSE(ConditionsEditor::BranchTimeline(
+      *writer, GasOperatingState::kTypeId, "bad_staged", kTimelineStaged, 1000LL, err));
+  REQUIRE_FALSE(has_timeline("bad_staged"));
+
+  // 1-hop CoW from canonical `reconciled` -> succeeds.
+  REQUIRE(ConditionsEditor::BranchTimeline(
+      *writer, GasOperatingState::kTypeId, "hop1", kTimelineReconciled, 1000LL, err));
+  REQUIRE(has_timeline("hop1"));
+
+  // 2-hop CoW from `hop1` (already overlay_bounded) -> must fail and NOT create `hop2`!
+  REQUIRE_FALSE(ConditionsEditor::BranchTimeline(
+      *writer, GasOperatingState::kTypeId, "hop2", "hop1", 2000LL, err));
+  REQUIRE_FALSE(has_timeline("hop2"));
+
+  // PlanPatch must also reject 2-hop CoW and nonexistent copy_from.
+  ConditionsPatchSpec p_2hop{};
+  p_2hop.station_id = "shentie-cow2";
+  p_2hop.author = "tester";
+  p_2hop.reason = "reject 2-hop";
+  p_2hop.timelines.push_back(
+      PatchTimelineDecl{"hop2", GasOperatingState::kTypeId, kTimelineOnline, std::string("hop1")});
+  PatchPlanReport rep{};
+  REQUIRE_FALSE(ConditionsEditor::PlanPatch(*writer, p_2hop, tmp.path.string(), rep, err));
+
+  ConditionsPatchSpec p_miss{};
+  p_miss.station_id = "shentie-cow2";
+  p_miss.author = "tester";
+  p_miss.reason = "reject missing";
+  p_miss.timelines.push_back(PatchTimelineDecl{
+      "bad_tl", GasOperatingState::kTypeId, kTimelineOnline, std::string("no_such_tl")});
+  REQUIRE_FALSE(ConditionsEditor::PlanPatch(*writer, p_miss, tmp.path.string(), rep, err));
+}
