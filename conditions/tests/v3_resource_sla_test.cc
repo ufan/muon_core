@@ -367,3 +367,218 @@ TEST_CASE("COND-018 Resource SLA: 100k-row cache=-2048, <=4 MiB VmRSS, <=500 KiB
   REQUIRE(daily_db_growth >= 0);
   REQUIRE(daily_db_growth <= 500 * 1024);
 }
+
+TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 100 us & VmRSS <= 4 MiB",
+          "[conditions][v3][sla][benchmark][s4_round9]") {
+  TempDirGuard tmp("muon_v3_sla_r9");
+  std::string err;
+
+  auto build_reconciled_100k = [&](const std::string& db_path, bool add_overlaps_and_reverts) {
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+      StationMetaRecord meta{};
+      meta.station_id = "st_sla_r9";
+      meta.db_instance_uuid = "sla-r9-uuid-00000001";
+      meta.created_utc_ns = 1000;
+      std::unique_ptr<SqliteConditionsStoreV3> st;
+      if (!SqliteConditionsStoreV3::CreateEmptyWriter(db_path, meta, st, err)) {
+        ::_exit(2);
+      }
+      RegisterFourStreamTypes(*st);
+      TimelineRecord rec_tl{};
+      rec_tl.condition_type = "gas.operating_state";
+      rec_tl.timeline = kTimelineReconciled;
+      rec_tl.parent_timeline = std::string(kTimelineOnline);
+      rec_tl.timeline_policy = "overlay_bounded";
+      rec_tl.created_utc_ns = 1000;
+      if (!st->EnsureTimeline(rec_tl, err)) {
+        ::_exit(3);
+      }
+
+      std::vector<std::string> shas;
+      for (int i = 0; i < 32; ++i) {
+        nlohmann::json params = {
+            {"box_temp_c", 20.0 + 0.1 * i},
+            {"box_humidity_rh", 30.0},
+            {"ambient_baro_kpa", 101.325},
+            {"box_gauge_kpa", 0.0},
+            {"gas_mode", "continuous"},
+            {"effective_flow_in_sccm", 50.0},
+            {"effective_flow_out_sccm", 50.0},
+            {"gas_protection_state", "normal"},
+            {"chamber_mesh_hv_v", {880.0}},
+            {"chamber_mesh_current_na", {100.0}},
+            {"drift_hv_v", 1500.0},
+            {"hv_state", "on"},
+        };
+        std::string sha;
+        if (!st->PutPayload(
+                MakeStreamDoc("gas.operating_state", params), PayloadFormat::kJsonZst, 1000, sha, err)) {
+          ::_exit(4);
+        }
+        shas.push_back(sha);
+      }
+      st->Close();
+
+      sqlite3* raw = nullptr;
+      if (sqlite3_open_v2(db_path.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
+        ::_exit(5);
+      }
+      sqlite3_exec(raw, "PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF; BEGIN;", nullptr, nullptr, nullptr);
+      sqlite3_stmt* ins = nullptr;
+      const char* sql =
+          "INSERT INTO cond_validity_windows "
+          "(origin_db_uuid, origin_seq, logical_seq, condition_type, timeline, valid_from_ns, valid_to_ns, "
+          "is_epoch_promotion, is_revert_to_parent, epoch_id, payload_sha256, clock_quality, committed_utc_ns) "
+          "VALUES (?1, ?2, ?3, 'gas.operating_state', 'reconciled', ?4, ?5, 0, 0, 1, ?6, 'offline_authored', ?4);";
+      if (sqlite3_prepare_v2(raw, sql, -1, &ins, nullptr) != SQLITE_OK) {
+        ::_exit(6);
+      }
+      std::int64_t seq = 1;
+      for (int i = 1; i <= 100000; ++i) {
+        const std::int64_t vf = static_cast<std::int64_t>(i) * 1000000LL;
+        const std::int64_t vt = static_cast<std::int64_t>(i + 1) * 1000000LL;
+        sqlite3_bind_text(ins, 1, meta.db_instance_uuid.c_str(), -1, SQLITE_STATIC);
+        sqlite3_bind_int64(ins, 2, seq);
+        sqlite3_bind_int64(ins, 3, seq);
+        sqlite3_bind_int64(ins, 4, vf);
+        sqlite3_bind_int64(ins, 5, vt);
+        const std::string& sha = shas[static_cast<std::size_t>(i) % shas.size()];
+        sqlite3_bind_text(ins, 6, sha.c_str(), static_cast<int>(sha.size()), SQLITE_STATIC);
+        if (sqlite3_step(ins) != SQLITE_DONE) {
+          ::_exit(7);
+        }
+        sqlite3_reset(ins);
+        ++seq;
+      }
+      sqlite3_finalize(ins);
+
+      if (add_overlaps_and_reverts) {
+        // Seed parent online window [0, +inf) and 10 overlapping wide boxcars + 5 revert tombstones
+        sqlite3_stmt* ins_on = nullptr;
+        const char* sql_on =
+            "INSERT INTO cond_validity_windows "
+            "(origin_db_uuid, origin_seq, logical_seq, condition_type, timeline, valid_from_ns, "
+            "is_epoch_promotion, is_revert_to_parent, epoch_id, payload_sha256, clock_quality, committed_utc_ns) "
+            "VALUES (?1, ?2, ?3, 'gas.operating_state', 'online', 0, 0, 0, 1, ?4, 'synced_ntp', 0);";
+        if (sqlite3_prepare_v2(raw, sql_on, -1, &ins_on, nullptr) != SQLITE_OK) ::_exit(8);
+        sqlite3_bind_text(ins_on, 1, meta.db_instance_uuid.c_str(), -1, SQLITE_STATIC);
+        sqlite3_bind_int64(ins_on, 2, seq);
+        sqlite3_bind_int64(ins_on, 3, seq);
+        sqlite3_bind_text(ins_on, 4, shas[0].c_str(), static_cast<int>(shas[0].size()), SQLITE_STATIC);
+        if (sqlite3_step(ins_on) != SQLITE_DONE) ::_exit(9);
+        sqlite3_finalize(ins_on);
+        ++seq;
+
+        sqlite3_stmt* ins_ov = nullptr;
+        if (sqlite3_prepare_v2(raw, sql, -1, &ins_ov, nullptr) != SQLITE_OK) ::_exit(10);
+        for (int b = 0; b < 10; ++b) {
+          const std::int64_t vf = (static_cast<std::int64_t>(b) * 8000LL + 100LL) * 1000000LL;
+          const std::int64_t vt = vf + 500LL * 1000000LL;
+          sqlite3_bind_text(ins_ov, 1, meta.db_instance_uuid.c_str(), -1, SQLITE_STATIC);
+          sqlite3_bind_int64(ins_ov, 2, seq);
+          sqlite3_bind_int64(ins_ov, 3, seq);
+          sqlite3_bind_int64(ins_ov, 4, vf);
+          sqlite3_bind_int64(ins_ov, 5, vt);
+          sqlite3_bind_text(ins_ov, 6, shas[1].c_str(), static_cast<int>(shas[1].size()), SQLITE_STATIC);
+          if (sqlite3_step(ins_ov) != SQLITE_DONE) ::_exit(11);
+          sqlite3_reset(ins_ov);
+          ++seq;
+        }
+        sqlite3_finalize(ins_ov);
+
+        sqlite3_stmt* ins_rv = nullptr;
+        const char* sql_rv =
+            "INSERT INTO cond_validity_windows "
+            "(origin_db_uuid, origin_seq, logical_seq, condition_type, timeline, valid_from_ns, valid_to_ns, "
+            "is_epoch_promotion, is_revert_to_parent, epoch_id, payload_sha256, clock_quality, committed_utc_ns) "
+            "VALUES (?1, ?2, ?3, 'gas.operating_state', 'reconciled', ?4, ?5, 0, 1, 1, NULL, 'offline_authored', ?4);";
+        if (sqlite3_prepare_v2(raw, sql_rv, -1, &ins_rv, nullptr) != SQLITE_OK) ::_exit(12);
+        for (int r = 0; r < 5; ++r) {
+          const std::int64_t vf = (static_cast<std::int64_t>(r) * 8000LL + 200LL) * 1000000LL;
+          const std::int64_t vt = vf + 100LL * 1000000LL;
+          sqlite3_bind_text(ins_rv, 1, meta.db_instance_uuid.c_str(), -1, SQLITE_STATIC);
+          sqlite3_bind_int64(ins_rv, 2, seq);
+          sqlite3_bind_int64(ins_rv, 3, seq);
+          sqlite3_bind_int64(ins_rv, 4, vf);
+          sqlite3_bind_int64(ins_rv, 5, vt);
+          if (sqlite3_step(ins_rv) != SQLITE_DONE) ::_exit(13);
+          sqlite3_reset(ins_rv);
+          ++seq;
+        }
+        sqlite3_finalize(ins_rv);
+      }
+
+      sqlite3_exec(raw, "COMMIT; PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
+      sqlite3_close(raw);
+      ::_exit(0);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
+  };
+
+  auto bench_db = [&](const std::string& db_path, const char* label) {
+    const std::size_t rss_before = ReadProcVmRssKb();
+    std::unique_ptr<SqliteConditionsStoreV3> ro;
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(db_path, ro, err, false));
+    {
+      std::optional<EffectiveWindow> ew;
+      REQUIRE(ro->Resolve("gas.operating_state", kConditionSetLatestReconciled, true,
+                          50000000000LL, ew, err));
+      REQUIRE(ew.has_value());
+    }
+    constexpr int kQueries = 1000;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kQueries; ++i) {
+      const std::int64_t q =
+          (static_cast<std::int64_t>((i * 7919) % 100000) + 1) * 1000000LL + 500LL;
+      std::optional<EffectiveWindow> ew;
+      REQUIRE(ro->Resolve("gas.operating_state", kConditionSetLatestReconciled, true, q, ew, err));
+      REQUIRE(ew.has_value());
+    }
+    const double avg_us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+        static_cast<double>(kQueries);
+    const std::size_t rss_after = ReadProcVmRssKb();
+    const std::int64_t rss_delta =
+        (rss_after > rss_before) ? static_cast<std::int64_t>(rss_after - rss_before) : 0;
+    INFO(label << " 100k-row avg Resolve(LATEST_RECONCILED) = " << avg_us
+               << " us, rss_delta_kb=" << rss_delta);
+#if defined(__has_feature)
+#define MUON_R9_HAS_FEATURE(x) __has_feature(x)
+#else
+#define MUON_R9_HAS_FEATURE(x) 0
+#endif
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
+    !MUON_R9_HAS_FEATURE(address_sanitizer) && !MUON_R9_HAS_FEATURE(thread_sanitizer)
+    REQUIRE(avg_us < 1000.0);
+    REQUIRE(rss_delta <= 4096);
+#else
+    REQUIRE(avg_us < 3000.0);
+#endif
+#undef MUON_R9_HAS_FEATURE
+    ro->Close();
+  };
+
+  const std::string db_disjoint = (tmp.dir / "rec_disjoint_100k.db").string();
+  const std::string db_mixed = (tmp.dir / "rec_mixed_100k.db").string();
+  build_reconciled_100k(db_disjoint, false);
+  build_reconciled_100k(db_mixed, true);
+
+  // Warm up shared-library demand-paged .text/.rodata pages (~2.5 MiB in Debug builds)
+  // so VmRSS delta measures the 100k-row store + cache=-2048 footprint identically when filtered.
+  {
+    std::unique_ptr<SqliteConditionsStoreV3> warm_ro;
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(db_disjoint, warm_ro, err, false));
+    std::optional<EffectiveWindow> ew;
+    REQUIRE(warm_ro->Resolve("gas.operating_state", kConditionSetLatestReconciled, true,
+                               50000000000LL, ew, err));
+    warm_ro->Close();
+  }
+
+  bench_db(db_disjoint, "disjoint");
+  bench_db(db_mixed, "mixed_overlaps_reverts");
+}

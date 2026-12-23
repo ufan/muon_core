@@ -173,6 +173,22 @@ std::vector<std::int32_t> ParseChamberListCsv(const std::string& csv) {
   return out;
 }
 
+std::vector<std::string> SplitCsvExact(const std::string& s) {
+  std::vector<std::string> out;
+  if (s.empty()) return out;
+  std::size_t pos = 0U;
+  while (true) {
+    const std::size_t comma = s.find(',', pos);
+    if (comma == std::string::npos) {
+      out.push_back(s.substr(pos));
+      break;
+    }
+    out.push_back(s.substr(pos, comma - pos));
+    pos = comma + 1U;
+  }
+  return out;
+}
+
 bool ParseMountRotationCsv(const std::string& csv,
                            bool& has_out,
                            std::array<double, 3>& rot_deg_out,
@@ -180,13 +196,17 @@ bool ParseMountRotationCsv(const std::string& csv,
   has_out = false;
   rot_deg_out = {0.0, 0.0, 0.0};
   if (csv.empty()) return true;
-  const auto toks = SplitComma(csv);
+  const auto toks = SplitCsvExact(csv);
   if (toks.size() != 3U) {
     err_out = "--mount-rotation expects 3 comma-separated degrees 'roll,pitch,yaw' (got '" + csv +
               "')";
     return false;
   }
   for (std::size_t i = 0U; i < 3U; ++i) {
+    if (toks[i].empty()) {
+      err_out = "--mount-rotation contains empty component in '" + csv + "'";
+      return false;
+    }
     try {
       std::size_t idx = 0U;
       const double v = std::stod(toks[i], &idx);

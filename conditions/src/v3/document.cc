@@ -368,7 +368,13 @@ bool TomlNodeToOjson(const toml::node& node,
     return true;
   }
   if (node.is_integer()) {
-    out = static_cast<std::int64_t>(node.as_integer()->get());
+    const std::int64_t iv = static_cast<std::int64_t>(node.as_integer()->get());
+    constexpr std::int64_t kMaxSafe = 9007199254740991LL;
+    if (iv < -kMaxSafe || iv > kMaxSafe) {
+      error_out = "TOML integer outside IEEE-754 53-bit safe range";
+      return false;
+    }
+    out = iv;
     return true;
   }
   if (node.is_floating_point()) {
@@ -607,6 +613,20 @@ bool ConditionDocument::FromJsonTreeString(std::string_view condition_type,
     return false;
   }
 
+  if (calibration.has_value()) {
+    std::string tmp_jcs;
+    if (!calibration->method.solver_params_json.empty() &&
+        !CanonicalizeJcsJson(calibration->method.solver_params_json, tmp_jcs, error_out)) {
+      error_out = "invalid [calibration.method.solver_params]: " + error_out;
+      return false;
+    }
+    if (!calibration->diagnostics_json.empty() &&
+        !CanonicalizeJcsJson(calibration->diagnostics_json, tmp_jcs, error_out)) {
+      error_out = "invalid [calibration.diagnostics]: " + error_out;
+      return false;
+    }
+  }
+
   out.impl_->valid = true;
   out.impl_->format = kConditionFormatV1;
   out.impl_->condition_type.assign(condition_type);
@@ -712,6 +732,19 @@ bool ConditionDocument::FromArrowCData(std::string_view condition_type,
   if (!CanonicalizeJcsJson(params_json.empty() ? std::string_view("{}") : params_json, jcs_params,
                            error_out)) {
     return false;
+  }
+  if (calibration.has_value()) {
+    std::string tmp_jcs;
+    if (!calibration->method.solver_params_json.empty() &&
+        !CanonicalizeJcsJson(calibration->method.solver_params_json, tmp_jcs, error_out)) {
+      error_out = "invalid [calibration.method.solver_params]: " + error_out;
+      return false;
+    }
+    if (!calibration->diagnostics_json.empty() &&
+        !CanonicalizeJcsJson(calibration->diagnostics_json, tmp_jcs, error_out)) {
+      error_out = "invalid [calibration.diagnostics]: " + error_out;
+      return false;
+    }
   }
 
   out.impl_->valid = true;

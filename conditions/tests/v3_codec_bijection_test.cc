@@ -493,3 +493,98 @@ TEST_CASE("S4 Round 8 F-04: Consistent rejection of unsafe/oversized integers in
     CHECK_FALSE(ValidateDocumentAgainstEmbeddedSchema(doc_from_env, err));
   }
 }
+
+TEST_CASE("S4 Round 9 F-02: CanonicalizeJcsJson clears out on failure and Document rejects oversized [calibration] eagerly",
+          "[v3][jcs][schema][s4_round9]") {
+  RegisterBuiltinConditionTypes();
+  std::string err;
+
+  // CanonicalizeJcsJson MUST clear stale/partial jcs_out on any failure!
+  std::string jcs_out = "stale_garbage";
+  CHECK_FALSE(CanonicalizeJcsJson(R"({"x":9007199254740992})", jcs_out, err));
+  CHECK(jcs_out.empty());
+
+  jcs_out = "stale_garbage_2";
+  CHECK_FALSE(CanonicalizeJcsJson(R"({"a":1,"x":null})", jcs_out, err));
+  CHECK(jcs_out.empty());
+
+  // FromJsonTreeString, FromEnvelopeJsonString, and ParseCondToml MUST reject oversized integers in
+  // [calibration] eagerly on construction (matching [params])!
+  CalibrationCertificate bad_calib{};
+  bad_calib.method.solver = "TestSolver";
+  bad_calib.method.core_git_sha = "abcdef1";
+  bad_calib.method.solver_params_json = R"({"big":9007199254740992})";
+  bad_calib.quality_grade = "PASS";
+  ConditionDocument doc_tree;
+  CHECK_FALSE(ConditionDocument::FromJsonTreeString(
+      "planar.trigger_logic", "planar.trigger_logic.v1", MakeTestMeta(), bad_calib,
+      R"({"trigger_chambers_min":3,"fired_strips_min":1,"window_ticks":16,"deadtime_ticks":0})",
+      doc_tree, err));
+
+  CalibrationCertificate bad_diag{};
+  bad_diag.method.solver = "TestSolver";
+  bad_diag.method.core_git_sha = "abcdef1";
+  bad_diag.diagnostics_json = R"({"quality_grade":"PASS","huge":999999999999999999999999999999})";
+  ConditionDocument doc_diag;
+  CHECK_FALSE(ConditionDocument::FromJsonTreeString(
+      "planar.trigger_logic", "planar.trigger_logic.v1", MakeTestMeta(), bad_diag,
+      R"({"trigger_chambers_min":3,"fired_strips_min":1,"window_ticks":16,"deadtime_ticks":0})",
+      doc_diag, err));
+
+  const std::string env_calib_big = R"json({
+    "format": "muon.condition.v1",
+    "condition_type": "planar.trigger_logic",
+    "schema_id": "planar.trigger_logic.v1",
+    "meta": {
+      "author": "Tester",
+      "created_utc": "2026-12-22T08:00:00Z",
+      "detector_model": "mm-planar-3c6v-400",
+      "pedigree": "CALIBRATED"
+    },
+    "calibration": {
+      "inputs": { "source_runs": [], "upstream_conditions": {} },
+      "method": {
+        "solver": "TestSolver",
+        "core_git_sha": "abcdef1",
+        "solver_params": { "big": 999999999999999999999999999999 }
+      },
+      "diagnostics": { "quality_grade": "PASS", "residual_warnings": [] }
+    },
+    "params": {
+      "trigger_chambers_min": 3,
+      "fired_strips_min": 1,
+      "window_ticks": 16,
+      "deadtime_ticks": 0
+    }
+  })json";
+  ConditionDocument doc_env;
+  CHECK_FALSE(ConditionDocument::FromEnvelopeJsonString(env_calib_big, doc_env, err));
+
+  const std::string toml_calib_big = R"toml(
+format = "muon.condition.v1"
+condition_type = "planar.trigger_logic"
+schema_id = "planar.trigger_logic.v1"
+[meta]
+author = "Tester"
+created_utc = "2026-12-22T08:00:00Z"
+detector_model = "mm-planar-3c6v-400"
+pedigree = "CALIBRATED"
+[calibration.inputs]
+source_runs = []
+upstream_conditions = {}
+[calibration.method]
+solver = "TestSolver"
+core_git_sha = "abcdef1"
+solver_params = { big = 9007199254740992 }
+[calibration.diagnostics]
+quality_grade = "PASS"
+residual_warnings = []
+[params]
+trigger_chambers_min = 3
+fired_strips_min = 1
+window_ticks = 16
+deadtime_ticks = 0
+)toml";
+  ConditionDocument doc_toml;
+  CHECK_FALSE(ParseCondToml(toml_calib_big, doc_toml, err));
+}

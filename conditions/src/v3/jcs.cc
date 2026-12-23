@@ -368,8 +368,13 @@ bool CanonicalizeJcsJson(std::string_view json_text,
     jsoncons::json_options opts;
     opts.lossless_bignum(true);
     const jsoncons::ojson parsed = jsoncons::ojson::parse(json_text, opts);
-    return detail::SerializeJcsValue(parsed, jcs_out, error_out);
+    if (!detail::SerializeJcsValue(parsed, jcs_out, error_out)) {
+      jcs_out.clear();
+      return false;
+    }
+    return true;
   } catch (const std::exception& ex) {
+    jcs_out.clear();
     error_out = std::string("JSON parse error in CanonicalizeJcsJson: ") + ex.what();
     return false;
   }

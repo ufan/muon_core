@@ -153,20 +153,30 @@ void PrintErrorJson(std::string_view subcommand, std::string_view error) {
 
 bool ParseVec3Csv(const std::string& csv, std::array<double, 3>& out, std::string& perr) {
   std::vector<double> vals;
-  std::stringstream ss(csv);
-  std::string tok;
-  while (std::getline(ss, tok, ',')) {
-    try {
-      std::size_t idx = 0;
-      const double v = std::stod(tok, &idx);
-      if (idx != tok.size()) {
+  if (!csv.empty()) {
+    std::size_t pos = 0U;
+    while (true) {
+      const std::size_t comma = csv.find(',', pos);
+      const std::string tok =
+          (comma == std::string::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+      if (tok.empty()) {
+        perr = "empty numeric token in '" + csv + "'";
+        return false;
+      }
+      try {
+        std::size_t idx = 0;
+        const double v = std::stod(tok, &idx);
+        if (idx != tok.size() || !std::isfinite(v)) {
+          perr = "invalid numeric token '" + tok + "'";
+          return false;
+        }
+        vals.push_back(v);
+      } catch (...) {
         perr = "invalid numeric token '" + tok + "'";
         return false;
       }
-      vals.push_back(v);
-    } catch (...) {
-      perr = "invalid numeric token '" + tok + "'";
-      return false;
+      if (comma == std::string::npos) break;
+      pos = comma + 1U;
     }
   }
   if (vals.size() != 3U) {

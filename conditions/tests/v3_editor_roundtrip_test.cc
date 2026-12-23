@@ -577,3 +577,23 @@ TEST_CASE("S4 Round 6 P1-4: EnsureOverlayTimelineCoW and PlanPatch reject nonexi
       "bad_tl", GasOperatingState::kTypeId, kTimelineOnline, std::string("no_such_tl")});
   REQUIRE_FALSE(ConditionsEditor::PlanPatch(*writer, p_miss, tmp.path.string(), rep, err));
 }
+
+TEST_CASE("S4 Round 9 F-03: BranchTimeline rejects already-existing timeline and does not duplicate CoW windows",
+          "[v3][editor][s4_round9]") {
+  TempDirGuard tmp("v3_editor_r9_f03");
+  const std::string pkg_dir =
+      (std::filesystem::path(MUON_CORE_CONFIGS_DIR) / "conditions" / "shentie").string();
+  const std::string db_path = (tmp.path / "r9_f03.cond.db").string();
+  std::string err;
+  REQUIRE(ConditionsEditor::InitStore(db_path, pkg_dir, "shentie-r9f03", "tester", err));
+
+  std::unique_ptr<SqliteConditionsStoreV3> writer;
+  REQUIRE(SqliteConditionsStoreV3::OpenWriter(db_path, writer, err));
+
+  REQUIRE(ConditionsEditor::BranchTimeline(
+      *writer, GasOperatingState::kTypeId, "study_dup", kTimelineReconciled, 1000LL, err));
+
+  // Second BranchTimeline with same name MUST return false!
+  REQUIRE_FALSE(ConditionsEditor::BranchTimeline(
+      *writer, GasOperatingState::kTypeId, "study_dup", kTimelineOnline, 2000LL, err));
+}

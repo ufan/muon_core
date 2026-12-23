@@ -331,7 +331,8 @@ bool EnsureOverlayTimelineCoW(SqliteConditionsStoreV3& target_store,
                               std::string_view timeline,
                               std::string_view copy_from_timeline,
                               std::int64_t now_ns,
-                              std::string& error_out) {
+                              std::string& error_out,
+                              bool error_if_exists = false) {
   if (timeline == kTimelineOnline || timeline == kTimelineStaged) {
     error_out = "cannot branch or target reserved timeline '" + std::string(timeline) + "'";
     return false;
@@ -374,6 +375,24 @@ bool EnsureOverlayTimelineCoW(SqliteConditionsStoreV3& target_store,
       return false;
     }
   }
+  bool already_exists = false;
+  {
+    std::vector<TimelineRecord> dst_tls;
+    std::string lerr;
+    if (target_store.ListTimelines(condition_type, dst_tls, lerr)) {
+      for (const auto& t : dst_tls) {
+        if (t.timeline == timeline) {
+          already_exists = true;
+          break;
+        }
+      }
+    }
+  }
+  if (error_if_exists && already_exists) {
+    error_out = "timeline already exists: " + std::string(timeline);
+    return false;
+  }
+
   TimelineRecord online_tl{};
   online_tl.condition_type = std::string(condition_type);
   online_tl.timeline = kTimelineOnline;
@@ -394,7 +413,7 @@ bool EnsureOverlayTimelineCoW(SqliteConditionsStoreV3& target_store,
     return false;
   }
 
-  if (copy_source != nullptr && !copy_from_timeline.empty() &&
+  if (!already_exists && copy_source != nullptr && !copy_from_timeline.empty() &&
       copy_from_timeline != kTimelineOnline) {
     std::vector<EffectiveWindow> src_windows;
     std::string lerr;
@@ -1347,7 +1366,7 @@ bool ConditionsEditor::BranchTimeline(SqliteConditionsStoreV3& store,
     return false;
   }
   return EnsureOverlayTimelineCoW(store, &store, condition_type, new_timeline, copy_from_timeline,
-                                  now_utc_ns, error_out);
+                                  now_utc_ns, error_out, /*error_if_exists=*/true);
 }
 
 bool ConditionsEditor::PutWindow(SqliteConditionsStoreV3& store,

@@ -693,6 +693,24 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
                         "\" --conditions-package \"" + pkg_shentie +
                         "\" --mount-rotation \"\"",
                     out_bad) != 0);
+
+    // 8. Round 9 F-04: Reject trailing/empty comma tokens & non-finite numbers in --mount-rotation / publish-pose
+    for (const char* bad_rot : {"0,0,0,", "0,,30", ",0,30,0", "0,0,", "nan,0,0"}) {
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path +
+                          "\" --input \"" + dat_path + "\" --conditions-package \"" +
+                          pkg_shentie + "\" --mount-rotation \"" + bad_rot + "\"",
+                      out_bad) != 0);
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " qc -c \"" + topo_path + "\" -r \"" +
+                          dat_path + "\" --conditions-package \"" + pkg_shentie +
+                          "\" --mount-rotation \"" + bad_rot + "\"",
+                      out_bad) != 0);
+    }
+    const std::string bad_pose_out = scratch + "/bad_pose.cond.toml";
+    for (const char* bad_vec : {"0,0,0,", "nan,0,0", "inf,0,0"}) {
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " publish-pose --mount-rotation \"" + bad_vec +
+                          "\" -o \"" + bad_pose_out + "\"",
+                      out_bad) != 0);
+    }
   }
 
   std::error_code ec;
