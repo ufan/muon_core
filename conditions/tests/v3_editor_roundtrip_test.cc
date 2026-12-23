@@ -597,3 +597,77 @@ TEST_CASE("S4 Round 9 F-03: BranchTimeline rejects already-existing timeline and
   REQUIRE_FALSE(ConditionsEditor::BranchTimeline(
       *writer, GasOperatingState::kTypeId, "study_dup", kTimelineOnline, 2000LL, err));
 }
+
+TEST_CASE("S4 Round 10 P0-1: ExpandPlanarPackage / ExpandPlanarPackageToml confines [[payloads]] file within base_dir",
+          "[v3][baseline][security][s4_round10]") {
+  TempDirGuard tmp("v3_baseline_r10_p01");
+  const std::filesystem::path pkg_dir = tmp.path / "pkg";
+  std::filesystem::create_directories(pkg_dir);
+
+  const std::filesystem::path src_geom =
+      std::filesystem::path(MUON_CORE_CONFIGS_DIR) / "conditions" / "shentie" /
+      "planar.geometry.cond.toml";
+  const std::filesystem::path outside_geom = tmp.path / "outside_geom.cond.toml";
+  std::filesystem::copy_file(src_geom, outside_geom);
+
+  // Copy valid file inside pkg_dir too for positive control.
+  const std::filesystem::path inside_geom = pkg_dir / "planar.geometry.cond.toml";
+  std::filesystem::copy_file(outside_geom, inside_geom);
+
+  // Create symlink inside pkg_dir pointing outside pkg_dir.
+  const std::filesystem::path sym_geom = pkg_dir / "sym_geom.cond.toml";
+  std::filesystem::create_symlink(outside_geom, sym_geom);
+
+  auto make_pkg_toml = [](const std::string& file_entry) {
+    return std::string(R"([package]
+package_id = "sec-pkg"
+detector_model = "shentie"
+author = "tester"
+[[payloads]]
+condition_type = "planar.geometry"
+file = ")") + file_entry + "\"\n";
+  };
+
+  std::string err;
+  std::vector<ConditionDocument> docs;
+
+  // (a) Absolute path outside base_dir -> MUST reject!
+  {
+    const std::string t_abs = make_pkg_toml(outside_geom.string());
+    WriteFile(pkg_dir / "condition_package.toml", t_abs);
+    REQUIRE_FALSE(BaselineGenerator::ExpandPlanarPackageToml(t_abs, pkg_dir.string(), docs, err));
+    REQUIRE_FALSE(BaselineGenerator::ExpandPlanarPackage(pkg_dir.string(), docs, err));
+  }
+
+  // (b) Traversal ../ path escaping base_dir -> MUST reject!
+  {
+    const std::string t_rel = make_pkg_toml("../outside_geom.cond.toml");
+    WriteFile(pkg_dir / "condition_package.toml", t_rel);
+    REQUIRE_FALSE(BaselineGenerator::ExpandPlanarPackageToml(t_rel, pkg_dir.string(), docs, err));
+    REQUIRE_FALSE(BaselineGenerator::ExpandPlanarPackage(pkg_dir.string(), docs, err));
+  }
+
+  // (c) Symlink inside base_dir resolving outside base_dir -> MUST reject!
+  {
+    const std::string t_sym = make_pkg_toml("sym_geom.cond.toml");
+    WriteFile(pkg_dir / "condition_package.toml", t_sym);
+    REQUIRE_FALSE(BaselineGenerator::ExpandPlanarPackageToml(t_sym, pkg_dir.string(), docs, err));
+    REQUIRE_FALSE(BaselineGenerator::ExpandPlanarPackage(pkg_dir.string(), docs, err));
+  }
+
+  // (d) Empty base_dir with [[payloads]] file -> MUST reject!
+  {
+    const std::string t_in = make_pkg_toml("planar.geometry.cond.toml");
+    REQUIRE_FALSE(BaselineGenerator::ExpandPlanarPackageToml(t_in, "", docs, err));
+  }
+
+  // (e) Relative file strictly inside base_dir -> MUST succeed!
+  {
+    const std::string t_ok = make_pkg_toml("planar.geometry.cond.toml");
+    WriteFile(pkg_dir / "condition_package.toml", t_ok);
+    INFO("positive ExpandPlanarPackageToml err=" << err);
+    REQUIRE(BaselineGenerator::ExpandPlanarPackageToml(t_ok, pkg_dir.string(), docs, err));
+    REQUIRE(BaselineGenerator::ExpandPlanarPackage(pkg_dir.string(), docs, err));
+    REQUIRE(!docs.empty());
+  }
+}

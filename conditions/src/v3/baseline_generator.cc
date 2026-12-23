@@ -433,9 +433,47 @@ bool BaselineGenerator::ExpandPlanarPackageToml(std::string_view package_toml,
     for (const auto& entry : pkg_json["payloads"].array_range()) {
       const std::string ctype = entry["condition_type"].as<std::string>();
       const std::string rel_file = entry["file"].as<std::string>();
-      std::filesystem::path file_path(rel_file);
-      if (file_path.is_relative() && !base_dir.empty()) {
-        file_path = std::filesystem::path(base_dir) / file_path;
+      if (base_dir.empty()) {
+        error_out = "[[payloads]] external file loading requires non-empty base_dir";
+        return false;
+      }
+      const std::filesystem::path rel_path(rel_file);
+      if (rel_file.empty() || rel_path.is_absolute()) {
+        error_out = "[[payloads]] file must be a relative path within base_dir (rejected '" +
+                    rel_file + "')";
+        return false;
+      }
+      for (const auto& part : rel_path) {
+        if (part == "..") {
+          error_out = "[[payloads]] file forbids '..' traversal (rejected '" + rel_file + "')";
+          return false;
+        }
+      }
+      std::error_code ec;
+      const auto base_canon = std::filesystem::weakly_canonical(std::filesystem::path(base_dir), ec);
+      if (ec) {
+        error_out = "failed resolving base_dir '" + base_dir + "': " + ec.message();
+        return false;
+      }
+      const auto file_path =
+          std::filesystem::weakly_canonical(std::filesystem::path(base_dir) / rel_path, ec);
+      if (ec) {
+        error_out = "failed resolving [[payloads]] file '" + rel_file + "': " + ec.message();
+        return false;
+      }
+      auto b_it = base_canon.begin();
+      auto t_it = file_path.begin();
+      for (; b_it != base_canon.end(); ++b_it, ++t_it) {
+        if (b_it->empty()) break;
+        if (t_it == file_path.end() || *b_it != *t_it) {
+          error_out = "[[payloads]] file escapes base_dir (rejected '" + rel_file + "')";
+          return false;
+        }
+      }
+      if (t_it == file_path.end() || t_it->empty()) {
+        error_out = "[[payloads]] file must reference a file inside base_dir (rejected '" +
+                    rel_file + "')";
+        return false;
       }
       ConditionDocument doc;
       if (!ParseConditionFile(file_path.string(), doc, error_out)) {
