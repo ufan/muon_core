@@ -158,6 +158,10 @@ struct ResolvedRaw {
   if (w.pedigree.empty()) {
     w.pedigree = "CALIBRATED";
   }
+  const auto boot_seq_opt = ColOptionalInt64(stmt, 17);
+  if (boot_seq_opt.has_value() && *boot_seq_opt >= 0) {
+    w.boot_session_seq = static_cast<std::uint64_t>(*boot_seq_opt);
+  }
   return w;
 }
 
@@ -409,7 +413,7 @@ struct ResolvedRaw {
               "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
               "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
               "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
-              "COALESCE(p.pedigree, 'CALIBRATED') "
+              "COALESCE(p.pedigree, 'CALIBRATED'), w.boot_session_seq "
               "FROM cond_validity_windows w INDEXED BY idx_cond_windows_from "
               "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
               "WHERE w.condition_type = ?1 AND w.timeline = ?2 AND w.valid_from_ns <= ?3 "
@@ -487,7 +491,7 @@ struct ResolvedRaw {
             "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
             "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
             "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
-            "COALESCE(p.pedigree, 'CALIBRATED') "
+            "COALESCE(p.pedigree, 'CALIBRATED'), w.boot_session_seq "
             "FROM cond_validity_windows w INDEXED BY idx_cond_windows_prec "
             "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
             "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
@@ -507,7 +511,7 @@ struct ResolvedRaw {
             "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
             "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
             "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
-            "COALESCE(p.pedigree, 'CALIBRATED') "
+            "COALESCE(p.pedigree, 'CALIBRATED'), w.boot_session_seq "
             "FROM cond_validity_windows w INDEXED BY idx_cond_windows_prec "
             "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
             "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
@@ -1105,7 +1109,7 @@ bool ListWindowsInRangeImpl(sqlite3* db,
           "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
           "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
           "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
-          "COALESCE(p.pedigree, 'CALIBRATED') "
+          "COALESCE(p.pedigree, 'CALIBRATED'), w.boot_session_seq "
           "FROM cond_validity_windows w "
           "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
           "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
@@ -1314,6 +1318,12 @@ bool ResolveBracketedImpl(sqlite3* db,
     if (bw.before.clock_quality != bw.after->clock_quality &&
         (before_holdover || after_holdover)) {
       bw.clamp_reason = "clock_quality_jump";
+      out = std::move(bw);
+      return true;
+    }
+    if ((before_holdover || after_holdover) &&
+        bw.before.boot_session_seq != bw.after->boot_session_seq) {
+      bw.clamp_reason = "boot_session_changed";
       out = std::move(bw);
       return true;
     }

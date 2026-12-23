@@ -856,4 +856,60 @@ TEST_CASE("Backfill o Revert == Identity and all 4 ResolveBracketed barriers",
     REQUIRE_FALSE(bw_cq->can_interpolate);
     REQUIRE(bw_cq->clamp_reason == "clock_quality_jump");
   }
+
+  // Round 8 F-03: ResolveBracketed must NEVER interpolate across boot_session_seq change while in holdover!
+  {
+    std::string sha_bs1, sha_bs2, sha_bs2b;
+    auto d1 = MakeAttitudeDoc(0.02, false);
+    auto d2 = MakeAttitudeDoc(0.08, false);
+    auto d3 = MakeAttitudeDoc(0.14, false);
+    REQUIRE(store->PutPayload(d1, PayloadFormat::kJsonZst, 0, sha_bs1, err));
+    REQUIRE(store->PutPayload(d2, PayloadFormat::kJsonZst, 0, sha_bs2, err));
+    REQUIRE(store->PutPayload(d3, PayloadFormat::kJsonZst, 0, sha_bs2b, err));
+
+    BootSessionRecord bs1{}, bs2{};
+    REQUIRE(store->OpenBootSession("kb-1", "daq", 40000, 0, ClockQuality::kUnsyncedHoldover, bs1, err));
+    REQUIRE(store->OpenBootSession("kb-2", "daq", 40500, 0, ClockQuality::kUnsyncedHoldover, bs2, err));
+
+    std::uint64_t oseq = 0U, lseq = 0U;
+    WindowInsertSpec w1{};
+    w1.condition_type = "station.attitude";
+    w1.timeline = kTimelineOnline;
+    w1.valid_from_ns = 40000;
+    w1.payload_sha256 = sha_bs1;
+    w1.boot_session_seq = bs1.boot_session_seq;
+    w1.clock_quality = ClockQuality::kUnsyncedHoldover;
+    w1.committed_utc_ns = 40000;
+    w1.author = "oracle";
+    w1.calibration_json =
+        nlohmann::json({{"inputs", {{"upstream_conditions", {{"planar.channel_map", sha_map1}}}}}})
+            .dump();
+    REQUIRE(store->InsertWindow(w1, oseq, lseq, err));
+
+    WindowInsertSpec w2 = w1;
+    w2.valid_from_ns = 40500;
+    w2.payload_sha256 = sha_bs2;
+    w2.boot_session_seq = bs2.boot_session_seq;
+    w2.committed_utc_ns = 40500;
+    REQUIRE(store->InsertWindow(w2, oseq, lseq, err));
+
+    WindowInsertSpec w3 = w2;
+    w3.valid_from_ns = 41000;
+    w3.payload_sha256 = sha_bs2b;
+    w3.committed_utc_ns = 41000;
+    REQUIRE(store->InsertWindow(w3, oseq, lseq, err));
+
+    std::optional<BracketedWindows> bw_bs;
+    REQUIRE(store->ResolveBracketed(
+        "station.attitude", kConditionSetLiveOnline, true, 40250, kMaxGap, bw_bs, err));
+    REQUIRE(bw_bs.has_value());
+    REQUIRE_FALSE(bw_bs->can_interpolate);
+    REQUIRE(bw_bs->clamp_reason == "boot_session_changed");
+
+    std::optional<BracketedWindows> bw_same;
+    REQUIRE(store->ResolveBracketed(
+        "station.attitude", kConditionSetLiveOnline, true, 40750, kMaxGap, bw_same, err));
+    REQUIRE(bw_same.has_value());
+    REQUIRE(bw_same->can_interpolate);
+  }
 }

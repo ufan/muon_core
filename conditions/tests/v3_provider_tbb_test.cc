@@ -2726,3 +2726,390 @@ TEST_CASE("S4 Round 7 P0-1 P0-2 P1-2 P1-3 P1-4: Base alias hijack, holdover cloc
 
   fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("S4 Round 8 F-01 F-02 F-03: Explicit non-base source path, QuerySwimlanes partial overlay CS, and boot_session_seq barrier",
+          "[v3][provider][s4_round8]") {
+  RegisterBuiltinConditionTypes();
+  namespace fs = std::filesystem;
+  const fs::path tmp =
+      fs::temp_directory_path() /
+      ("muon_v3_r8_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+
+  const auto gas_codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+  const auto ctx_codec = ConditionTypeRegistry::Instance().FindCodec(StationContext::kTypeId);
+  const auto align_codec = ConditionTypeRegistry::Instance().FindCodec(PlanarAlignment::kTypeId);
+  const auto att_codec = ConditionTypeRegistry::Instance().FindCodec(StationAttitude::kTypeId);
+  REQUIRE(gas_codec != nullptr);
+  REQUIRE(ctx_codec != nullptr);
+  REQUIRE(align_codec != nullptr);
+  REQUIRE(att_codec != nullptr);
+  std::string err;
+
+  auto make_gas = [&](double temp_c) {
+    GasOperatingState g{};
+    g.box_temp_c = temp_c;
+    g.ambient_baro_kpa = 101.2;
+    g.chamber_mesh_hv_v = {530.0};
+    g.chamber_mesh_current_na = {10.0};
+    g.hv_state = "on";
+    ConditionDocument doc;
+    REQUIRE(gas_codec->Decompile(&g, MakeMeta(), doc, err));
+    return doc;
+  };
+  auto make_ctx = [&](const std::string& label) {
+    StationContext c{};
+    c.noise_level = "quiet";
+    c.motion_state = "stationary";
+    c.regime_label = label;
+    c.origin_tier = "commissioned";
+    ConditionDocument doc;
+    REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), doc, err));
+    return doc;
+  };
+  auto make_align = [&](double dx_mm) {
+    PlanarAlignment a{};
+    PlanarChamberAlignment ch{};
+    ch.chamber_id = 0U;
+    ch.dx_mm = dx_mm;
+    a.chambers.push_back(ch);
+    ConditionDocument doc;
+    REQUIRE(align_codec->Decompile(&a, MakeMeta(), doc, err));
+    return doc;
+  };
+  auto make_att = [&](double qx) {
+    StationAttitude a{};
+    a.q_xyzw = {qx, 0.0, 0.0, std::sqrt(std::max(0.0, 1.0 - qx * qx))};
+    ConditionDocument doc;
+    REQUIRE(att_codec->Decompile(&a, MakeMeta(), doc, err));
+    return doc;
+  };
+  auto find_entry = [](const ConditionsReceipt& r, std::string_view ct)
+      -> const ConditionResolutionEntry* {
+    for (const auto& e : r.entries) {
+      if (e.condition_type == ct) return &e;
+    }
+    return nullptr;
+  };
+
+  // F-01: db_path = db_main, while spec.sources configures explicit src.path = db_geom (!= db_main).
+  // Neither Case 2 (defaults.source="" + sources["base"]=db_geom) nor Case 3 (defaults.source="geom"
+  // + sources["geom"]=db_geom) may hijack src.alias to db_main!
+  {
+    const std::string db_main = (tmp / "f01_main.cond.db").string();
+    const std::string db_geom = (tmp / "f01_geom.cond.db").string();
+    const std::int64_t kT0 = 100LL * 1'000'000'000LL;
+    std::string sha_gas_main, sha_ctx_main, sha_gas_geom, sha_ctx_geom;
+
+    auto seed = [&](const std::string& dbp, double temp_c, const std::string& lbl,
+                    std::string& gsha, std::string& csha) {
+      StationMetaRecord sm{};
+      sm.station_id = "r8-f01";
+      sm.db_instance_uuid = dbp;
+      std::unique_ptr<SqliteConditionsStoreV3> w;
+      REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(dbp, sm, w, err));
+      for (const auto& c : {gas_codec, ctx_codec}) {
+        REQUIRE(w->EnsureTypeRegistered(c->Traits(), c->Traits().schema_json, 0, err));
+        REQUIRE(w->EnsureTimeline(
+            {c->Traits().condition_type, kTimelineOnline, std::nullopt, "since_stream", "", 0},
+            err));
+      }
+      REQUIRE(w->PutPayload(make_gas(temp_c), PayloadFormat::kJsonZst, 0, gsha, err));
+      REQUIRE(w->PutPayload(make_ctx(lbl), PayloadFormat::kJsonZst, 0, csha, err));
+      std::uint64_t os = 0, ls = 0;
+      REQUIRE(w->InsertWindow(
+          {GasOperatingState::kTypeId, kTimelineOnline, kT0, std::nullopt, false, false, 1U, gsha,
+           std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+          os, ls, err));
+      REQUIRE(w->InsertWindow(
+          {StationContext::kTypeId, kTimelineOnline, kT0, std::nullopt, false, false, 1U, csha,
+           std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+          os, ls, err));
+      w->Close();
+    };
+    seed(db_main, 21.0, "MAIN_CTX", sha_gas_main, sha_ctx_main);
+    seed(db_geom, 55.0, "GEOM_CTX", sha_gas_geom, sha_ctx_geom);
+
+    std::unique_ptr<SqliteConditionsStoreV3> st_main_ro;
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(db_main, st_main_ro, err));
+    std::shared_ptr<const IConditionsStore> sp_main(std::move(st_main_ro));
+
+    // Case 2: defaults.source="", sources["base"] = db:db_geom, bindings["station.context"] = "base"
+    {
+      ConditionsBindingConfig cfg{};
+      cfg.db_path = db_main;
+      cfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+      cfg.spec.defaults.source = "";
+      cfg.spec.sources["base"] = ConditionsBindingSource{"base", "db", db_geom};
+      ConditionsBindingRule rb{};
+      rb.condition_type = StationContext::kTypeId;
+      rb.source_alias = "base";
+      cfg.spec.bindings[StationContext::kTypeId] = rb;
+
+      const auto verify_case2 = [&](ConditionsProvider& prov, const char* tag) {
+        std::shared_ptr<const ConditionsSlice> sl;
+        INFO(tag << " err=" << err);
+        REQUIRE(prov.AcquireSlice(kT0 + 1'000'000'000LL, sl, err));
+        CHECK(sl->Get<StationContext>(prov.ResolveSlot(StationContext::kTypeId))->regime_label ==
+              "GEOM_CTX");
+        CHECK_THAT(sl->Get<GasOperatingState>(prov.ResolveSlot(GasOperatingState::kTypeId))
+                       ->box_temp_c,
+                   WithinAbs(21.0, 1e-9));
+        const auto* ce = find_entry(sl->receipt, StationContext::kTypeId);
+        const auto* ge = find_entry(sl->receipt, GasOperatingState::kTypeId);
+        REQUIRE(ce != nullptr);
+        REQUIRE(ge != nullptr);
+        CHECK(ce->source_target == db_geom);
+        CHECK(ge->source_target == db_main);
+      };
+
+      std::unique_ptr<ConditionsProvider> p_open, p_from;
+      REQUIRE(ConditionsProvider::Open(cfg, p_open, err));
+      verify_case2(*p_open, "F01 Case2 Open");
+
+      REQUIRE(ConditionsProvider::OpenFromStores(cfg, sp_main, nullptr, p_from, err));
+      verify_case2(*p_from, "F01 Case2 OpenFromStores");
+
+      ConditionsInspector insp(sp_main);
+      ConditionsReceipt rec{};
+      REQUIRE(insp.ExplainAt(cfg, kT0 + 1'000'000'000LL, rec, err));
+      const auto* ce = find_entry(rec, StationContext::kTypeId);
+      REQUIRE(ce != nullptr);
+      CHECK(ce->source_target == db_geom);
+      REQUIRE(!ce->payload_sha256s.empty());
+      CHECK(ce->payload_sha256s[0] == sha_ctx_geom);
+    }
+
+    // Case 3: defaults.source="geom", sources["geom"] = db:db_geom, bindings["station.context"]="geom"
+    {
+      ConditionsBindingConfig cfg{};
+      cfg.db_path = db_main;
+      cfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+      cfg.spec.defaults.source = "geom";
+      cfg.spec.sources["geom"] = ConditionsBindingSource{"geom", "db", db_geom};
+      ConditionsBindingRule rb{};
+      rb.condition_type = StationContext::kTypeId;
+      rb.source_alias = "geom";
+      cfg.spec.bindings[StationContext::kTypeId] = rb;
+
+      const auto verify_case3 = [&](ConditionsProvider& prov, const char* tag) {
+        std::shared_ptr<const ConditionsSlice> sl;
+        INFO(tag << " err=" << err);
+        REQUIRE(prov.AcquireSlice(kT0 + 1'000'000'000LL, sl, err));
+        CHECK(sl->Get<StationContext>(prov.ResolveSlot(StationContext::kTypeId))->regime_label ==
+              "GEOM_CTX");
+        const auto* ce = find_entry(sl->receipt, StationContext::kTypeId);
+        REQUIRE(ce != nullptr);
+        CHECK(ce->source_target == db_geom);
+      };
+
+      std::unique_ptr<ConditionsProvider> p_open, p_from;
+      REQUIRE(ConditionsProvider::Open(cfg, p_open, err));
+      verify_case3(*p_open, "F01 Case3 Open");
+
+      REQUIRE(ConditionsProvider::OpenFromStores(cfg, sp_main, nullptr, p_from, err));
+      verify_case3(*p_from, "F01 Case3 OpenFromStores");
+
+      ConditionsInspector insp(sp_main);
+      ConditionsReceipt rec{};
+      REQUIRE(insp.ExplainAt(cfg, kT0 + 1'000'000'000LL, rec, err));
+      const auto* ce = find_entry(rec, StationContext::kTypeId);
+      REQUIRE(ce != nullptr);
+      CHECK(ce->source_target == db_geom);
+      REQUIRE(!ce->payload_sha256s.empty());
+      CHECK(ce->payload_sha256s[0] == sha_ctx_geom);
+    }
+  }
+
+  // F-02: Base defines locked ConditionSet "V1" (`station.context -> study_ctx`, `planar.alignment -> reconciled`).
+  // Overlay defines unlocked same-name "V1" remapping ONLY `planar.alignment -> study_ovl` (omitting `station.context`)
+  // AND has a poison row in `station.context / reconciled`. QuerySwimlanes must NOT pick up `OVL_RECON_POISON`!
+  {
+    const std::string base_db = (tmp / "f02_base.cond.db").string();
+    const std::string ovl_db = (tmp / "f02_ovl.cond.db").string();
+    const std::int64_t kT200 = 200LL * 1'000'000'000LL;
+    std::string sha_ctx_study, sha_ctx_poison, sha_al_rec, sha_al_ovl;
+
+    StationMetaRecord sm{};
+    sm.station_id = "r8-f02";
+    sm.db_instance_uuid = "r8-f02-base-uuid-0001";
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(base_db, sm, w, err));
+    for (const auto& c : {ctx_codec, align_codec}) {
+      REQUIRE(w->EnsureTypeRegistered(c->Traits(), c->Traits().schema_json, 0, err));
+      REQUIRE(w->EnsureTimeline(
+          {c->Traits().condition_type, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+      REQUIRE(w->EnsureTimeline(
+          {c->Traits().condition_type, kTimelineReconciled, std::string(kTimelineOnline),
+           "overlay_bounded", "", 0},
+          err));
+    }
+    REQUIRE(w->EnsureTimeline(
+        {StationContext::kTypeId, "study_ctx", std::string(kTimelineOnline), "overlay_bounded",
+         "", 0},
+        err));
+    REQUIRE(w->PutPayload(make_ctx("STUDY_CTX_OK"), PayloadFormat::kJsonZst, 0, sha_ctx_study, err));
+    REQUIRE(w->PutPayload(make_align(0.1), PayloadFormat::kJsonZst, 0, sha_al_rec, err));
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->InsertWindow(
+        {StationContext::kTypeId, "study_ctx", 0, kT200, false, false, 1U, sha_ctx_study,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(w->InsertWindow(
+        {PlanarAlignment::kTypeId, kTimelineReconciled, 0, kT200, false, false, 1U, sha_al_rec,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    ConditionSetRecord bcs{};
+    bcs.condition_set = "V1";
+    bcs.members[StationContext::kTypeId] = "study_ctx";
+    bcs.members[PlanarAlignment::kTypeId] = kTimelineReconciled;
+    bcs.author = "t";
+    REQUIRE(w->UpsertConditionSet(bcs, true, err));
+    REQUIRE(w->CheckpointWal(true, err));
+    w->Close();
+
+    StationMetaRecord om = sm;
+    om.db_instance_uuid = "r8-f02-ovl-uuid-00001";
+    om.deployment_tier = "candidate_overlay";
+    std::unique_ptr<SqliteConditionsStoreV3> ow;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(ovl_db, om, ow, err));
+    for (const auto& c : {ctx_codec, align_codec}) {
+      REQUIRE(ow->EnsureTypeRegistered(c->Traits(), c->Traits().schema_json, 0, err));
+      REQUIRE(ow->EnsureTimeline(
+          {c->Traits().condition_type, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+      REQUIRE(ow->EnsureTimeline(
+          {c->Traits().condition_type, kTimelineReconciled, std::string(kTimelineOnline),
+           "overlay_bounded", "", 0},
+          err));
+    }
+    REQUIRE(ow->EnsureTimeline(
+        {PlanarAlignment::kTypeId, "study_ovl", std::string(kTimelineOnline), "overlay_bounded",
+         "", 0},
+        err));
+    REQUIRE(
+        ow->PutPayload(make_ctx("OVL_RECON_POISON"), PayloadFormat::kJsonZst, 0, sha_ctx_poison, err));
+    REQUIRE(ow->PutPayload(make_align(2.5), PayloadFormat::kJsonZst, 0, sha_al_ovl, err));
+    REQUIRE(ow->InsertWindow(
+        {StationContext::kTypeId, kTimelineReconciled, 0, kT200, false, false, 1U, sha_ctx_poison,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    REQUIRE(ow->InsertWindow(
+        {PlanarAlignment::kTypeId, "study_ovl", 0, kT200, false, false, 1U, sha_al_ovl,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    ConditionSetRecord ocs{};
+    ocs.condition_set = "V1";
+    ocs.members[PlanarAlignment::kTypeId] = "study_ovl";
+    ocs.author = "t";
+    REQUIRE(ow->UpsertConditionSet(ocs, false, err));
+    REQUIRE(ow->CheckpointWal(true, err));
+    ow->Close();
+
+    ConditionsBindingConfig cfg{};
+    cfg.db_path = base_db;
+    cfg.candidate_overlay_paths = {ovl_db};
+    cfg.spec.defaults.condition_set = "V1";
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE(ConditionsProvider::Open(cfg, prov, err));
+    std::shared_ptr<const ConditionsSlice> sl;
+    REQUIRE(prov->AcquireSlice(50LL * 1'000'000'000LL, sl, err));
+    CHECK(sl->Get<StationContext>(prov->ResolveSlot(StationContext::kTypeId))->regime_label ==
+          "STUDY_CTX_OK");
+    CHECK_THAT(sl->Get<PlanarAlignment>(prov->ResolveSlot(PlanarAlignment::kTypeId))
+                   ->chambers[0]
+                   .dx_mm,
+               WithinAbs(2.5, 1e-9));
+
+    std::unique_ptr<SqliteConditionsStoreV3> bro, oro;
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(base_db, bro, err));
+    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(ovl_db, oro, err));
+    ConditionsInspector insp(std::shared_ptr<const IConditionsStore>(std::move(bro)));
+    std::vector<SwimlaneSeries> sw;
+    REQUIRE(insp.QuerySwimlanes(
+        {StationContext::kTypeId, PlanarAlignment::kTypeId}, "V1", 0, kT200, 0U, sw, err,
+        std::shared_ptr<const IConditionsStore>(std::move(oro))));
+    REQUIRE(sw.size() == 2U);
+    REQUIRE(sw[0].condition_type == StationContext::kTypeId);
+    REQUIRE(sw[0].spans.size() == 1U);
+    CHECK(sw[0].spans[0].payload_sha256 == sha_ctx_study);
+    REQUIRE(sw[1].condition_type == PlanarAlignment::kTypeId);
+    REQUIRE(sw[1].spans.size() == 1U);
+    CHECK(sw[1].spans[0].payload_sha256 == sha_al_ovl);
+  }
+
+  // F-03: Two unsynced_holdover point samples from different boot_session_seq MUST NOT interpolate!
+  {
+    const std::string db_bs = (tmp / "f03_boot.cond.db").string();
+    StationMetaRecord sm{};
+    sm.station_id = "r8-f03";
+    sm.db_instance_uuid = "r8-f03-uuid-0000001";
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(db_bs, sm, w, err));
+    REQUIRE(w->EnsureTypeRegistered(att_codec->Traits(), att_codec->Traits().schema_json, 0, err));
+    REQUIRE(w->EnsureTimeline(
+        {StationAttitude::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+
+    BootSessionRecord bs1{}, bs2{};
+    REQUIRE(w->OpenBootSession("boot-1", "daq", 1000, 0, ClockQuality::kUnsyncedHoldover, bs1, err));
+    REQUIRE(w->OpenBootSession("boot-2", "daq", 2000, 0, ClockQuality::kUnsyncedHoldover, bs2, err));
+    REQUIRE(bs1.boot_session_seq == 1U);
+    REQUIRE(bs2.boot_session_seq == 2U);
+
+    std::string sha1, sha2, sha3;
+    REQUIRE(w->PutPayload(make_att(0.10), PayloadFormat::kJsonZst, 0, sha1, err));
+    REQUIRE(w->PutPayload(make_att(0.50), PayloadFormat::kJsonZst, 0, sha2, err));
+    REQUIRE(w->PutPayload(make_att(0.90), PayloadFormat::kJsonZst, 0, sha3, err));
+
+    const std::int64_t kT10 = 10LL * 1'000'000'000LL;
+    const std::int64_t kT20 = 20LL * 1'000'000'000LL;
+    const std::int64_t kT30 = 30LL * 1'000'000'000LL;
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->InsertWindow(
+        {StationAttitude::kTypeId, kTimelineOnline, kT10, std::nullopt, false, false, 1U, sha1,
+         std::nullopt, bs1.boot_session_seq, 0, ClockQuality::kUnsyncedHoldover, kT10, "", "",
+         "t", "{}"},
+        os, ls, err));
+    REQUIRE(w->InsertWindow(
+        {StationAttitude::kTypeId, kTimelineOnline, kT20, std::nullopt, false, false, 1U, sha2,
+         std::nullopt, bs2.boot_session_seq, 0, ClockQuality::kUnsyncedHoldover, kT20, "", "",
+         "t", "{}"},
+        os, ls, err));
+    REQUIRE(w->InsertWindow(
+        {StationAttitude::kTypeId, kTimelineOnline, kT30, std::nullopt, false, false, 1U, sha3,
+         std::nullopt, bs2.boot_session_seq, 0, ClockQuality::kUnsyncedHoldover, kT30, "", "",
+         "t", "{}"},
+        os, ls, err));
+
+    ConditionSetRecord cs{};
+    cs.condition_set = "BOOT_LOCK";
+    cs.members[StationAttitude::kTypeId] = kTimelineOnline;
+    cs.author = "t";
+    REQUIRE(w->UpsertConditionSet(cs, true, err));
+    REQUIRE(w->CheckpointWal(true, err));
+    w->Close();
+
+    ConditionsBindingConfig cfg{};
+    cfg.db_path = db_bs;
+    cfg.spec.defaults.condition_set = "BOOT_LOCK";
+    cfg.spec.defaults.eval_mode = ConditionsEvalMode::kBracketedInterp;
+    cfg.spec.defaults.max_interp_gap_s = 120.0;
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE(ConditionsProvider::Open(cfg, prov, err));
+    const auto att_slot = prov->ResolveSlot(StationAttitude::kTypeId);
+
+    // [10s, 20s): boot_session_seq 1 != 2 -> MUST clamp to 0.10 (NOT interpolate to 0.30)!
+    std::shared_ptr<const ConditionsSlice> s15;
+    REQUIRE(prov->AcquireSlice(15LL * 1'000'000'000LL, s15, err));
+    CHECK_THAT(s15->Get<StationAttitude>(att_slot)->q_xyzw[0], WithinAbs(0.10, 1e-9));
+
+    // [20s, 30s): same boot_session_seq 2 == 2 -> MUST interpolate to ~0.70!
+    std::shared_ptr<const ConditionsSlice> s25;
+    REQUIRE(prov->AcquireSlice(25LL * 1'000'000'000LL, s25, err));
+    CHECK(s25->Get<StationAttitude>(att_slot)->q_xyzw[0] > 0.65);
+    CHECK(s25->Get<StationAttitude>(att_slot)->q_xyzw[0] < 0.78);
+  }
+
+  fs::remove_all(tmp, ec);
+}

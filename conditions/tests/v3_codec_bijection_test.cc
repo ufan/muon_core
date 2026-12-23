@@ -387,11 +387,13 @@ TEST_CASE("Embedded schema rejects blacklisted keys, invalid timestamps, and FX3
 
   // Integer > 2^53 - 1
   ConditionDocument bad_int;
-  REQUIRE(ConditionDocument::FromJsonTreeString(
+  CHECK_FALSE(ConditionDocument::FromJsonTreeString(
       "planar.trigger_logic", "planar.trigger_logic.v1", MakeTestMeta(), std::nullopt,
       R"({"trigger_chambers_min":3,"fired_strips_min":1,"window_ticks":9007199254740992,"deadtime_ticks":0})",
       bad_int, err));
-  CHECK_FALSE(ValidateDocumentAgainstEmbeddedSchema(bad_int, err));
+  CHECK_FALSE(ValidateEnvelopeAgainstEmbeddedSchema(
+      R"({"format":"muon.condition.v1","condition_type":"planar.trigger_logic","schema_id":"planar.trigger_logic.v1","meta":{"author":"Tester","created_utc":"2026-12-22T08:00:00Z","detector_model":"mm-planar-3c6v-400","pedigree":"COMMISSIONED"},"params":{"trigger_chambers_min":3,"fired_strips_min":1,"window_ticks":9007199254740992,"deadtime_ticks":0}})",
+      err));
 
   // CheckEpochDependencies check
   const auto& reg = ConditionTypeRegistry::Instance();
@@ -424,4 +426,70 @@ TEST_CASE("P2-1: CanonicalizeJcsJson and ConditionDocument reject overflowing JS
   CHECK_FALSE(ConditionDocument::FromJsonTreeString(
       "custom.test", "custom.test.v1", MakeTestMeta(), std::nullopt, R"({"x":1e999})", bad_num,
       err));
+}
+
+TEST_CASE("S4 Round 8 F-04: Consistent rejection of unsafe/oversized integers in JCS, [params], and [calibration]",
+          "[v3][jcs][schema][s4_round8]") {
+  RegisterBuiltinConditionTypes();
+  std::string jcs_out;
+  std::string err;
+
+  // Normal safe integers and IEEE-754 floats keep working
+  REQUIRE(CanonicalizeJcsJson(
+      R"({"max_safe":9007199254740991,"min_safe":-9007199254740991,"f20":1e20,"fsmall":1e-7})",
+      jcs_out, err));
+
+  // Unsafe 64-bit integers outside [-(2^53-1), 2^53-1] MUST be rejected by CanonicalizeJcsJson!
+  CHECK_FALSE(CanonicalizeJcsJson(R"({"x":9007199254740992})", jcs_out, err));
+  CHECK_FALSE(CanonicalizeJcsJson(R"({"x":-9007199254740992})", jcs_out, err));
+  CHECK_FALSE(CanonicalizeJcsJson(R"({"x":999999999999999999999999999999})", jcs_out, err));
+
+  // Oversized integer in [calibration].method.solver_params & diagnostics MUST fail consistently
+  // with [params], both via ConditionDocument and via ValidateEnvelopeAgainstEmbeddedSchema!
+  CalibrationCertificate bad_calib{};
+  bad_calib.method.solver = "TestSolver";
+  bad_calib.method.core_git_sha = "abcdef1";
+  bad_calib.method.solver_params_json = R"({"big":999999999999999999999999999999})";
+  bad_calib.quality_grade = "PASS";
+  ConditionDocument doc_calib_big;
+  const bool ok_doc = ConditionDocument::FromJsonTreeString(
+      "planar.trigger_logic", "planar.trigger_logic.v1", MakeTestMeta(), bad_calib,
+      R"({"trigger_chambers_min":3,"fired_strips_min":1,"window_ticks":16,"deadtime_ticks":0})",
+      doc_calib_big, err);
+  if (ok_doc) {
+    CHECK_FALSE(ValidateDocumentAgainstEmbeddedSchema(doc_calib_big, err));
+  }
+
+  // Raw envelope JSON with oversized integer in solver_params MUST also fail envelope/document load+validate
+  const std::string env_calib_big = R"json({
+    "format": "muon.condition.v1",
+    "condition_type": "planar.trigger_logic",
+    "schema_id": "planar.trigger_logic.v1",
+    "meta": {
+      "author": "Tester",
+      "created_utc": "2026-12-22T08:00:00Z",
+      "detector_model": "mm-planar-3c6v-400",
+      "pedigree": "CALIBRATED"
+    },
+    "calibration": {
+      "inputs": { "source_runs": [], "upstream_conditions": {} },
+      "method": {
+        "solver": "TestSolver",
+        "core_git_sha": "abcdef1",
+        "solver_params": { "big": 999999999999999999999999999999 }
+      },
+      "diagnostics": { "quality_grade": "PASS", "residual_warnings": [] }
+    },
+    "params": {
+      "trigger_chambers_min": 3,
+      "fired_strips_min": 1,
+      "window_ticks": 16,
+      "deadtime_ticks": 0
+    }
+  })json";
+  CHECK_FALSE(ValidateEnvelopeAgainstEmbeddedSchema(env_calib_big, err));
+  ConditionDocument doc_from_env;
+  if (ConditionDocument::FromEnvelopeJsonString(env_calib_big, doc_from_env, err)) {
+    CHECK_FALSE(ValidateDocumentAgainstEmbeddedSchema(doc_from_env, err));
+  }
 }

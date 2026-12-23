@@ -468,6 +468,12 @@ bool ResolveBracketedWithCut(const IConditionsStore& st,
       out = std::move(bw);
       return true;
     }
+    if ((before_holdover || after_holdover) &&
+        bw.before.boot_session_seq != bw.after->boot_session_seq) {
+      bw.clamp_reason = "boot_session_changed";
+      out = std::move(bw);
+      return true;
+    }
   }
   const auto up_b = ExtractUpstreamMap(bw.before.calibration_json);
   const auto up_a = ExtractUpstreamMap(bw.after->calibration_json);
@@ -1934,7 +1940,12 @@ bool ConditionsProvider::Open(const ConditionsBindingConfig& config,
   };
   for (const auto& kv : config.spec.sources) {
     const auto& src = kv.second;
-    if (base != nullptr && is_effective_default_alias(src.alias)) {
+    const bool matches_explicit_base =
+        src.path.empty() ||
+        (config.db_path.has_value() && !config.db_path->empty() && src.path == *config.db_path) ||
+        (config.package_dir.has_value() && !config.package_dir->empty() &&
+         src.path == *config.package_dir);
+    if (base != nullptr && is_effective_default_alias(src.alias) && matches_explicit_base) {
       extra_stores[src.alias] = base;
       continue;
     }
@@ -2012,7 +2023,12 @@ bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& config,
   for (const auto& kv : config.spec.sources) {
     const auto& src = kv.second;
     const bool is_default_alias = is_effective_default_alias(src.alias);
-    if (base != nullptr && is_default_alias && (has_explicit_base_override || src.path.empty())) {
+    const bool matches_explicit_base =
+        src.path.empty() ||
+        (config.db_path.has_value() && !config.db_path->empty() && src.path == *config.db_path) ||
+        (config.package_dir.has_value() && !config.package_dir->empty() &&
+         src.path == *config.package_dir);
+    if (base != nullptr && is_default_alias && matches_explicit_base) {
       extra_stores[src.alias] = base;
       continue;
     }

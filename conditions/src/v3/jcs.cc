@@ -147,32 +147,34 @@ bool SerializeJcsValue(const jsoncons::ojson& val,
   if (val.is_int64()) {
     const std::int64_t iv = val.as_integer<std::int64_t>();
     constexpr std::int64_t kMaxSafe = 9007199254740991LL;
-    if (iv >= -kMaxSafe && iv <= kMaxSafe) {
-      char buf[32]{};
-      const auto res = std::to_chars(buf, buf + sizeof(buf), iv);
-      if (res.ec != std::errc()) {
-        error_out = "std::to_chars failed for int64";
-        return false;
-      }
-      out.append(buf, static_cast<std::size_t>(res.ptr - buf));
-      return true;
+    if (iv < -kMaxSafe || iv > kMaxSafe) {
+      error_out = "RFC 8785 JCS rejects unsafe integer outside IEEE-754 53-bit range";
+      return false;
     }
-    return FormatJcsDouble(static_cast<double>(iv), out, error_out);
+    char buf[32]{};
+    const auto res = std::to_chars(buf, buf + sizeof(buf), iv);
+    if (res.ec != std::errc()) {
+      error_out = "std::to_chars failed for int64";
+      return false;
+    }
+    out.append(buf, static_cast<std::size_t>(res.ptr - buf));
+    return true;
   }
   if (val.is_uint64()) {
     const std::uint64_t uv = val.as_integer<std::uint64_t>();
     constexpr std::uint64_t kMaxSafeU = 9007199254740991ULL;
-    if (uv <= kMaxSafeU) {
-      char buf[32]{};
-      const auto res = std::to_chars(buf, buf + sizeof(buf), uv);
-      if (res.ec != std::errc()) {
-        error_out = "std::to_chars failed for uint64";
-        return false;
-      }
-      out.append(buf, static_cast<std::size_t>(res.ptr - buf));
-      return true;
+    if (uv > kMaxSafeU) {
+      error_out = "RFC 8785 JCS rejects unsafe integer outside IEEE-754 53-bit range";
+      return false;
     }
-    return FormatJcsDouble(static_cast<double>(uv), out, error_out);
+    char buf[32]{};
+    const auto res = std::to_chars(buf, buf + sizeof(buf), uv);
+    if (res.ec != std::errc()) {
+      error_out = "std::to_chars failed for uint64";
+      return false;
+    }
+    out.append(buf, static_cast<std::size_t>(res.ptr - buf));
+    return true;
   }
   if (val.is_double()) {
     return FormatJcsDouble(val.as_double(), out, error_out);
@@ -364,7 +366,7 @@ bool CanonicalizeJcsJson(std::string_view json_text,
   error_out.clear();
   try {
     jsoncons::json_options opts;
-    opts.lossless_bignum(false);
+    opts.lossless_bignum(true);
     const jsoncons::ojson parsed = jsoncons::ojson::parse(json_text, opts);
     return detail::SerializeJcsValue(parsed, jcs_out, error_out);
   } catch (const std::exception& ex) {

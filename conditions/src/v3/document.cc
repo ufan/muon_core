@@ -596,7 +596,7 @@ bool ConditionDocument::FromJsonTreeString(std::string_view condition_type,
   }
   try {
     jsoncons::json_options opts;
-    opts.lossless_bignum(false);
+    opts.lossless_bignum(true);
     const jsoncons::ojson p = jsoncons::ojson::parse(jcs_params, opts);
     if (!p.is_object()) {
       error_out = "ConditionDocument params must be a JSON object";
@@ -626,7 +626,7 @@ bool ConditionDocument::FromEnvelopeJsonString(std::string_view envelope_json,
   out = ConditionDocument();
   try {
     jsoncons::json_options opts;
-    opts.lossless_bignum(false);
+    opts.lossless_bignum(true);
     const jsoncons::ojson env = jsoncons::ojson::parse(envelope_json, opts);
     if (!env.is_object()) {
       error_out = "condition envelope must be a JSON object";

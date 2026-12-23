@@ -3331,10 +3331,10 @@ bool SqliteConditionsStoreV3::SynthesizeExtrinsicsWithHistoricalAttitude(
     calib.method.core_git_sha = "v3";
 #endif
     calib.method.solver_params_json = nlohmann::json({
-        {"t_a_ns", t_a_ns},
-        {"t_b_ns", t_b_ns},
-        {"slice_from_ns", cur_t},
-        {"slice_to_ns", next_t},
+        {"t_a_utc", FormatUtcNsIsoZ(t_a_ns)},
+        {"t_b_utc", FormatUtcNsIsoZ(t_b_ns)},
+        {"slice_from_utc", FormatUtcNsIsoZ(cur_t)},
+        {"slice_to_utc", FormatUtcNsIsoZ(next_t)},
     }).dump();
     calib.quality_grade = "PASS";
     calib.diagnostics_json = nlohmann::json({

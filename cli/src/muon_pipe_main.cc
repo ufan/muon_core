@@ -288,6 +288,7 @@ struct UniformCondCliFlags {
   std::string hot_mask_spec{};
   double hot_strip_occ_limit{0.0};
   std::string clip_box{};
+  CLI::Option* mount_rotation_opt{nullptr};
 
   void AttachTo(CLI::App* cmd) {
     cmd->add_option("--db,--conditions-db", db_path,
@@ -321,8 +322,9 @@ struct UniformCondCliFlags {
                     "Comma-separated DUT chamber indices excluded from reference tracking");
     cmd->add_option("--disable-layers", disabled_layers_csv,
                     "Comma-separated disabled/HV-off chamber indices");
-    cmd->add_option("--mount-rotation", mount_rotation_csv,
-                    "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
+    mount_rotation_opt = cmd->add_option(
+        "--mount-rotation", mount_rotation_csv,
+        "Physical mount Euler rotation 'roll,pitch,yaw' in deg");
     cmd->add_option("--hot-mask", hot_mask_spec,
                     "Explicit hot-strip mask CSV path or inline spec");
     cmd->add_option("--hot-strip-occ-limit", hot_strip_occ_limit,
@@ -332,11 +334,16 @@ struct UniformCondCliFlags {
         ->check(CLI::IsMember({"readout", "fiducial", "calib_core"}));
   }
 
+  [[nodiscard]] bool HasExplicitMountRotation() const noexcept {
+    return (mount_rotation_opt != nullptr && mount_rotation_opt->count() > 0U) ||
+           !mount_rotation_csv.empty();
+  }
+
   [[nodiscard]] bool HasAnyOverride() const noexcept {
     return !db_path.empty() || !overlays.empty() || !bind_file.empty() ||
            !conditions_package.empty() || !condition_set.empty() || !eval_mode.empty() ||
            allow_synthetic_defaults || !overrides.empty() || !site_config_dir.empty() ||
-           !detector_model.empty() || !mount_rotation_csv.empty();
+           !detector_model.empty() || HasExplicitMountRotation();
   }
 
   [[nodiscard]] bool BuildBinding(const v3::ConditionsBindingConfig& base,
@@ -395,6 +402,11 @@ struct UniformCondCliFlags {
     }
     for (const auto& ov : overrides) out.cli_overrides.push_back(ov);
 
+    if (mount_rotation_opt != nullptr && mount_rotation_opt->count() > 0U &&
+        mount_rotation_csv.empty()) {
+      err_out = "--mount-rotation cannot be empty; expected 'roll,pitch,yaw' degrees";
+      return false;
+    }
     bool has_rot = false;
     std::array<double, 3> rot{0.0, 0.0, 0.0};
     if (!ParseMountRotationCsv(mount_rotation_csv, has_rot, rot, err_out)) return false;
@@ -432,6 +444,11 @@ struct UniformCondCliFlags {
     if (hot_strip_occ_limit > 0.0) t.hot_strip_occupancy_limit = hot_strip_occ_limit;
     if (!clip_box.empty()) t.clip_box = clip_box;
     if (pre_iov_grace_s >= 0.0) t.pre_iov_grace_s = pre_iov_grace_s;
+    if (mount_rotation_opt != nullptr && mount_rotation_opt->count() > 0U &&
+        mount_rotation_csv.empty()) {
+      err_out = "--mount-rotation cannot be empty; expected 'roll,pitch,yaw' degrees";
+      return false;
+    }
     bool has_rot = false;
     std::array<double, 3> rot{0.0, 0.0, 0.0};
     if (!ParseMountRotationCsv(mount_rotation_csv, has_rot, rot, err_out)) return false;

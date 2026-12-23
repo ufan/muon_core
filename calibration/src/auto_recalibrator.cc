@@ -191,9 +191,21 @@ bool EvaluateQcOnFiles(const std::vector<std::string>& files,
     }
     if (!opts.conditions_db_path.empty()) {
       cfg.conditions.binding.db_path = opts.conditions_db_path;
+      cfg.conditions.binding.package_dir.reset();
+      if (!cfg.conditions.binding.spec.defaults.source.empty()) {
+        cfg.conditions.binding.spec.sources.erase(cfg.conditions.binding.spec.defaults.source);
+        cfg.conditions.binding.spec.defaults.source.clear();
+      }
+      cfg.conditions.binding.spec.sources.erase("base");
     }
     if (!opts.conditions_package_dir.empty()) {
       cfg.conditions.binding.package_dir = opts.conditions_package_dir;
+      cfg.conditions.binding.db_path.reset();
+      if (!cfg.conditions.binding.spec.defaults.source.empty()) {
+        cfg.conditions.binding.spec.sources.erase(cfg.conditions.binding.spec.defaults.source);
+        cfg.conditions.binding.spec.defaults.source.clear();
+      }
+      cfg.conditions.binding.spec.sources.erase("base");
     }
     if (!candidate_overlay_db.empty()) {
       cfg.conditions.binding.candidate_overlay_paths = {candidate_overlay_db};

@@ -647,6 +647,52 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
     std::unique_ptr<v3::SqliteConditionsStoreV3> dw;
     REQUIRE(v3::SqliteConditionsStoreV3::CreateEmptyWriter(seed_dst_db, dm, dw, err));
     REQUIRE(dw->AttachAndMergeBundleZstd(zbytes, err));
+
+    // 6. Round 8 F-05: `conditions pack --mode upgrade|seed` CLI validation
+    {
+      std::string out_bad;
+      const std::string bad_bundle = scratch + "/bad_pack.cond.db.zst";
+      // Missing --station-id on --mode upgrade
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " conditions pack --mode upgrade --db \"" +
+                          seed_src_db + "\" --bundle-seq 2 --out \"" + bad_bundle + "\"",
+                      out_bad) != 0);
+      // Missing --bundle-seq on --mode upgrade
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " conditions pack --mode upgrade --db \"" +
+                          seed_src_db + "\" --station-id seed-station --out \"" + bad_bundle +
+                          "\"",
+                      out_bad) != 0);
+      // Non-positive --bundle-seq 0 on --mode upgrade
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " conditions pack --mode upgrade --db \"" +
+                          seed_src_db +
+                          "\" --station-id seed-station --bundle-seq 0 --out \"" + bad_bundle +
+                          "\"",
+                      out_bad) != 0);
+      // Missing --station-id on --mode seed
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " conditions pack --mode seed --db \"" +
+                          seed_src_db + "\" --out \"" + bad_bundle + "\"",
+                      out_bad) != 0);
+      // Valid --mode upgrade with --station-id and --bundle-seq 2 succeeds
+      const std::string ok_upg = scratch + "/ok_upg.cond.db.zst";
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " conditions pack --mode upgrade --db \"" +
+                          seed_src_db +
+                          "\" --station-id seed-station --bundle-seq 2 --out \"" + ok_upg + "\"",
+                      out_bad) == 0);
+      REQUIRE(fs::exists(ok_upg));
+    }
+  }
+
+  // 7. Round 8 F-06: Explicit `--mount-rotation ""` rejected cleanly on `run` and `qc`
+  {
+    const std::string pkg_shentie = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+    std::string out_bad;
+    REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                        dat_path + "\" --conditions-package \"" + pkg_shentie +
+                        "\" --mount-rotation \"\"",
+                    out_bad) != 0);
+    REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " qc -c \"" + topo_path + "\" -r \"" + dat_path +
+                        "\" --conditions-package \"" + pkg_shentie +
+                        "\" --mount-rotation \"\"",
+                    out_bad) != 0);
   }
 
   std::error_code ec;

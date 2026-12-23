@@ -404,6 +404,15 @@ bool ConditionsInspector::QuerySwimlanes(
     for (std::size_t oi = 0U; oi < overlay_stores.size(); ++oi) {
       const auto& ovl = overlay_stores[oi];
       if (ovl != nullptr && ovl->IsOpen()) {
+        if (ovl_has_cs[oi] &&
+            condition_set != kConditionSetLiveOnline &&
+            condition_set != kConditionSetLatestReconciled &&
+            ovl_cs_recs[oi].members.find(ctype) == ovl_cs_recs[oi].members.end()) {
+          // Overlay defines this ConditionSet explicitly without `ctype`: matches
+          // ConditionsProvider (`missing_member -> std::nullopt`), preventing fallback to
+          // `overlay/reconciled`.
+          continue;
+        }
         const int tier_id = 2 + static_cast<int>(oi);
         const ConditionSetRecord* ovl_cs_opt =
             ovl_has_cs[oi] ? &ovl_cs_recs[oi] : (base_has_cs ? &base_cs_rec : cs_ptr);

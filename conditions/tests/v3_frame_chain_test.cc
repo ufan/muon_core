@@ -372,6 +372,8 @@ TEST_CASE("P1-5: PlanarAcceptanceModel::ComputeAcceptance scales O(N) (<15 ms fo
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
     !MUON_FC_HAS_FEATURE(address_sanitizer) && !MUON_FC_HAS_FEATURE(thread_sanitizer)
   REQUIRE(ms < 15.0);
+#elif defined(__SANITIZE_THREAD__) || MUON_FC_HAS_FEATURE(thread_sanitizer)
+  REQUIRE(ms < 120.0);
 #else
   REQUIRE(ms < 60.0);
 #endif

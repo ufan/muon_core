@@ -403,6 +403,7 @@ struct EffectiveWindow {
   std::int64_t raw_valid_from_ns{0};
   std::optional<std::int64_t> raw_valid_to_ns{};
   bool is_epoch_promotion{false};
+  std::optional<std::uint64_t> boot_session_seq{};
   std::string clock_quality{"synced_ntp"};
   std::string pedigree{"CALIBRATED"};
   std::string source_run_id{};

@@ -734,8 +734,9 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
   sub_pack->add_option("--mode", pack_o->mode, "backup | upgrade | seed | import-mcap")
       ->check(CLI::IsMember({"backup", "upgrade", "seed", "import-mcap"}));
   sub_pack->add_option("--station-id", pack_o->target_station_id, "Target station ID for upgrade/seed");
-  sub_pack->add_option("--bundle-seq", pack_o->bundle_seq, "Monotonic bundle_seq for upgrade");
-  sub_pack->callback([pack_o]() {
+  CLI::Option* opt_bundle_seq =
+      sub_pack->add_option("--bundle-seq", pack_o->bundle_seq, "Monotonic bundle_seq for upgrade");
+  sub_pack->callback([pack_o, opt_bundle_seq]() {
     std::string err;
     if (pack_o->mode == "import-mcap") {
       if (pack_o->db_path.empty() || pack_o->source_path.empty()) {
@@ -777,6 +778,17 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
 
     if (pack_o->db_path.empty() || pack_o->out_path.empty()) {
       std::cerr << "conditions pack requires --db and --out\n";
+      std::exit(2);
+    }
+    if ((pack_o->mode == "upgrade" || pack_o->mode == "seed") &&
+        pack_o->target_station_id.empty()) {
+      std::cerr << "conditions pack --mode " << pack_o->mode
+                << " requires non-empty --station-id\n";
+      std::exit(2);
+    }
+    if (pack_o->mode == "upgrade" &&
+        (opt_bundle_seq->count() == 0U || pack_o->bundle_seq == 0U)) {
+      std::cerr << "conditions pack --mode upgrade requires explicit positive --bundle-seq (>= 1)\n";
       std::exit(2);
     }
     std::unique_ptr<v3::SqliteConditionsStoreV3> store;
