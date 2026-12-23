@@ -1431,6 +1431,155 @@ int main() {
                std::to_string(rep_mid.detector_pitch_tilt_deg));
   }
 
+  // 13. Round 14 P1-1 & P2-1:
+  //     (a) DutCalibrationQc refreshes eff_geom_ across epoch transitions (0 DUTs -> DUT enabled,
+  //         and mid-run DUT strip count / geometry update).
+  //     (b) AngularExposureQc::UpdateChainFromSlice clears stale site_mat_ when extrinsics are
+  //         lost mid-run and has_override_pose_deg_ == true.
+  {
+    std::string err;
+
+    // (a) DutCalibrationQc mid-run transition: epoch 1 has 0 DUTs (3 tracker layers),
+    //     epoch 2 enables DUT layer 3 (256 strips), epoch 3 updates DUT layer 3 to 384 strips.
+    auto g_no_dut = MakeEffGeom({
+        {0, -70.0, 0.4, 384U, true},
+        {1, 0.0, 0.4, 384U, true},
+        {2, 70.0, 0.4, 384U, true},
+    });
+    auto g_dut256 = MakeEffGeom({
+        {0, -70.0, 0.4, 384U, true},
+        {1, 0.0, 0.4, 384U, true},
+        {2, 70.0, 0.4, 384U, true},
+        {3, -174.3, 1.6, 256U, true},
+    });
+    auto g_dut384 = MakeEffGeom({
+        {0, -70.0, 0.4, 384U, true},
+        {1, 0.0, 0.4, 384U, true},
+        {2, 70.0, 0.4, 384U, true},
+        {3, -174.3, 1.6, 384U, true},
+    });
+    auto s_no_dut = MakeSlice(g_no_dut, {0.0, 0.0, 0.0}, false, nullptr, "r14_no_dut");
+    auto s_dut256 = MakeSlice(g_dut256, {0.0, 0.0, 0.0}, false, nullptr, "r14_dut256");
+    auto s_dut384 = MakeSlice(g_dut384, {0.0, 0.0, 0.0}, false, nullptr, "r14_dut384");
+
+    auto make_r14_dut_frame = [&](const std::shared_ptr<v3::ConditionsSlice>& sl,
+                                  std::uint64_t ts_ns,
+                                  std::size_t n_ev) {
+      auto frame = std::make_unique<BatchFrame>(schema);
+      frame->set_timestamp_ns(ts_ns);
+      frame->SetConditionsSliceOpaque(sl);
+      auto& evs = frame->MutableColumn<EventHeader>(schema.FindSlot("events"));
+      auto& cls = frame->MutableColumn<Cluster1D>(schema.FindSlot("clusters"));
+      auto& sps = frame->MutableColumn<SpacePoint>(schema.FindSlot("spacepoints"));
+      auto& trs = frame->MutableColumn<Track>(schema.FindSlot("tracks"));
+      for (std::size_t i = 0U; i < n_ev; ++i) {
+        EventHeader eh{};
+        eh.event_key = 5000U + i;
+        eh.t0_ns = ts_ns + i * 1000000ULL;
+        evs.push_back(eh);
+        for (int l = 0; l < 4; ++l) {
+          const double z = (l == 3) ? -174.3 : ((l - 1) * 70.0);
+          Cluster1D cx{};
+          cx.event_key = eh.event_key;
+          cx.layer = static_cast<std::int8_t>(l);
+          cx.axis = 'X';
+          cx.pos_local_mm = 0.0f;
+          cx.strip_count = 2U;
+          cx.hit_count = 2U;
+          cx.total_charge_fc = 55.0f;
+          cls.push_back(cx);
+          Cluster1D cy = cx;
+          cy.axis = 'Y';
+          cls.push_back(cy);
+
+          SpacePoint sp{};
+          sp.event_key = eh.event_key;
+          sp.layer = static_cast<std::int8_t>(l);
+          sp.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
+          sp.x_mm = 0.0;
+          sp.y_mm = 0.0;
+          sp.z_mm = z;
+          sp.cov_xx = 0.04f;
+          sp.cov_yy = 0.04f;
+          sp.x_charge_fc = 55.0f;
+          sp.y_charge_fc = 55.0f;
+          sps.push_back(sp);
+        }
+        Track tr{};
+        tr.event_key = eh.event_key;
+        tr.frame_id = kTrackFrameDetector;
+        tr.n_layers_x = 3U;
+        tr.n_layers_y = 3U;
+        tr.ndf = 2U;
+        tr.chi2 = 1.0;
+        trs.push_back(tr);
+      }
+      frame->MarkSlotWritten(schema.FindSlot("events"));
+      frame->MarkSlotWritten(schema.FindSlot("clusters"));
+      frame->MarkSlotWritten(schema.FindSlot("spacepoints"));
+      frame->MarkSlotWritten(schema.FindSlot("tracks"));
+      return frame;
+    };
+
+    muon::pipeline::ConditionsBundle cb_dut{};
+    cb_dut.tuning.dut_chambers = {3};
+    cb_dut.initial_slice = s_no_dut;
+    QcProfile pdut{};
+    pdut.enabled_components = {"dut_calibration_qc"};
+    QcEngine eng_dut;
+    Expect(eng_dut.Configure(pdut, cb_dut, schema, err), err);
+    eng_dut.Observe(*make_r14_dut_frame(s_dut256, 10'000'000'000ULL, 20U));
+    const auto rep_dut256 = eng_dut.BuildReport();
+    Expect(rep_dut256.dut_calibrations.size() == 1U &&
+               rep_dut256.dut_calibrations[0].layer == 3 &&
+               rep_dut256.dut_calibrations[0].fiducial_tracks == 20U &&
+               rep_dut256.dut_calibrations[0].variant_id == "dut_256ch",
+           "R14 P1-1: DutCalibrationQc must enable DUT on epoch 2 (expected layer 3 dut_256ch)");
+
+    eng_dut.Observe(*make_r14_dut_frame(s_dut384, 20'000'000'000ULL, 10U));
+    const auto rep_dut384 = eng_dut.BuildReport();
+    Expect(rep_dut384.dut_calibrations.size() == 1U &&
+               rep_dut384.dut_calibrations[0].fiducial_tracks == 30U &&
+               rep_dut384.dut_calibrations[0].variant_id == "dut_384ch",
+           "R14 P1-1: DutCalibrationQc must update DUT variant_id to dut_384ch while preserving stats");
+
+    // (b) AngularExposureQc: has_override_pose_deg_ = true ({0, 30, 0}),
+    //     epoch 1 has extrinsics (0 deg identity -> site_mat_ = I),
+    //     epoch 2 loses extrinsics (has_extrinsics = false) -> must clear site_mat_ and use override!
+    auto g_ang = MakeUniform3LayerGeom();
+    auto s_ext = MakeSlice(g_ang, {0.0, 0.0, 0.0}, true, nullptr, "r14_ext_on");
+    auto s_noext = MakeSlice(g_ang, {0.0, 0.0, 0.0}, false, nullptr, "r14_ext_off");
+
+    auto f_ang = MakeSyntheticFrame(schema, *g_ang, 250U, -1, -1, 0.0);
+    f_ang->set_timestamp_ns(30'000'000'000ULL);
+    f_ang->SetConditionsSliceOpaque(s_noext);
+
+    QcProfile pang{};
+    pang.enabled_components = {"angular_exposure_qc"};
+    pang.enable_angular_tvd_check = true;
+    pang.min_tracks_qc = 10U;
+
+    muon::pipeline::ConditionsBundle cb_direct{};
+    cb_direct.tuning.has_override_pose_deg = true;
+    cb_direct.tuning.override_pose_deg = {{0.0, 30.0, 0.0}};
+    cb_direct.initial_slice = s_noext;
+    QcEngine eng_dir;
+    Expect(eng_dir.Configure(pang, cb_direct, schema, err), err);
+    eng_dir.Observe(*f_ang);
+    const auto rep_dir = eng_dir.BuildReport();
+
+    muon::pipeline::ConditionsBundle cb_lose_ext = cb_direct;
+    cb_lose_ext.initial_slice = s_ext;
+    QcEngine eng_lose;
+    Expect(eng_lose.Configure(pang, cb_lose_ext, schema, err), err);
+    eng_lose.Observe(*f_ang);
+    const auto rep_lose = eng_lose.BuildReport();
+    Expect(std::fabs(rep_lose.angular_tvd_vs_cos2 - rep_dir.angular_tvd_vs_cos2) < 1e-12,
+           "R14 P2-1: AngularExposureQc must drop stale site_mat_ when extrinsics lost mid-run: lose=" +
+               std::to_string(rep_lose.angular_tvd_vs_cos2) +
+               " vs direct=" + std::to_string(rep_dir.angular_tvd_vs_cos2));
+  }
+
   if (g_failures > 0) {
     std::cerr << g_failures << " test failure(s)\n";
     return EXIT_FAILURE;

@@ -68,6 +68,12 @@ enum class TimelineFastMode : std::uint8_t {
   kBoundedWidth = 2,
 };
 
+struct ExcPrecKey {
+  std::uint64_t logical_seq{0U};
+  std::uint64_t origin_seq{0U};
+  std::uint32_t uuid_idx{0U};
+};
+
 struct TimelineIndexMeta {
   std::int64_t data_version{-1};
   int total_changes{-1};
@@ -76,10 +82,30 @@ struct TimelineIndexMeta {
   bool has_revert{false};
   std::int64_t max_width_ns{0};
   std::vector<std::int64_t> exc_commits{};
+
+  // Exact O(log E) coordinate-compressed Segment Trees when exc_count > 64.
+  bool use_segtree{false};
+  std::vector<std::int64_t> seg_exc_commits{};
+  std::vector<std::string> uuid_table{};
+  std::vector<ExcPrecKey> exc_keys{};
+  std::vector<std::int64_t> seg_coords{};
+  std::vector<std::int32_t> seg_cover{};
+  std::vector<std::int64_t> by_from_ns{};
+  std::vector<std::int32_t> seg_from_tree{};
+  std::size_t seg_from_p{0U};
+  std::vector<std::int64_t> by_to_ns{};
+  std::vector<std::int32_t> seg_to_tree{};
+  std::size_t seg_to_p{0U};
+
   bool has_max_prec{false};
   std::uint64_t max_logical_seq{0U};
   std::string max_origin_db_uuid{};
   std::uint64_t max_origin_seq{0U};
+
+  bool has_max_narrow_prec{false};
+  std::uint64_t max_narrow_logical_seq{0U};
+  std::string max_narrow_origin_db_uuid{};
+  std::uint64_t max_narrow_origin_seq{0U};
 };
 
 struct ChainCacheEntry {
@@ -105,11 +131,15 @@ struct ResolverStmtCache {
   UniqueSqliteStmt stmt_since_new_rows{nullptr};
   UniqueSqliteStmt stmt_since_scan_mono{nullptr};
 
-  // Pairwise-disjoint & bounded-width O(log N) statements (F-01)
+  // Pairwise-disjoint & bounded-width O(log N) statements (F-01 / Round 14 P1-2)
   UniqueSqliteStmt stmt_tl_scan_uncut{nullptr};
   UniqueSqliteStmt stmt_tl_scan_cut{nullptr};
   UniqueSqliteStmt stmt_tl_exc_uncut{nullptr};
   UniqueSqliteStmt stmt_tl_exc_cut{nullptr};
+  UniqueSqliteStmt stmt_tl_seg_uncut{nullptr};
+  UniqueSqliteStmt stmt_tl_seg_cut{nullptr};
+  UniqueSqliteStmt stmt_tl_seg_all_uncut{nullptr};
+  UniqueSqliteStmt stmt_tl_seg_all_cut{nullptr};
   UniqueSqliteStmt stmt_disjoint_winner_uncut{nullptr};
   UniqueSqliteStmt stmt_disjoint_winner_cut{nullptr};
   UniqueSqliteStmt stmt_bw_range_uncut{nullptr};
@@ -495,8 +525,14 @@ struct ResolvedRaw {
   bool disjoint = true;
   bool seen_open = false;
   std::int64_t prev_to = std::numeric_limits<std::int64_t>::min();
+  std::int64_t min_from = std::numeric_limits<std::int64_t>::max();
+  std::int64_t max_from = std::numeric_limits<std::int64_t>::min();
   std::uint64_t open_count = 0U;
   std::array<std::uint32_t, 64> hist{};
+  std::array<bool, 64> bin_has_prec{};
+  std::array<std::uint64_t, 64> bin_max_lseq{};
+  std::array<std::string, 64> bin_max_uuid{};
+  std::array<std::uint64_t, 64> bin_max_oseq{};
 
   {
     ScopedStmtReset guard(scan_stmt);
@@ -527,6 +563,8 @@ struct ResolvedRaw {
       const std::uint64_t oseq =
           static_cast<std::uint64_t>(sqlite3_column_int64(scan_stmt, 5));
 
+      min_from = std::min(min_from, vf);
+      max_from = std::max(max_from, vf);
       if (!meta.has_max_prec ||
           std::tie(lsq, uuid, oseq) >
               std::tie(meta.max_logical_seq, meta.max_origin_db_uuid, meta.max_origin_seq)) {
@@ -550,92 +588,348 @@ struct ResolvedRaw {
       }
       if (!has_vt) {
         ++open_count;
-      } else if (vt > vf) {
-        std::uint64_t tmp_d = static_cast<std::uint64_t>(vt - vf);
+      } else {
         int bin = 0;
-        while (tmp_d > 1ULL) {
-          tmp_d >>= 1U;
-          ++bin;
+        if (vt > vf) {
+          std::uint64_t tmp_d = static_cast<std::uint64_t>(vt - vf);
+          while (tmp_d > 1ULL) {
+            tmp_d >>= 1U;
+            ++bin;
+          }
+          bin = std::min(bin, 63);
         }
-        ++hist[static_cast<std::size_t>(std::min(bin, 63))];
+        const std::size_t b = static_cast<std::size_t>(bin);
+        ++hist[b];
+        if (!bin_has_prec[b] ||
+            std::tie(lsq, uuid, oseq) >
+                std::tie(bin_max_lseq[b], bin_max_uuid[b], bin_max_oseq[b])) {
+          bin_has_prec[b] = true;
+          bin_max_lseq[b] = lsq;
+          bin_max_uuid[b] = uuid;
+          bin_max_oseq[b] = oseq;
+        }
       }
     }
   }
 
-  constexpr std::uint64_t kMaxExc = 256U;
-  if (meta.row_count <= kMaxExc) {
+  constexpr std::uint64_t kGeneralSmallCutoff = 256U;
+  constexpr std::uint64_t kMaxInlineExc = 8U;
+  if (meta.row_count <= kGeneralSmallCutoff) {
     meta.mode = TimelineFastMode::kGeneralFallback;
   } else if (disjoint && !meta.has_revert) {
     meta.mode = TimelineFastMode::kPairwiseDisjoint;
   } else {
+    meta.mode = TimelineFastMode::kBoundedWidth;
     std::array<std::uint64_t, 65> tail_above{};
     for (int b = 63; b >= 0; --b) {
       tail_above[static_cast<std::size_t>(b)] =
           tail_above[static_cast<std::size_t>(b + 1)] + hist[static_cast<std::size_t>(b)];
     }
+    const double span_ns =
+        (max_from > min_from) ? static_cast<double>(max_from - min_from) : 0.0;
+    auto est_range_rows = [&](int k, std::uint64_t exc_cnt) -> double {
+      const std::uint64_t narrow_cnt = meta.row_count - exc_cnt;
+      if (narrow_cnt == 0U) return 0.0;
+      if (span_ns <= 0.0) return static_cast<double>(narrow_cnt);
+      const double w = static_cast<double>((1ULL << (k + 1)) - 1ULL);
+      return static_cast<double>(narrow_cnt) * std::min(1.0, w / span_ns);
+    };
+
     int chosen_k = -1;
     std::uint64_t chosen_exc_count = 0U;
+    bool use_segtree = false;
     for (int k = 0; k <= 61; ++k) {
       const std::uint64_t exc = open_count + tail_above[static_cast<std::size_t>(k + 1)];
-      if (exc <= kMaxExc) {
+      if (exc <= kMaxInlineExc && est_range_rows(k, exc) <= 32.0) {
         chosen_k = k;
         chosen_exc_count = exc;
         break;
       }
     }
-    if (chosen_k >= 0) {
-      meta.mode = TimelineFastMode::kBoundedWidth;
-      meta.max_width_ns = static_cast<std::int64_t>((1ULL << (chosen_k + 1)) - 1ULL);
-      if (chosen_exc_count > 0U) {
-        sqlite3_stmt* exc_stmt = nullptr;
+    if (chosen_k < 0) {
+      // > 64 wide/open spans (or dense narrow bucket): use O(log E) coordinate-compressed
+      // Segment Trees while keeping SQLite narrow range scan at <= ~32 rows!
+      use_segtree = true;
+      chosen_exc_count = meta.row_count;
+      for (int k = 61; k >= 0; --k) {
+        const std::uint64_t exc = open_count + tail_above[static_cast<std::size_t>(k + 1)];
+        if (est_range_rows(k, exc) <= 32.0) {
+          chosen_k = k;
+          chosen_exc_count = exc;
+          break;
+        }
+      }
+    }
+
+    meta.use_segtree = use_segtree;
+    meta.max_width_ns =
+        (chosen_k >= 0) ? static_cast<std::int64_t>((1ULL << (chosen_k + 1)) - 1ULL) : -1;
+
+    for (int b = 0; b <= chosen_k; ++b) {
+      const std::size_t bs = static_cast<std::size_t>(b);
+      if (!bin_has_prec[bs]) continue;
+      if (!meta.has_max_narrow_prec ||
+          std::tie(bin_max_lseq[bs], bin_max_uuid[bs], bin_max_oseq[bs]) >
+              std::tie(meta.max_narrow_logical_seq, meta.max_narrow_origin_db_uuid,
+                       meta.max_narrow_origin_seq)) {
+        meta.has_max_narrow_prec = true;
+        meta.max_narrow_logical_seq = bin_max_lseq[bs];
+        meta.max_narrow_origin_db_uuid = bin_max_uuid[bs];
+        meta.max_narrow_origin_seq = bin_max_oseq[bs];
+      }
+    }
+
+    if (!use_segtree && chosen_exc_count > 0U) {
+      sqlite3_stmt* exc_stmt = nullptr;
+      if (cut_set.empty()) {
+        if (!EnsurePrepared(
+                db,
+                cache.stmt_tl_exc_uncut,
+                "SELECT commit_seq FROM cond_validity_windows INDEXED BY idx_cond_windows_from "
+                "WHERE condition_type = ?1 AND timeline = ?2 "
+                "  AND (valid_to_ns IS NULL OR (valid_to_ns - valid_from_ns) > ?3);",
+                error_out)) {
+          return false;
+        }
+        exc_stmt = cache.stmt_tl_exc_uncut.get();
+      } else {
+        if (!EnsurePrepared(
+                db,
+                cache.stmt_tl_exc_cut,
+                "SELECT w.commit_seq FROM cond_validity_windows w INDEXED BY idx_cond_windows_from "
+                "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
+                "  AND (w.valid_to_ns IS NULL OR (w.valid_to_ns - w.valid_from_ns) > ?3) "
+                "  AND w.origin_seq <= COALESCE("
+                "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
+                "     WHERE c.condition_set = ?4 AND c.origin_db_uuid = w.origin_db_uuid), 0);",
+                error_out)) {
+          return false;
+        }
+        exc_stmt = cache.stmt_tl_exc_cut.get();
+      }
+      ScopedStmtReset exc_guard(exc_stmt);
+      if (!BindText(exc_stmt, 1, condition_type) || !BindText(exc_stmt, 2, timeline) ||
+          sqlite3_bind_int64(exc_stmt, 3, static_cast<sqlite3_int64>(meta.max_width_ns)) !=
+              SQLITE_OK ||
+          (!cut_set.empty() && !BindText(exc_stmt, 4, cut_set))) {
+        error_out = "failed binding timeline exceptions query";
+        return false;
+      }
+      meta.exc_commits.reserve(static_cast<std::size_t>(chosen_exc_count));
+      while (true) {
+        const int rc = sqlite3_step(exc_stmt);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) {
+          error_out = std::string("timeline exceptions query failed: ") + sqlite3_errmsg(db);
+          return false;
+        }
+        meta.exc_commits.push_back(
+            static_cast<std::int64_t>(sqlite3_column_int64(exc_stmt, 0)));
+      }
+    } else if (use_segtree && chosen_exc_count > 0U) {
+      sqlite3_stmt* seg_stmt = nullptr;
+      const bool load_all = (meta.max_width_ns < 0);
+      if (load_all) {
         if (cut_set.empty()) {
           if (!EnsurePrepared(
                   db,
-                  cache.stmt_tl_exc_uncut,
-                  "SELECT commit_seq FROM cond_validity_windows INDEXED BY idx_cond_windows_from "
+                  cache.stmt_tl_seg_all_uncut,
+                  "SELECT commit_seq, valid_from_ns, valid_to_ns, "
+                  "       logical_seq, origin_db_uuid, origin_seq "
+                  "FROM cond_validity_windows INDEXED BY idx_cond_windows_prec "
                   "WHERE condition_type = ?1 AND timeline = ?2 "
-                  "  AND (valid_to_ns IS NULL OR (valid_to_ns - valid_from_ns) > ?3);",
+                  "ORDER BY logical_seq ASC, origin_db_uuid ASC, origin_seq ASC;",
                   error_out)) {
             return false;
           }
-          exc_stmt = cache.stmt_tl_exc_uncut.get();
+          seg_stmt = cache.stmt_tl_seg_all_uncut.get();
         } else {
           if (!EnsurePrepared(
                   db,
-                  cache.stmt_tl_exc_cut,
-                  "SELECT w.commit_seq FROM cond_validity_windows w INDEXED BY idx_cond_windows_from "
+                  cache.stmt_tl_seg_all_cut,
+                  "SELECT w.commit_seq, w.valid_from_ns, w.valid_to_ns, "
+                  "       w.logical_seq, w.origin_db_uuid, w.origin_seq "
+                  "FROM cond_validity_windows w INDEXED BY idx_cond_windows_prec "
                   "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
-                  "  AND (w.valid_to_ns IS NULL OR (w.valid_to_ns - w.valid_from_ns) > ?3) "
                   "  AND w.origin_seq <= COALESCE("
                   "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
-                  "     WHERE c.condition_set = ?4 AND c.origin_db_uuid = w.origin_db_uuid), 0);",
+                  "     WHERE c.condition_set = ?3 AND c.origin_db_uuid = w.origin_db_uuid), 0) "
+                  "ORDER BY w.logical_seq ASC, w.origin_db_uuid ASC, w.origin_seq ASC;",
                   error_out)) {
             return false;
           }
-          exc_stmt = cache.stmt_tl_exc_cut.get();
+          seg_stmt = cache.stmt_tl_seg_all_cut.get();
         }
-        ScopedStmtReset exc_guard(exc_stmt);
-        if (!BindText(exc_stmt, 1, condition_type) || !BindText(exc_stmt, 2, timeline) ||
-            sqlite3_bind_int64(exc_stmt, 3, static_cast<sqlite3_int64>(meta.max_width_ns)) !=
-                SQLITE_OK ||
-            (!cut_set.empty() && !BindText(exc_stmt, 4, cut_set))) {
-          error_out = "failed binding timeline exceptions query";
+      } else if (cut_set.empty()) {
+        if (!EnsurePrepared(
+                db,
+                cache.stmt_tl_seg_uncut,
+                "SELECT commit_seq, valid_from_ns, valid_to_ns, "
+                "       logical_seq, origin_db_uuid, origin_seq "
+                "FROM cond_validity_windows INDEXED BY idx_cond_windows_prec "
+                "WHERE condition_type = ?1 AND timeline = ?2 "
+                "  AND (valid_to_ns IS NULL OR (valid_to_ns - valid_from_ns) > ?3) "
+                "ORDER BY logical_seq ASC, origin_db_uuid ASC, origin_seq ASC;",
+                error_out)) {
           return false;
         }
-        meta.exc_commits.reserve(static_cast<std::size_t>(chosen_exc_count));
-        while (true) {
-          const int rc = sqlite3_step(exc_stmt);
-          if (rc == SQLITE_DONE) break;
-          if (rc != SQLITE_ROW) {
-            error_out = std::string("timeline exceptions query failed: ") + sqlite3_errmsg(db);
-            return false;
-          }
-          meta.exc_commits.push_back(
-              static_cast<std::int64_t>(sqlite3_column_int64(exc_stmt, 0)));
+        seg_stmt = cache.stmt_tl_seg_uncut.get();
+      } else {
+        if (!EnsurePrepared(
+                db,
+                cache.stmt_tl_seg_cut,
+                "SELECT w.commit_seq, w.valid_from_ns, w.valid_to_ns, "
+                "       w.logical_seq, w.origin_db_uuid, w.origin_seq "
+                "FROM cond_validity_windows w INDEXED BY idx_cond_windows_prec "
+                "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
+                "  AND (w.valid_to_ns IS NULL OR (w.valid_to_ns - w.valid_from_ns) > ?3) "
+                "  AND w.origin_seq <= COALESCE("
+                "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
+                "     WHERE c.condition_set = ?4 AND c.origin_db_uuid = w.origin_db_uuid), 0) "
+                "ORDER BY w.logical_seq ASC, w.origin_db_uuid ASC, w.origin_seq ASC;",
+                error_out)) {
+          return false;
+        }
+        seg_stmt = cache.stmt_tl_seg_cut.get();
+      }
+
+      ScopedStmtReset seg_guard(seg_stmt);
+      if (!BindText(seg_stmt, 1, condition_type) || !BindText(seg_stmt, 2, timeline)) {
+        error_out = "failed binding segtree load query";
+        return false;
+      }
+      if (!load_all) {
+        if (sqlite3_bind_int64(seg_stmt, 3, static_cast<sqlite3_int64>(meta.max_width_ns)) !=
+                SQLITE_OK ||
+            (!cut_set.empty() && !BindText(seg_stmt, 4, cut_set))) {
+          error_out = "failed binding segtree width/cut parameters";
+          return false;
+        }
+      } else if (!cut_set.empty() && !BindText(seg_stmt, 3, cut_set)) {
+        error_out = "failed binding segtree cut parameter";
+        return false;
+      }
+
+      struct LoadedSegRow {
+        std::int64_t from_ns;
+        std::int64_t to_ns;
+        bool has_finite_to;
+      };
+      std::vector<LoadedSegRow> raw_rows;
+      raw_rows.reserve(static_cast<std::size_t>(chosen_exc_count));
+      meta.seg_exc_commits.reserve(static_cast<std::size_t>(chosen_exc_count));
+      meta.exc_keys.reserve(static_cast<std::size_t>(chosen_exc_count));
+      meta.seg_coords.reserve(static_cast<std::size_t>(chosen_exc_count) * 2U);
+      std::unordered_map<std::string, std::uint32_t> uuid_intern;
+
+      while (true) {
+        const int rc = sqlite3_step(seg_stmt);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_ROW) {
+          error_out = std::string("segtree exception scan failed: ") + sqlite3_errmsg(db);
+          return false;
+        }
+        const std::int64_t csq = static_cast<std::int64_t>(sqlite3_column_int64(seg_stmt, 0));
+        const std::int64_t vf = static_cast<std::int64_t>(sqlite3_column_int64(seg_stmt, 1));
+        const bool has_vt = (sqlite3_column_type(seg_stmt, 2) != SQLITE_NULL);
+        const std::int64_t vt =
+            has_vt ? static_cast<std::int64_t>(sqlite3_column_int64(seg_stmt, 2))
+                   : kOpenEndedValidToNs;
+        const std::uint64_t lsq = static_cast<std::uint64_t>(sqlite3_column_int64(seg_stmt, 3));
+        const std::string uuid = ColText(seg_stmt, 4);
+        const std::uint64_t oseq = static_cast<std::uint64_t>(sqlite3_column_int64(seg_stmt, 5));
+
+        auto [uit, inserted] =
+            uuid_intern.emplace(uuid, static_cast<std::uint32_t>(meta.uuid_table.size()));
+        if (inserted) {
+          meta.uuid_table.push_back(uuid);
+        }
+        meta.seg_exc_commits.push_back(csq);
+        meta.exc_keys.push_back(ExcPrecKey{lsq, oseq, uit->second});
+        raw_rows.push_back(LoadedSegRow{vf, vt, has_vt});
+        if (vt > vf) {
+          meta.seg_coords.push_back(vf);
+          meta.seg_coords.push_back(vt);
         }
       }
-    } else {
-      meta.mode = TimelineFastMode::kGeneralFallback;
+
+      std::sort(meta.seg_coords.begin(), meta.seg_coords.end());
+      meta.seg_coords.erase(std::unique(meta.seg_coords.begin(), meta.seg_coords.end()),
+                            meta.seg_coords.end());
+
+      const std::size_t n_exc = raw_rows.size();
+      if (meta.seg_coords.size() >= 2U) {
+        const std::size_t m_bins = meta.seg_coords.size() - 1U;
+        meta.seg_cover.assign(m_bins * 2U, -1);
+        for (std::size_t r = 0U; r < n_exc; ++r) {
+          const auto& rw = raw_rows[r];
+          if (rw.to_ns <= rw.from_ns) continue;
+          const std::size_t l = static_cast<std::size_t>(
+              std::lower_bound(meta.seg_coords.begin(), meta.seg_coords.end(), rw.from_ns) -
+              meta.seg_coords.begin());
+          const std::size_t rr = static_cast<std::size_t>(
+              std::lower_bound(meta.seg_coords.begin(), meta.seg_coords.end(), rw.to_ns) -
+              meta.seg_coords.begin());
+          const std::int32_t rk = static_cast<std::int32_t>(r);
+          for (std::size_t li = l + m_bins, ri = rr + m_bins; li < ri; li >>= 1U, ri >>= 1U) {
+            if (li & 1U) {
+              meta.seg_cover[li] = std::max(meta.seg_cover[li], rk);
+              ++li;
+            }
+            if (ri & 1U) {
+              --ri;
+              meta.seg_cover[ri] = std::max(meta.seg_cover[ri], rk);
+            }
+          }
+        }
+      }
+
+      // Build power-of-2 max-rank trees for exact O(log E) floor (valid_to_ns <= utc) and ceil (valid_from_ns > utc).
+      if (n_exc > 0U) {
+        std::vector<std::pair<std::int64_t, std::int32_t>> tmp_from;
+        tmp_from.reserve(n_exc);
+        std::vector<std::pair<std::int64_t, std::int32_t>> tmp_to;
+        tmp_to.reserve(n_exc);
+        for (std::size_t r = 0U; r < n_exc; ++r) {
+          tmp_from.emplace_back(raw_rows[r].from_ns, static_cast<std::int32_t>(r));
+          if (raw_rows[r].has_finite_to) {
+            tmp_to.emplace_back(raw_rows[r].to_ns, static_cast<std::int32_t>(r));
+          }
+        }
+        std::sort(tmp_from.begin(), tmp_from.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::size_t p_from = 1U;
+        while (p_from < tmp_from.size()) p_from <<= 1U;
+        meta.seg_from_p = p_from;
+        meta.by_from_ns.reserve(tmp_from.size());
+        meta.seg_from_tree.assign(p_from * 2U, -1);
+        for (std::size_t i = 0U; i < tmp_from.size(); ++i) {
+          meta.by_from_ns.push_back(tmp_from[i].first);
+          meta.seg_from_tree[p_from + i] = tmp_from[i].second;
+        }
+        for (std::size_t i = p_from - 1U; i > 0U; --i) {
+          meta.seg_from_tree[i] =
+              std::max(meta.seg_from_tree[i << 1U], meta.seg_from_tree[(i << 1U) | 1U]);
+        }
+
+        if (!tmp_to.empty()) {
+          std::sort(tmp_to.begin(), tmp_to.end(),
+                    [](const auto& a, const auto& b) { return a.first < b.first; });
+          std::size_t p_to = 1U;
+          while (p_to < tmp_to.size()) p_to <<= 1U;
+          meta.seg_to_p = p_to;
+          meta.by_to_ns.reserve(tmp_to.size());
+          meta.seg_to_tree.assign(p_to * 2U, -1);
+          for (std::size_t i = 0U; i < tmp_to.size(); ++i) {
+            meta.by_to_ns.push_back(tmp_to[i].first);
+            meta.seg_to_tree[p_to + i] = tmp_to[i].second;
+          }
+          for (std::size_t i = p_to - 1U; i > 0U; --i) {
+            meta.seg_to_tree[i] =
+                std::max(meta.seg_to_tree[i << 1U], meta.seg_to_tree[(i << 1U) | 1U]);
+          }
+        }
+      }
     }
   }
 
@@ -871,92 +1165,142 @@ struct ResolvedRaw {
     bool found = false;
     bool is_revert = false;
     EffectiveWindow win{};
+    std::int32_t win_exc_rank = -1;
 
-    const std::int64_t lo_ns =
-        (utc_ns > tl_meta->max_width_ns) ? (utc_ns - tl_meta->max_width_ns) : 0;
+    if (tl_meta->max_width_ns >= 0) {
+      const std::int64_t lo_ns =
+          (utc_ns > tl_meta->max_width_ns) ? (utc_ns - tl_meta->max_width_ns) : 0;
 
-    sqlite3_stmt* rng_stmt = nullptr;
-    if (cut_set.empty()) {
-      if (!EnsurePrepared(
-              db,
-              cache.stmt_bw_range_uncut,
-              "SELECT w.origin_db_uuid, w.origin_seq, w.logical_seq, w.valid_from_ns, "
-              "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
-              "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
-              "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
-              "COALESCE(p.pedigree, 'CALIBRATED'), w.boot_session_seq "
-              "FROM cond_validity_windows w INDEXED BY idx_cond_windows_from "
-              "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
-              "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
-              "  AND w.valid_from_ns >= ?3 AND w.valid_from_ns <= ?4 "
-              "  AND (w.valid_to_ns IS NULL OR w.valid_to_ns > ?4) "
-              "ORDER BY w.logical_seq DESC, w.origin_db_uuid DESC, w.origin_seq DESC "
-              "LIMIT 1;",
-              error_out)) {
-        return false;
+      sqlite3_stmt* rng_stmt = nullptr;
+      if (cut_set.empty()) {
+        if (!EnsurePrepared(
+                db,
+                cache.stmt_bw_range_uncut,
+                "SELECT w.origin_db_uuid, w.origin_seq, w.logical_seq, w.valid_from_ns, "
+                "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
+                "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
+                "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
+                "COALESCE(p.pedigree, 'CALIBRATED'), w.boot_session_seq "
+                "FROM cond_validity_windows w INDEXED BY idx_cond_windows_from "
+                "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
+                "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
+                "  AND w.valid_from_ns >= ?3 AND w.valid_from_ns <= ?4 "
+                "  AND (w.valid_to_ns IS NULL OR w.valid_to_ns > ?4) "
+                "ORDER BY w.logical_seq DESC, w.origin_db_uuid DESC, w.origin_seq DESC "
+                "LIMIT 1;",
+                error_out)) {
+          return false;
+        }
+        rng_stmt = cache.stmt_bw_range_uncut.get();
+      } else {
+        if (!EnsurePrepared(
+                db,
+                cache.stmt_bw_range_cut,
+                "SELECT w.origin_db_uuid, w.origin_seq, w.logical_seq, w.valid_from_ns, "
+                "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
+                "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
+                "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
+                "COALESCE(p.pedigree, 'CALIBRATED'), w.boot_session_seq "
+                "FROM cond_validity_windows w INDEXED BY idx_cond_windows_from "
+                "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
+                "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
+                "  AND w.valid_from_ns >= ?3 AND w.valid_from_ns <= ?4 "
+                "  AND (w.valid_to_ns IS NULL OR w.valid_to_ns > ?4) "
+                "  AND w.origin_seq <= COALESCE("
+                "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
+                "     WHERE c.condition_set = ?5 AND c.origin_db_uuid = w.origin_db_uuid), 0) "
+                "ORDER BY w.logical_seq DESC, w.origin_db_uuid DESC, w.origin_seq DESC "
+                "LIMIT 1;",
+                error_out)) {
+          return false;
+        }
+        rng_stmt = cache.stmt_bw_range_cut.get();
       }
-      rng_stmt = cache.stmt_bw_range_uncut.get();
-    } else {
-      if (!EnsurePrepared(
-              db,
-              cache.stmt_bw_range_cut,
-              "SELECT w.origin_db_uuid, w.origin_seq, w.logical_seq, w.valid_from_ns, "
-              "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
-              "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
-              "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
-              "COALESCE(p.pedigree, 'CALIBRATED'), w.boot_session_seq "
-              "FROM cond_validity_windows w INDEXED BY idx_cond_windows_from "
-              "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
-              "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
-              "  AND w.valid_from_ns >= ?3 AND w.valid_from_ns <= ?4 "
-              "  AND (w.valid_to_ns IS NULL OR w.valid_to_ns > ?4) "
-              "  AND w.origin_seq <= COALESCE("
-              "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
-              "     WHERE c.condition_set = ?5 AND c.origin_db_uuid = w.origin_db_uuid), 0) "
-              "ORDER BY w.logical_seq DESC, w.origin_db_uuid DESC, w.origin_seq DESC "
-              "LIMIT 1;",
-              error_out)) {
-        return false;
+
+      {
+        ScopedStmtReset guard(rng_stmt);
+        if (!BindText(rng_stmt, 1, condition_type) || !BindText(rng_stmt, 2, timeline) ||
+            sqlite3_bind_int64(rng_stmt, 3, static_cast<sqlite3_int64>(lo_ns)) != SQLITE_OK ||
+            sqlite3_bind_int64(rng_stmt, 4, static_cast<sqlite3_int64>(utc_ns)) != SQLITE_OK ||
+            (!cut_set.empty() && !BindText(rng_stmt, 5, cut_set))) {
+          error_out = "failed binding bounded-width range query";
+          return false;
+        }
+        const int rc = sqlite3_step(rng_stmt);
+        if (rc == SQLITE_ROW) {
+          found = true;
+          is_revert = (sqlite3_column_int(rng_stmt, 6) != 0);
+          win = ReadWinnerRow(rng_stmt, condition_type, timeline);
+        } else if (rc != SQLITE_DONE) {
+          error_out = std::string("bounded-width range query failed: ") + sqlite3_errmsg(db);
+          return false;
+        }
       }
-      rng_stmt = cache.stmt_bw_range_cut.get();
     }
 
-    {
-      ScopedStmtReset guard(rng_stmt);
-      if (!BindText(rng_stmt, 1, condition_type) || !BindText(rng_stmt, 2, timeline) ||
-          sqlite3_bind_int64(rng_stmt, 3, static_cast<sqlite3_int64>(lo_ns)) != SQLITE_OK ||
-          sqlite3_bind_int64(rng_stmt, 4, static_cast<sqlite3_int64>(utc_ns)) != SQLITE_OK ||
-          (!cut_set.empty() && !BindText(rng_stmt, 5, cut_set))) {
-        error_out = "failed binding bounded-width range query";
-        return false;
-      }
-      const int rc = sqlite3_step(rng_stmt);
-      if (rc == SQLITE_ROW) {
-        found = true;
-        is_revert = (sqlite3_column_int(rng_stmt, 6) != 0);
-        win = ReadWinnerRow(rng_stmt, condition_type, timeline);
-      } else if (rc != SQLITE_DONE) {
-        error_out = std::string("bounded-width range query failed: ") + sqlite3_errmsg(db);
-        return false;
-      }
-    }
+    auto ensure_by_commit = [&]() -> bool {
+      return EnsurePrepared(
+          db,
+          cache.stmt_bw_by_commit,
+          "SELECT w.origin_db_uuid, w.origin_seq, w.logical_seq, w.valid_from_ns, "
+          "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
+          "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
+          "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
+          "COALESCE(p.pedigree, 'CALIBRATED'), w.boot_session_seq "
+          "FROM cond_validity_windows w "
+          "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
+          "WHERE w.commit_seq = ?1 AND w.valid_from_ns <= ?2 "
+          "  AND (w.valid_to_ns IS NULL OR w.valid_to_ns > ?2);",
+          error_out);
+    };
 
-    if (!tl_meta->exc_commits.empty()) {
-      if (!EnsurePrepared(
-              db,
-              cache.stmt_bw_by_commit,
-              "SELECT w.origin_db_uuid, w.origin_seq, w.logical_seq, w.valid_from_ns, "
-              "w.valid_to_ns, w.is_epoch_promotion, w.is_revert_to_parent, w.epoch_id, "
-              "w.payload_sha256, w.clock_quality, w.committed_utc_ns, w.source_run_id, "
-              "w.campaign_id, w.author, w.calibration_json, COALESCE(p.schema_id, ''), "
-              "COALESCE(p.pedigree, 'CALIBRATED'), w.boot_session_seq "
-              "FROM cond_validity_windows w "
-              "LEFT JOIN cond_payloads p ON p.sha256 = w.payload_sha256 "
-              "WHERE w.commit_seq = ?1 AND w.valid_from_ns <= ?2 "
-              "  AND (w.valid_to_ns IS NULL OR w.valid_to_ns > ?2);",
-              error_out)) {
-        return false;
+    if (tl_meta->use_segtree) {
+      std::int32_t best_exc_rank = -1;
+      if (tl_meta->seg_coords.size() >= 2U && utc_ns >= tl_meta->seg_coords.front() &&
+          utc_ns < tl_meta->seg_coords.back()) {
+        const auto it =
+            std::upper_bound(tl_meta->seg_coords.begin(), tl_meta->seg_coords.end(), utc_ns);
+        const std::size_t p =
+            static_cast<std::size_t>((it - tl_meta->seg_coords.begin()) - 1);
+        const std::size_t m_bins = tl_meta->seg_coords.size() - 1U;
+        for (std::size_t idx = p + m_bins; idx > 0U; idx >>= 1U) {
+          best_exc_rank = std::max(best_exc_rank, tl_meta->seg_cover[idx]);
+        }
       }
+      if (best_exc_rank >= 0) {
+        const auto& ek = tl_meta->exc_keys[static_cast<std::size_t>(best_exc_rank)];
+        const std::string_view exc_uuid = tl_meta->uuid_table[ek.uuid_idx];
+        const bool exc_beats =
+            !found ||
+            std::tie(ek.logical_seq, exc_uuid, ek.origin_seq) >
+                std::tie(win.logical_seq, win.origin_db_uuid, win.origin_seq);
+        if (exc_beats) {
+          if (!ensure_by_commit()) return false;
+          const std::int64_t csq =
+              tl_meta->seg_exc_commits[static_cast<std::size_t>(best_exc_rank)];
+          ScopedStmtReset guard(cache.stmt_bw_by_commit.get());
+          if (sqlite3_bind_int64(cache.stmt_bw_by_commit.get(), 1, static_cast<sqlite3_int64>(csq)) !=
+                  SQLITE_OK ||
+              sqlite3_bind_int64(
+                  cache.stmt_bw_by_commit.get(), 2, static_cast<sqlite3_int64>(utc_ns)) !=
+                  SQLITE_OK) {
+            error_out = "failed binding segtree exception commit query";
+            return false;
+          }
+          const int rc = sqlite3_step(cache.stmt_bw_by_commit.get());
+          if (rc == SQLITE_ROW) {
+            found = true;
+            is_revert = (sqlite3_column_int(cache.stmt_bw_by_commit.get(), 6) != 0);
+            win = ReadWinnerRow(cache.stmt_bw_by_commit.get(), condition_type, timeline);
+            win_exc_rank = best_exc_rank;
+          } else if (rc != SQLITE_DONE) {
+            error_out = std::string("segtree commit step failed: ") + sqlite3_errmsg(db);
+            return false;
+          }
+        }
+      }
+    } else if (!tl_meta->exc_commits.empty()) {
+      if (!ensure_by_commit()) return false;
       for (const std::int64_t csq : tl_meta->exc_commits) {
         ScopedStmtReset guard(cache.stmt_bw_by_commit.get());
         if (sqlite3_bind_int64(cache.stmt_bw_by_commit.get(), 1, static_cast<sqlite3_int64>(csq)) !=
@@ -985,6 +1329,52 @@ struct ResolvedRaw {
       }
     }
 
+    auto seg_tighten_exc_bounds = [&](std::int32_t target_rank) {
+      if (!tl_meta->use_segtree) return;
+      if (!tl_meta->by_to_ns.empty() && floor_ns < utc_ns) {
+        const auto it =
+            std::upper_bound(tl_meta->by_to_ns.begin(), tl_meta->by_to_ns.end(), utc_ns);
+        const std::size_t qr = static_cast<std::size_t>(it - tl_meta->by_to_ns.begin());
+        if (qr > 0U && tl_meta->seg_to_tree[1] >= target_rank) {
+          const std::size_t n_to = tl_meta->by_to_ns.size();
+          auto find_last = [&](auto& self, std::size_t node, std::size_t nl,
+                               std::size_t nr) -> std::size_t {
+            if (nl >= qr || tl_meta->seg_to_tree[node] < target_rank) return n_to;
+            if (nl + 1U == nr) return (nl < n_to) ? nl : n_to;
+            const std::size_t mid = (nl + nr) >> 1U;
+            const std::size_t r = self(self, (node << 1U) | 1U, mid, nr);
+            if (r < n_to) return r;
+            return self(self, node << 1U, nl, mid);
+          };
+          const std::size_t j = find_last(find_last, 1U, 0U, tl_meta->seg_to_p);
+          if (j < n_to) {
+            floor_ns = std::max(floor_ns, tl_meta->by_to_ns[j]);
+          }
+        }
+      }
+      if (!tl_meta->by_from_ns.empty()) {
+        const auto it =
+            std::upper_bound(tl_meta->by_from_ns.begin(), tl_meta->by_from_ns.end(), utc_ns);
+        const std::size_t ql = static_cast<std::size_t>(it - tl_meta->by_from_ns.begin());
+        const std::size_t n_from = tl_meta->by_from_ns.size();
+        if (ql < n_from && tl_meta->seg_from_tree[1] >= target_rank) {
+          auto find_first = [&](auto& self, std::size_t node, std::size_t nl,
+                                std::size_t nr) -> std::size_t {
+            if (nr <= ql || tl_meta->seg_from_tree[node] < target_rank) return n_from;
+            if (nl + 1U == nr) return (nl < n_from) ? nl : n_from;
+            const std::size_t mid = (nl + nr) >> 1U;
+            const std::size_t l = self(self, node << 1U, nl, mid);
+            if (l < n_from) return l;
+            return self(self, (node << 1U) | 1U, mid, nr);
+          };
+          const std::size_t j = find_first(find_first, 1U, 0U, tl_meta->seg_from_p);
+          if (j < n_from) {
+            ceiling_ns = std::min(ceiling_ns, tl_meta->by_from_ns[j]);
+          }
+        }
+      }
+    };
+
     if (found) {
       floor_ns = std::max(floor_ns, win.raw_valid_from_ns);
       if (win.raw_valid_to_ns.has_value()) {
@@ -996,121 +1386,150 @@ struct ResolvedRaw {
               std::tie(tl_meta->max_logical_seq, tl_meta->max_origin_db_uuid,
                        tl_meta->max_origin_seq);
       if (!at_max) {
-        if (floor_ns < utc_ns) {
-          sqlite3_stmt* bf_stmt = nullptr;
-          if (cut_set.empty()) {
-            if (!EnsurePrepared(
-                    db,
-                    cache.stmt_bounds_floor_uncut,
-                    "SELECT valid_to_ns FROM cond_validity_windows INDEXED BY idx_cond_windows_to "
-                    "WHERE condition_type = ?1 AND timeline = ?2 "
-                    "  AND valid_to_ns IS NOT NULL AND valid_to_ns > ?6 AND valid_to_ns <= ?7 "
-                    "  AND (logical_seq > ?3 "
-                    "       OR (logical_seq = ?3 AND origin_db_uuid > ?4) "
-                    "       OR (logical_seq = ?3 AND origin_db_uuid = ?4 AND origin_seq > ?5)) "
-                    "ORDER BY valid_to_ns DESC LIMIT 1;",
-                    error_out)) {
-              return false;
-            }
-            bf_stmt = cache.stmt_bounds_floor_uncut.get();
+        if (tl_meta->use_segtree) {
+          std::int32_t target_rank = 0;
+          if (win_exc_rank >= 0) {
+            target_rank = win_exc_rank + 1;
           } else {
-            if (!EnsurePrepared(
-                    db,
-                    cache.stmt_bounds_floor_cut,
-                    "SELECT w.valid_to_ns FROM cond_validity_windows w INDEXED BY idx_cond_windows_to "
-                    "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
-                    "  AND w.valid_to_ns IS NOT NULL AND w.valid_to_ns > ?6 AND w.valid_to_ns <= ?7 "
-                    "  AND (w.logical_seq > ?3 "
-                    "       OR (w.logical_seq = ?3 AND w.origin_db_uuid > ?4) "
-                    "       OR (w.logical_seq = ?3 AND w.origin_db_uuid = ?4 AND w.origin_seq > ?5)) "
-                    "  AND w.origin_seq <= COALESCE("
-                    "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
-                    "     WHERE c.condition_set = ?8 AND c.origin_db_uuid = w.origin_db_uuid), 0) "
-                    "ORDER BY w.valid_to_ns DESC LIMIT 1;",
-                    error_out)) {
-              return false;
-            }
-            bf_stmt = cache.stmt_bounds_floor_cut.get();
+            const auto win_t =
+                std::tie(win.logical_seq, win.origin_db_uuid, win.origin_seq);
+            const auto it = std::upper_bound(
+                tl_meta->exc_keys.begin(), tl_meta->exc_keys.end(), win_t,
+                [&](const auto& lhs, const ExcPrecKey& rhs) {
+                  const std::string_view ru = tl_meta->uuid_table[rhs.uuid_idx];
+                  return lhs < std::tie(rhs.logical_seq, ru, rhs.origin_seq);
+                });
+            target_rank = static_cast<std::int32_t>(it - tl_meta->exc_keys.begin());
           }
-          ScopedStmtReset guard(bf_stmt);
-          if (!BindText(bf_stmt, 1, condition_type) || !BindText(bf_stmt, 2, timeline) ||
-              sqlite3_bind_int64(bf_stmt, 3, static_cast<sqlite3_int64>(win.logical_seq)) !=
-                  SQLITE_OK ||
-              !BindText(bf_stmt, 4, win.origin_db_uuid) ||
-              sqlite3_bind_int64(bf_stmt, 5, static_cast<sqlite3_int64>(win.origin_seq)) !=
-                  SQLITE_OK ||
-              sqlite3_bind_int64(bf_stmt, 6, static_cast<sqlite3_int64>(floor_ns)) != SQLITE_OK ||
-              sqlite3_bind_int64(bf_stmt, 7, static_cast<sqlite3_int64>(utc_ns)) != SQLITE_OK ||
-              (!cut_set.empty() && !BindText(bf_stmt, 8, cut_set))) {
-            error_out = "failed binding bounds floor query";
-            return false;
-          }
-          const int brc = sqlite3_step(bf_stmt);
-          if (brc == SQLITE_ROW && sqlite3_column_type(bf_stmt, 0) != SQLITE_NULL) {
-            floor_ns =
-                std::max(floor_ns, static_cast<std::int64_t>(sqlite3_column_int64(bf_stmt, 0)));
-          } else if (brc != SQLITE_ROW && brc != SQLITE_DONE) {
-            error_out = std::string("bounds floor step failed: ") + sqlite3_errmsg(db);
-            return false;
+          if (static_cast<std::size_t>(target_rank) < tl_meta->exc_keys.size()) {
+            seg_tighten_exc_bounds(target_rank);
           }
         }
-        {
-          sqlite3_stmt* bc_stmt = nullptr;
-          if (cut_set.empty()) {
-            if (!EnsurePrepared(
-                    db,
-                    cache.stmt_bounds_ceil_uncut,
-                    "SELECT valid_from_ns FROM cond_validity_windows INDEXED BY idx_cond_windows_from "
-                    "WHERE condition_type = ?1 AND timeline = ?2 "
-                    "  AND valid_from_ns > ?6 AND valid_from_ns < ?7 "
-                    "  AND (logical_seq > ?3 "
-                    "       OR (logical_seq = ?3 AND origin_db_uuid > ?4) "
-                    "       OR (logical_seq = ?3 AND origin_db_uuid = ?4 AND origin_seq > ?5)) "
-                    "ORDER BY valid_from_ns ASC LIMIT 1;",
-                    error_out)) {
+
+        const bool need_narrow_bounds =
+            !tl_meta->use_segtree ||
+            (tl_meta->max_width_ns >= 0 && tl_meta->has_max_narrow_prec &&
+             std::tie(win.logical_seq, win.origin_db_uuid, win.origin_seq) <
+                 std::tie(tl_meta->max_narrow_logical_seq, tl_meta->max_narrow_origin_db_uuid,
+                          tl_meta->max_narrow_origin_seq));
+
+        if (need_narrow_bounds) {
+          if (floor_ns < utc_ns) {
+            sqlite3_stmt* bf_stmt = nullptr;
+            if (cut_set.empty()) {
+              if (!EnsurePrepared(
+                      db,
+                      cache.stmt_bounds_floor_uncut,
+                      "SELECT valid_to_ns FROM cond_validity_windows INDEXED BY idx_cond_windows_to "
+                      "WHERE condition_type = ?1 AND timeline = ?2 "
+                      "  AND valid_to_ns IS NOT NULL AND valid_to_ns > ?6 AND valid_to_ns <= ?7 "
+                      "  AND (logical_seq > ?3 "
+                      "       OR (logical_seq = ?3 AND origin_db_uuid > ?4) "
+                      "       OR (logical_seq = ?3 AND origin_db_uuid = ?4 AND origin_seq > ?5)) "
+                      "ORDER BY valid_to_ns DESC LIMIT 1;",
+                      error_out)) {
+                return false;
+              }
+              bf_stmt = cache.stmt_bounds_floor_uncut.get();
+            } else {
+              if (!EnsurePrepared(
+                      db,
+                      cache.stmt_bounds_floor_cut,
+                      "SELECT w.valid_to_ns FROM cond_validity_windows w INDEXED BY idx_cond_windows_to "
+                      "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
+                      "  AND w.valid_to_ns IS NOT NULL AND w.valid_to_ns > ?6 AND w.valid_to_ns <= ?7 "
+                      "  AND (w.logical_seq > ?3 "
+                      "       OR (w.logical_seq = ?3 AND w.origin_db_uuid > ?4) "
+                      "       OR (w.logical_seq = ?3 AND w.origin_db_uuid = ?4 AND w.origin_seq > ?5)) "
+                      "  AND w.origin_seq <= COALESCE("
+                      "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
+                      "     WHERE c.condition_set = ?8 AND c.origin_db_uuid = w.origin_db_uuid), 0) "
+                      "ORDER BY w.valid_to_ns DESC LIMIT 1;",
+                      error_out)) {
+                return false;
+              }
+              bf_stmt = cache.stmt_bounds_floor_cut.get();
+            }
+            ScopedStmtReset guard(bf_stmt);
+            if (!BindText(bf_stmt, 1, condition_type) || !BindText(bf_stmt, 2, timeline) ||
+                sqlite3_bind_int64(bf_stmt, 3, static_cast<sqlite3_int64>(win.logical_seq)) !=
+                    SQLITE_OK ||
+                !BindText(bf_stmt, 4, win.origin_db_uuid) ||
+                sqlite3_bind_int64(bf_stmt, 5, static_cast<sqlite3_int64>(win.origin_seq)) !=
+                    SQLITE_OK ||
+                sqlite3_bind_int64(bf_stmt, 6, static_cast<sqlite3_int64>(floor_ns)) != SQLITE_OK ||
+                sqlite3_bind_int64(bf_stmt, 7, static_cast<sqlite3_int64>(utc_ns)) != SQLITE_OK ||
+                (!cut_set.empty() && !BindText(bf_stmt, 8, cut_set))) {
+              error_out = "failed binding bounds floor query";
               return false;
             }
-            bc_stmt = cache.stmt_bounds_ceil_uncut.get();
-          } else {
-            if (!EnsurePrepared(
-                    db,
-                    cache.stmt_bounds_ceil_cut,
-                    "SELECT w.valid_from_ns FROM cond_validity_windows w INDEXED BY idx_cond_windows_from "
-                    "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
-                    "  AND w.valid_from_ns > ?6 AND w.valid_from_ns < ?7 "
-                    "  AND (w.logical_seq > ?3 "
-                    "       OR (w.logical_seq = ?3 AND w.origin_db_uuid > ?4) "
-                    "       OR (w.logical_seq = ?3 AND w.origin_db_uuid = ?4 AND w.origin_seq > ?5)) "
-                    "  AND w.origin_seq <= COALESCE("
-                    "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
-                    "     WHERE c.condition_set = ?8 AND c.origin_db_uuid = w.origin_db_uuid), 0) "
-                    "ORDER BY w.valid_from_ns ASC LIMIT 1;",
-                    error_out)) {
+            const int brc = sqlite3_step(bf_stmt);
+            if (brc == SQLITE_ROW && sqlite3_column_type(bf_stmt, 0) != SQLITE_NULL) {
+              floor_ns =
+                  std::max(floor_ns, static_cast<std::int64_t>(sqlite3_column_int64(bf_stmt, 0)));
+            } else if (brc != SQLITE_ROW && brc != SQLITE_DONE) {
+              error_out = std::string("bounds floor step failed: ") + sqlite3_errmsg(db);
               return false;
             }
-            bc_stmt = cache.stmt_bounds_ceil_cut.get();
           }
-          ScopedStmtReset guard(bc_stmt);
-          if (!BindText(bc_stmt, 1, condition_type) || !BindText(bc_stmt, 2, timeline) ||
-              sqlite3_bind_int64(bc_stmt, 3, static_cast<sqlite3_int64>(win.logical_seq)) !=
-                  SQLITE_OK ||
-              !BindText(bc_stmt, 4, win.origin_db_uuid) ||
-              sqlite3_bind_int64(bc_stmt, 5, static_cast<sqlite3_int64>(win.origin_seq)) !=
-                  SQLITE_OK ||
-              sqlite3_bind_int64(bc_stmt, 6, static_cast<sqlite3_int64>(utc_ns)) != SQLITE_OK ||
-              sqlite3_bind_int64(bc_stmt, 7, static_cast<sqlite3_int64>(ceiling_ns)) !=
-                  SQLITE_OK ||
-              (!cut_set.empty() && !BindText(bc_stmt, 8, cut_set))) {
-            error_out = "failed binding bounds ceil query";
-            return false;
-          }
-          const int brc = sqlite3_step(bc_stmt);
-          if (brc == SQLITE_ROW && sqlite3_column_type(bc_stmt, 0) != SQLITE_NULL) {
-            ceiling_ns =
-                std::min(ceiling_ns, static_cast<std::int64_t>(sqlite3_column_int64(bc_stmt, 0)));
-          } else if (brc != SQLITE_ROW && brc != SQLITE_DONE) {
-            error_out = std::string("bounds ceil step failed: ") + sqlite3_errmsg(db);
-            return false;
+          {
+            sqlite3_stmt* bc_stmt = nullptr;
+            if (cut_set.empty()) {
+              if (!EnsurePrepared(
+                      db,
+                      cache.stmt_bounds_ceil_uncut,
+                      "SELECT valid_from_ns FROM cond_validity_windows INDEXED BY idx_cond_windows_from "
+                      "WHERE condition_type = ?1 AND timeline = ?2 "
+                      "  AND valid_from_ns > ?6 AND valid_from_ns < ?7 "
+                      "  AND (logical_seq > ?3 "
+                      "       OR (logical_seq = ?3 AND origin_db_uuid > ?4) "
+                      "       OR (logical_seq = ?3 AND origin_db_uuid = ?4 AND origin_seq > ?5)) "
+                      "ORDER BY valid_from_ns ASC LIMIT 1;",
+                      error_out)) {
+                return false;
+              }
+              bc_stmt = cache.stmt_bounds_ceil_uncut.get();
+            } else {
+              if (!EnsurePrepared(
+                      db,
+                      cache.stmt_bounds_ceil_cut,
+                      "SELECT w.valid_from_ns FROM cond_validity_windows w INDEXED BY idx_cond_windows_from "
+                      "WHERE w.condition_type = ?1 AND w.timeline = ?2 "
+                      "  AND w.valid_from_ns > ?6 AND w.valid_from_ns < ?7 "
+                      "  AND (w.logical_seq > ?3 "
+                      "       OR (w.logical_seq = ?3 AND w.origin_db_uuid > ?4) "
+                      "       OR (w.logical_seq = ?3 AND w.origin_db_uuid = ?4 AND w.origin_seq > ?5)) "
+                      "  AND w.origin_seq <= COALESCE("
+                      "    (SELECT c.max_origin_seq FROM cond_set_cuts c "
+                      "     WHERE c.condition_set = ?8 AND c.origin_db_uuid = w.origin_db_uuid), 0) "
+                      "ORDER BY w.valid_from_ns ASC LIMIT 1;",
+                      error_out)) {
+                return false;
+              }
+              bc_stmt = cache.stmt_bounds_ceil_cut.get();
+            }
+            ScopedStmtReset guard(bc_stmt);
+            if (!BindText(bc_stmt, 1, condition_type) || !BindText(bc_stmt, 2, timeline) ||
+                sqlite3_bind_int64(bc_stmt, 3, static_cast<sqlite3_int64>(win.logical_seq)) !=
+                    SQLITE_OK ||
+                !BindText(bc_stmt, 4, win.origin_db_uuid) ||
+                sqlite3_bind_int64(bc_stmt, 5, static_cast<sqlite3_int64>(win.origin_seq)) !=
+                    SQLITE_OK ||
+                sqlite3_bind_int64(bc_stmt, 6, static_cast<sqlite3_int64>(utc_ns)) != SQLITE_OK ||
+                sqlite3_bind_int64(bc_stmt, 7, static_cast<sqlite3_int64>(ceiling_ns)) !=
+                    SQLITE_OK ||
+                (!cut_set.empty() && !BindText(bc_stmt, 8, cut_set))) {
+              error_out = "failed binding bounds ceil query";
+              return false;
+            }
+            const int brc = sqlite3_step(bc_stmt);
+            if (brc == SQLITE_ROW && sqlite3_column_type(bc_stmt, 0) != SQLITE_NULL) {
+              ceiling_ns =
+                  std::min(ceiling_ns, static_cast<std::int64_t>(sqlite3_column_int64(bc_stmt, 0)));
+            } else if (brc != SQLITE_ROW && brc != SQLITE_DONE) {
+              error_out = std::string("bounds ceil step failed: ") + sqlite3_errmsg(db);
+              return false;
+            }
           }
         }
       }
@@ -1126,6 +1545,12 @@ struct ResolvedRaw {
     }
 
     // Gap at utc_ns on bounded-width timeline: update floor/ceiling in O(log N) and fall through!
+    if (tl_meta->use_segtree) {
+      seg_tighten_exc_bounds(0);
+      if (tl_meta->max_width_ns < 0) {
+        return true;
+      }
+    }
     sqlite3_stmt* fl_stmt = nullptr;
     sqlite3_stmt* ce_stmt = nullptr;
     if (cut_set.empty()) {

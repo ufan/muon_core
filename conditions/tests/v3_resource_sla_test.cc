@@ -2,11 +2,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -373,7 +375,11 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
   TempDirGuard tmp("muon_v3_sla_r9");
   std::string err;
 
-  auto build_reconciled_100k = [&](const std::string& db_path, bool add_overlaps_and_reverts) {
+  auto build_reconciled_100k = [&](const std::string& db_path,
+                                   bool add_overlaps_and_reverts,
+                                   int wide_count = 10,
+                                   int revert_count = 5,
+                                   int open_ended_count = 0) {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
@@ -473,8 +479,10 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
 
         sqlite3_stmt* ins_ov = nullptr;
         if (sqlite3_prepare_v2(raw, sql, -1, &ins_ov, nullptr) != SQLITE_OK) ::_exit(10);
-        for (int b = 0; b < 10; ++b) {
-          const std::int64_t vf = (static_cast<std::int64_t>(b) * 8000LL + 100LL) * 1000000LL;
+        for (int b = 0; b < wide_count; ++b) {
+          const std::int64_t vf =
+              (static_cast<std::int64_t>(b) * 80000LL / std::max(1, wide_count) + 100LL) *
+              1000000LL;
           const std::int64_t vt = vf + 500LL * 1000000LL;
           sqlite3_bind_text(ins_ov, 1, meta.db_instance_uuid.c_str(), -1, SQLITE_STATIC);
           sqlite3_bind_int64(ins_ov, 2, seq);
@@ -495,9 +503,11 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
             "is_epoch_promotion, is_revert_to_parent, epoch_id, payload_sha256, clock_quality, committed_utc_ns) "
             "VALUES (?1, ?2, ?3, 'gas.operating_state', 'reconciled', ?4, ?5, 0, 1, 1, NULL, 'offline_authored', ?4);";
         if (sqlite3_prepare_v2(raw, sql_rv, -1, &ins_rv, nullptr) != SQLITE_OK) ::_exit(12);
-        for (int r = 0; r < 5; ++r) {
-          const std::int64_t vf = (static_cast<std::int64_t>(r) * 8000LL + 200LL) * 1000000LL;
-          const std::int64_t vt = vf + 100LL * 1000000LL;
+        for (int r = 0; r < revert_count; ++r) {
+          const std::int64_t vf =
+              (static_cast<std::int64_t>(r) * 80000LL / std::max(1, revert_count) + 200LL) *
+              1000000LL;
+          const std::int64_t vt = vf + 500000LL;
           sqlite3_bind_text(ins_rv, 1, meta.db_instance_uuid.c_str(), -1, SQLITE_STATIC);
           sqlite3_bind_int64(ins_rv, 2, seq);
           sqlite3_bind_int64(ins_rv, 3, seq);
@@ -508,6 +518,31 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
           ++seq;
         }
         sqlite3_finalize(ins_rv);
+
+        if (open_ended_count > 0) {
+          sqlite3_stmt* ins_op = nullptr;
+          const char* sql_op =
+              "INSERT INTO cond_validity_windows "
+              "(origin_db_uuid, origin_seq, logical_seq, condition_type, timeline, valid_from_ns, "
+              "is_epoch_promotion, is_revert_to_parent, epoch_id, payload_sha256, clock_quality, committed_utc_ns) "
+              "VALUES (?1, ?2, ?3, 'gas.operating_state', 'reconciled', ?4, 1, 0, ?2, ?5, 'offline_authored', ?4);";
+          if (sqlite3_prepare_v2(raw, sql_op, -1, &ins_op, nullptr) != SQLITE_OK) ::_exit(14);
+          for (int p = 0; p < open_ended_count; ++p) {
+            const std::int64_t vf =
+                (static_cast<std::int64_t>(p) * 80000LL / std::max(1, open_ended_count) + 500LL) *
+                1000000LL;
+            sqlite3_bind_text(ins_op, 1, meta.db_instance_uuid.c_str(), -1, SQLITE_STATIC);
+            sqlite3_bind_int64(ins_op, 2, seq);
+            sqlite3_bind_int64(ins_op, 3, seq);
+            sqlite3_bind_int64(ins_op, 4, vf);
+            sqlite3_bind_text(ins_op, 5, shas[2].c_str(), static_cast<int>(shas[2].size()),
+                              SQLITE_STATIC);
+            if (sqlite3_step(ins_op) != SQLITE_DONE) ::_exit(15);
+            sqlite3_reset(ins_op);
+            ++seq;
+          }
+          sqlite3_finalize(ins_op);
+        }
       }
 
       sqlite3_exec(raw, "COMMIT; PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
@@ -531,21 +566,31 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
       REQUIRE(ew.has_value());
     }
     constexpr int kQueries = 1000;
+    std::vector<double> lat_us;
+    lat_us.reserve(kQueries);
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < kQueries; ++i) {
       const std::int64_t q =
           (static_cast<std::int64_t>((i * 7919) % 100000) + 1) * 1000000LL + 500LL;
       std::optional<EffectiveWindow> ew;
+      const auto qt0 = std::chrono::steady_clock::now();
       REQUIRE(ro->Resolve("gas.operating_state", kConditionSetLatestReconciled, true, q, ew, err));
+      const double q_us =
+          std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - qt0).count();
+      lat_us.push_back(q_us);
       REQUIRE(ew.has_value());
     }
     const double avg_us =
         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
         static_cast<double>(kQueries);
+    std::sort(lat_us.begin(), lat_us.end());
+    const double p99_us = lat_us[static_cast<std::size_t>(kQueries * 99 / 100)];
     const std::size_t rss_after = ReadProcVmRssKb();
     const std::int64_t rss_delta =
         (rss_after > rss_before) ? static_cast<std::int64_t>(rss_after - rss_before) : 0;
-    INFO(label << " 100k-row avg Resolve(LATEST_RECONCILED) = " << avg_us
+    std::cout << "[SLA] " << label << " avg=" << avg_us << " us, p99=" << p99_us
+              << " us, rss_delta=" << rss_delta << " KiB\n";
+    INFO(label << " 100k-row avg=" << avg_us << " us, p99=" << p99_us
                << " us, rss_delta_kb=" << rss_delta);
 #if defined(__has_feature)
 #define MUON_R9_HAS_FEATURE(x) __has_feature(x)
@@ -555,6 +600,7 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
     !MUON_R9_HAS_FEATURE(address_sanitizer) && !MUON_R9_HAS_FEATURE(thread_sanitizer)
     REQUIRE(avg_us < 1000.0);
+    REQUIRE(p99_us < 1000.0);
     REQUIRE(rss_delta <= 4096);
 #else
     REQUIRE(avg_us < 3000.0);
@@ -565,8 +611,13 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
 
   const std::string db_disjoint = (tmp.dir / "rec_disjoint_100k.db").string();
   const std::string db_mixed = (tmp.dir / "rec_mixed_100k.db").string();
+  const std::string db_wide_gt256 = (tmp.dir / "rec_wide_gt256_100k.db").string();
+  const std::string db_open_gt256 = (tmp.dir / "rec_open_gt256_100k.db").string();
   build_reconciled_100k(db_disjoint, false);
   build_reconciled_100k(db_mixed, true);
+  // Round 14 P1-2: > 256 wide/open spans (1000 wide spans + 10000 reverts; and 500 open-ended)
+  build_reconciled_100k(db_wide_gt256, true, 1000, 10000, 0);
+  build_reconciled_100k(db_open_gt256, true, 0, 100, 500);
 
   // Warm up shared-library demand-paged .text/.rodata pages (~2.5 MiB in Debug builds)
   // so VmRSS delta measures the 100k-row store + cache=-2048 footprint identically when filtered.
@@ -581,4 +632,6 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
 
   bench_db(db_disjoint, "disjoint");
   bench_db(db_mixed, "mixed_overlaps_reverts");
+  bench_db(db_wide_gt256, "mixed_wide_gt256");
+  bench_db(db_open_gt256, "mixed_open_gt256");
 }

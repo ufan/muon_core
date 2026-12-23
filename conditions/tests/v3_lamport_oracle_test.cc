@@ -474,6 +474,145 @@ TEST_CASE("Lamport 5000-window randomized history and >10^6 1-ns boundary querie
     }
   }
 
+  // 1b. Round 14 P1-2: > 256 wide/open exceptions Segment Tree oracle equivalence test
+  //     (1,800 wide overlapping + revert + open-ended windows on reconciled over 500 narrow rows,
+  //     comparing exact payload & exact [from_ns, to_ns) against brute-force oracle).
+  {
+    const std::string db_seg_path = (tmp.dir / "seg_oracle.db").string();
+    StationMetaRecord sm{};
+    sm.station_id = "st_seg_oracle";
+    sm.db_instance_uuid = "seg-oracle-uuid-000001";
+    sm.created_utc_ns = 1000;
+    std::unique_ptr<SqliteConditionsStoreV3> st;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(db_seg_path, sm, st, err));
+    RegisterStandardTypesAndTimelines(*st);
+
+    std::vector<std::string> shas;
+    for (int i = 0; i < 8; ++i) {
+      std::string sha;
+      auto doc = MakeAlignmentDoc(0.25 * static_cast<double>(i));
+      REQUIRE(st->PutPayload(doc, PayloadFormat::kJsonZst, 1000, sha, err));
+      shas.push_back(sha);
+    }
+
+    std::vector<OracleWindowRow> rows;
+    std::vector<std::int64_t> pts;
+    std::mt19937_64 rng(20261223ULL);
+
+    for (int i = 0; i < 500; ++i) {
+      const std::int64_t vf = static_cast<std::int64_t>(i) * 1000LL;
+      WindowInsertSpec w{};
+      w.condition_type = "planar.alignment";
+      w.timeline = kTimelineOnline;
+      w.valid_from_ns = vf;
+      w.payload_sha256 = shas[static_cast<std::size_t>(i) % shas.size()];
+      std::uint64_t oseq = 0U, lseq = 0U;
+      INFO("online InsertWindow err=" << err);
+      REQUIRE(st->InsertWindow(w, oseq, lseq, err));
+      rows.push_back(OracleWindowRow{sm.db_instance_uuid, oseq, lseq, w.condition_type,
+                                     w.timeline, vf, std::nullopt, false, *w.payload_sha256});
+      pts.push_back(vf);
+    }
+    for (int i = 0; i < 500; ++i) {
+      const std::int64_t vf = static_cast<std::int64_t>(i) * 1000LL;
+      const std::int64_t vt = vf + 900LL;
+      WindowInsertSpec w{};
+      w.condition_type = "planar.alignment";
+      w.timeline = kTimelineReconciled;
+      w.valid_from_ns = vf;
+      w.valid_to_ns = vt;
+      w.payload_sha256 = shas[static_cast<std::size_t>(i) % shas.size()];
+      std::uint64_t oseq = 0U, lseq = 0U;
+      REQUIRE(st->InsertWindow(w, oseq, lseq, err));
+      rows.push_back(OracleWindowRow{sm.db_instance_uuid, oseq, lseq, w.condition_type,
+                                     w.timeline, vf, vt, false, *w.payload_sha256});
+      pts.push_back(vf);
+      pts.push_back(vt);
+    }
+    // > 256 wide/open/revert windows on `reconciled` (1,000 wide + 400 reverts + 300 open-ended)
+    std::uniform_int_distribution<std::int64_t> d_vf(0, 500000);
+    std::uniform_int_distribution<std::int64_t> d_wide(5000, 120000);
+    for (int i = 0; i < 1700; ++i) {
+      const std::int64_t vf = d_vf(rng);
+      WindowInsertSpec w{};
+      w.condition_type = "planar.alignment";
+      w.timeline = kTimelineReconciled;
+      w.valid_from_ns = vf;
+      if (i % 5 == 0) {
+        w.is_revert_to_parent = true;
+        w.valid_to_ns = vf + d_wide(rng);
+      } else if (i % 6 == 0) {
+        w.is_epoch_promotion = true;
+        w.payload_sha256 = shas[static_cast<std::size_t>(i) % shas.size()];
+      } else {
+        w.valid_to_ns = vf + d_wide(rng);
+        w.payload_sha256 = shas[static_cast<std::size_t>(i) % shas.size()];
+      }
+      std::uint64_t oseq = 0U, lseq = 0U;
+      REQUIRE(st->InsertWindow(w, oseq, lseq, err));
+      rows.push_back(OracleWindowRow{sm.db_instance_uuid, oseq, lseq, w.condition_type,
+                                     w.timeline, vf, w.valid_to_ns, w.is_revert_to_parent,
+                                     w.payload_sha256.value_or("")});
+      pts.push_back(vf);
+      if (w.valid_to_ns.has_value()) pts.push_back(*w.valid_to_ns);
+    }
+
+    std::sort(pts.begin(), pts.end());
+    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+    const std::map<std::string, std::optional<std::string>> parents = {
+        {kTimelineReconciled, std::string(kTimelineOnline)},
+        {kTimelineOnline, std::nullopt},
+    };
+    const auto table =
+        BuildBruteForceOracleTable(rows, parents, nullptr, "planar.alignment", kTimelineReconciled);
+
+    std::size_t seg_diffs = 0U;
+    auto oracle_bounds = [&](std::int64_t t, const OracleWindowRow& w) {
+      std::size_t lo = 0U;
+      auto it = std::upper_bound(
+          table.begin(), table.end(), t,
+          [](std::int64_t val, const ElementarySegment& seg) { return val < seg.from_ns; });
+      if (it != table.begin()) {
+        lo = static_cast<std::size_t>((it - table.begin()) - 1);
+      }
+      auto same_win = [&](std::size_t idx) {
+        if (!table[idx].winner.has_value()) return false;
+        return table[idx].winner->origin_db_uuid == w.origin_db_uuid &&
+               table[idx].winner->origin_seq == w.origin_seq;
+      };
+      std::size_t l = lo;
+      while (l > 0U && same_win(l - 1U)) --l;
+      std::size_t r = lo;
+      while (r + 1U < table.size() && same_win(r + 1U)) ++r;
+      const std::int64_t exp_from = table[l].from_ns;
+      const std::int64_t exp_to =
+          (r + 1U < table.size()) ? table[r + 1U].from_ns : kOpenEndedValidToNs;
+      return std::pair<std::int64_t, std::int64_t>{exp_from, exp_to};
+    };
+    for (const std::int64_t b : pts) {
+      for (const std::int64_t delta : {-1LL, 0LL, 1LL}) {
+        const std::int64_t q = b + delta;
+        if (q < 0) continue;
+        const auto& exp = LookupOracleTable(table, q);
+        std::optional<EffectiveWindow> got;
+        REQUIRE(st->Resolve("planar.alignment", kConditionSetLatestReconciled, true, q, got, err));
+        if (exp.has_value() != got.has_value()) {
+          ++seg_diffs;
+          continue;
+        }
+        if (exp.has_value()) {
+          const auto [ef, et] = oracle_bounds(q, *exp);
+          if (got->payload_sha256 != exp->payload_sha256 ||
+              got->origin_db_uuid != exp->origin_db_uuid ||
+              got->origin_seq != exp->origin_seq || got->from_ns != ef || got->to_ns != et) {
+            ++seg_diffs;
+          }
+        }
+      }
+    }
+    REQUIRE(seg_diffs == 0U);
+  }
+
   // 2. > 10^6 1-ns boundary queries across 50 randomized 100-window histories (5,000 windows)
   //    against the brute-force reference oracle (0 diffs).
   {

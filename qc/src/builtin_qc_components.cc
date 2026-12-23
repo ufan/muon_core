@@ -2329,7 +2329,11 @@ class AngularExposureQc final : public IQcComponent {
       if (!has_override_pose_deg_ || fc->has_extrinsics) {
         site_mat_ = fc->T_site_from_det.matrix_4x4;
         has_site_mat_ = true;
+      } else {
+        has_site_mat_ = false;
       }
+    } else if (has_override_pose_deg_) {
+      has_site_mat_ = false;
     }
     if (eff_geom_) {
       const auto cached_owner = last_acc_slice_.lock();
@@ -2399,79 +2403,21 @@ class DutCalibrationQc final : public IQcComponent {
     clusters_slot_ = schema.FindSlot("event.clusters");
     if (clusters_slot_ == kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
     roles_.Init(conds.tuning);
-    eff_geom_ = conds.initial_slice
-                    ? conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
-                    : nullptr;
+    eff_geom_.reset();
     dut_match_radius_override_mm_ = profile.dut_match_radius_mm;
     duts_.clear();
-
-    const auto dut_indices = roles_.DutChambers(eff_geom_.get());
-    if (!eff_geom_ || dut_indices.empty()) {
-      return true;
-    }
-    n_tracker_layers_ = roles_.TrackerCount(eff_geom_.get());
-    duts_.reserve(dut_indices.size());
-    for (std::int32_t dl : dut_indices) {
-      const auto* ch = eff_geom_->FindChamber(dl);
-      if (ch == nullptr) continue;
-      const auto* vx = ch->FindView("X");
-      const auto* vy = ch->FindView("Y");
-      DutAccum da{};
-      da.layer = static_cast<std::int8_t>(dl);
-      da.n_strips_x = std::max<std::uint32_t>(1U, vx ? vx->n_channels : 256U);
-      da.n_strips_y = std::max<std::uint32_t>(1U, vy ? vy->n_channels : 256U);
-      da.variant_id = "dut_" + std::to_string(da.n_strips_x) + "ch";
-      da.z_mm = ch->z_center_mm + ch->dz_mm;
-      if (!ComputeTrackerIlluminatedBox(*eff_geom_, roles_, dl, da.illum_box)) {
-        da.illum_box = ch->apertures.fiducial;
-      }
-      da.expected_strip_x.assign(da.n_strips_x, 0U);
-      da.hit_strip_x.assign(da.n_strips_x, 0U);
-      da.total_strip_x.assign(da.n_strips_x, 0U);
-      da.expected_strip_y.assign(da.n_strips_y, 0U);
-      da.hit_strip_y.assign(da.n_strips_y, 0U);
-      da.total_strip_y.assign(da.n_strips_y, 0U);
-      da.res_x.Reset(kPullWindowCap);
-      da.res_y.Reset(kPullWindowCap);
-      duts_.push_back(std::move(da));
+    if (conds.initial_slice) {
+      SyncGeomFromSlice(
+          conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>());
     }
     return true;
   }
 
   void Observe(const BatchFrame& frame) override {
-    if (duts_.empty() && !eff_geom_) {
-      if (const auto fs = muon::pipeline::BatchFrameConditionsSlice(frame)) {
-        if (const auto eg = fs->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()) {
-          eff_geom_ = eg;
-          const auto dut_indices = roles_.DutChambers(eff_geom_.get());
-          if (!dut_indices.empty()) {
-            n_tracker_layers_ = roles_.TrackerCount(eff_geom_.get());
-            duts_.reserve(dut_indices.size());
-            for (std::int32_t dl : dut_indices) {
-              const auto* ch = eff_geom_->FindChamber(dl);
-              if (ch == nullptr) continue;
-              const auto* vx = ch->FindView("X");
-              const auto* vy = ch->FindView("Y");
-              DutAccum da{};
-              da.layer = static_cast<std::int8_t>(dl);
-              da.n_strips_x = std::max<std::uint32_t>(1U, vx ? vx->n_channels : 256U);
-              da.n_strips_y = std::max<std::uint32_t>(1U, vy ? vy->n_channels : 256U);
-              da.variant_id = "dut_" + std::to_string(da.n_strips_x) + "ch";
-              da.z_mm = ch->z_center_mm + ch->dz_mm;
-              if (!ComputeTrackerIlluminatedBox(*eff_geom_, roles_, dl, da.illum_box)) {
-                da.illum_box = ch->apertures.fiducial;
-              }
-              da.expected_strip_x.assign(da.n_strips_x, 0U);
-              da.hit_strip_x.assign(da.n_strips_x, 0U);
-              da.total_strip_x.assign(da.n_strips_x, 0U);
-              da.expected_strip_y.assign(da.n_strips_y, 0U);
-              da.hit_strip_y.assign(da.n_strips_y, 0U);
-              da.total_strip_y.assign(da.n_strips_y, 0U);
-              da.res_x.Reset(kPullWindowCap);
-              da.res_y.Reset(kPullWindowCap);
-              duts_.push_back(std::move(da));
-            }
-          }
+    if (const auto fs = muon::pipeline::BatchFrameConditionsSlice(frame)) {
+      if (const auto eg = fs->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()) {
+        if (eg.get() != eff_geom_.get()) {
+          SyncGeomFromSlice(eg);
         }
       }
     }
@@ -2866,6 +2812,70 @@ class DutCalibrationQc final : public IQcComponent {
   }
 
  private:
+  void SyncGeomFromSlice(
+      const std::shared_ptr<const muon::conditions::v3::PlanarEffectiveGeometry>& eg) {
+    eff_geom_ = eg;
+    if (!eff_geom_) return;
+    n_tracker_layers_ = roles_.TrackerCount(eff_geom_.get());
+    const auto dut_indices = roles_.DutChambers(eff_geom_.get());
+    for (std::int32_t dl : dut_indices) {
+      const auto* ch = eff_geom_->FindChamber(dl);
+      if (ch == nullptr) continue;
+      const auto* vx = ch->FindView("X");
+      const auto* vy = ch->FindView("Y");
+      const std::uint32_t nx = std::max<std::uint32_t>(1U, vx ? vx->n_channels : 256U);
+      const std::uint32_t ny = std::max<std::uint32_t>(1U, vy ? vy->n_channels : 256U);
+      const std::string var_id = "dut_" + std::to_string(nx) + "ch";
+      const double z_mm = ch->z_center_mm + ch->dz_mm;
+      muon::conditions::v3::Box2dMm illum_box{};
+      if (!ComputeTrackerIlluminatedBox(*eff_geom_, roles_, dl, illum_box)) {
+        illum_box = ch->apertures.fiducial;
+      }
+
+      DutAccum* existing = nullptr;
+      for (auto& da : duts_) {
+        if (da.layer == static_cast<std::int8_t>(dl)) {
+          existing = &da;
+          break;
+        }
+      }
+      if (existing != nullptr) {
+        existing->variant_id = var_id;
+        existing->z_mm = z_mm;
+        existing->illum_box = illum_box;
+        if (existing->n_strips_x != nx) {
+          existing->n_strips_x = nx;
+          existing->expected_strip_x.resize(nx, 0U);
+          existing->hit_strip_x.resize(nx, 0U);
+          existing->total_strip_x.resize(nx, 0U);
+        }
+        if (existing->n_strips_y != ny) {
+          existing->n_strips_y = ny;
+          existing->expected_strip_y.resize(ny, 0U);
+          existing->hit_strip_y.resize(ny, 0U);
+          existing->total_strip_y.resize(ny, 0U);
+        }
+      } else {
+        DutAccum da{};
+        da.layer = static_cast<std::int8_t>(dl);
+        da.n_strips_x = nx;
+        da.n_strips_y = ny;
+        da.variant_id = var_id;
+        da.z_mm = z_mm;
+        da.illum_box = illum_box;
+        da.expected_strip_x.assign(nx, 0U);
+        da.hit_strip_x.assign(nx, 0U);
+        da.total_strip_x.assign(nx, 0U);
+        da.expected_strip_y.assign(ny, 0U);
+        da.hit_strip_y.assign(ny, 0U);
+        da.total_strip_y.assign(ny, 0U);
+        da.res_x.Reset(kPullWindowCap);
+        da.res_y.Reset(kPullWindowCap);
+        duts_.push_back(std::move(da));
+      }
+    }
+  }
+
   static constexpr int kGridN = 8;
   struct DutAccum {
     std::int8_t layer{-1};
