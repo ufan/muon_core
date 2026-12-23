@@ -2209,6 +2209,71 @@ bool SqliteConditionsStoreV3::AttachAndMergeBundle(const std::string& bundle_db_
     }
   }
 
+  // Round 7 P1-1 preflight: decode every payload in bdl.cond_payloads and verify its canonical
+  // [params] SHA-256 matches the declared sha256 before opening the write transaction.
+  {
+    detail::UniqueSqliteStmt pay_stmt;
+    if (!detail::PrepareStmt(
+            impl_->db.get(),
+            "SELECT sha256, condition_type, payload_format, schema_id, uncompressed_byte_size, "
+            "meta_json, payload_blob "
+            "FROM bdl.cond_payloads;",
+            pay_stmt,
+            error_out)) {
+      return false;
+    }
+    while (true) {
+      const int rc = sqlite3_step(pay_stmt.get());
+      if (rc == SQLITE_DONE) {
+        break;
+      }
+      if (rc != SQLITE_ROW) {
+        error_out = std::string("bundle payload verification query failed: ") +
+                    sqlite3_errmsg(impl_->db.get());
+        return false;
+      }
+      const std::string row_sha = detail::ColText(pay_stmt.get(), 0);
+      const std::string ctype = detail::ColText(pay_stmt.get(), 1);
+      const std::string fmt_str = detail::ColText(pay_stmt.get(), 2);
+      const std::string schema_id = detail::ColText(pay_stmt.get(), 3);
+      const std::int64_t uncomp_sz = static_cast<std::int64_t>(sqlite3_column_int64(pay_stmt.get(), 4));
+      const std::string meta_json = detail::ColText(pay_stmt.get(), 5);
+      const void* blob_ptr = sqlite3_column_blob(pay_stmt.get(), 6);
+      const int blob_len = sqlite3_column_bytes(pay_stmt.get(), 6);
+      const std::string_view blob_view(
+          (blob_ptr != nullptr && blob_len > 0) ? static_cast<const char*>(blob_ptr) : "",
+          static_cast<std::size_t>(std::max(0, blob_len)));
+
+      if (uncomp_sz <= 0) {
+        error_out = "bundle payload has invalid uncompressed_byte_size for sha256=" + row_sha;
+        return false;
+      }
+      PayloadFormat fmt = PayloadFormat::kJsonZst;
+      if (!ParsePayloadFormat(fmt_str, fmt)) {
+        error_out = "bundle payload has invalid payload_format '" + fmt_str + "'";
+        return false;
+      }
+      ConditionDocument decoded_doc;
+      std::string dec_err;
+      if (!DecodeDbPayload(ctype, schema_id, fmt, blob_view, meta_json, "{}",
+                           decoded_doc, dec_err)) {
+        error_out = "bundle payload corrupt for '" + ctype + "' (sha256=" + row_sha + "): " +
+                    dec_err;
+        return false;
+      }
+      std::string computed_sha;
+      if (!decoded_doc.ComputeParamsCanonicalSha256(computed_sha, dec_err)) {
+        error_out = "bundle payload canonical sha256 failed for '" + ctype + "': " + dec_err;
+        return false;
+      }
+      if (computed_sha != row_sha) {
+        error_out = "bundle payload sha256 mismatch for '" + ctype + "': declared=" + row_sha +
+                    ", computed=" + computed_sha;
+        return false;
+      }
+    }
+  }
+
   {
     ScopedSqliteTransaction txn(impl_->db.get());
     if (!txn.BeginImmediate(error_out)) {

@@ -343,10 +343,34 @@ bool ConditionsInspector::QuerySwimlanes(
     SwimlaneSeries series{};
     series.condition_type = ctype;
 
-    std::string target_tl;
-    std::optional<std::string> parent_tl;
-    ResolveTargetTimelineForType(*store_, overlay_stores, ctype, condition_set, cs_ptr,
-                                 target_tl, parent_tl);
+    std::string base_tl;
+    std::optional<std::string> base_parent_tl;
+    bool query_base = true;
+    if (base_has_cs) {
+      const auto mit = base_cs_rec.members.find(ctype);
+      if (mit == base_cs_rec.members.end()) {
+        query_base = false;
+      } else {
+        base_tl = mit->second;
+        std::vector<TimelineRecord> btls;
+        std::string berr;
+        if (store_->ListTimelines(ctype, btls, berr)) {
+          for (const auto& t : btls) {
+            if (t.timeline == base_tl) {
+              base_parent_tl = t.parent_timeline;
+              break;
+            }
+          }
+        }
+        if (!base_parent_tl.has_value() && base_tl != kTimelineOnline &&
+            base_tl != kTimelineStaged) {
+          base_parent_tl = std::string(kTimelineOnline);
+        }
+      }
+    } else {
+      ResolveTargetTimelineForType(*store_, overlay_stores, ctype, condition_set, cs_ptr,
+                                   base_tl, base_parent_tl);
+    }
 
     std::vector<CandidateWindow> candidates;
     auto collect_from = [&](const IConditionsStore& s, int tier, const std::string& tl,
@@ -376,21 +400,31 @@ bool ConditionsInspector::QuerySwimlanes(
       return true;
     };
 
+    bool any_ovl_parent = false;
     for (std::size_t oi = 0U; oi < overlay_stores.size(); ++oi) {
       const auto& ovl = overlay_stores[oi];
       if (ovl != nullptr && ovl->IsOpen()) {
         const int tier_id = 2 + static_cast<int>(oi);
+        const ConditionSetRecord* ovl_cs_opt =
+            ovl_has_cs[oi] ? &ovl_cs_recs[oi] : (base_has_cs ? &base_cs_rec : cs_ptr);
+        std::string ovl_tl;
+        std::optional<std::string> ovl_parent;
+        ResolveTargetTimelineForType(*ovl, overlay_stores, ctype, condition_set, ovl_cs_opt,
+                                     ovl_tl, ovl_parent);
         const std::map<std::string, std::uint64_t>* ovl_cut =
             (ovl_has_cs[oi] && ovl_cs_recs[oi].locked) ? &ovl_cs_recs[oi].cuts : nullptr;
-        collect_from(*ovl, tier_id, target_tl, 1, ovl_cut);
-        if (parent_tl.has_value() && *parent_tl != target_tl) {
-          collect_from(*ovl, tier_id, *parent_tl, 0, ovl_cut);
+        collect_from(*ovl, tier_id, ovl_tl, 1, ovl_cut);
+        if (ovl_parent.has_value() && *ovl_parent != ovl_tl) {
+          any_ovl_parent = true;
+          collect_from(*ovl, tier_id, *ovl_parent, 0, ovl_cut);
         }
       }
     }
-    collect_from(*store_, 1, target_tl, 1, base_vector_cut);
-    if (parent_tl.has_value() && *parent_tl != target_tl) {
-      collect_from(*store_, 1, *parent_tl, 0, base_vector_cut);
+    if (query_base) {
+      collect_from(*store_, 1, base_tl, 1, base_vector_cut);
+      if (base_parent_tl.has_value() && *base_parent_tl != base_tl) {
+        collect_from(*store_, 1, *base_parent_tl, 0, base_vector_cut);
+      }
     }
 
     if (candidates.empty()) {
@@ -498,7 +532,7 @@ bool ConditionsInspector::QuerySwimlanes(
           }
         }
       }
-      if (winner == nullptr && parent_tl.has_value()) {
+      if (winner == nullptr && (any_ovl_parent || base_parent_tl.has_value())) {
         for (std::size_t oi = ovl_parent_sets.size(); oi-- > 0;) {
           if (const CandidateWindow* op = pick_from(ovl_parent_sets[oi])) {
             if (!op->is_tombstone) {

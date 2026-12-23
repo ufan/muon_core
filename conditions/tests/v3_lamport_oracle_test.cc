@@ -819,4 +819,41 @@ TEST_CASE("Backfill o Revert == Identity and all 4 ResolveBracketed barriers",
     REQUIRE(bw_ep.has_value());
     REQUIRE_FALSE(bw_ep->can_interpolate);
   }
+
+  // Round 7 P0-2: ResolveBracketed must NEVER interpolate across unsynced_holdover -> synced_ntp!
+  {
+    std::string sha_holdover, sha_ntp;
+    auto doc1 = MakeAttitudeDoc(0.01, false);
+    auto doc2 = MakeAttitudeDoc(0.05, false);
+    REQUIRE(store->PutPayload(doc1, PayloadFormat::kJsonZst, 0, sha_holdover, err));
+    REQUIRE(store->PutPayload(doc2, PayloadFormat::kJsonZst, 0, sha_ntp, err));
+
+    std::uint64_t oseq = 0U, lseq = 0U;
+    WindowInsertSpec wh{};
+    wh.condition_type = "station.attitude";
+    wh.timeline = kTimelineOnline;
+    wh.valid_from_ns = 30000;
+    wh.payload_sha256 = sha_holdover;
+    wh.clock_quality = ClockQuality::kUnsyncedHoldover;
+    wh.committed_utc_ns = 30000;
+    wh.author = "oracle";
+    wh.calibration_json =
+        nlohmann::json({{"inputs", {{"upstream_conditions", {{"planar.channel_map", sha_map1}}}}}})
+            .dump();
+    REQUIRE(store->InsertWindow(wh, oseq, lseq, err));
+
+    WindowInsertSpec wn = wh;
+    wn.valid_from_ns = 30500;
+    wn.payload_sha256 = sha_ntp;
+    wn.clock_quality = ClockQuality::kSyncedNtp;
+    wn.committed_utc_ns = 30500;
+    REQUIRE(store->InsertWindow(wn, oseq, lseq, err));
+
+    std::optional<BracketedWindows> bw_cq;
+    REQUIRE(store->ResolveBracketed(
+        "station.attitude", kConditionSetLiveOnline, true, 30250, kMaxGap, bw_cq, err));
+    REQUIRE(bw_cq.has_value());
+    REQUIRE_FALSE(bw_cq->can_interpolate);
+    REQUIRE(bw_cq->clamp_reason == "clock_quality_jump");
+  }
 }

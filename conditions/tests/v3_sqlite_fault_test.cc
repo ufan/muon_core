@@ -775,3 +775,46 @@ TEST_CASE("CS-05 & CS-08: OpenReadOnly on chmod 0555 WAL DB without -shm & arrow
     REQUIRE_FALSE(w->AttachAndMergeBundle(bdl_p, err));
   }
 }
+
+TEST_CASE("Round 7 P1-1: AttachAndMergeBundle rejects corrupt arrow.zst bytes and forged sha256",
+          "[v3][sqlite][bundle_preflight][s4_round7]") {
+  TempDirGuard tmp("v3_bundle_preflight_r7");
+  const std::string db_p = (tmp.dir / "main.db").string();
+  const std::string bdl_p = (tmp.dir / "corrupt_bdl.db").string();
+  std::string err;
+
+  StationMetaRecord meta{};
+  meta.station_id = "r7-bdl";
+  meta.db_instance_uuid = "r7-bdl-main-uuid-0001";
+  std::unique_ptr<SqliteConditionsStoreV3> w;
+  REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(db_p, meta, w, err));
+  ConditionTypeTraits arrow_tr{};
+  arrow_tr.condition_type = "planar.pedestal";
+  arrow_tr.repr_kind = ConditionReprKind::kArrowTable;
+  REQUIRE(w->EnsureTypeRegistered(arrow_tr, "{}", 1000, err));
+  w->Close();
+
+  StationMetaRecord bmeta = meta;
+  bmeta.db_instance_uuid = "r7-bdl-bad-uuid-00002";
+  std::unique_ptr<SqliteConditionsStoreV3> bw;
+  REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(bdl_p, bmeta, bw, err));
+  REQUIRE(bw->EnsureTypeRegistered(arrow_tr, "{}", 1000, err));
+  bw->Close();
+
+  // Valid format ('arrow.zst') and matching stored_byte_size (8), but garbage blob + forged sha256.
+  sqlite3* braw = nullptr;
+  REQUIRE(sqlite3_open_v2(bdl_p.c_str(), &braw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+  const char* kForgedSha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+  const std::string ins_sql = std::string(
+      "INSERT INTO cond_payloads VALUES ('") +
+      kForgedSha +
+      "','planar.pedestal','arrow.zst','v1','CALIBRATED',8,8,'{}',1000,X'DEADBEEFCAFEBABE');";
+  REQUIRE(sqlite3_exec(braw, ins_sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+  sqlite3_close(braw);
+
+  REQUIRE(SqliteConditionsStoreV3::OpenWriter(db_p, w, err));
+  REQUIRE_FALSE(w->AttachAndMergeBundle(bdl_p, err));
+
+  StoredPayloadInfo pinfo{};
+  REQUIRE_FALSE(w->GetPayloadInfo(kForgedSha, pinfo, err));
+}

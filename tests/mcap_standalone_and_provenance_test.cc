@@ -586,6 +586,69 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
     REQUIRE(std::abs(kx_r - kx0) + std::abs(th_r - th0) > 1e-3);
   }
 
+  // 5. Round 7 P1-5: `muon-pipe conditions pack --mode seed` writes DDL-valid activation_policy
+  //    and produces an importable .cond.db.zst bundle.
+  {
+    const std::string seed_src_db = scratch + "/seed_src.cond.db";
+    const std::string seed_dst_db = scratch + "/seed_dst.cond.db";
+    const std::string seed_bundle = scratch + "/seed.cond.db.zst";
+    const auto gas_codec =
+        v3::ConditionTypeRegistry::Instance().FindCodec(v3::GasOperatingState::kTypeId);
+    REQUIRE(gas_codec != nullptr);
+    std::string err;
+    v3::ConditionMeta m{};
+    m.author = "SeedTester";
+    m.created_utc = "2026-12-22T08:00:00Z";
+    m.detector_model = "mm-planar-3c6v-400";
+    m.pedigree = "CALIBRATED";
+    v3::GasOperatingState g{};
+    g.box_temp_c = 22.5;
+    g.ambient_baro_kpa = 101.2;
+    g.chamber_mesh_hv_v = {530.0};
+    g.chamber_mesh_current_na = {10.0};
+    g.hv_state = "on";
+    v3::ConditionDocument doc;
+    REQUIRE(gas_codec->Decompile(&g, m, doc, err));
+
+    v3::StationMetaRecord sm{};
+    sm.station_id = "seed-station";
+    sm.db_instance_uuid = "seed-src-uuid-000001";
+    std::unique_ptr<v3::SqliteConditionsStoreV3> w;
+    REQUIRE(v3::SqliteConditionsStoreV3::CreateEmptyWriter(seed_src_db, sm, w, err));
+    REQUIRE(w->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, 0, err));
+    REQUIRE(w->EnsureTimeline(
+        {v3::GasOperatingState::kTypeId, v3::kTimelineOnline, std::nullopt, "since_stream", "", 0},
+        err));
+    std::string sha;
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->PutPayload(doc, v3::PayloadFormat::kJsonZst, 0, sha, err));
+    REQUIRE(w->InsertWindow(
+        {v3::GasOperatingState::kTypeId, v3::kTimelineOnline, 0, std::nullopt, false, false, 1U,
+         sha, std::nullopt, std::nullopt, 0, v3::ClockQuality::kOfflineAuthored, 0, "", "", "t",
+         "{}"},
+        os, ls, err));
+    w->Close();
+
+    std::string out_pack;
+    const int rc_pack =
+        run_cmd(std::string(MUON_PIPE_BIN) + " conditions pack --mode seed --db \"" +
+                    seed_src_db + "\" --out \"" + seed_bundle +
+                    "\" --station-id seed-station",
+                out_pack);
+    INFO("pack --mode seed stdout:\n" << out_pack);
+    REQUIRE(rc_pack == 0);
+    REQUIRE(fs::exists(seed_bundle));
+
+    std::ifstream bfs(seed_bundle, std::ios::binary);
+    const std::string zbytes((std::istreambuf_iterator<char>(bfs)),
+                             std::istreambuf_iterator<char>());
+    v3::StationMetaRecord dm = sm;
+    dm.db_instance_uuid = "seed-dst-uuid-000002";
+    std::unique_ptr<v3::SqliteConditionsStoreV3> dw;
+    REQUIRE(v3::SqliteConditionsStoreV3::CreateEmptyWriter(seed_dst_db, dm, dw, err));
+    REQUIRE(dw->AttachAndMergeBundleZstd(zbytes, err));
+  }
+
   std::error_code ec;
   fs::remove_all(scratch, ec);
 }

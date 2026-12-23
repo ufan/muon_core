@@ -1297,11 +1297,26 @@ bool ResolveBracketedImpl(sqlite3* db,
     return true;
   }
 
-  // Barrier 3: Matching epoch_id and upstream_conditions SHAs in calibration_json (+ epoch_dependencies).
+  // Barrier 3: Matching epoch_id, clock_quality continuity across holdover transitions,
+  // and upstream_conditions SHAs in calibration_json (+ epoch_dependencies).
   if (bw.before.epoch_id != bw.after->epoch_id) {
     bw.clamp_reason = "epoch_id_mismatch";
     out = std::move(bw);
     return true;
+  }
+  {
+    const bool before_holdover =
+        (bw.before.clock_quality == ToString(ClockQuality::kUnsyncedHoldover) ||
+         bw.before.clock_quality == ToString(ClockQuality::kRtcHoldover));
+    const bool after_holdover =
+        (bw.after->clock_quality == ToString(ClockQuality::kUnsyncedHoldover) ||
+         bw.after->clock_quality == ToString(ClockQuality::kRtcHoldover));
+    if (bw.before.clock_quality != bw.after->clock_quality &&
+        (before_holdover || after_holdover)) {
+      bw.clamp_reason = "clock_quality_jump";
+      out = std::move(bw);
+      return true;
+    }
   }
   const auto up_before = ExtractUpstreamConditions(bw.before.calibration_json);
   const auto up_after = ExtractUpstreamConditions(bw.after->calibration_json);

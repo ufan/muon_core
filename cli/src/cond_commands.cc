@@ -795,7 +795,7 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
         v3::BundleMetaRecord bm{};
         bm.bundle_seq = pack_o->bundle_seq;
         bm.target_station_id = pack_o->target_station_id;
-        bm.activation_policy = (pack_o->mode == "seed") ? "seed_overwrite" : "auto";
+        bm.activation_policy = "auto";
         bm.created_utc_ns = NowUtcNs();
         bmeta = bm;
       }

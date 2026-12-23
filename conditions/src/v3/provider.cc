@@ -455,6 +455,20 @@ bool ResolveBracketedWithCut(const IConditionsStore& st,
     out = std::move(bw);
     return true;
   }
+  {
+    const bool before_holdover =
+        (bw.before.clock_quality == ToString(ClockQuality::kUnsyncedHoldover) ||
+         bw.before.clock_quality == ToString(ClockQuality::kRtcHoldover));
+    const bool after_holdover =
+        (bw.after->clock_quality == ToString(ClockQuality::kUnsyncedHoldover) ||
+         bw.after->clock_quality == ToString(ClockQuality::kRtcHoldover));
+    if (bw.before.clock_quality != bw.after->clock_quality &&
+        (before_holdover || after_holdover)) {
+      bw.clamp_reason = "clock_quality_jump";
+      out = std::move(bw);
+      return true;
+    }
+  }
   const auto up_b = ExtractUpstreamMap(bw.before.calibration_json);
   const auto up_a = ExtractUpstreamMap(bw.after->calibration_json);
   if (up_b != up_a) {
@@ -984,6 +998,15 @@ struct ConditionsProvider::Impl {
       std::shared_ptr<const IConditionsStore> p1_store = base_store;
       std::string source_kind = "db";
       std::string source_target = config.db_path.value_or("");
+      const bool has_explicit_base =
+          (config.db_path.has_value() && !config.db_path->empty()) ||
+          (config.mcap_bundle_zstd_bytes.has_value() && !config.mcap_bundle_zstd_bytes->empty()) ||
+          (config.package_dir.has_value() && !config.package_dir->empty());
+      const bool eff_is_default_src =
+          !source_alias.empty() &&
+          (!config.spec.defaults.source.empty()
+               ? (source_alias == config.spec.defaults.source)
+               : (config.spec.sources.size() <= 1U && source_alias == "base"));
       if (!source_alias.empty()) {
         const auto ssit = source_stores.find(source_alias);
         if (ssit != source_stores.end() && ssit->second) {
@@ -993,6 +1016,16 @@ struct ConditionsProvider::Impl {
         if (sit != config.spec.sources.end()) {
           source_kind = sit->second.kind;
           source_target = sit->second.path;
+        }
+      }
+      if (p1_store == base_store && has_explicit_base &&
+          (source_alias.empty() || eff_is_default_src)) {
+        if (config.db_path.has_value() && !config.db_path->empty()) {
+          source_kind = "db";
+          source_target = *config.db_path;
+        } else if (config.package_dir.has_value() && !config.package_dir->empty()) {
+          source_kind = "package";
+          source_target = *config.package_dir;
         }
       }
 
@@ -1399,17 +1432,11 @@ struct ConditionsProvider::Impl {
         }
       };
 
-      // P1-3: Check whether any higher-precedence Tier P2 overlay places a window or tombstone
-      // inside (before_ns, after_ns) so kBracketedInterp on p1_store never interpolates across it.
+      // P1-3 & Round 7 P1-4: Check whether any higher-precedence Tier P2 overlay has an active,
+      // non-reverted window inside (before_ns, after_ns) so kBracketedInterp on p1_store never
+      // interpolates across it, while reverted overlay boxcars still preserve Backfill o Revert == Identity.
       auto overlay_intervenes_in_bracket = [&](std::int64_t before_ns,
-                                               std::int64_t after_ns,
-                                               std::int64_t rev_tomb_from,
-                                               std::int64_t rev_tomb_to,
-                                               bool has_reverted_tomb) -> bool {
-        if (has_reverted_tomb &&
-            (rev_tomb_from > before_ns || rev_tomb_to < after_ns)) {
-          return true;
-        }
+                                               std::int64_t after_ns) -> bool {
         for (const auto& ovl_sp : overlay_stores) {
           if (!ovl_sp) continue;
           std::string ovl_t;
@@ -1433,38 +1460,57 @@ struct ConditionsProvider::Impl {
               continue;
             }
           }
-          auto span_has_overlay_event = [&](std::string_view tl_scan) -> bool {
+          auto span_has_active_overlay_window = [&](std::string_view tl_scan) -> bool {
             std::vector<EffectiveWindow> ovl_mid;
             std::string lerr;
             if (!ovl_sp->ListWindowsInRange(ctype, tl_scan, before_ns, after_ns, ovl_cut,
-                                            ovl_mid, lerr)) {
+                                            ovl_mid, lerr) ||
+                ovl_mid.empty()) {
               return false;
             }
+            std::vector<std::int64_t> seg_pts;
+            seg_pts.reserve(ovl_mid.size() * 2U + 2U);
+            seg_pts.push_back(before_ns);
+            seg_pts.push_back(after_ns);
             for (const auto& ow : ovl_mid) {
-              if (ow.raw_valid_to_ns.has_value() && *ow.raw_valid_to_ns <= before_ns) {
-                continue;
+              const std::int64_t wf = std::max(before_ns, ow.raw_valid_from_ns);
+              const std::int64_t wt = std::min(after_ns, ow.raw_valid_to_ns.value_or(after_ns));
+              if (wt > wf) {
+                seg_pts.push_back(wf);
+                seg_pts.push_back(wt);
               }
-              if (ow.raw_valid_from_ns > before_ns ||
-                  (ow.raw_valid_to_ns.has_value() && *ow.raw_valid_to_ns < after_ns)) {
+            }
+            std::sort(seg_pts.begin(), seg_pts.end());
+            seg_pts.erase(std::unique(seg_pts.begin(), seg_pts.end()), seg_pts.end());
+            for (std::size_t pi = 0U; pi + 1U < seg_pts.size(); ++pi) {
+              const std::int64_t q = seg_pts[pi];
+              const EffectiveWindow* best_ow = nullptr;
+              for (const auto& ow : ovl_mid) {
+                if (ow.raw_valid_from_ns > q) continue;
+                if (ow.raw_valid_to_ns.has_value() && *ow.raw_valid_to_ns <= q) continue;
+                if (best_ow == nullptr ||
+                    std::tie(ow.logical_seq, ow.origin_db_uuid, ow.origin_seq) >
+                        std::tie(best_ow->logical_seq, best_ow->origin_db_uuid,
+                                 best_ow->origin_seq)) {
+                  best_ow = &ow;
+                }
+              }
+              if (best_ow != nullptr && !best_ow->payload_sha256.empty()) {
                 return true;
               }
             }
             return false;
           };
-          if (span_has_overlay_event(ovl_tl)) {
+          if (span_has_active_overlay_window(ovl_tl)) {
             return true;
           }
           if (ovl_tl != kTimelineOnline && ovl_tl != kTimelineStaged &&
-              span_has_overlay_event(kTimelineOnline)) {
+              span_has_active_overlay_window(kTimelineOnline)) {
             return true;
           }
         }
         return false;
       };
-
-      bool reverted_to_parent = false;
-      std::int64_t reverted_tomb_from = std::numeric_limits<std::int64_t>::min();
-      std::int64_t reverted_tomb_to = kOpenEndedValidToNs;
 
       // Helper to resolve from a store (either Tier P2 overlay or Tier P1 base).
       auto try_resolve_store = [&](const IConditionsStore& st, AuthorityStatus auth,
@@ -1500,9 +1546,7 @@ struct ConditionsProvider::Impl {
           if (bw->can_interpolate && bw->after.has_value() &&
               bw->after->from_ns > bw->before.from_ns) {
             const bool blocked_by_ovl =
-                is_p1 && overlay_intervenes_in_bracket(bw->before.from_ns, bw->after->from_ns,
-                                                       reverted_tomb_from, reverted_tomb_to,
-                                                       reverted_to_parent);
+                is_p1 && overlay_intervenes_in_bracket(bw->before.from_ns, bw->after->from_ns);
             if (!blocked_by_ovl) {
               CompiledPayloadPtr after_r2;
               if (!LoadAndCompileWindow(st, *codec, *bw->after, after_r2, error_out)) {
@@ -1651,9 +1695,6 @@ struct ConditionsProvider::Impl {
           if (p1_has_set && base_cs.locked) {
             p1_cut_override = &base_cs.cuts;
           }
-          reverted_to_parent = true;
-          reverted_tomb_from = tomb_from;
-          reverted_tomb_to = tomb_to;
           slice->receipt.reproducible_grade = false;
           slice->slice_from_ns = std::max(slice->slice_from_ns, tomb_from);
           slice->slice_to_ns = std::min(slice->slice_to_ns, tomb_to);
@@ -1885,11 +1926,15 @@ bool ConditionsProvider::Open(const ConditionsBindingConfig& config,
     }
   }
 
-  const std::string eff_default =
-      config.spec.defaults.source.empty() ? std::string("base") : config.spec.defaults.source;
+  auto is_effective_default_alias = [&](const std::string& alias) -> bool {
+    if (!config.spec.defaults.source.empty()) {
+      return alias == config.spec.defaults.source;
+    }
+    return config.spec.sources.size() <= 1U && alias == "base";
+  };
   for (const auto& kv : config.spec.sources) {
     const auto& src = kv.second;
-    if (base != nullptr && src.alias == eff_default) {
+    if (base != nullptr && is_effective_default_alias(src.alias)) {
       extra_stores[src.alias] = base;
       continue;
     }
@@ -1951,13 +1996,23 @@ bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& config,
       (config.mcap_bundle_zstd_bytes.has_value() && !config.mcap_bundle_zstd_bytes->empty()) ||
       (config.package_dir.has_value() && !config.package_dir->empty());
 
-  const std::string eff_default =
-      config.spec.defaults.source.empty() ? std::string("base") : config.spec.defaults.source;
+  // Round 7 P1-3: Strict explicit multi-source config (unset db_path/package/mcap,
+  // defaults.source="", >=2 sources) must not silently keep base_store fallback, matching Open().
+  if (!has_explicit_base_override && config.spec.defaults.source.empty() &&
+      config.spec.sources.size() >= 2U) {
+    base.reset();
+  }
+
+  auto is_effective_default_alias = [&](const std::string& alias) -> bool {
+    if (!config.spec.defaults.source.empty()) {
+      return alias == config.spec.defaults.source;
+    }
+    return config.spec.sources.size() <= 1U && alias == "base";
+  };
   for (const auto& kv : config.spec.sources) {
     const auto& src = kv.second;
-    const bool is_default_alias = (src.alias == eff_default);
-    if (base != nullptr && is_default_alias &&
-        (has_explicit_base_override || src.path.empty())) {
+    const bool is_default_alias = is_effective_default_alias(src.alias);
+    if (base != nullptr && is_default_alias && (has_explicit_base_override || src.path.empty())) {
       extra_stores[src.alias] = base;
       continue;
     }
