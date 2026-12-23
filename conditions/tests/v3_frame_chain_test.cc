@@ -377,3 +377,97 @@ TEST_CASE("P1-5: PlanarAcceptanceModel::ComputeAcceptance scales O(N) (<15 ms fo
 #endif
 #undef MUON_FC_HAS_FEATURE
 }
+
+TEST_CASE("S4 Round 5 P1-2: PlanarAcceptanceModel::EvaluateRayAcceptance applies chamber alignment dx/dy/dphi_z",
+          "[v3][acceptance][alignment][s4_round5]") {
+  RegisterBuiltinConditionTypes();
+  const auto& reg = ConditionTypeRegistry::Instance();
+  std::string err;
+
+  const auto eff_geom_deriv = reg.FindDerivation(PlanarEffectiveGeometry::kDerivationId);
+  REQUIRE(eff_geom_deriv != nullptr);
+  auto derive_eff = [&](const PlanarGeometry& g, const PlanarAlignment& a) {
+    CompiledPayloadPtr ptr;
+    std::string derr;
+    REQUIRE(eff_geom_deriv->Derive({&g, &a, nullptr}, ptr, derr));
+    return ptr;
+  };
+
+  // Case 1: Translation dx=+10, dy=-5 with masked strip 0 on [-10, +10] x [-10, +10].
+  {
+    auto geom = std::make_shared<PlanarGeometry>();
+    PlanarChamberGeom c0{};
+    c0.chamber_id = 0;
+    c0.z_center_mm = 0.0;
+    c0.apertures.readout = Box2dMm{-10.0, 10.0, -10.0, 10.0};
+    c0.views.push_back(PlanarViewGeom{"X", "strip_1d", 0.0, 0.0, 10U, 2.0, -10.0});
+    geom->chambers.push_back(c0);
+
+    auto align = std::make_shared<PlanarAlignment>();
+    align->chambers.push_back(PlanarChamberAlignment{0, 10.0, -5.0, 0.0, 0.0, 0.0, 0.0});
+
+    auto thr = std::make_shared<PlanarTriggerThreshold>();
+    thr->entries.push_back(PlanarTriggerThresholdEntry{0U, 0U, 0U, 16384.0, 128.0, true, "masked"});
+
+    auto cmap = std::make_shared<PlanarChannelMap>();
+    for (std::uint8_t s = 0U; s < 10U; ++s) {
+      cmap->entries.push_back(PlanarChannelMapEntry{0U, 0U, s, 0, true, 0, "X", s});
+    }
+
+    auto eff_geom = derive_eff(*geom, *align);
+    REQUIRE(eff_geom != nullptr);
+
+    ConditionsSlice slice;
+    slice.SetSlotPayload(reg.SlotForType(PlanarGeometry::kTypeId), geom);
+    slice.SetSlotPayload(reg.SlotForType(PlanarAlignment::kTypeId), align);
+    slice.SetSlotPayload(reg.SlotForType(PlanarChannelMap::kTypeId), cmap);
+    slice.SetSlotPayload(reg.SlotForType(PlanarTriggerThreshold::kTypeId), thr);
+    slice.SetDerivedPayload(PlanarEffectiveGeometry::kDerivationId, eff_geom);
+
+    auto acc_model = AcceptanceModelRegistry::Instance().Create("planar.acceptance");
+    REQUIRE(acc_model != nullptr);
+    AcceptanceSnapshot snap{};
+    REQUIRE(acc_model->ComputeAcceptance(slice, snap, err));
+
+    // Shifted aperture in detector coords is [0, 20] x [-15, 5]; strip 0 covers x in [0, 2).
+    // Ray at x=-5, y=-5 is inside unshifted [-10, 10], outside shifted [0, 20] -> 0.0.
+    CHECK(acc_model->EvaluateRayAcceptance(snap, {-5.0, -5.0, -100.0}, {0.0, 0.0, 1.0}) == 0.0);
+    // Ray at x=+15, y=-5 is outside unshifted [-10, 10], inside shifted [0, 20] -> 1.0.
+    CHECK(acc_model->EvaluateRayAcceptance(snap, {15.0, -5.0, -100.0}, {0.0, 0.0, 1.0}) > 0.99);
+    // Ray at x=+1.0, y=-5 hits masked strip 0 of shifted chamber -> 0.0.
+    CHECK(acc_model->EvaluateRayAcceptance(snap, {1.0, -5.0, -100.0}, {0.0, 0.0, 1.0}) == 0.0);
+  }
+
+  // Case 2: Rotation dphi_z = pi/2 turns [-20, 20] x [-5, 5] into [-5, 5] x [-20, 20].
+  {
+    constexpr double kHalfPi = 1.57079632679489661923;
+    auto geom = std::make_shared<PlanarGeometry>();
+    PlanarChamberGeom c0{};
+    c0.chamber_id = 0;
+    c0.z_center_mm = 0.0;
+    c0.apertures.readout = Box2dMm{-20.0, 20.0, -5.0, 5.0};
+    c0.views.push_back(PlanarViewGeom{"X", "strip_1d", 0.0, 0.0, 20U, 2.0, -20.0});
+    geom->chambers.push_back(c0);
+
+    auto align = std::make_shared<PlanarAlignment>();
+    align->chambers.push_back(PlanarChamberAlignment{0, 0.0, 0.0, 0.0, 0.0, 0.0, kHalfPi});
+
+    auto eff_geom = derive_eff(*geom, *align);
+    REQUIRE(eff_geom != nullptr);
+
+    ConditionsSlice slice;
+    slice.SetSlotPayload(reg.SlotForType(PlanarGeometry::kTypeId), geom);
+    slice.SetSlotPayload(reg.SlotForType(PlanarAlignment::kTypeId), align);
+    slice.SetDerivedPayload(PlanarEffectiveGeometry::kDerivationId, eff_geom);
+
+    auto acc_model = AcceptanceModelRegistry::Instance().Create("planar.acceptance");
+    REQUIRE(acc_model != nullptr);
+    AcceptanceSnapshot snap{};
+    REQUIRE(acc_model->ComputeAcceptance(slice, snap, err));
+
+    // Ray at (0, +15) is inside rotated [-5, 5] x [-20, 20], outside unrotated -> > 0.99.
+    CHECK(acc_model->EvaluateRayAcceptance(snap, {0.0, 15.0, -100.0}, {0.0, 0.0, 1.0}) > 0.99);
+    // Ray at (+15, 0) is outside rotated [-5, 5] x [-20, 20], inside unrotated -> 0.0.
+    CHECK(acc_model->EvaluateRayAcceptance(snap, {15.0, 0.0, -100.0}, {0.0, 0.0, 1.0}) == 0.0);
+  }
+}

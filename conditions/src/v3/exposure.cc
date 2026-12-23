@@ -23,6 +23,11 @@ struct ViewGeomDesc {
   std::int32_t chamber_id{0};
   std::string view_id{};
   double z_eff_mm{0.0};
+  double dx_mm{0.0};
+  double dy_mm{0.0};
+  double dphi_z_rad{0.0};
+  double cos_dphi{1.0};
+  double sin_dphi{0.0};
   Box2dMm readout{};
   double cos_alpha{1.0};
   double sin_alpha{0.0};
@@ -184,11 +189,18 @@ bool PlanarAcceptanceModel::ComputeAcceptance(const ConditionsSlice& slice,
 
   if (eff_geom) {
     for (const auto& ch : eff_geom->chambers) {
+      const double cphi = std::cos(ch.dphi_z_rad);
+      const double sphi = std::sin(ch.dphi_z_rad);
       for (const auto& v : ch.views) {
         ViewGeomDesc gd{};
         gd.chamber_id = ch.chamber_id;
         gd.view_id = v.view_id;
         gd.z_eff_mm = v.z_mm;
+        gd.dx_mm = ch.dx_mm;
+        gd.dy_mm = ch.dy_mm;
+        gd.dphi_z_rad = ch.dphi_z_rad;
+        gd.cos_dphi = cphi;
+        gd.sin_dphi = sphi;
         gd.readout = ch.apertures.readout;
         gd.cos_alpha = v.cos_alpha;
         gd.sin_alpha = v.sin_alpha;
@@ -201,14 +213,27 @@ bool PlanarAcceptanceModel::ComputeAcceptance(const ConditionsSlice& slice,
     }
   } else {
     constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    const auto align = slice.Get<PlanarAlignment>(reg.SlotForType(PlanarAlignment::kTypeId));
     for (const auto& ch : raw_geom->chambers) {
+      const PlanarChamberAlignment* al = align ? align->FindChamber(ch.chamber_id) : nullptr;
+      const double dx_mm = al ? al->dx_mm : 0.0;
+      const double dy_mm = al ? al->dy_mm : 0.0;
+      const double dz_mm = al ? al->dz_mm : 0.0;
+      const double dphi_z_rad = al ? al->dphi_z_rad : 0.0;
+      const double cphi = std::cos(dphi_z_rad);
+      const double sphi = std::sin(dphi_z_rad);
       for (const auto& v : ch.views) {
         ViewGeomDesc gd{};
         gd.chamber_id = ch.chamber_id;
         gd.view_id = v.view_id;
-        gd.z_eff_mm = ch.z_center_mm + v.z_offset_mm;
+        gd.z_eff_mm = ch.z_center_mm + dz_mm + v.z_offset_mm;
+        gd.dx_mm = dx_mm;
+        gd.dy_mm = dy_mm;
+        gd.dphi_z_rad = dphi_z_rad;
+        gd.cos_dphi = cphi;
+        gd.sin_dphi = sphi;
         gd.readout = ch.apertures.readout;
-        const double a_rad = v.angle_deg * kDegToRad;
+        const double a_rad = v.angle_deg * kDegToRad + dphi_z_rad;
         gd.cos_alpha = std::cos(a_rad);
         gd.sin_alpha = std::sin(a_rad);
         gd.offset_mm = v.offset_mm;
@@ -254,13 +279,17 @@ double PlanarAcceptanceModel::EvaluateRayAcceptance(
       const double t = (vg.z_eff_mm - origin_det_mm[2]) / dir_det[2];
       const double x = origin_det_mm[0] + t * dir_det[0];
       const double y = origin_det_mm[1] + t * dir_det[1];
+      const double rx = x - vg.dx_mm;
+      const double ry = y - vg.dy_mm;
+      const double x_loc = rx * vg.cos_dphi + ry * vg.sin_dphi;
+      const double y_loc = -rx * vg.sin_dphi + ry * vg.cos_dphi;
       if (vg.readout.max_x_mm > vg.readout.min_x_mm &&
           vg.readout.max_y_mm > vg.readout.min_y_mm) {
-        if (!vg.readout.Contains(x, y)) {
+        if (!vg.readout.Contains(x_loc, y_loc)) {
           return 0.0;
         }
       }
-      const double u = x * vg.cos_alpha + y * vg.sin_alpha;
+      const double u = rx * vg.cos_alpha + ry * vg.sin_alpha;
       const double s_real = (u - vg.offset_mm) / vg.pitch_mm;
       if (s_real < -1e-9) {
         return 0.0;

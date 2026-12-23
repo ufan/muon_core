@@ -782,8 +782,24 @@ bool ConditionsInspector::ExplainAt(const ConditionsBindingConfig& config,
   receipt_out = ConditionsReceipt{};
   RegisterBuiltinConditionTypes();
 
+  const bool has_explicit_config_source =
+      (config.db_path.has_value() && !config.db_path->empty()) ||
+      (config.mcap_bundle_zstd_bytes.has_value() && !config.mcap_bundle_zstd_bytes->empty()) ||
+      (config.package_dir.has_value() && !config.package_dir->empty()) ||
+      [&]() {
+        for (const auto& kv : config.spec.sources) {
+          const auto& src = kv.second;
+          if (!src.path.empty() &&
+              (src.alias == config.spec.defaults.source || src.alias == "base" ||
+               config.spec.sources.size() == 1U)) {
+            return true;
+          }
+        }
+        return false;
+      }();
+
   std::unique_ptr<ConditionsProvider> provider;
-  if (store_ != nullptr && store_->IsOpen()) {
+  if (store_ != nullptr && store_->IsOpen() && !has_explicit_config_source) {
     if (!ConditionsProvider::OpenFromStores(
             config, store_, nullptr, provider, error_out)) {
       return false;

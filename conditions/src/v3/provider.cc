@@ -1943,10 +1943,17 @@ bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& config,
 
   std::shared_ptr<const IConditionsStore> base = std::move(base_store);
   std::map<std::string, std::shared_ptr<const IConditionsStore>> extra_stores;
+  const bool has_explicit_base_override =
+      (config.db_path.has_value() && !config.db_path->empty()) ||
+      (config.mcap_bundle_zstd_bytes.has_value() && !config.mcap_bundle_zstd_bytes->empty()) ||
+      (config.package_dir.has_value() && !config.package_dir->empty());
+
   for (const auto& kv : config.spec.sources) {
     const auto& src = kv.second;
-    if (base != nullptr &&
-        (src.alias == config.spec.defaults.source || src.alias == "base")) {
+    const bool is_default_or_base =
+        (src.alias == config.spec.defaults.source || src.alias == "base");
+    if (base != nullptr && is_default_or_base &&
+        (has_explicit_base_override || src.path.empty())) {
       extra_stores[src.alias] = base;
       continue;
     }
@@ -1954,7 +1961,8 @@ bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& config,
     if (src.kind == "db") {
       if (!detail::OpenSqliteReadOnly(src.path, s, error_out)) return false;
       extra_stores[src.alias] = s;
-      if (!base && (config.spec.defaults.source == src.alias || config.spec.sources.size() == 1U)) {
+      if ((!base || (!has_explicit_base_override && !src.path.empty())) &&
+          (config.spec.defaults.source == src.alias || config.spec.sources.size() == 1U)) {
         base = s;
       }
     } else if (src.kind == "package") {
@@ -1962,7 +1970,8 @@ bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& config,
         return false;
       }
       extra_stores[src.alias] = s;
-      if (!base && (config.spec.defaults.source == src.alias || config.spec.sources.size() == 1U)) {
+      if ((!base || (!has_explicit_base_override && !src.path.empty())) &&
+          (config.spec.defaults.source == src.alias || config.spec.sources.size() == 1U)) {
         base = s;
       }
     }

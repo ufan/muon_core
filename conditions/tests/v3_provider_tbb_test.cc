@@ -2045,3 +2045,84 @@ TEST_CASE("S4 Round 4 P1-2 P1-3 P1-4 P1-5: Grace tombstones/puts, QuerySwimlanes
 
   fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("S4 Round 5 P1-1: ExplainAt & OpenFromStores honor explicit spec.sources base path over inspector store_",
+          "[v3][provider][s4_round5]") {
+  namespace fs = std::filesystem;
+  RegisterBuiltinConditionTypes();
+  const fs::path tmp = fs::temp_directory_path() /
+                       ("muon_v3_s4_r5_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+
+  const auto gas_codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+  REQUIRE(gas_codec != nullptr);
+  std::string err;
+
+  auto seed_db = [&](const std::string& dbp, double temp_c, std::string& sha_out) {
+    GasOperatingState g{};
+    g.box_temp_c = temp_c;
+    g.ambient_baro_kpa = 101.2;
+    g.chamber_mesh_hv_v = {530.0};
+    g.chamber_mesh_current_na = {10.0};
+    g.hv_state = "on";
+    ConditionDocument doc;
+    REQUIRE(gas_codec->Decompile(&g, MakeMeta(), doc, err));
+    StationMetaRecord sm{};
+    sm.station_id = "r5-station";
+    sm.db_instance_uuid = dbp;
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(dbp, sm, w, err));
+    REQUIRE(w->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, 0, err));
+    REQUIRE(w->EnsureTimeline(
+        {GasOperatingState::kTypeId, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+    REQUIRE(w->PutPayload(doc, PayloadFormat::kJsonZst, 0, sha_out, err));
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineOnline, 0, std::nullopt, false, false, 1U, sha_out,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    w->Close();
+  };
+
+  const std::string db_a = (tmp / "db_a.cond.db").string();
+  const std::string db_b = (tmp / "db_b.cond.db").string();
+  std::string sha_a, sha_b;
+  seed_db(db_a, 11.0, sha_a);
+  seed_db(db_b, 44.0, sha_b);
+  REQUIRE(sha_a != sha_b);
+
+  ConditionsBindingConfig bcfg{};
+  bcfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+  bcfg.spec.defaults.source = "base";
+  bcfg.spec.sources["base"] = ConditionsBindingSource{"base", "db", db_b};
+
+  std::unique_ptr<ConditionsProvider> open_prov;
+  REQUIRE(ConditionsProvider::Open(bcfg, open_prov, err));
+  ConditionsReceipt open_rec{};
+  REQUIRE(open_prov->ExplainReceipt(100LL * 1'000'000'000LL, open_rec, err));
+  REQUIRE(open_rec.entries.size() == 1U);
+  REQUIRE(open_rec.entries[0].payload_sha256s[0] == sha_b);
+
+  std::unique_ptr<SqliteConditionsStoreV3> db_a_u;
+  REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(db_a, db_a_u, err));
+  std::shared_ptr<const IConditionsStore> db_a_ro(std::move(db_a_u));
+
+  // Direct OpenFromStores with explicit spec.sources["base"].path = db_b must honor db_b.
+  std::unique_ptr<ConditionsProvider> from_stores_prov;
+  REQUIRE(ConditionsProvider::OpenFromStores(bcfg, db_a_ro, nullptr, from_stores_prov, err));
+  ConditionsReceipt fs_rec{};
+  REQUIRE(from_stores_prov->ExplainReceipt(100LL * 1'000'000'000LL, fs_rec, err));
+  REQUIRE(fs_rec.entries.size() == 1U);
+  REQUIRE(fs_rec.entries[0].payload_sha256s[0] == sha_b);
+
+  // ConditionsInspector opened on db_a calling ExplainAt(bcfg with base=db_b) must return sha_b.
+  ConditionsInspector insp(db_a_ro);
+  ConditionsReceipt insp_rec{};
+  REQUIRE(insp.ExplainAt(bcfg, 100LL * 1'000'000'000LL, insp_rec, err));
+  REQUIRE(insp_rec.entries.size() == 1U);
+  REQUIRE(insp_rec.entries[0].payload_sha256s[0] == sha_b);
+
+  fs::remove_all(tmp, ec);
+}
