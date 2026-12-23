@@ -2199,6 +2199,23 @@ class AngularExposureQc final : public IQcComponent {
   void UpdateChainFromSlice(
       const std::shared_ptr<const muon::conditions::v3::ConditionsSlice>& slice) noexcept {
     if (!slice) return;
+    const bool had_eff_geom = (eff_geom_ != nullptr);
+    if (const auto eg = slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()) {
+      eff_geom_ = eg;
+      if (!had_eff_geom && entries_ == 0U && !eff_geom_->chambers.empty()) {
+        double mh = 0.0;
+        for (const auto& ch : eff_geom_->chambers) {
+          const double sx = ch.apertures.readout.max_x_mm - ch.apertures.readout.min_x_mm;
+          const double sy = ch.apertures.readout.max_y_mm - ch.apertures.readout.min_y_mm;
+          mh = std::max({mh, 0.5 * sx, 0.5 * sy});
+        }
+        if (mh > 1.0) {
+          const double bound = 1.1 * mh;
+          impact_h_ = bh::make_histogram(bh::axis::regular<double>(24, -bound, bound),
+                                         bh::axis::regular<double>(24, -bound, bound));
+        }
+      }
+    }
     if (const auto fc = slice->GetDerived<muon::conditions::v3::StationFrameChain>()) {
       if (!has_override_pose_deg_ || fc->has_extrinsics) {
         site_mat_ = fc->T_site_from_det.matrix_4x4;

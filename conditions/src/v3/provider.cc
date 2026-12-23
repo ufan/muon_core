@@ -732,11 +732,38 @@ struct ConditionsProvider::Impl {
       return true;
     };
 
+    auto is_valid_source_alias = [&](const std::string& alias, bool allow_file_source) -> bool {
+      if (source_stores.find(alias) != source_stores.end()) return true;
+      if (allow_file_source) {
+        const auto sit = config.spec.sources.find(alias);
+        if (sit != config.spec.sources.end() && sit->second.kind == "file") {
+          return true;
+        }
+      }
+      if (alias == "base" && base_store != nullptr && config.spec.sources.empty()) {
+        return true;
+      }
+      return false;
+    };
+
+    if (!config.spec.defaults.source.empty() &&
+        !is_valid_source_alias(config.spec.defaults.source, false)) {
+      error_out = "conditions defaults.source references unknown or non-store source alias '" +
+                  config.spec.defaults.source + "'";
+      return false;
+    }
+
     for (const auto& kv : config.spec.bindings) {
       const auto& rule = kv.second;
       const auto codec = reg.FindCodec(rule.condition_type);
       if (!codec) {
         error_out = "binding references unknown condition_type '" + rule.condition_type + "'";
+        return false;
+      }
+      if (!rule.source_alias.empty() &&
+          !is_valid_source_alias(rule.source_alias, rule.file.empty())) {
+        error_out = "binding for '" + rule.condition_type +
+                    "' references unknown source alias '" + rule.source_alias + "'";
         return false;
       }
       if (rule.eval_mode.has_value() && *rule.eval_mode == ConditionsEvalMode::kBracketedInterp) {
@@ -1001,7 +1028,7 @@ struct ConditionsProvider::Impl {
         is_set = true;
       }
 
-      std::shared_ptr<const IConditionsStore> p1_store = base_store;
+      std::shared_ptr<const IConditionsStore> p1_store{};
       std::string source_kind = "db";
       std::string source_target = config.db_path.value_or("");
       const bool has_explicit_base =
@@ -1013,16 +1040,27 @@ struct ConditionsProvider::Impl {
           (!config.spec.defaults.source.empty()
                ? (source_alias == config.spec.defaults.source)
                : (config.spec.sources.size() <= 1U && source_alias == "base"));
-      if (!source_alias.empty()) {
+      if (source_alias.empty()) {
+        p1_store = base_store;
+      } else {
         const auto ssit = source_stores.find(source_alias);
         if (ssit != source_stores.end() && ssit->second) {
           p1_store = ssit->second;
+        } else if (source_alias == "base" && base_store != nullptr &&
+                   config.spec.sources.empty()) {
+          p1_store = base_store;
         }
         const auto sit = config.spec.sources.find(source_alias);
         if (sit != config.spec.sources.end()) {
           source_kind = sit->second.kind;
           source_target = sit->second.path;
         }
+      }
+      if (!source_alias.empty() && !p1_store &&
+          ephemeral_overrides.find(ctype) == ephemeral_overrides.end()) {
+        error_out = "conditions source alias '" + source_alias +
+                    "' has no open store for '" + ctype + "'";
+        return false;
       }
       if (p1_store == base_store && has_explicit_base &&
           (source_alias.empty() || eff_is_default_src)) {

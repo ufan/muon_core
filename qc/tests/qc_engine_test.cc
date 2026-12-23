@@ -1252,6 +1252,64 @@ int main() {
     }
   }
 
+  // 10. S4 Round 11 P2: AngularExposureQc::UpdateChainFromSlice refreshes eff_geom_
+  // across mid-run epoch transitions and when initial_slice == nullptr at Configure().
+  {
+    std::string err;
+    auto geom_tall = MakeEffGeom({
+        {0, 0.0, 1.6, 64U, true},
+        {1, 250.0, 1.6, 64U, true},
+        {2, 500.0, 1.6, 64U, true},
+    });
+    auto geom_flat = MakeEffGeom({
+        {0, 0.0, 1.6, 512U, true},
+        {1, 25.0, 1.6, 512U, true},
+        {2, 50.0, 1.6, 512U, true},
+    });
+    auto s_tall = MakeSlice(geom_tall, {0.0, 0.0, 0.0}, false, nullptr, "r11_tall");
+    auto s_flat = MakeSlice(geom_flat, {0.0, 0.0, 0.0}, false, nullptr, "r11_flat");
+
+    auto fr = MakeSyntheticFrame(schema, *geom_flat, 250U, -1, -1, 0.0);
+    fr->set_timestamp_ns(50'000'000'000ULL);
+    fr->SetConditionsSliceOpaque(s_flat);
+
+    QcProfile pa{};
+    pa.enabled_components = {"angular_exposure_qc"};
+    pa.enable_angular_tvd_check = true;
+    pa.min_tracks_qc = 10U;
+
+    // Reference direct run configured with s_flat.
+    QcEngine eng_direct;
+    muon::pipeline::ConditionsBundle cb_direct{};
+    cb_direct.initial_slice = s_flat;
+    Expect(eng_direct.Configure(pa, cb_direct, schema, err), err);
+    eng_direct.Observe(*fr);
+    const auto rep_direct = eng_direct.BuildReport();
+
+    // (a) Mid-run epoch switch from s_tall -> s_flat before tracks arrive.
+    QcEngine eng_mid;
+    muon::pipeline::ConditionsBundle cb_tall{};
+    cb_tall.initial_slice = s_tall;
+    Expect(eng_mid.Configure(pa, cb_tall, schema, err), err);
+    eng_mid.Observe(*fr);
+    const auto rep_mid = eng_mid.BuildReport();
+    Expect(std::fabs(rep_mid.angular_tvd_vs_cos2 - rep_direct.angular_tvd_vs_cos2) < 1e-12,
+           "AngularExposureQc mid-run epoch eff_geom_ mismatch: mid=" +
+               std::to_string(rep_mid.angular_tvd_vs_cos2) +
+               " vs direct=" + std::to_string(rep_direct.angular_tvd_vs_cos2));
+
+    // (b) initial_slice == nullptr at Configure(), s_flat provided via frame slice.
+    QcEngine eng_null;
+    muon::pipeline::ConditionsBundle cb_null{};
+    Expect(eng_null.Configure(pa, cb_null, schema, err), err);
+    eng_null.Observe(*fr);
+    const auto rep_null = eng_null.BuildReport();
+    Expect(std::fabs(rep_null.angular_tvd_vs_cos2 - rep_direct.angular_tvd_vs_cos2) < 1e-12,
+           "AngularExposureQc null initial_slice eff_geom_ mismatch: null=" +
+               std::to_string(rep_null.angular_tvd_vs_cos2) +
+               " vs direct=" + std::to_string(rep_direct.angular_tvd_vs_cos2));
+  }
+
   if (g_failures > 0) {
     std::cerr << g_failures << " test failure(s)\n";
     return EXIT_FAILURE;

@@ -3113,3 +3113,143 @@ TEST_CASE("S4 Round 8 F-01 F-02 F-03: Explicit non-base source path, QuerySwimla
 
   fs::remove_all(tmp, ec);
 }
+
+TEST_CASE("S4 Round 11 P1: Unknown source_alias in defaults or bindings fails fast",
+          "[v3][provider][s4_round11]") {
+  namespace fs = std::filesystem;
+  RegisterBuiltinConditionTypes();
+  const fs::path tmp = fs::temp_directory_path() /
+                       ("muon_v3_s4_r11_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+
+  const auto gas_codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+  const auto ctx_codec = ConditionTypeRegistry::Instance().FindCodec(StationContext::kTypeId);
+  REQUIRE(gas_codec != nullptr);
+  REQUIRE(ctx_codec != nullptr);
+  std::string err;
+
+  const std::string db_main = (tmp / "r11_main.cond.db").string();
+  const std::string db_aux = (tmp / "r11_aux.cond.db").string();
+  const std::int64_t kT0 = 100LL * 1'000'000'000LL;
+
+  auto seed_db = [&](const std::string& dbp) {
+    StationMetaRecord sm{};
+    sm.station_id = "r11-station";
+    sm.db_instance_uuid = dbp;
+    std::unique_ptr<SqliteConditionsStoreV3> w;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(dbp, sm, w, err));
+    for (const auto& c : {gas_codec, ctx_codec}) {
+      REQUIRE(w->EnsureTypeRegistered(c->Traits(), c->Traits().schema_json, 0, err));
+      REQUIRE(w->EnsureTimeline(
+          {c->Traits().condition_type, kTimelineOnline, std::nullopt, "since_stream", "", 0}, err));
+    }
+    GasOperatingState g{};
+    g.box_temp_c = 22.0;
+    g.ambient_baro_kpa = 101.3;
+    g.chamber_mesh_hv_v = {530.0};
+    g.chamber_mesh_current_na = {10.0};
+    g.hv_state = "on";
+    ConditionDocument gdoc;
+    REQUIRE(gas_codec->Decompile(&g, MakeMeta(), gdoc, err));
+    std::string gsha;
+    REQUIRE(gdoc.ComputeParamsCanonicalSha256(gsha, err));
+    REQUIRE(w->PutPayload(gdoc, PayloadFormat::kJsonZst, 0, gsha, err));
+    std::uint64_t os = 0, ls = 0;
+    REQUIRE(w->InsertWindow(
+        {GasOperatingState::kTypeId, kTimelineOnline, kT0, std::nullopt, false, false, 1U, gsha,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+
+    StationContext c{};
+    c.noise_level = "quiet";
+    c.motion_state = "stationary";
+    c.regime_label = "R11_BASE";
+    c.origin_tier = "commissioned";
+    ConditionDocument cdoc;
+    REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), cdoc, err));
+    std::string csha;
+    REQUIRE(w->PutPayload(cdoc, PayloadFormat::kJsonZst, 0, csha, err));
+    REQUIRE(w->InsertWindow(
+        {StationContext::kTypeId, kTimelineOnline, kT0, std::nullopt, false, false, 1U, csha,
+         std::nullopt, std::nullopt, 0, ClockQuality::kOfflineAuthored, 0, "", "", "t", "{}"},
+        os, ls, err));
+    w->Close();
+  };
+
+  seed_db(db_main);
+  seed_db(db_aux);
+
+  std::unique_ptr<SqliteConditionsStoreV3> ro;
+  REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(db_main, ro, err));
+  std::shared_ptr<const IConditionsStore> base_ro(std::move(ro));
+
+  // (1) Open with unknown binding source_alias = "bogus_src" -> MUST fail fast
+  {
+    ConditionsBindingConfig cfg{};
+    cfg.db_path = db_main;
+    cfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+    ConditionsBindingRule rb{};
+    rb.condition_type = GasOperatingState::kTypeId;
+    rb.source_alias = "bogus_src";
+    cfg.spec.bindings[GasOperatingState::kTypeId] = rb;
+
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE_FALSE(ConditionsProvider::Open(cfg, prov, err));
+  }
+
+  // (2) Open with unknown defaults.source = "bogus_default_src" -> MUST fail fast
+  {
+    ConditionsBindingConfig cfg{};
+    cfg.db_path = db_main;
+    cfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+    cfg.spec.defaults.source = "bogus_default_src";
+
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE_FALSE(ConditionsProvider::Open(cfg, prov, err));
+  }
+
+  // (3) OpenFromStores with unknown binding source_alias = "bogus_bind_src" -> MUST fail fast
+  {
+    ConditionsBindingConfig cfg{};
+    cfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+    ConditionsBindingRule rb{};
+    rb.condition_type = GasOperatingState::kTypeId;
+    rb.source_alias = "bogus_bind_src";
+    cfg.spec.bindings[GasOperatingState::kTypeId] = rb;
+
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE_FALSE(ConditionsProvider::OpenFromStores(cfg, base_ro, nullptr, prov, err));
+  }
+
+  // (4) Non-empty spec.sources without "base" + defaults.source = "base" -> MUST fail fast
+  {
+    ConditionsBindingConfig cfg{};
+    cfg.db_path = db_main;
+    cfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+    cfg.spec.defaults.source = "base";
+    cfg.spec.sources["aux"] = ConditionsBindingSource{"aux", "db", db_aux};
+
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE_FALSE(ConditionsProvider::Open(cfg, prov, err));
+  }
+
+  // (5) Positive control: db_path set + defaults.source = "base" + empty spec.sources -> succeeds
+  {
+    ConditionsBindingConfig cfg{};
+    cfg.db_path = db_main;
+    cfg.spec.defaults.condition_set = kConditionSetLiveOnline;
+    cfg.spec.defaults.source = "base";
+
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE(ConditionsProvider::Open(cfg, prov, err));
+    std::shared_ptr<const ConditionsSlice> slice;
+    REQUIRE(prov->AcquireSlice(kT0, slice, err));
+    CHECK_THAT(slice->Get<GasOperatingState>(prov->ResolveSlot(GasOperatingState::kTypeId))
+                   ->box_temp_c,
+               WithinAbs(22.0, 1e-9));
+  }
+
+  fs::remove_all(tmp, ec);
+}
