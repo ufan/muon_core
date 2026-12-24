@@ -52,6 +52,15 @@ void ApplyTuningBinding(PipelineConfig& cfg, const ChamberResponseTuningOptions&
   }
   if (!opts.candidate_overlays.empty()) {
     cfg.conditions.binding.candidate_overlay_paths = opts.candidate_overlays;
+    if (cfg.conditions.binding.spec.defaults.condition_set.empty() ||
+        cfg.conditions.binding.spec.defaults.condition_set == v3::kConditionSetLiveOnline) {
+      for (const auto& ov : opts.candidate_overlays) {
+        if (muon::calibration::detail::OverlayPrefersLatestReconciled(ov)) {
+          cfg.conditions.binding.spec.defaults.condition_set = v3::kConditionSetLatestReconciled;
+          break;
+        }
+      }
+    }
   }
   for (const auto& ov : opts.cli_overrides) {
     cfg.conditions.binding.cli_overrides.push_back(ov);

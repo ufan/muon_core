@@ -259,4 +259,47 @@ inline bool WriteCandidateDocumentAndOverlay(
   return true;
 }
 
+inline bool OverlayPrefersLatestReconciled(const std::string& ovl_path) {
+  namespace v3 = muon::conditions::v3;
+  std::unique_ptr<v3::SqliteConditionsStoreV3> ovl;
+  std::string oerr;
+  if (!v3::SqliteConditionsStoreV3::OpenReadOnly(ovl_path, ovl, oerr) || !ovl) {
+    return false;
+  }
+  std::vector<v3::ConditionSetRecord> sets;
+  if (!ovl->ListConditionSets(sets, oerr)) {
+    return false;
+  }
+  bool has_live_online = false;
+  bool has_latest_reconciled = false;
+  for (const auto& s : sets) {
+    if (s.condition_set == v3::kConditionSetLiveOnline && !s.members.empty()) {
+      has_live_online = true;
+    }
+    if (s.condition_set == v3::kConditionSetLatestReconciled && !s.members.empty()) {
+      has_latest_reconciled = true;
+    }
+  }
+  if (has_live_online) {
+    return false;
+  }
+  if (has_latest_reconciled) {
+    return true;
+  }
+  std::vector<v3::ConditionTypeTraits> types;
+  if (ovl->ListRegisteredTypes(types, oerr)) {
+    for (const auto& t : types) {
+      std::vector<v3::TimelineRecord> tls;
+      if (ovl->ListTimelines(t.condition_type, tls, oerr)) {
+        for (const auto& tl : tls) {
+          if (tl.timeline == v3::kTimelineReconciled) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace muon::calibration::detail

@@ -111,11 +111,11 @@ int UsabilityRank(muon::qc::UsabilityStatus s) noexcept {
       return 0;
     case muon::qc::UsabilityStatus::kDegradedUsable:
       return 1;
-    case muon::qc::UsabilityStatus::kRecalibrationNeeded:
-      return 2;
-    case muon::qc::UsabilityStatus::kRejectUnusable:
-      return 3;
     case muon::qc::UsabilityStatus::kInconclusiveLowStats:
+      return 2;
+    case muon::qc::UsabilityStatus::kRecalibrationNeeded:
+      return 3;
+    case muon::qc::UsabilityStatus::kRejectUnusable:
       return 4;
   }
   return 4;
@@ -211,6 +211,7 @@ bool EvaluateQcOnFiles(const std::vector<std::string>& files,
     }
     if (!candidate_overlay_db.empty()) {
       cfg.conditions.binding.candidate_overlay_paths = {candidate_overlay_db};
+      cfg.conditions.binding.spec.defaults.condition_set = v3::kConditionSetLatestReconciled;
     }
     if (!opts.dut_layers.empty()) cfg.tuning.dut_chambers = opts.dut_layers;
     if (opts.has_mount_rotation_deg) {

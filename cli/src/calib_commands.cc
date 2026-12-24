@@ -707,6 +707,20 @@ int RunCalibPublishPose(const PublishPoseCliOptions& opt) {
       PrintErrorJson("publish-pose", err);
       return kCalibExitFail;
     }
+    v3::ConditionSetRecord cs{};
+    cs.condition_set = v3::kConditionSetLatestReconciled;
+    std::string ignore_err;
+    (void)writer->GetConditionSet(v3::kConditionSetLatestReconciled, cs, ignore_err);
+    cs.condition_set = v3::kConditionSetLatestReconciled;
+    cs.locked = false;
+    if (cs.description.empty()) cs.description = "Candidate staged pose overlay";
+    if (cs.created_utc_ns == 0) cs.created_utc_ns = now_ns;
+    if (cs.author.empty()) cs.author = meta.author;
+    cs.members["station.extrinsics"] = v3::kTimelineReconciled;
+    if (!writer->UpsertConditionSet(cs, /*lock_now=*/false, err)) {
+      PrintErrorJson("publish-pose", err);
+      return kCalibExitFail;
+    }
   }
 
   const nlohmann::json out{

@@ -1629,6 +1629,262 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       }
       REQUIRE(saw_ex_override);
     }
+
+    // 25. Round 20 P1-1: `align`, `qc --auto-recalibrate`, `recalibrate`, and `tune` preserve
+    //     `--config` TOML `[conditions]` when no CLI conditions overrides are passed (and when
+    //     partial flags like `--overlay` or `--mount-rotation` are passed).
+    {
+      const fs::path golden_2026_dir =
+          fs::path(MUON_CORE_CONDITIONS_DIR) /
+          "../../../testdata/golden/shentie/v1/device_3/20260311_1835";
+      const fs::path golden_run226 = golden_2026_dir / "run-226.dat";
+      const fs::path golden_base_shentie =
+          fs::path(MUON_CORE_CONDITIONS_DIR) /
+          "../../../testdata/golden/fx3-gen1-raw/v1/f1_baseline_shentie.dat";
+      std::error_code g_ec;
+      const fs::path iso_root = fs::path(scratch) / "r20_iso_root";
+      const fs::path run_root = iso_root / "run";
+      const fs::path cos_dir = run_root / "cosmic";
+      const fs::path base_dir = run_root / "baseline";
+      const fs::path recal_out_dir = iso_root / "auto_out";
+      fs::create_directories(cos_dir, g_ec);
+      fs::create_directories(base_dir, g_ec);
+      fs::create_directories(recal_out_dir, g_ec);
+      if (fs::exists(golden_base_shentie, g_ec)) {
+        fs::create_symlink(golden_base_shentie, base_dir / golden_base_shentie.filename(), g_ec);
+      }
+      std::string cos_dat;
+      if (fs::exists(golden_run226, g_ec)) {
+        cos_dat = (cos_dir / "run-226.dat").string();
+        fs::create_symlink(golden_run226, cos_dir / "run-226.dat", g_ec);
+        for (int idx = 0; idx < 6; ++idx) {
+          const fs::path seg = golden_2026_dir / ("run-" + std::to_string(220 + idx) + ".dat");
+          if (fs::exists(seg, g_ec)) {
+            fs::create_symlink(seg, cos_dir / seg.filename(), g_ec);
+          }
+        }
+      } else {
+        cos_dat = (cos_dir / "seg_0.dat").string();
+        for (int rep = 0; rep < 8; ++rep) {
+          fs::copy_file(dat_path, cos_dir / ("seg_" + std::to_string(rep) + ".dat"),
+                        fs::copy_options::overwrite_existing, g_ec);
+        }
+      }
+      const std::string al_cand_db = (fs::path(scratch) / "r20_al_cand.db").string();
+      const std::string al_rot_cand_db = (fs::path(scratch) / "r20_al_rot_cand.db").string();
+      const std::string tune_cand_db = (fs::path(scratch) / "r20_tune_cand.db").string();
+      const std::string pose_cand_db = (fs::path(scratch) / "r20_pose_cand.db").string();
+
+      std::string out_align20;
+      const int rc_align20 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " align --config \"" + topo_path + "\" --input \"" +
+              cos_dir.string() + "\" --valid-from-utc-ns 1 --force --out-candidate \"" +
+              al_cand_db + "\"",
+          out_align20);
+      INFO("r20 p1-1 align stdout:\n" << out_align20);
+      REQUIRE(rc_align20 == 0);
+      const auto j_align20 = nlohmann::json::parse(out_align20);
+      REQUIRE(j_align20.value("ok", false));
+      const std::string al_sha = j_align20.value("payload_sha256", "");
+      REQUIRE(!al_sha.empty());
+      REQUIRE(fs::exists(al_cand_db));
+
+      // Partial override (`--mount-rotation` without `--db` / `--conditions-package`) also
+      // merges on top of `--config`'s `[conditions]`.
+      std::string out_align_rot20;
+      const int rc_align_rot20 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " align --config \"" + topo_path + "\" --input \"" +
+              cos_dir.string() + "\" --mount-rotation 0,5,0 --force --out-candidate \"" +
+              al_rot_cand_db + "\"",
+          out_align_rot20);
+      INFO("r20 p1-1 align partial --mount-rotation stdout:\n" << out_align_rot20);
+      REQUIRE(rc_align_rot20 == 0);
+      REQUIRE(nlohmann::json::parse(out_align_rot20).value("ok", false));
+
+      std::string out_qc_auto20;
+      const int rc_qc_auto20 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " qc --auto-recalibrate --config \"" + topo_path +
+              "\" -r \"" + cos_dir.string() + "\" --max-segments 2 --out-candidate-dir \"" +
+              recal_out_dir.string() + "\" --max-calib-segments 2 --min-calib-tracks 20",
+          out_qc_auto20);
+      INFO("r20 p1-1 qc --auto-recalibrate rc=" << rc_qc_auto20 << " stdout:\n" << out_qc_auto20);
+      const auto j_qc_auto20 = nlohmann::json::parse(out_qc_auto20);
+      REQUIRE(j_qc_auto20.value("ok", false));
+      REQUIRE(j_qc_auto20.contains("initial_qc"));
+      REQUIRE(j_qc_auto20.contains("final_qc"));
+      if (fs::exists(golden_base_shentie, g_ec)) {
+        REQUIRE(j_qc_auto20["calibration_provenance"].value("pedestal_published", false));
+        REQUIRE(j_qc_auto20.value("promoted", false));
+        REQUIRE(!j_qc_auto20.value("rolled_back", true));
+        bool found_ped_pass = false;
+        for (const auto& fd : j_qc_auto20["final_qc"]["findings"]) {
+          if (fd.value("check_id", "") == "pedestal_fallback_fraction") {
+            REQUIRE(fd.value("observed_value", 1.0) < 0.01);
+            REQUIRE(fd.value("severity", "") == "PASS");
+            found_ped_pass = true;
+          }
+        }
+        REQUIRE(found_ped_pass);
+      }
+
+      std::string out_recal20;
+      const int rc_recal20 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " recalibrate --config \"" + topo_path + "\" -r \"" +
+              cos_dat + "\" --overlay \"" + al_cand_db + "\" --out-candidate-dir \"" +
+              (iso_root / "recal_out").string() +
+              "\" --max-segments 1 --max-calib-segments 2 --min-calib-tracks 20",
+          out_recal20);
+      INFO("r20 p1-1 recalibrate rc=" << rc_recal20 << " stdout:\n" << out_recal20);
+      const auto j_recal20 = nlohmann::json::parse(out_recal20);
+      REQUIRE(j_recal20.value("ok", false));
+      REQUIRE(j_recal20.contains("initial_qc"));
+      REQUIRE(j_recal20.contains("final_qc"));
+
+      std::string out_tune20;
+      const int rc_tune20 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " tune --config \"" + topo_path + "\" --input \"" +
+              cos_dir.string() + "\" --max-segments 6 --force --out-candidate \"" + tune_cand_db +
+              "\"",
+          out_tune20);
+      INFO("r20 p1-1 tune stdout:\n" << out_tune20);
+      REQUIRE(rc_tune20 == 0);
+      REQUIRE(out_tune20.find("[meta]") != std::string::npos);
+      REQUIRE(fs::exists(tune_cand_db));
+
+      // 26. Round 20 P1-2: `muon-pipe run --config T1_standard_muon.toml --overlay <cand.db>`
+      //     (WITHOUT `--condition-set LATEST_RECONCILED`) automatically sees `reconciled` /
+      //     `LATEST_RECONCILED` candidate overlays (`CANDIDATE_OVERLAY` + matching SHA),
+      //     including `publish-pose --out-candidate`.
+      std::string out_run_ovl20;
+      const int rc_run_ovl20 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+              dat_path + "\" --overlay \"" + al_cand_db + "\"",
+          out_run_ovl20);
+      INFO("r20 p1-2 run --overlay stdout:\n" << out_run_ovl20);
+      REQUIRE(rc_run_ovl20 == 0);
+      const auto j_run_ovl20 = nlohmann::json::parse(out_run_ovl20);
+      bool saw_al_cand = false;
+      for (const auto& re : j_run_ovl20["conditions_receipt"]["entries"]) {
+        if (re["condition_type"] == "planar.alignment" &&
+            re["authority_status"] == "CANDIDATE_OVERLAY" &&
+            !re["payload_sha256s"].empty() && re["payload_sha256s"][0] == al_sha) {
+          saw_al_cand = true;
+        }
+      }
+      REQUIRE(saw_al_cand);
+
+      std::string out_pose20;
+      const int rc_pose20 = run_cmd(
+          std::string(MUON_PIPE_BIN) +
+              " publish-pose --detector shentie --mount-rotation 0,25,0 --valid-from-utc-ns 1 "
+              "--out-candidate \"" +
+              pose_cand_db + "\"",
+          out_pose20);
+      INFO("r20 p1-2 publish-pose stdout:\n" << out_pose20);
+      REQUIRE(rc_pose20 == 0);
+      const auto j_pose20 = nlohmann::json::parse(out_pose20);
+      REQUIRE(j_pose20.value("ok", false));
+      const std::string pose_sha = j_pose20.value("payload_sha256", "");
+      REQUIRE(!pose_sha.empty());
+
+      std::string out_run_pose20;
+      const int rc_run_pose20 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+              dat_path + "\" --overlay \"" + pose_cand_db + "\"",
+          out_run_pose20);
+      INFO("r20 p1-2 run --overlay pose_cand stdout:\n" << out_run_pose20);
+      REQUIRE(rc_run_pose20 == 0);
+      const auto j_run_pose20 = nlohmann::json::parse(out_run_pose20);
+      bool saw_pose_cand = false;
+      for (const auto& re : j_run_pose20["conditions_receipt"]["entries"]) {
+        if (re["condition_type"] == "station.extrinsics" &&
+            re["authority_status"] == "CANDIDATE_OVERLAY" &&
+            !re["payload_sha256s"].empty() && re["payload_sha256s"][0] == pose_sha) {
+          saw_pose_cand = true;
+        }
+      }
+      REQUIRE(saw_pose_cand);
+    }
+
+    // 27. Round 20 P1-3 & R19-P2-2: `export --input full.edm` honors `--mount-rotation` and
+    //     `--override` (instead of silently outputting pre-baked unrotated tracks), and plain
+    //     `export --input full.edm` populates `conditions_receipt` from `.edm` provenance.
+    {
+      const std::string full_edm20 = (fs::path(scratch) / "r20_full.edm").string();
+      const std::string exp_plain_csv = (fs::path(scratch) / "r20_exp_plain.csv").string();
+      const std::string exp_rot_csv = (fs::path(scratch) / "r20_exp_rot.csv").string();
+      const std::string exp_ovr_csv = (fs::path(scratch) / "r20_exp_ovr.csv").string();
+
+      std::string out_full_run20;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --output \"" + full_edm20 + "\"",
+                      out_full_run20) == 0);
+      REQUIRE(fs::exists(full_edm20));
+
+      std::string out_plain20;
+      const int rc_plain20 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --input \"" +
+              full_edm20 + "\" --output \"" + exp_plain_csv + "\"",
+          out_plain20);
+      INFO("r20 p1-3 export plain stdout:\n" << out_plain20);
+      REQUIRE(rc_plain20 == 0);
+      const auto j_plain20 = nlohmann::json::parse(out_plain20);
+      REQUIRE(j_plain20.value("coordinate_frame", "") == "site_world");
+      REQUIRE(j_plain20.value("pose_source", "") == "station_extrinsics");
+      REQUIRE(j_plain20["conditions_receipt"].contains("receipts"));
+      REQUIRE(!j_plain20["conditions_receipt"]["receipts"].empty());
+
+      std::string out_rot20;
+      const int rc_rot20 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --input \"" +
+              full_edm20 + "\" --mount-rotation 0,30,0 --output \"" + exp_rot_csv + "\"",
+          out_rot20);
+      INFO("r20 p1-3 export --mount-rotation stdout:\n" << out_rot20);
+      REQUIRE(rc_rot20 == 0);
+      const auto j_rot20 = nlohmann::json::parse(out_rot20);
+      REQUIRE(j_rot20.value("coordinate_frame", "") == "site_world");
+      REQUIRE(j_rot20.value("pose_source", "") == "cli_mount_rotation");
+
+      const std::string ext_json =
+          R"({"parent_frame_id":"site_metric","child_frame_id":"detector_local","site_origin_id":"station","position_source":"static_survey","t_m":[0.0,0.0,0.0],"q_xyzw":[0.0,0.25881904510252074,0.0,0.9659258262890683],"cov_6x6":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]})";
+      std::string out_ovr20;
+      const int rc_ovr20 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --input \"" +
+              full_edm20 + "\" --override 'station.extrinsics=inline:" + ext_json +
+              "' --output \"" + exp_ovr_csv + "\"",
+          out_ovr20);
+      INFO("r20 p1-3 export --override stdout:\n" << out_ovr20);
+      REQUIRE(rc_ovr20 == 0);
+      const auto j_ovr20 = nlohmann::json::parse(out_ovr20);
+      REQUIRE(j_ovr20.value("pose_source", "") == "station_extrinsics");
+      bool saw_ext_ovr = false;
+      for (const auto& re : j_ovr20["conditions_receipt"]["entries"]) {
+        if (re["condition_type"] == "station.extrinsics" &&
+            re["authority_status"] == "EPHEMERAL_OVERRIDE") {
+          saw_ext_ovr = true;
+        }
+      }
+      REQUIRE(saw_ext_ovr);
+
+      auto read_first_kx = [](const std::string& p, double& kx_out) {
+        std::ifstream ifs(p);
+        std::string hdr, row;
+        if (!std::getline(ifs, hdr) || !std::getline(ifs, row)) return false;
+        std::vector<std::string> cols;
+        std::stringstream ss(row);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) cols.push_back(tok);
+        if (cols.size() < 20U) return false;
+        kx_out = std::stod(cols[6]);
+        return true;
+      };
+      double kx_plain = 0.0, kx_rot = 0.0, kx_ovr = 0.0;
+      REQUIRE(read_first_kx(exp_plain_csv, kx_plain));
+      REQUIRE(read_first_kx(exp_rot_csv, kx_rot));
+      REQUIRE(read_first_kx(exp_ovr_csv, kx_ovr));
+      REQUIRE(std::abs(kx_rot - kx_plain) > 1e-3);
+      REQUIRE(std::abs(kx_ovr - kx_rot) < 1e-6);
+    }
   }
 
   std::error_code ec;

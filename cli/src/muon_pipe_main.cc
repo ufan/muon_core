@@ -35,6 +35,7 @@
 #include "muon/conditions/cli_config_env.hh"
 #include "muon/conditions/v3/builtin_types.hh"
 #include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/store.hh"
 #include "muon/conditions/v3/types.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/column_schema.hh"
@@ -52,6 +53,7 @@
 #include "muon/qc/qc_engine.hh"
 #include "muon/recon/cosmic_track_aligner.hh"
 #include "muon/recon/recon_stages.hh"
+#include "muon/recon/track_fit_math.hh"
 
 namespace {
 
@@ -285,6 +287,48 @@ std::string ResolveDefaultConditionsDir(const std::string& detector_model) {
   return {};
 }
 
+bool OverlayPrefersLatestReconciled(const std::string& ovl_path) {
+  std::unique_ptr<v3::SqliteConditionsStoreV3> ovl;
+  std::string oerr;
+  if (!v3::SqliteConditionsStoreV3::OpenReadOnly(ovl_path, ovl, oerr) || !ovl) {
+    return false;
+  }
+  std::vector<v3::ConditionSetRecord> sets;
+  if (!ovl->ListConditionSets(sets, oerr)) {
+    return false;
+  }
+  bool has_live_online = false;
+  bool has_latest_reconciled = false;
+  for (const auto& s : sets) {
+    if (s.condition_set == v3::kConditionSetLiveOnline && !s.members.empty()) {
+      has_live_online = true;
+    }
+    if (s.condition_set == v3::kConditionSetLatestReconciled && !s.members.empty()) {
+      has_latest_reconciled = true;
+    }
+  }
+  if (has_live_online) {
+    return false;
+  }
+  if (has_latest_reconciled) {
+    return true;
+  }
+  std::vector<v3::ConditionTypeTraits> types;
+  if (ovl->ListRegisteredTypes(types, oerr)) {
+    for (const auto& t : types) {
+      std::vector<v3::TimelineRecord> tls;
+      if (ovl->ListTimelines(t.condition_type, tls, oerr)) {
+        for (const auto& tl : tls) {
+          if (tl.timeline == v3::kTimelineReconciled) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 // Uniform v3 conditions + timing flags attached across `run`, `export`, `qc`, `align`, `tune`,
 // `recalibrate`.
 struct UniformCondCliFlags {
@@ -430,7 +474,18 @@ struct UniformCondCliFlags {
         out.candidate_overlay_paths.push_back(anchor_cli_path(ov));
       }
     }
-    if (!condition_set.empty()) out.spec.defaults.condition_set = condition_set;
+    if (!condition_set.empty()) {
+      out.spec.defaults.condition_set = condition_set;
+    } else if (!overlays.empty() &&
+               (out.spec.defaults.condition_set.empty() ||
+                out.spec.defaults.condition_set == v3::kConditionSetLiveOnline)) {
+      for (const auto& ovl_path : out.candidate_overlay_paths) {
+        if (OverlayPrefersLatestReconciled(ovl_path)) {
+          out.spec.defaults.condition_set = v3::kConditionSetLatestReconciled;
+          break;
+        }
+      }
+    }
     if (!eval_mode.empty()) {
       v3::ConditionsEvalMode em = v3::ConditionsEvalMode::kStepHold;
       if (!v3::ParseConditionsEvalMode(eval_mode, em)) {
@@ -1090,12 +1145,19 @@ int HandleAlign(const std::string& input_path,
   opts.input_files = files;
   opts.config_path = cfg_path;
   opts.detector_model = cond_flags.detector_model;
-  v3::ConditionsBindingConfig bind{};
-  if (!cond_flags.BuildBinding(v3::ConditionsBindingConfig{}, bind, err)) {
-    std::cerr << "align error: " << err << "\n";
-    return 1;
+  if (cond_flags.HasAnyOverride()) {
+    muon::pipeline::PipelineConfig base_cfg;
+    if (!muon::pipeline::LoadPipelineConfigFromToml(cfg_path, base_cfg, err)) {
+      std::cerr << "align config error: " << err << "\n";
+      return 1;
+    }
+    v3::ConditionsBindingConfig bind{};
+    if (!cond_flags.BuildBinding(base_cfg.conditions.binding, bind, err)) {
+      std::cerr << "align error: " << err << "\n";
+      return 1;
+    }
+    opts.conditions_binding = std::move(bind);
   }
-  opts.conditions_binding = bind;
   opts.dut_layers = ParseChamberListCsv(cond_flags.dut_layers_csv);
   opts.disabled_layers = ParseChamberListCsv(cond_flags.disabled_layers_csv);
   opts.hot_mask_spec = cond_flags.hot_mask_spec;
@@ -1396,59 +1458,219 @@ int HandleExport(const std::string& input_path,
         std::cerr << "export edm inspect error (" << f << "): " << err << "\n";
         return 1;
       }
-      std::string track_col_tag;
+      bool has_tracks_world = false;
+      bool has_tracks = false;
       for (const auto& cs : einfo.columns) {
-        if (cs.tag == "tracks.world") {
-          track_col_tag = "tracks.world";
-          break;
-        }
-        if (cs.tag == "tracks" && track_col_tag.empty()) {
-          track_col_tag = "tracks";
-        }
+        if (cs.tag == "tracks.world") has_tracks_world = true;
+        if (cs.tag == "tracks") has_tracks = true;
       }
-      const bool can_bypass_compile =
-          (track_col_tag == "tracks.world") ||
-          (track_col_tag == "tracks" && !cond_flags.HasExplicitMountRotation() &&
-           !cond_flags.HasAnyOverride());
-      if (can_bypass_compile) {
-        muon::io::EdmFileSource esrc(f);
-        muon::edm::BatchSchema eschema;
-        if (!esrc.DeclareOutputColumns(eschema, "edm_input", err) ||
-            !esrc.Open(eschema, err)) {
-          std::cerr << "export edm open error (" << f << "): " << err << "\n";
-          return 1;
-        }
-        const auto tr_slot = eschema.FindSlot(track_col_tag);
-        muon::edm::BatchFrame frame(eschema);
-        while (true) {
-          std::uint64_t bid = 0U, seq = 0U, ekey = 0U;
-          bool eof = false;
-          if (!esrc.NextBatch(frame, bid, seq, ekey, eof, err)) {
-            esrc.Close();
-            std::cerr << "export edm read error (" << f << "): " << err << "\n";
+      if (has_tracks_world || has_tracks) {
+        const bool has_cli_transforms =
+            cond_flags.HasExplicitMountRotation() || cond_flags.HasAnyOverride();
+        if (!has_cli_transforms) {
+          const std::string track_col_tag = has_tracks_world ? "tracks.world" : "tracks";
+          muon::io::EdmFileSource esrc(f);
+          muon::edm::BatchSchema eschema;
+          if (!esrc.DeclareOutputColumns(eschema, "edm_input", err) ||
+              !esrc.Open(eschema, err)) {
+            std::cerr << "export edm open error (" << f << "): " << err << "\n";
             return 1;
           }
-          if (eof) break;
-          if (tr_slot != muon::edm::kInvalidSlotId && frame.SlotWritten(tr_slot)) {
-            const auto& tbl = frame.ConstColumn<muon::edm::Track>(tr_slot);
-            file_tracks.insert(file_tracks.end(), tbl.rows().begin(), tbl.rows().end());
-          }
-        }
-        esrc.Close();
-        if (!captured_meta) {
-          provenance_json =
-              !einfo.provenance_json.empty() ? einfo.provenance_json : esrc.SourceProvenanceJson();
-          if (!provenance_json.empty()) {
-            const auto pj = nlohmann::json::parse(provenance_json, nullptr, false);
-            if (!pj.is_discarded() && pj.is_object() &&
-                pj.contains("conditions_receipt") && pj["conditions_receipt"].is_object()) {
-              receipt_json = pj["conditions_receipt"];
+          const auto tr_slot = eschema.FindSlot(track_col_tag);
+          muon::edm::BatchFrame frame(eschema);
+          while (true) {
+            std::uint64_t bid = 0U, seq = 0U, ekey = 0U;
+            bool eof = false;
+            if (!esrc.NextBatch(frame, bid, seq, ekey, eof, err)) {
+              esrc.Close();
+              std::cerr << "export edm read error (" << f << "): " << err << "\n";
+              return 1;
+            }
+            if (eof) break;
+            if (tr_slot != muon::edm::kInvalidSlotId && frame.SlotWritten(tr_slot)) {
+              const auto& tbl = frame.ConstColumn<muon::edm::Track>(tr_slot);
+              file_tracks.insert(file_tracks.end(), tbl.rows().begin(), tbl.rows().end());
             }
           }
-          pose_source = (track_col_tag == "tracks.world") ? "station_extrinsics" : "identity";
-          captured_meta = true;
+          esrc.Close();
+          if (!captured_meta) {
+            provenance_json =
+                !einfo.provenance_json.empty() ? einfo.provenance_json : esrc.SourceProvenanceJson();
+            if (!provenance_json.empty()) {
+              const auto pj = nlohmann::json::parse(provenance_json, nullptr, false);
+              if (!pj.is_discarded() && pj.is_object()) {
+                if (pj.contains("conditions_receipt") && pj["conditions_receipt"].is_object()) {
+                  receipt_json = pj["conditions_receipt"];
+                } else if (pj.contains("layers") && pj["layers"].is_object()) {
+                  const auto& layers = pj["layers"];
+                  if (layers.contains("L2_recon") && layers["L2_recon"].is_object() &&
+                      layers["L2_recon"].contains("receipts")) {
+                    receipt_json = layers["L2_recon"];
+                  } else if (layers.contains("L1_preprocess") &&
+                             layers["L1_preprocess"].is_object() &&
+                             layers["L1_preprocess"].contains("receipts")) {
+                    receipt_json = layers["L1_preprocess"];
+                  }
+                }
+              }
+            }
+            pose_source = has_tracks_world ? "station_extrinsics" : "identity";
+            captured_meta = true;
+          }
+          handled_direct_edm = true;
+        } else {
+          if (!has_tracks) {
+            std::cerr << "export error (" << f
+                      << "): --mount-rotation / conditions overrides require detector-frame "
+                         "'tracks' column in '"
+                      << f << "'\n";
+            return 1;
+          }
+          muon::pipeline::PipelineConfig cfg;
+          if (!muon::pipeline::LoadPipelineConfigFromToml(cfg_path, cfg, err)) {
+            std::cerr << "export config error: " << err << "\n";
+            return 1;
+          }
+          v3::ConditionsBindingConfig bind{};
+          if (!cond_flags.BuildBinding(cfg.conditions.binding, bind, err)) {
+            std::cerr << "export conditions error: " << err << "\n";
+            return 1;
+          }
+          if (!cfg.base_dir.empty()) {
+            const std::filesystem::path bd(cfg.base_dir);
+            auto resolve_toml_rel = [&](std::string& p, bool is_pkg) {
+              if (p.empty() || p.front() == '{' || p.rfind("inline:", 0) == 0) return;
+              const std::filesystem::path fp(p);
+              if (!fp.is_relative()) return;
+              if (is_pkg) {
+                const bool is_bare =
+                    p != "." && p != ".." && p.find('/') == std::string::npos &&
+                    p.find('\\') == std::string::npos;
+                std::error_code ec;
+                const auto cand = (bd / fp).lexically_normal();
+                if (!is_bare || std::filesystem::exists(cand / "condition_package.toml", ec)) {
+                  p = cand.string();
+                }
+              } else {
+                p = (bd / fp).lexically_normal().string();
+              }
+            };
+            if (bind.db_path.has_value()) resolve_toml_rel(*bind.db_path, false);
+            if (bind.package_dir.has_value()) resolve_toml_rel(*bind.package_dir, true);
+            for (auto& ov : bind.candidate_overlay_paths) resolve_toml_rel(ov, false);
+            for (auto& kv : bind.spec.sources) {
+              resolve_toml_rel(kv.second.path, kv.second.kind == "package");
+            }
+            for (auto& kv : bind.spec.bindings) resolve_toml_rel(kv.second.file, false);
+            for (auto& kv : bind.spec.overrides) resolve_toml_rel(kv.second, false);
+          }
+
+          std::unique_ptr<v3::ConditionsProvider> prov;
+          if (!v3::ConditionsProvider::Open(bind, prov, err)) {
+            std::cerr << "export conditions provider error: " << err << "\n";
+            return 1;
+          }
+          bool has_rot = false;
+          std::array<double, 3> cli_rot{0.0, 0.0, 0.0};
+          if (!ParseMountRotationCsv(cond_flags.mount_rotation_csv, has_rot, cli_rot, err)) {
+            std::cerr << "export error: " << err << "\n";
+            return 1;
+          }
+          const double grace_s = (cond_flags.pre_iov_grace_s >= 0.0)
+                                     ? cond_flags.pre_iov_grace_s
+                                     : cfg.conditions.tuning.pre_iov_grace_s;
+          std::int64_t fallback_ts_ns = 0;
+          if (!einfo.provenance_json.empty()) {
+            const auto pj = nlohmann::json::parse(einfo.provenance_json, nullptr, false);
+            if (!pj.is_discarded() && pj.is_object() &&
+                pj.contains("exposure_epochs") && pj["exposure_epochs"].is_array() &&
+                !pj["exposure_epochs"].empty() &&
+                pj["exposure_epochs"][0].contains("valid_from_utc_ns")) {
+              fallback_ts_ns = pj["exposure_epochs"][0].value("valid_from_utc_ns", 0LL);
+            }
+          }
+
+          muon::io::EdmFileSource esrc(f);
+          muon::edm::BatchSchema eschema;
+          if (!esrc.DeclareOutputColumns(eschema, "edm_input", err) ||
+              !esrc.Open(eschema, err)) {
+            std::cerr << "export edm open error (" << f << "): " << err << "\n";
+            return 1;
+          }
+          const auto tr_slot = eschema.FindSlot("tracks");
+          muon::edm::BatchFrame frame(eschema);
+          std::shared_ptr<const v3::ConditionsSlice> first_slice;
+          while (true) {
+            std::uint64_t bid = 0U, seq = 0U, ekey = 0U;
+            bool eof = false;
+            if (!esrc.NextBatch(frame, bid, seq, ekey, eof, err)) {
+              esrc.Close();
+              std::cerr << "export edm read error (" << f << "): " << err << "\n";
+              return 1;
+            }
+            if (eof) break;
+            if (tr_slot == muon::edm::kInvalidSlotId || !frame.SlotWritten(tr_slot)) continue;
+            const std::int64_t q_ns = (frame.timestamp_ns() > 0U)
+                                          ? static_cast<std::int64_t>(frame.timestamp_ns())
+                                          : fallback_ts_ns;
+            std::shared_ptr<const v3::ConditionsSlice> slice;
+            if (!prov->AcquireSlice(q_ns, slice, err, grace_s)) {
+              esrc.Close();
+              std::cerr << "export conditions AcquireSlice error (" << f << "): " << err << "\n";
+              return 1;
+            }
+            if (!first_slice) first_slice = slice;
+            const auto chain = slice ? slice->GetDerived<v3::StationFrameChain>() : nullptr;
+            const bool use_override =
+                has_rot && (chain == nullptr || !chain->has_extrinsics);
+            std::array<double, 9> mat{{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}};
+            std::array<double, 3> origin_mm{{0.0, 0.0, 0.0}};
+            if (!use_override && chain != nullptr) {
+              const auto& m = chain->T_site_from_det.matrix_4x4;
+              mat = {{m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]}};
+              origin_mm = {{chain->T_site_from_det.t_m[0] * 1000.0,
+                            chain->T_site_from_det.t_m[1] * 1000.0,
+                            chain->T_site_from_det.t_m[2] * 1000.0}};
+            }
+            const auto& tbl = frame.ConstColumn<muon::edm::Track>(tr_slot);
+            for (auto tr : tbl.rows()) {
+              if (use_override) {
+                muon::recon::TransformTrackToWorldFrame(
+                    cli_rot, origin_mm, tr, muon::edm::kTrackFrameWorld);
+              } else if (chain != nullptr) {
+                muon::recon::TransformTrackMatrixToWorldFrame(
+                    mat.data(), origin_mm, tr, muon::edm::kTrackFrameWorld);
+              } else {
+                tr.frame_id = muon::edm::kTrackFrameWorld;
+              }
+              file_tracks.push_back(tr);
+            }
+          }
+          esrc.Close();
+          if (!first_slice) {
+            std::shared_ptr<const v3::ConditionsSlice> slice;
+            if (!prov->AcquireSlice(fallback_ts_ns, slice, err, grace_s)) {
+              std::cerr << "export conditions AcquireSlice error (" << f << "): " << err << "\n";
+              return 1;
+            }
+            first_slice = slice;
+          }
+          if (!captured_meta) {
+            provenance_json =
+                !einfo.provenance_json.empty() ? einfo.provenance_json : esrc.SourceProvenanceJson();
+            if (first_slice) {
+              receipt_json = ReceiptToSummaryJson(first_slice->receipt);
+            }
+            if (has_rot) {
+              resolved_mount_rot = cli_rot;
+              pose_source = "cli_mount_rotation";
+            } else {
+              pose_source = "station_extrinsics";
+            }
+            captured_meta = true;
+          }
+          handled_direct_edm = true;
         }
-        handled_direct_edm = true;
       }
     }
 
@@ -1685,21 +1907,29 @@ int HandleQc(const std::string& run_dir,
   }
 
   std::string err;
-  v3::ConditionsBindingConfig bind{};
-  if (!cond_flags.BuildBinding(v3::ConditionsBindingConfig{}, bind, err)) {
-    std::cerr << "qc error: " << err << "\n";
-    return 1;
-  }
+  const std::string cfg_path = ResolveDefaultTopologyConfig(config_path);
 
   if (auto_recalibrate) {
     muon::calib::AutoRecalibrationOptions ropts{};
     ropts.target_run_dir = run_dir;
     ropts.max_target_segments = max_segments;
-    ropts.config_path = ResolveDefaultTopologyConfig(config_path);
+    ropts.config_path = cfg_path;
     ropts.qc_profile_name = qc_profile_name;
     ropts.qc_configs_dir = MUON_DEFAULT_QC_CONFIGS_DIR;
     ropts.detector_model = cond_flags.detector_model;
-    ropts.conditions_binding = bind;
+    if (cond_flags.HasAnyOverride()) {
+      muon::pipeline::PipelineConfig base_cfg;
+      if (!muon::pipeline::LoadPipelineConfigFromToml(cfg_path, base_cfg, err)) {
+        std::cerr << "qc config error: " << err << "\n";
+        return 1;
+      }
+      v3::ConditionsBindingConfig bind{};
+      if (!cond_flags.BuildBinding(base_cfg.conditions.binding, bind, err)) {
+        std::cerr << "qc error: " << err << "\n";
+        return 1;
+      }
+      ropts.conditions_binding = std::move(bind);
+    }
     ropts.out_candidate_overlay_db = out_candidate_overlay_db;
     ropts.out_candidate_dir = out_candidate_dir;
     ropts.dut_layers = ParseChamberListCsv(cond_flags.dut_layers_csv);
@@ -1739,7 +1969,6 @@ int HandleQc(const std::string& run_dir,
     return 1;
   }
 
-  const std::string cfg_path = ResolveDefaultTopologyConfig(config_path);
   const auto files = CollectInputFiles(run_dir, max_segments);
   if (files.empty()) {
     std::cerr << "qc error: no .mcap/.dat files found in '" << run_dir << "'\n";
@@ -2133,19 +2362,27 @@ int main(int argc, char** argv) {
   if (*cmd_recal) {
     muon::qc::RegisterBuiltinQcComponents();
     std::string m_err;
-    v3::ConditionsBindingConfig bind{};
-    if (!rec_cond.BuildBinding(v3::ConditionsBindingConfig{}, bind, m_err)) {
-      std::cerr << "recalibrate error: " << m_err << "\n";
-      return 1;
-    }
+    const std::string cfg_path = ResolveDefaultTopologyConfig(rec_config);
     muon::calib::AutoRecalibrationOptions ropts{};
     ropts.target_run_dir = rec_run_dir;
     ropts.max_target_segments = rec_max_segs;
-    ropts.config_path = ResolveDefaultTopologyConfig(rec_config);
+    ropts.config_path = cfg_path;
     ropts.qc_profile_name = rec_profile;
     ropts.qc_configs_dir = MUON_DEFAULT_QC_CONFIGS_DIR;
     ropts.detector_model = rec_cond.detector_model;
-    ropts.conditions_binding = bind;
+    if (rec_cond.HasAnyOverride()) {
+      muon::pipeline::PipelineConfig base_cfg;
+      if (!muon::pipeline::LoadPipelineConfigFromToml(cfg_path, base_cfg, m_err)) {
+        std::cerr << "recalibrate config error: " << m_err << "\n";
+        return 1;
+      }
+      v3::ConditionsBindingConfig bind{};
+      if (!rec_cond.BuildBinding(base_cfg.conditions.binding, bind, m_err)) {
+        std::cerr << "recalibrate error: " << m_err << "\n";
+        return 1;
+      }
+      ropts.conditions_binding = std::move(bind);
+    }
     ropts.out_candidate_overlay_db = rec_out_candidate;
     ropts.out_candidate_dir = rec_out_candidate_dir;
     ropts.dut_layers = ParseChamberListCsv(rec_cond.dut_layers_csv);
@@ -2179,15 +2416,25 @@ int main(int argc, char** argv) {
   }
   if (*cmd_tune) {
     std::string err;
-    v3::ConditionsBindingConfig bind{};
-    if (!tune_cond.BuildBinding(v3::ConditionsBindingConfig{}, bind, err)) {
-      std::cerr << "tune error: " << err << "\n";
-      return 1;
-    }
-    tune_opts.config_path = ResolveDefaultTopologyConfig(tune_opts.config_path);
+    const std::string cfg_path = ResolveDefaultTopologyConfig(tune_opts.config_path);
+    tune_opts.config_path = cfg_path;
     tune_opts.input_files = CollectInputFiles(tune_input, tune_max_segs);
     tune_opts.detector_model = tune_cond.detector_model;
-    tune_opts.conditions_binding = bind;
+    if (tune_cond.HasAnyOverride()) {
+      muon::pipeline::PipelineConfig base_cfg;
+      if (!muon::pipeline::LoadPipelineConfigFromToml(cfg_path, base_cfg, err)) {
+        std::cerr << "tune config error: " << err << "\n";
+        return 1;
+      }
+      v3::ConditionsBindingConfig bind{};
+      if (!tune_cond.BuildBinding(base_cfg.conditions.binding, bind, err)) {
+        std::cerr << "tune error: " << err << "\n";
+        return 1;
+      }
+      tune_opts.conditions_binding = std::move(bind);
+    } else {
+      tune_opts.conditions_binding = std::nullopt;
+    }
     tune_opts.dut_layers = ParseChamberListCsv(tune_cond.dut_layers_csv);
     tune_opts.disabled_layers = ParseChamberListCsv(tune_cond.disabled_layers_csv);
     tune_opts.hot_mask_spec = tune_cond.hot_mask_spec;
