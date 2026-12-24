@@ -3486,7 +3486,7 @@ bool SqliteConditionsStoreV3::SynthesizeExtrinsicsWithHistoricalAttitude(
 
     ConditionDocument ext_doc;
     if (!ConditionDocument::FromJsonTreeString(StationExtrinsics::kTypeId,
-                                               "v1",
+                                               "station.extrinsics.v1",
                                                std::move(meta),
                                                calib,
                                                params.dump(),

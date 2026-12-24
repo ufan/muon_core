@@ -23,6 +23,8 @@
 
 #include "muon/conditions/v3/builtin_types.hh"
 #include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/inspector_editor.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/conditions/v3/store.hh"
 #include "muon/conditions/v3/types.hh"
 
@@ -635,6 +637,76 @@ TEST_CASE("1970-RTC cold boot 1-hour slope preservation and HistoricalAttitude j
   REQUIRE(ext_pre->to_ns == emitted_utcs[60]);
   REQUIRE(ext_post->from_ns == emitted_utcs[60]);
   REQUIRE(ext_post->to_ns == t_b);
+
+  // R22-P1-1 regression: synthesized `station.extrinsics` must carry canonical schema_id
+  // `"station.extrinsics.v1"`, validate via codec + envelope schema, and roundtrip through
+  // `FormatCondToml` -> `ParseCondToml` and `ConditionsEditor::Checkout` -> `PlanPatch`.
+  {
+    RegisterBuiltinConditionTypes();
+    const auto ext_codec = ConditionTypeRegistry::Instance().FindCodec(StationExtrinsics::kTypeId);
+    REQUIRE(ext_codec != nullptr);
+
+    for (const auto& ew : {*ext_pre, *ext_post}) {
+      StoredPayloadInfo pinfo{};
+      REQUIRE(store->GetPayloadInfo(ew.payload_sha256, pinfo, err));
+      REQUIRE(pinfo.schema_id == "station.extrinsics.v1");
+
+      ConditionDocument ext_doc;
+      REQUIRE(store->LoadDocument(ew.payload_sha256, ew.calibration_json, ext_doc, err));
+      REQUIRE(ext_doc.schema_id() == "station.extrinsics.v1");
+      REQUIRE(ext_codec->Validate(ext_doc, err));
+      REQUIRE(ValidateDocumentAgainstEmbeddedSchema(ext_doc, err));
+
+      std::string ext_toml;
+      REQUIRE(FormatCondToml(ext_doc, ext_toml, err));
+      ConditionDocument reparsed_doc;
+      REQUIRE(ParseCondToml(ext_toml, reparsed_doc, err));
+      REQUIRE(reparsed_doc.schema_id() == "station.extrinsics.v1");
+      REQUIRE(ext_codec->Validate(reparsed_doc, err));
+    }
+
+    const std::filesystem::path co_dir = tmp.dir / "r22_ext_checkout";
+    REQUIRE(ConditionsEditor::Checkout(
+        *store, kConditionSetLatestReconciled, emitted_utcs[45], co_dir.string(), err));
+    const std::filesystem::path co_ext_path =
+        co_dir / "payloads" / "station.extrinsics.cond.toml";
+    REQUIRE(std::filesystem::exists(co_ext_path));
+    ConditionDocument co_doc;
+    REQUIRE(ParseConditionFile(co_ext_path.string(), co_doc, err));
+    REQUIRE(co_doc.schema_id() == "station.extrinsics.v1");
+    REQUIRE(ext_codec->Validate(co_doc, err));
+
+    auto to_rfc3339_z = [](std::int64_t utc_ns) -> std::string {
+      const std::time_t sec = static_cast<std::time_t>(utc_ns / 1000000000LL);
+      std::tm tm_utc{};
+      ::gmtime_r(&sec, &tm_utc);
+      char buf[64]{};
+      std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", tm_utc.tm_year + 1900,
+                    tm_utc.tm_mon + 1, tm_utc.tm_mday, tm_utc.tm_hour, tm_utc.tm_min,
+                    tm_utc.tm_sec);
+      return std::string(buf);
+    };
+
+    const std::string patch_toml =
+        "[patch]\n"
+        "station_id = \"st_rtc\"\n"
+        "author = \"r22_tester\"\n"
+        "reason = \"R22 schema check\"\n\n"
+        "[[edits]]\n"
+        "op = \"put_window\"\n"
+        "condition_type = \"station.extrinsics\"\n"
+        "timeline = \"reconciled\"\n"
+        "valid_from = \"" +
+        to_rfc3339_z(emitted_utcs[45]) + "\"\nvalid_to = \"" +
+        to_rfc3339_z(emitted_utcs[60]) +
+        "\"\npayload_path = \"payloads/station.extrinsics.cond.toml\"\n";
+    ConditionsPatchSpec patch_spec;
+    REQUIRE(ParseConditionsPatchToml(patch_toml, patch_spec, err));
+    PatchPlanReport plan_rep{};
+    REQUIRE(ConditionsEditor::PlanPatch(
+        *store, patch_spec, co_dir.string(), plan_rep, err, false));
+    REQUIRE(plan_rep.valid);
+  }
 
   // Also verify ExportZstdBundle -> OpenInMemoryFromZstd & AttachAndMergeBundleZstd.
   BundleMetaRecord bmeta{};
