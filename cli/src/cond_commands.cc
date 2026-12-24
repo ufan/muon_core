@@ -567,6 +567,11 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
                       << "': " << err << "\n";
             std::exit(1);
           }
+          if (doc.condition_type() != ctype) {
+            std::cerr << "conditions inspect --timeline file condition_type mismatch for '"
+                      << ctype << "': got '" << doc.condition_type() << "'\n";
+            std::exit(1);
+          }
           if (const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec(ctype)) {
             if (!codec->Validate(doc, err)) {
               std::cerr << "conditions inspect --timeline file validation failed for '" << ctype
@@ -697,20 +702,23 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       return;
     }
 
-    const auto summary_store = base ? base : source_stores.begin()->second;
+    const std::shared_ptr<const v3::IConditionsStore> summary_store =
+        base ? base : (!source_stores.empty() ? source_stores.begin()->second : nullptr);
     v3::StationMetaRecord sm{};
-    (void)summary_store->ReadStationMeta(sm, err);
     std::vector<v3::ConditionTypeTraits> types;
-    (void)summary_store->ListRegisteredTypes(types, err);
     std::vector<v3::ConditionSetRecord> sets;
-    (void)summary_store->ListConditionSets(sets, err);
+    if (summary_store) {
+      (void)summary_store->ReadStationMeta(sm, err);
+      (void)summary_store->ListRegisteredTypes(types, err);
+      (void)summary_store->ListConditionSets(sets, err);
+    }
     nlohmann::json tnames = nlohmann::json::array();
     for (const auto& t : types) tnames.push_back(t.condition_type);
     nlohmann::json snames = nlohmann::json::array();
     for (const auto& s : sets) {
       snames.push_back({{"name", s.condition_set}, {"locked", s.locked}, {"members", s.members}});
     }
-    const nlohmann::json out{
+    nlohmann::json out{
         {"ok", true},
         {"command", "conditions inspect"},
         {"db", insp_o->db_path},
@@ -721,6 +729,9 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
         {"registered_types", std::move(tnames)},
         {"condition_sets", std::move(snames)},
     };
+    if (!file_overrides.empty()) {
+      out["file_overrides"] = file_overrides;
+    }
     std::cout << out.dump(2) << "\n";
   });
 
@@ -1047,7 +1058,7 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
         std::cerr << "conditions pack error: " << err << "\n";
         std::exit(1);
       }
-      if (!writer->AttachAndMergeBundleZstd(zst_bytes, err)) {
+      if (!writer->AttachAndMergeBundleZstd(zst_bytes, err, /*ignore_anti_rollback=*/true)) {
         std::cerr << "conditions pack import error: " << err << "\n";
         std::exit(1);
       }

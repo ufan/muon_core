@@ -369,8 +369,8 @@ TEST_CASE("Lamport 5000-window randomized history and >10^6 1-ns boundary querie
     const std::string a_snap = (tmp.dir / "a_snap.db").string();
     REQUIRE(store_b->BackupToFile(b_snap, err));
     REQUIRE(store_a->BackupToFile(a_snap, err));
-    REQUIRE(store_a->AttachAndMergeBundle(b_snap, err));
-    REQUIRE(store_b->AttachAndMergeBundle(a_snap, err));
+    REQUIRE(store_a->AttachAndMergeBundle(b_snap, err, /*ignore_anti_rollback=*/true));
+    REQUIRE(store_b->AttachAndMergeBundle(a_snap, err, /*ignore_anti_rollback=*/true));
 
     // Also test in-memory deserialized bundle parity.
     std::vector<std::uint8_t> zst_bytes;

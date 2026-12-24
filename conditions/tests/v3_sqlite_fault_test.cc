@@ -1152,4 +1152,53 @@ TEST_CASE("Round 12 P1-1: AttachAndMergeBundle rejects cross-station, anti-rollb
         make_bundle_file("unseeded_exp_geo.db", "ST-1", "st1-un-geo-uuid-0001", 29.0, bm_geo);
     REQUIRE_FALSE(uw->AttachAndMergeBundle(p_un_geo, err));
   }
+
+  // (j) Gate 2 P1-3: Fresh store (last_applied_bundle_seq == 0) MUST reject bundle_seq == 0 and
+  //     missing cond_bundle_meta when ignore_anti_rollback == false, while bundle_seq == 1
+  //     succeeds and ignore_anti_rollback == true succeeds.
+  {
+    const std::string fresh_db = (tmp.dir / "fresh_main.db").string();
+    StationMetaRecord fm{};
+    fm.station_id = "ST-1";
+    fm.db_instance_uuid = "st1-fresh-uuid-000001";
+    fm.created_utc_ns = 1000;
+    std::unique_ptr<SqliteConditionsStoreV3> fw;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(fresh_db, fm, fw, err));
+    StationMetaRecord check_fm{};
+    REQUIRE(fw->ReadStationMeta(check_fm, err));
+    REQUIRE(check_fm.last_applied_bundle_seq == 0U);
+
+    BundleMetaRecord bm0{};
+    bm0.bundle_seq = 0U;
+    bm0.target_station_id = "ST-1";
+    bm0.activation_policy = "auto";
+    const std::string p_fresh_seq0 =
+        make_bundle_file("fresh_bad_seq0.db", "ST-1", "st1-fseq0-uuid-00001", 30.0, bm0);
+    REQUIRE_FALSE(fw->AttachAndMergeBundle(p_fresh_seq0, err, false));
+
+    const std::string p_fresh_nobm = make_bundle_file(
+        "fresh_bad_nobm.db", "ST-1", "st1-fnobm-uuid-00001", 31.0, std::nullopt);
+    REQUIRE_FALSE(fw->AttachAndMergeBundle(p_fresh_nobm, err, false));
+
+    BundleMetaRecord bm1{};
+    bm1.bundle_seq = 1U;
+    bm1.target_station_id = "ST-1";
+    bm1.activation_policy = "auto";
+    const std::string p_fresh_seq1 =
+        make_bundle_file("fresh_ok_seq1.db", "ST-1", "st1-fseq1-uuid-00001", 32.0, bm1);
+    INFO("fresh AttachAndMergeBundle seq=1 err=" << err);
+    REQUIRE(fw->AttachAndMergeBundle(p_fresh_seq1, err, false));
+    REQUIRE(fw->ReadStationMeta(check_fm, err));
+    REQUIRE(check_fm.last_applied_bundle_seq == 1U);
+
+    const std::string fresh_ign_db = (tmp.dir / "fresh_ign_main.db").string();
+    StationMetaRecord fim = fm;
+    fim.db_instance_uuid = "st1-fresh-ign-uuid-001";
+    std::unique_ptr<SqliteConditionsStoreV3> fiw;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(fresh_ign_db, fim, fiw, err));
+    INFO("fresh ignore_anti_rollback=true seq=0 err=" << err);
+    REQUIRE(fiw->AttachAndMergeBundle(p_fresh_seq0, err, true));
+    INFO("fresh ignore_anti_rollback=true missing bundle_meta err=" << err);
+    REQUIRE(fiw->AttachAndMergeBundle(p_fresh_nobm, err, true));
+  }
 }

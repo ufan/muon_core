@@ -985,6 +985,67 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
     }
     REQUIRE(tl_gas_file);
     REQUIRE(tl_ctx_file);
+
+    // 13. Gate 2 P2-1: `conditions inspect --bind <file-only.toml>` in default summary mode
+    //     must exit 0 with clean JSON, and `--timeline` must reject condition_type mismatch.
+    const std::string bind_file_only = (p21_dir / "bind_file_only.toml").string();
+    {
+      std::ofstream bf(bind_file_only);
+      bf << "[conditions.sources.gas_file]\nfile = \"gas_ovr.cond.toml\"\n"
+         << "[conditions.bindings.\"gas.operating_state\"]\n"
+         << "source = \"gas_file\"\n"
+         << "[conditions.bindings.\"station.context\"]\n"
+         << "file = \"ctx_ovr.cond.toml\"\n";
+    }
+    std::string out_file_only;
+    const int rc_file_only =
+        run_cmd(std::string(MUON_PIPE_BIN) + " conditions inspect --bind \"" + bind_file_only + "\"",
+                out_file_only);
+    INFO("gate2 p2-1 file-only summary stdout:\n" << out_file_only);
+    REQUIRE(rc_file_only == 0);
+    const auto j_file_only = nlohmann::json::parse(out_file_only);
+    REQUIRE(j_file_only.value("ok", false));
+    REQUIRE(j_file_only.value("command", "") == "conditions inspect");
+    REQUIRE(j_file_only["registered_types"].is_array());
+    REQUIRE(j_file_only["registered_types"].empty());
+    REQUIRE(j_file_only["condition_sets"].is_array());
+    REQUIRE(j_file_only["condition_sets"].empty());
+    REQUIRE(j_file_only.value("station_id", "nonempty") == "");
+    REQUIRE(j_file_only.contains("file_overrides"));
+    REQUIRE(j_file_only["file_overrides"].contains("gas.operating_state"));
+    REQUIRE(j_file_only["file_overrides"].contains("station.context"));
+
+    const std::string bind_mismatch_custom = (p21_dir / "bind_mismatch_custom.toml").string();
+    {
+      std::ofstream bf(bind_mismatch_custom);
+      bf << "[conditions.sources.base]\ndb = \"local_base.cond.db\"\n"
+         << "[conditions.defaults]\nsource = \"base\"\nset = \"LIVE_ONLINE\"\n"
+         << "[conditions.bindings.\"custom.mismatched_type\"]\n"
+         << "file = \"gas_ovr.cond.toml\"\n";
+    }
+    std::string out_mismatch_custom;
+    const int rc_mismatch_custom = run_cmd(
+        std::string(MUON_PIPE_BIN) + " conditions inspect --bind \"" + bind_mismatch_custom +
+            "\" --timeline --from-utc 0 --to-utc 2000000000",
+        out_mismatch_custom);
+    INFO("gate2 p2-1 mismatch custom stdout:\n" << out_mismatch_custom);
+    REQUIRE(rc_mismatch_custom != 0);
+
+    const std::string bind_mismatch_reg = (p21_dir / "bind_mismatch_reg.toml").string();
+    {
+      std::ofstream bf(bind_mismatch_reg);
+      bf << "[conditions.sources.base]\ndb = \"local_base.cond.db\"\n"
+         << "[conditions.defaults]\nsource = \"base\"\nset = \"LIVE_ONLINE\"\n"
+         << "[conditions.bindings.\"station.context\"]\n"
+         << "file = \"gas_ovr.cond.toml\"\n";
+    }
+    std::string out_mismatch_reg;
+    const int rc_mismatch_reg = run_cmd(
+        std::string(MUON_PIPE_BIN) + " conditions inspect --bind \"" + bind_mismatch_reg +
+            "\" --timeline --from-utc 0 --to-utc 2000000000",
+        out_mismatch_reg);
+    INFO("gate2 p2-1 mismatch reg stdout:\n" << out_mismatch_reg);
+    REQUIRE(rc_mismatch_reg != 0);
   }
 
   std::error_code ec;
