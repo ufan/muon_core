@@ -427,6 +427,15 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
         }
       }
     }
+    for (const auto& cli : cfg.cli_overrides) {
+      const std::size_t eq = cli.find('=');
+      if (eq == std::string::npos || eq == 0U || eq + 1U >= cli.size()) {
+        std::cerr << "conditions inspect override error: expected <type>=<file_or_inline>, got '"
+                  << cli << "'\n";
+        std::exit(1);
+      }
+      file_overrides[cli.substr(0U, eq)] = cli.substr(eq + 1U);
+    }
 
     if (!insp_o->explain && base == nullptr && source_stores.empty() &&
         file_overrides.empty()) {
@@ -561,8 +570,43 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       std::vector<v3::SwimlaneSeries> series;
       for (const auto& ctype : types) {
         if (const auto fo = file_overrides.find(ctype); fo != file_overrides.end()) {
+          std::string trimmed = fo->second;
+          auto ltrim = [](std::string& s) {
+            while (!s.empty() &&
+                   (s.front() == ' ' || s.front() == '\t' || s.front() == '\n' ||
+                    s.front() == '\r')) {
+              s.erase(s.begin());
+            }
+          };
+          ltrim(trimmed);
+          if (trimmed.rfind("inline:", 0) == 0) {
+            trimmed.erase(0, 7);
+            ltrim(trimmed);
+          }
           v3::ConditionDocument doc;
-          if (!v3::ParseConditionFile(fo->second, doc, err)) {
+          bool parsed_ok = false;
+          if (!trimmed.empty() && trimmed.front() == '{') {
+            try {
+              const auto j = nlohmann::json::parse(trimmed);
+              if (j.contains("format") && j.contains("params")) {
+                parsed_ok = v3::ConditionDocument::FromEnvelopeJsonString(trimmed, doc, err);
+              } else {
+                v3::ConditionMeta meta{};
+                meta.author = "cli_override";
+                meta.created_utc = "2026-01-01T00:00:00Z";
+                meta.detector_model = "override";
+                meta.pedigree = "SYNTHETIC";
+                parsed_ok = v3::ConditionDocument::FromJsonTreeString(
+                    ctype, ctype + ".v1", std::move(meta), std::nullopt, trimmed, doc, err);
+              }
+            } catch (const std::exception& ex) {
+              err = std::string("inline override JSON parse error: ") + ex.what();
+              parsed_ok = false;
+            }
+          } else {
+            parsed_ok = v3::ParseConditionFile(trimmed, doc, err);
+          }
+          if (!parsed_ok) {
             std::cerr << "conditions inspect --timeline file error for '" << ctype
                       << "': " << err << "\n";
             std::exit(1);

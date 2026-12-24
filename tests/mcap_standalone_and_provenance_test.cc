@@ -1412,6 +1412,223 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       INFO("r18 p2-1 ancestor decoy stdout:\n" << out_anc);
       REQUIRE(rc_anc != 0);
     }
+
+    // 21. Round 19 P1-1: UTC frame.timestamp_ns() vs relative EventHeader::t0_ns MUST NOT mix
+    //     in exposure_epochs (neither in PipelineCompiler nor QcEngine).
+    {
+      const fs::path golden_cos_dat =
+          fs::path(MUON_CORE_CONDITIONS_DIR) /
+          "../../../testdata/golden/fx3-gen1-raw/v1/f2_cosmic_shentie_3adm.dat";
+      std::error_code g_ec;
+      const std::string src_cos =
+          fs::exists(golden_cos_dat, g_ec) ? golden_cos_dat.string() : dat_path;
+      const std::string tz_dat = (fs::path(scratch) / "20260311_1835_run-0.dat").string();
+      fs::copy_file(src_cos, tz_dat, fs::copy_options::overwrite_existing, g_ec);
+      REQUIRE(!g_ec);
+
+      const std::string tz_edm = (fs::path(scratch) / "r19_tz.edm").string();
+      std::string out_tz_run;
+      const int rc_tz_run = run_cmd(
+          std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" + tz_dat +
+              "\" --tz-offset-hours 8 --output \"" + tz_edm + "\"",
+          out_tz_run);
+      INFO("r19 p1-1 tz run stdout:\n" << out_tz_run);
+      REQUIRE(rc_tz_run == 0);
+
+      std::string out_tz_insp;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " inspect \"" + tz_edm + "\"", out_tz_insp) == 0);
+      INFO("r19 p1-1 tz inspect stdout:\n" << out_tz_insp);
+      const auto j_tz_insp = nlohmann::json::parse(out_tz_insp);
+      REQUIRE(j_tz_insp.contains("provenance"));
+      const auto& tz_eps = j_tz_insp["provenance"]["exposure_epochs"];
+      REQUIRE(tz_eps.is_array());
+      REQUIRE(!tz_eps.empty());
+      for (const auto& ep : tz_eps) {
+        REQUIRE(ep.value("valid_from_utc_ns", 0LL) >= 1000000000000000000LL);
+        REQUIRE(ep.value("valid_live_seconds", 1e9) < 600.0);
+      }
+
+      const std::string r19_mcap = (fs::path(scratch) / "r19_utc.mcap").string();
+      const std::string r19_mcap_edm = (fs::path(scratch) / "r19_mcap.edm").string();
+      std::string merr;
+      REQUIRE(ConvertDatToMcap(src_cos, r19_mcap, "r19-mcap-run", 64U, merr, 1781409600000000000ULL));
+      std::string out_mcap_run;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          r19_mcap + "\" --output \"" + r19_mcap_edm + "\"",
+                      out_mcap_run) == 0);
+      std::string out_mcap_insp;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " inspect \"" + r19_mcap_edm + "\"",
+                      out_mcap_insp) == 0);
+      INFO("r19 p1-1 mcap inspect stdout:\n" << out_mcap_insp);
+      const auto j_mcap_insp = nlohmann::json::parse(out_mcap_insp);
+      const auto& mcap_eps = j_mcap_insp["provenance"]["exposure_epochs"];
+      REQUIRE(mcap_eps.is_array());
+      REQUIRE(!mcap_eps.empty());
+      for (const auto& ep : mcap_eps) {
+        REQUIRE(ep.value("valid_from_utc_ns", 0LL) >= 1000000000000000000LL);
+        REQUIRE(ep.value("valid_live_seconds", 1e9) < 600.0);
+      }
+    }
+
+    // 22. Round 19 P1-2: CWD-relative CLI flags (--db, --overlay, --conditions-package, --override)
+    //     work when `--config` lives in another directory, plus `inline:{...}` overrides.
+    {
+      const fs::path r19_cwd = fs::path(scratch) / "r19_cli_cwd";
+      std::error_code c_ec;
+      fs::create_directories(r19_cwd, c_ec);
+      const std::string local_db = (r19_cwd / "local_st.db").string();
+      const std::string local_ovl = (r19_cwd / "local_thr.db").string();
+      std::string out_init;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " conditions init --db \"" + local_db +
+                          "\" --station-id shentie --conditions-package shentie",
+                      out_init) == 0);
+      fs::copy_file(local_db, local_ovl, fs::copy_options::overwrite_existing, c_ec);
+      fs::copy(shentie_pkg, r19_cwd / "local_pkg",
+               fs::copy_options::recursive | fs::copy_options::overwrite_existing, c_ec);
+      fs::copy_file(p21_ctx_file, r19_cwd / "ctx.cond.toml",
+                    fs::copy_options::overwrite_existing, c_ec);
+      REQUIRE(!c_ec);
+
+      std::string out_db_cli;
+      const int rc_db_cli = run_cmd(
+          "cd \"" + r19_cwd.string() + "\" && " + std::string(MUON_PIPE_BIN) +
+              " run --config \"" + topo_path + "\" --input \"" + dat_path +
+              "\" --db ./local_st.db --overlay ./local_thr.db --override station.context=./ctx.cond.toml",
+          out_db_cli);
+      INFO("r19 p1-2 db/overlay/override cwd stdout:\n" << out_db_cli);
+      REQUIRE(rc_db_cli == 0);
+
+      std::string out_pkg_cli;
+      const int rc_pkg_cli = run_cmd(
+          "cd \"" + r19_cwd.string() + "\" && " + std::string(MUON_PIPE_BIN) +
+              " run --config \"" + topo_path + "\" --input \"" + dat_path +
+              "\" --conditions-package ./local_pkg",
+          out_pkg_cli);
+      INFO("r19 p1-2 local_pkg cwd stdout:\n" << out_pkg_cli);
+      REQUIRE(rc_pkg_cli == 0);
+
+      std::string out_inline_cli;
+      const int rc_inline_cli = run_cmd(
+          "cd \"" + r19_cwd.string() + "\" && " + std::string(MUON_PIPE_BIN) +
+              " run --config \"" + topo_path + "\" --input \"" + dat_path +
+              "\" --override 'planar.trigger_logic=inline:{\"trigger_chambers_min\":2,\"fired_strips_min\":1,\"window_ticks\":16,\"deadtime_ticks\":8}'",
+          out_inline_cli);
+      INFO("r19 p1-2 inline override stdout:\n" << out_inline_cli);
+      REQUIRE(rc_inline_cli == 0);
+    }
+
+    // 23. Round 19 P1-3: `export --input ckpt_tf.edm` (`tracks`-only) accurately sets
+    //     `coordinate_frame=detector`/`pose_source=identity` without flags and resumes
+    //     `site_transform` with `frame_id=1` when `--mount-rotation 0,30,0` is given.
+    {
+      const std::string ckpt_tf = (fs::path(scratch) / "r19_ckpt_tf.edm").string();
+      const std::string exp_det_csv = (fs::path(scratch) / "r19_exp_det.csv").string();
+      const std::string exp_rot_csv = (fs::path(scratch) / "r19_exp_rot.csv").string();
+      std::string out_tf;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --until track_fitter --output \"" + ckpt_tf + "\"",
+                      out_tf) == 0);
+      REQUIRE(fs::exists(ckpt_tf));
+
+      std::string out_exp_det;
+      const int rc_exp_det = run_cmd(
+          std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --input \"" +
+              ckpt_tf + "\" --output \"" + exp_det_csv + "\"",
+          out_exp_det);
+      INFO("r19 p1-3 export det stdout:\n" << out_exp_det);
+      REQUIRE(rc_exp_det == 0);
+      const auto j_exp_det = nlohmann::json::parse(out_exp_det);
+      REQUIRE(j_exp_det.value("coordinate_frame", "") == "detector");
+      REQUIRE(j_exp_det.value("pose_source", "") == "identity");
+      REQUIRE(j_exp_det.value("rows_exported", 0ULL) > 0ULL);
+
+      std::string out_exp_rot;
+      const int rc_exp_rot = run_cmd(
+          std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --input \"" +
+              ckpt_tf + "\" --mount-rotation 0,30,0 --output \"" + exp_rot_csv + "\"",
+          out_exp_rot);
+      INFO("r19 p1-3 export rot stdout:\n" << out_exp_rot);
+      REQUIRE(rc_exp_rot == 0);
+      const auto j_exp_rot = nlohmann::json::parse(out_exp_rot);
+      REQUIRE(j_exp_rot.value("coordinate_frame", "") == "site_world");
+      REQUIRE(j_exp_rot.value("rows_exported", 0ULL) == j_exp_det.value("rows_exported", 0ULL));
+
+      auto parse_first_csv_row = [](const std::string& p, int& frame_id_out, double& kx_out) {
+        std::ifstream ifs(p);
+        std::string hdr, row;
+        if (!std::getline(ifs, hdr) || !std::getline(ifs, row)) return false;
+        std::vector<std::string> cols;
+        std::stringstream ss(row);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) cols.push_back(tok);
+        if (cols.size() < 20U) return false;
+        kx_out = std::stod(cols[6]);
+        frame_id_out = std::stoi(cols[19]);
+        return true;
+      };
+      int fid_det = -1, fid_rot = -1;
+      double kx_det = 0.0, kx_rot = 0.0;
+      REQUIRE(parse_first_csv_row(exp_det_csv, fid_det, kx_det));
+      REQUIRE(parse_first_csv_row(exp_rot_csv, fid_rot, kx_rot));
+      REQUIRE(fid_det == static_cast<int>(kTrackFrameDetector));
+      REQUIRE(fid_rot == static_cast<int>(kTrackFrameWorld));
+      REQUIRE(std::abs(kx_rot - kx_det) > 1e-3);
+    }
+
+    // 24. Round 19 P2-2: `conditions inspect --timeline/--explain --override ...=inline:{...}`
+    {
+      const std::string inline_json =
+          R"({"trigger_chambers_min":2,"fired_strips_min":1,"window_ticks":16,"deadtime_ticks":8})";
+      v3::ConditionMeta imeta{};
+      imeta.author = "cli_override";
+      imeta.created_utc = "2026-01-01T00:00:00Z";
+      imeta.detector_model = "override";
+      imeta.pedigree = "SYNTHETIC";
+      v3::ConditionDocument idoc;
+      std::string ierr, expected_sha;
+      REQUIRE(v3::ConditionDocument::FromJsonTreeString(
+          "planar.trigger_logic", "planar.trigger_logic.v1", imeta, std::nullopt, inline_json,
+          idoc, ierr));
+      REQUIRE(idoc.ComputeParamsCanonicalSha256(expected_sha, ierr));
+
+      std::string out_tl24;
+      const int rc_tl24 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " conditions inspect --bind \"" + topo_path +
+              "\" --timeline --from-utc 0 --to-utc 2000000000 --override 'planar.trigger_logic=inline:" +
+              inline_json + "'",
+          out_tl24);
+      INFO("r19 p2-2 timeline inline stdout:\n" << out_tl24);
+      REQUIRE(rc_tl24 == 0);
+      const auto j_tl24 = nlohmann::json::parse(out_tl24);
+      bool saw_tl_override = false;
+      for (const auto& s : j_tl24["series"]) {
+        if (s["condition_type"] == "planar.trigger_logic" && !s["spans"].empty() &&
+            s["spans"][0]["timeline"] == "ephemeral_override" &&
+            s["spans"][0]["payload_sha256"] == expected_sha) {
+          saw_tl_override = true;
+        }
+      }
+      REQUIRE(saw_tl_override);
+
+      std::string out_ex24;
+      const int rc_ex24 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " conditions inspect --bind \"" + topo_path +
+              "\" --explain --at-utc 1000000000 --override 'planar.trigger_logic=inline:" +
+              inline_json + "'",
+          out_ex24);
+      INFO("r19 p2-2 explain inline stdout:\n" << out_ex24);
+      REQUIRE(rc_ex24 == 0);
+      const auto j_ex24 = nlohmann::json::parse(out_ex24);
+      bool saw_ex_override = false;
+      for (const auto& e : j_ex24["entries"]) {
+        if (e["condition_type"] == "planar.trigger_logic" &&
+            e["authority_status"] == "EPHEMERAL_OVERRIDE" &&
+            !e["payload_sha256s"].empty() && e["payload_sha256s"][0] == expected_sha) {
+          saw_ex_override = true;
+        }
+      }
+      REQUIRE(saw_ex_override);
+    }
   }
 
   std::error_code ec;

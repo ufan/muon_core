@@ -370,12 +370,32 @@ struct UniformCondCliFlags {
   [[nodiscard]] bool BuildBinding(const v3::ConditionsBindingConfig& base,
                                   v3::ConditionsBindingConfig& out,
                                   std::string& err_out) const {
+    auto anchor_cli_path = [](const std::string& p) -> std::string {
+      if (p.empty() || p.front() == '{' || p.rfind("inline:", 0) == 0) return p;
+      const std::filesystem::path fp(p);
+      if (!fp.is_relative()) return p;
+      return std::filesystem::absolute(fp).lexically_normal().string();
+    };
+    auto anchor_cli_pkg = [](const std::string& p) -> std::string {
+      if (p.empty()) return p;
+      const std::filesystem::path fp(p);
+      const bool is_bare_canonical =
+          p != "." && p != ".." &&
+          p.find('/') == std::string::npos &&
+          p.find('\\') == std::string::npos &&
+          !fp.is_absolute();
+      if (is_bare_canonical) return p;
+      return std::filesystem::absolute(fp).lexically_normal().string();
+    };
+
     out = base;
     if (!bind_file.empty()) {
-      if (!v3::ParseConditionsBindingTomlFile(bind_file, out, err_out)) return false;
+      if (!v3::ParseConditionsBindingTomlFile(anchor_cli_path(bind_file), out, err_out)) {
+        return false;
+      }
     }
     if (!db_path.empty()) {
-      out.db_path = db_path;
+      out.db_path = anchor_cli_path(db_path);
       out.package_dir.reset();
       if (!out.spec.defaults.source.empty()) {
         out.spec.sources.erase(out.spec.defaults.source);
@@ -385,7 +405,7 @@ struct UniformCondCliFlags {
     }
     const std::string eff_pkg = !conditions_package.empty() ? conditions_package : site_config_dir;
     if (!eff_pkg.empty()) {
-      out.package_dir = eff_pkg;
+      out.package_dir = anchor_cli_pkg(eff_pkg);
       out.db_path.reset();
       if (!out.spec.defaults.source.empty()) {
         out.spec.sources.erase(out.spec.defaults.source);
@@ -398,7 +418,7 @@ struct UniformCondCliFlags {
         err_out = "unknown --detector conditions package preset: " + detector_model;
         return false;
       }
-      out.package_dir = def_pkg;
+      out.package_dir = anchor_cli_pkg(def_pkg);
       if (!out.spec.defaults.source.empty()) {
         out.spec.sources.erase(out.spec.defaults.source);
         out.spec.defaults.source.clear();
@@ -406,8 +426,9 @@ struct UniformCondCliFlags {
       out.spec.sources.erase("base");
     }
     if (!overlays.empty()) {
-      out.candidate_overlay_paths.insert(
-          out.candidate_overlay_paths.end(), overlays.begin(), overlays.end());
+      for (const auto& ov : overlays) {
+        out.candidate_overlay_paths.push_back(anchor_cli_path(ov));
+      }
     }
     if (!condition_set.empty()) out.spec.defaults.condition_set = condition_set;
     if (!eval_mode.empty()) {
@@ -421,7 +442,15 @@ struct UniformCondCliFlags {
     if (allow_synthetic_defaults) {
       out.spec.defaults.missing_policy = v3::MissingPolicy::kAllowSyntheticDefaults;
     }
-    for (const auto& ov : overrides) out.cli_overrides.push_back(ov);
+    for (const auto& ov : overrides) {
+      const std::size_t eq = ov.find('=');
+      if (eq != std::string::npos && eq + 1U < ov.size()) {
+        out.cli_overrides.push_back(
+            ov.substr(0U, eq + 1U) + anchor_cli_path(ov.substr(eq + 1U)));
+      } else {
+        out.cli_overrides.push_back(ov);
+      }
+    }
 
     if (mount_rotation_opt != nullptr && mount_rotation_opt->count() > 0U &&
         mount_rotation_csv.empty()) {
@@ -1377,7 +1406,11 @@ int HandleExport(const std::string& input_path,
           track_col_tag = "tracks";
         }
       }
-      if (!track_col_tag.empty()) {
+      const bool can_bypass_compile =
+          (track_col_tag == "tracks.world") ||
+          (track_col_tag == "tracks" && !cond_flags.HasExplicitMountRotation() &&
+           !cond_flags.HasAnyOverride());
+      if (can_bypass_compile) {
         muon::io::EdmFileSource esrc(f);
         muon::edm::BatchSchema eschema;
         if (!esrc.DeclareOutputColumns(eschema, "edm_input", err) ||
@@ -1412,15 +1445,7 @@ int HandleExport(const std::string& input_path,
               receipt_json = pj["conditions_receipt"];
             }
           }
-          bool has_rot = false;
-          std::array<double, 3> cli_rot{0.0, 0.0, 0.0};
-          if (ParseMountRotationCsv(cond_flags.mount_rotation_csv, has_rot, cli_rot, err) &&
-              has_rot) {
-            resolved_mount_rot = cli_rot;
-            pose_source = "cli_mount_rotation";
-          } else if (track_col_tag == "tracks.world") {
-            pose_source = "station_extrinsics";
-          }
+          pose_source = (track_col_tag == "tracks.world") ? "station_extrinsics" : "identity";
           captured_meta = true;
         }
         handled_direct_edm = true;
@@ -1562,9 +1587,7 @@ int HandleExport(const std::string& input_path,
   const std::string coordinate_frame =
       (n_frame_world > 0U && n_frame_det == 0U)
           ? "site_world"
-          : ((n_frame_world > 0U && n_frame_det > 0U)
-                 ? "mixed"
-                 : ((pose_source != "identity") ? "site_world" : "detector"));
+          : ((n_frame_world > 0U && n_frame_det > 0U) ? "mixed" : "detector");
 
   const auto parent = std::filesystem::path(output_path).parent_path();
   if (!parent.empty()) {

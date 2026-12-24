@@ -115,6 +115,8 @@ int UsabilityRank(muon::qc::UsabilityStatus s) noexcept {
       return 2;
     case muon::qc::UsabilityStatus::kRejectUnusable:
       return 3;
+    case muon::qc::UsabilityStatus::kInconclusiveLowStats:
+      return 4;
   }
   return 4;
 }

@@ -274,7 +274,9 @@ void QcEngine::UpdateExposureEpochLocked(
 
 void QcEngine::Observe(const muon::edm::BatchFrame& frame) {
   std::lock_guard<std::mutex> lk(mu_);
-  std::int64_t t_min = static_cast<std::int64_t>(frame.timestamp_ns());
+  constexpr std::int64_t kUtcEpochFloorNs = 1000000000000000000LL;
+  const std::int64_t frame_ts = static_cast<std::int64_t>(frame.timestamp_ns());
+  std::int64_t t_min = frame_ts;
   std::int64_t t_max = t_min;
   if (events_slot_ != muon::edm::kInvalidSlotId && frame.SlotWritten(events_slot_)) {
     const auto& evs = frame.ConstColumn<muon::edm::EventHeader>(events_slot_);
@@ -282,8 +284,10 @@ void QcEngine::Observe(const muon::edm::BatchFrame& frame) {
     for (const auto& ev : evs.rows()) {
       if (ev.t0_ns > 0U) {
         const auto ts = static_cast<std::int64_t>(ev.t0_ns);
-        if (t_min == 0 || ts < t_min) t_min = ts;
-        if (ts > t_max) t_max = ts;
+        if (frame_ts == 0 || frame_ts < kUtcEpochFloorNs || ts >= kUtcEpochFloorNs) {
+          if (t_min == 0 || ts < t_min) t_min = ts;
+          if (ts > t_max) t_max = ts;
+        }
       }
     }
   }

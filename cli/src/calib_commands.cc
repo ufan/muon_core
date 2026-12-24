@@ -194,7 +194,7 @@ std::string FormatUtcRfc3339Z(std::int64_t utc_ns) {
           : std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
   std::tm utc_tm{};
   ::gmtime_r(&sec, &utc_tm);
-  char buf[32];
+  char buf[64];
   std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
                 utc_tm.tm_year + 1900, utc_tm.tm_mon + 1, utc_tm.tm_mday,
                 utc_tm.tm_hour, utc_tm.tm_min, utc_tm.tm_sec);

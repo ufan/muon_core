@@ -193,9 +193,16 @@ bool LoadOverrideDocument(std::string_view condition_type,
                           ConditionDocument& out,
                           std::string& error_out) {
   std::string trimmed(src);
-  while (!trimmed.empty() &&
-         (trimmed.front() == ' ' || trimmed.front() == '\t' || trimmed.front() == '\n')) {
-    trimmed.erase(trimmed.begin());
+  auto ltrim = [](std::string& s) {
+    while (!s.empty() &&
+           (s.front() == ' ' || s.front() == '\t' || s.front() == '\n' || s.front() == '\r')) {
+      s.erase(s.begin());
+    }
+  };
+  ltrim(trimmed);
+  if (trimmed.rfind("inline:", 0) == 0) {
+    trimmed.erase(0, 7);
+    ltrim(trimmed);
   }
   if (!trimmed.empty() && trimmed.front() == '{') {
     try {

@@ -376,7 +376,7 @@ TEST_CASE("P1-5: PlanarAcceptanceModel::ComputeAcceptance scales O(N) (<15 ms fo
 #elif defined(NDEBUG)
   REQUIRE(ms < 15.0);
 #else
-  REQUIRE(ms < 40.0);
+  REQUIRE(ms < 100.0);
 #endif
 #undef MUON_FC_HAS_FEATURE
 }

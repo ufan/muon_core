@@ -137,11 +137,12 @@ std::string ResolveConditionsArtifactPath(const std::string& base_dir,
     return {};
   }
   // Leave inline JSON override text untouched.
-  for (const char ch : raw) {
+  for (std::size_t i = 0U; i < raw.size(); ++i) {
+    const char ch = raw[i];
     if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
       continue;
     }
-    if (ch == '{') {
+    if (ch == '{' || raw.compare(i, 7U, "inline:") == 0) {
       return raw;
     }
     break;
@@ -242,7 +243,18 @@ void ResolveBindingPaths(const std::string& base_dir,
     const std::size_t eq = cli.find('=');
     if (eq != std::string::npos && eq + 1U < cli.size()) {
       const std::string key = cli.substr(0U, eq + 1U);
-      const std::string val = ResolveConditionsArtifactPath(base_dir, cli.substr(eq + 1U), false);
+      std::string raw_val = cli.substr(eq + 1U);
+      std::size_t pos = 0U;
+      while (pos < raw_val.size() &&
+             (raw_val[pos] == ' ' || raw_val[pos] == '\t' ||
+              raw_val[pos] == '\n' || raw_val[pos] == '\r')) {
+        ++pos;
+      }
+      const bool is_inline =
+          pos < raw_val.size() &&
+          (raw_val[pos] == '{' || raw_val.compare(pos, 7U, "inline:") == 0);
+      const std::string val =
+          is_inline ? raw_val : ResolveConditionsArtifactPath(base_dir, raw_val, false);
       cli = key + val;
     }
   }
@@ -1976,13 +1988,17 @@ bool CompiledPipeline::Run(std::string& error_out) {
             const auto ev_slot = impl_->schema.FindSlot("events");
             if (ev_slot != muon::edm::kInvalidSlotId && lease->SlotWritten(ev_slot)) {
               const auto& evs = lease->ConstColumn<muon::edm::EventHeader>(ev_slot);
-              std::int64_t tmin = static_cast<std::int64_t>(lease->timestamp_ns());
+              constexpr std::int64_t kUtcEpochFloorNs = 1000000000000000000LL;
+              const std::int64_t frame_ts = static_cast<std::int64_t>(lease->timestamp_ns());
+              std::int64_t tmin = frame_ts;
               std::int64_t tmax = tmin;
               for (const auto& ev : evs.rows()) {
                 if (ev.t0_ns > 0U) {
                   const auto ets = static_cast<std::int64_t>(ev.t0_ns);
-                  if (tmin == 0 || ets < tmin) tmin = ets;
-                  if (ets > tmax) tmax = ets;
+                  if (frame_ts == 0 || frame_ts < kUtcEpochFloorNs || ets >= kUtcEpochFloorNs) {
+                    if (tmin == 0 || ets < tmin) tmin = ets;
+                    if (ets > tmax) tmax = ets;
+                  }
                 }
               }
               impl_->UpdateEpochBoundsLocked(lease->exposure_epoch_idx(), tmin, tmax);
