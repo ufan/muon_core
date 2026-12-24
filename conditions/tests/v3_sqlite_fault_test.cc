@@ -1119,4 +1119,37 @@ TEST_CASE("Round 12 P1-1: AttachAndMergeBundle rejects cross-station, anti-rollb
     INFO("ignore_anti_rollback=true on missing bundle_meta err=" << err);
     REQUIRE(w->AttachAndMergeBundle(p_nobmeta_st1, err, true));
   }
+
+  // (i) Round 15 P1-3: Non-empty expected_channel_map_sha256 / expected_geometry_sha256 MUST
+  //     reject an unseeded main DB that lacks planar.channel_map / planar.geometry.
+  {
+    const std::string unseeded_db = (tmp.dir / "unseeded_main.db").string();
+    StationMetaRecord um{};
+    um.station_id = "ST-1";
+    um.db_instance_uuid = "st1-unseeded-uuid-0001";
+    um.created_utc_ns = 1000;
+    std::unique_ptr<SqliteConditionsStoreV3> uw;
+    REQUIRE(SqliteConditionsStoreV3::CreateEmptyWriter(unseeded_db, um, uw, err));
+    REQUIRE(uw->EnsureTypeRegistered(gas_codec->Traits(), gas_codec->Traits().schema_json, 0, err));
+
+    BundleMetaRecord bm_ch{};
+    bm_ch.bundle_seq = 1U;
+    bm_ch.target_station_id = "ST-1";
+    bm_ch.activation_policy = "auto";
+    bm_ch.expected_channel_map_sha256 =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const std::string p_un_ch =
+        make_bundle_file("unseeded_exp_ch.db", "ST-1", "st1-un-ch-uuid-0001", 28.0, bm_ch);
+    REQUIRE_FALSE(uw->AttachAndMergeBundle(p_un_ch, err));
+
+    BundleMetaRecord bm_geo{};
+    bm_geo.bundle_seq = 1U;
+    bm_geo.target_station_id = "ST-1";
+    bm_geo.activation_policy = "auto";
+    bm_geo.expected_geometry_sha256 =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const std::string p_un_geo =
+        make_bundle_file("unseeded_exp_geo.db", "ST-1", "st1-un-geo-uuid-0001", 29.0, bm_geo);
+    REQUIRE_FALSE(uw->AttachAndMergeBundle(p_un_geo, err));
+  }
 }

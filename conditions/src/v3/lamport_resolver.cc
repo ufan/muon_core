@@ -68,12 +68,6 @@ enum class TimelineFastMode : std::uint8_t {
   kBoundedWidth = 2,
 };
 
-struct ExcPrecKey {
-  std::uint64_t logical_seq{0U};
-  std::uint64_t origin_seq{0U};
-  std::uint32_t uuid_idx{0U};
-};
-
 struct TimelineIndexMeta {
   std::int64_t data_version{-1};
   int total_changes{-1};
@@ -83,11 +77,10 @@ struct TimelineIndexMeta {
   std::int64_t max_width_ns{0};
   std::vector<std::int64_t> exc_commits{};
 
-  // Exact O(log E) coordinate-compressed Segment Trees when exc_count > 64.
+  // Exact O(log E) coordinate-compressed Segment Trees when exc_count > kMaxInlineExc.
   bool use_segtree{false};
+  bool has_bounds_trees{false};
   std::vector<std::int64_t> seg_exc_commits{};
-  std::vector<std::string> uuid_table{};
-  std::vector<ExcPrecKey> exc_keys{};
   std::vector<std::int64_t> seg_coords{};
   std::vector<std::int32_t> seg_cover{};
   std::vector<std::int64_t> by_from_ns{};
@@ -647,16 +640,37 @@ struct ResolvedRaw {
       }
     }
     if (chosen_k < 0) {
-      // > 64 wide/open spans (or dense narrow bucket): use O(log E) coordinate-compressed
-      // Segment Trees while keeping SQLite narrow range scan at <= ~32 rows!
+      // > kMaxInlineExc wide/open spans: use O(log E) coordinate-compressed Segment Trees
+      // minimizing 4*est_range_rows + exc while keeping est_range_rows bounded so dense buckets
+      // don't needlessly degenerate into load_all.
       use_segtree = true;
       chosen_exc_count = meta.row_count;
+      double best_cost = std::numeric_limits<double>::infinity();
       for (int k = 61; k >= 0; --k) {
         const std::uint64_t exc = open_count + tail_above[static_cast<std::size_t>(k + 1)];
-        if (est_range_rows(k, exc) <= 32.0) {
-          chosen_k = k;
-          chosen_exc_count = exc;
-          break;
+        const double est = est_range_rows(k, exc);
+        if (est <= 256.0) {
+          const double cost = 4.0 * est + static_cast<double>(exc);
+          if (cost < best_cost) {
+            best_cost = cost;
+            chosen_k = k;
+            chosen_exc_count = exc;
+          }
+        }
+      }
+      if (chosen_k < 0) {
+        best_cost = std::numeric_limits<double>::infinity();
+        for (int k = 61; k >= 0; --k) {
+          const std::uint64_t exc = open_count + tail_above[static_cast<std::size_t>(k + 1)];
+          const double est = est_range_rows(k, exc);
+          if (est <= 1024.0) {
+            const double cost = 4.0 * est + static_cast<double>(exc);
+            if (cost < best_cost) {
+              best_cost = cost;
+              chosen_k = k;
+              chosen_exc_count = exc;
+            }
+          }
         }
       }
     }
@@ -818,9 +832,7 @@ struct ResolvedRaw {
       std::vector<LoadedSegRow> raw_rows;
       raw_rows.reserve(static_cast<std::size_t>(chosen_exc_count));
       meta.seg_exc_commits.reserve(static_cast<std::size_t>(chosen_exc_count));
-      meta.exc_keys.reserve(static_cast<std::size_t>(chosen_exc_count));
       meta.seg_coords.reserve(static_cast<std::size_t>(chosen_exc_count) * 2U);
-      std::unordered_map<std::string, std::uint32_t> uuid_intern;
 
       while (true) {
         const int rc = sqlite3_step(seg_stmt);
@@ -835,17 +847,8 @@ struct ResolvedRaw {
         const std::int64_t vt =
             has_vt ? static_cast<std::int64_t>(sqlite3_column_int64(seg_stmt, 2))
                    : kOpenEndedValidToNs;
-        const std::uint64_t lsq = static_cast<std::uint64_t>(sqlite3_column_int64(seg_stmt, 3));
-        const std::string uuid = ColText(seg_stmt, 4);
-        const std::uint64_t oseq = static_cast<std::uint64_t>(sqlite3_column_int64(seg_stmt, 5));
 
-        auto [uit, inserted] =
-            uuid_intern.emplace(uuid, static_cast<std::uint32_t>(meta.uuid_table.size()));
-        if (inserted) {
-          meta.uuid_table.push_back(uuid);
-        }
         meta.seg_exc_commits.push_back(csq);
-        meta.exc_keys.push_back(ExcPrecKey{lsq, oseq, uit->second});
         raw_rows.push_back(LoadedSegRow{vf, vt, has_vt});
         if (vt > vf) {
           meta.seg_coords.push_back(vf);
@@ -856,6 +859,8 @@ struct ResolvedRaw {
       std::sort(meta.seg_coords.begin(), meta.seg_coords.end());
       meta.seg_coords.erase(std::unique(meta.seg_coords.begin(), meta.seg_coords.end()),
                             meta.seg_coords.end());
+      meta.seg_coords.shrink_to_fit();
+      meta.seg_exc_commits.shrink_to_fit();
 
       const std::size_t n_exc = raw_rows.size();
       if (meta.seg_coords.size() >= 2U) {
@@ -884,8 +889,11 @@ struct ResolvedRaw {
         }
       }
 
-      // Build power-of-2 max-rank trees for exact O(log E) floor (valid_to_ns <= utc) and ceil (valid_from_ns > utc).
-      if (n_exc > 0U) {
+      // Build power-of-2 max-rank trees for exact O(log E) bounds tightening when n_exc <= 8192;
+      // above 8192 fall back to SQLite idx_cond_windows_to/from to stay well within <= 4 MiB VmRSS.
+      constexpr std::size_t kMaxBoundsTreeExc = 8192U;
+      if (n_exc > 0U && n_exc <= kMaxBoundsTreeExc) {
+        meta.has_bounds_trees = true;
         std::vector<std::pair<std::int64_t, std::int32_t>> tmp_from;
         tmp_from.reserve(n_exc);
         std::vector<std::pair<std::int64_t, std::int32_t>> tmp_to;
@@ -1268,35 +1276,33 @@ struct ResolvedRaw {
         }
       }
       if (best_exc_rank >= 0) {
-        const auto& ek = tl_meta->exc_keys[static_cast<std::size_t>(best_exc_rank)];
-        const std::string_view exc_uuid = tl_meta->uuid_table[ek.uuid_idx];
-        const bool exc_beats =
-            !found ||
-            std::tie(ek.logical_seq, exc_uuid, ek.origin_seq) >
-                std::tie(win.logical_seq, win.origin_db_uuid, win.origin_seq);
-        if (exc_beats) {
-          if (!ensure_by_commit()) return false;
-          const std::int64_t csq =
-              tl_meta->seg_exc_commits[static_cast<std::size_t>(best_exc_rank)];
-          ScopedStmtReset guard(cache.stmt_bw_by_commit.get());
-          if (sqlite3_bind_int64(cache.stmt_bw_by_commit.get(), 1, static_cast<sqlite3_int64>(csq)) !=
-                  SQLITE_OK ||
-              sqlite3_bind_int64(
-                  cache.stmt_bw_by_commit.get(), 2, static_cast<sqlite3_int64>(utc_ns)) !=
-                  SQLITE_OK) {
-            error_out = "failed binding segtree exception commit query";
-            return false;
-          }
-          const int rc = sqlite3_step(cache.stmt_bw_by_commit.get());
-          if (rc == SQLITE_ROW) {
+        if (!ensure_by_commit()) return false;
+        const std::int64_t csq =
+            tl_meta->seg_exc_commits[static_cast<std::size_t>(best_exc_rank)];
+        ScopedStmtReset guard(cache.stmt_bw_by_commit.get());
+        if (sqlite3_bind_int64(cache.stmt_bw_by_commit.get(), 1, static_cast<sqlite3_int64>(csq)) !=
+                SQLITE_OK ||
+            sqlite3_bind_int64(
+                cache.stmt_bw_by_commit.get(), 2, static_cast<sqlite3_int64>(utc_ns)) !=
+                SQLITE_OK) {
+          error_out = "failed binding segtree exception commit query";
+          return false;
+        }
+        const int rc = sqlite3_step(cache.stmt_bw_by_commit.get());
+        if (rc == SQLITE_ROW) {
+          const bool cand_rev = (sqlite3_column_int(cache.stmt_bw_by_commit.get(), 6) != 0);
+          EffectiveWindow cand = ReadWinnerRow(cache.stmt_bw_by_commit.get(), condition_type, timeline);
+          if (!found ||
+              std::tie(cand.logical_seq, cand.origin_db_uuid, cand.origin_seq) >
+                  std::tie(win.logical_seq, win.origin_db_uuid, win.origin_seq)) {
             found = true;
-            is_revert = (sqlite3_column_int(cache.stmt_bw_by_commit.get(), 6) != 0);
-            win = ReadWinnerRow(cache.stmt_bw_by_commit.get(), condition_type, timeline);
+            is_revert = cand_rev;
+            win = std::move(cand);
             win_exc_rank = best_exc_rank;
-          } else if (rc != SQLITE_DONE) {
-            error_out = std::string("segtree commit step failed: ") + sqlite3_errmsg(db);
-            return false;
           }
+        } else if (rc != SQLITE_DONE) {
+          error_out = std::string("segtree commit step failed: ") + sqlite3_errmsg(db);
+          return false;
         }
       }
     } else if (!tl_meta->exc_commits.empty()) {
@@ -1386,34 +1392,24 @@ struct ResolvedRaw {
               std::tie(tl_meta->max_logical_seq, tl_meta->max_origin_db_uuid,
                        tl_meta->max_origin_seq);
       if (!at_max) {
+        bool need_bounds_sql = !tl_meta->use_segtree;
         if (tl_meta->use_segtree) {
-          std::int32_t target_rank = 0;
-          if (win_exc_rank >= 0) {
-            target_rank = win_exc_rank + 1;
+          if (tl_meta->has_bounds_trees && win_exc_rank >= 0) {
+            const std::int32_t target_rank = win_exc_rank + 1;
+            if (static_cast<std::size_t>(target_rank) < tl_meta->seg_exc_commits.size()) {
+              seg_tighten_exc_bounds(target_rank);
+            }
+            need_bounds_sql =
+                (tl_meta->max_width_ns >= 0 && tl_meta->has_max_narrow_prec &&
+                 std::tie(win.logical_seq, win.origin_db_uuid, win.origin_seq) <
+                     std::tie(tl_meta->max_narrow_logical_seq, tl_meta->max_narrow_origin_db_uuid,
+                              tl_meta->max_narrow_origin_seq));
           } else {
-            const auto win_t =
-                std::tie(win.logical_seq, win.origin_db_uuid, win.origin_seq);
-            const auto it = std::upper_bound(
-                tl_meta->exc_keys.begin(), tl_meta->exc_keys.end(), win_t,
-                [&](const auto& lhs, const ExcPrecKey& rhs) {
-                  const std::string_view ru = tl_meta->uuid_table[rhs.uuid_idx];
-                  return lhs < std::tie(rhs.logical_seq, ru, rhs.origin_seq);
-                });
-            target_rank = static_cast<std::int32_t>(it - tl_meta->exc_keys.begin());
-          }
-          if (static_cast<std::size_t>(target_rank) < tl_meta->exc_keys.size()) {
-            seg_tighten_exc_bounds(target_rank);
+            need_bounds_sql = true;
           }
         }
 
-        const bool need_narrow_bounds =
-            !tl_meta->use_segtree ||
-            (tl_meta->max_width_ns >= 0 && tl_meta->has_max_narrow_prec &&
-             std::tie(win.logical_seq, win.origin_db_uuid, win.origin_seq) <
-                 std::tie(tl_meta->max_narrow_logical_seq, tl_meta->max_narrow_origin_db_uuid,
-                          tl_meta->max_narrow_origin_seq));
-
-        if (need_narrow_bounds) {
+        if (need_bounds_sql) {
           if (floor_ns < utc_ns) {
             sqlite3_stmt* bf_stmt = nullptr;
             if (cut_set.empty()) {
@@ -1545,7 +1541,7 @@ struct ResolvedRaw {
     }
 
     // Gap at utc_ns on bounded-width timeline: update floor/ceiling in O(log N) and fall through!
-    if (tl_meta->use_segtree) {
+    if (tl_meta->use_segtree && tl_meta->has_bounds_trees) {
       seg_tighten_exc_bounds(0);
       if (tl_meta->max_width_ns < 0) {
         return true;

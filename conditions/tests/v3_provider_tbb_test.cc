@@ -634,6 +634,8 @@ TEST_CASE("ConditionsProvider pre_iov_grace_s slice upper bound and LRU cache is
   REQUIRE(prov->AcquireSlice(kTPre, s_clamped, err, /*pre_iov_grace_s=*/60.0));
   REQUIRE(s_clamped != nullptr);
   REQUIRE(s_clamped->pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+  REQUIRE(s_clamped->receipt.pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+  REQUIRE_FALSE(s_clamped->receipt.reproducible_grade);
   REQUIRE(s_clamped->slice_to_ns <= kT0);
   REQUIRE_FALSE(s_clamped->Covers(kT0));
 
@@ -643,6 +645,7 @@ TEST_CASE("ConditionsProvider pre_iov_grace_s slice upper bound and LRU cache is
   REQUIRE(s_in_iov != nullptr);
   REQUIRE(s_in_iov->pre_iov_clamp_status == PreIovClampStatus::kNone);
   REQUIRE(s_in_iov->receipt.pre_iov_clamp_status == PreIovClampStatus::kNone);
+  REQUIRE(s_in_iov->receipt.reproducible_grade);
 
   // 3. Subsequent pre-IOV query at t=90s with pre_iov_grace_s=0.0 MUST fail fast despite cached entry!
   std::shared_ptr<const ConditionsSlice> s_zero_grace;
@@ -656,6 +659,7 @@ TEST_CASE("ConditionsProvider pre_iov_grace_s slice upper bound and LRU cache is
   std::shared_ptr<const ConditionsSlice> s_ok_grace;
   REQUIRE(prov->AcquireSlice(kTPre2, s_ok_grace, err, /*pre_iov_grace_s=*/10.0));
   REQUIRE(s_ok_grace->pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+  REQUIRE_FALSE(s_ok_grace->receipt.reproducible_grade);
 }
 
 TEST_CASE("Repeatable overlays and ExplainAt pre_iov_grace_s across Provider and Inspector",
@@ -3292,4 +3296,70 @@ TEST_CASE("S4 Round 11 P1: Unknown source_alias in defaults or bindings fails fa
   }
 
   fs::remove_all(tmp, ec);
+}
+
+TEST_CASE("S4 Round 15 P1-4: pre_iov_grace_s CLAMPED_FORWARD clears reproducible_grade in Pass 2",
+          "[v3][provider][s4_round15]") {
+  RegisterBuiltinConditionTypes();
+  const std::int64_t kT100 = 100LL * 1'000'000'000LL;
+  const std::int64_t kT90 = 90LL * 1'000'000'000LL;
+  const auto gas_codec = ConditionTypeRegistry::Instance().FindCodec(GasOperatingState::kTypeId);
+  REQUIRE(gas_codec != nullptr);
+
+  GasOperatingState g{};
+  g.box_temp_c = 25.0;
+  g.ambient_baro_kpa = 101.2;
+  g.chamber_mesh_hv_v = {530.0};
+  g.chamber_mesh_current_na = {10.0};
+  g.hv_state = "on";
+  ConditionDocument gas_doc;
+  std::string err;
+  REQUIRE(gas_codec->Decompile(&g, MakeMeta(), gas_doc, err));
+
+  // Base store has window at kT100 (and overlay is attached, forcing Pass 2) -> Pass 2 best_is_p1=true!
+  // Overlay-only test too -> Pass 2 best_is_p1=false!
+  {
+    auto base_k100 = std::make_shared<MockConditionsStore>();
+    base_k100->AddWindow(GasOperatingState::kTypeId, kTimelineReconciled, kT100, kOpenEndedValidToNs,
+                         std::nullopt, gas_doc);
+    auto ovl_empty = std::make_shared<MockConditionsStore>();
+
+    ConditionsBindingConfig cfg{};
+    cfg.spec.defaults.condition_set = kConditionSetLatestReconciled;
+    cfg.spec.defaults.missing_policy = MissingPolicy::kFailFastProduction;
+    cfg.spec.bindings[GasOperatingState::kTypeId] = ConditionsBindingRule{
+        GasOperatingState::kTypeId, "", "", "", "", std::nullopt, std::nullopt, true};
+
+    std::unique_ptr<ConditionsProvider> prov;
+    REQUIRE(ConditionsProvider::OpenFromStores(cfg, base_k100, ovl_empty, prov, err));
+
+    std::shared_ptr<const ConditionsSlice> slice;
+    REQUIRE(prov->AcquireSlice(kT90, slice, err, /*pre_iov_grace_s=*/20.0));
+    REQUIRE(slice != nullptr);
+    REQUIRE(slice->pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+    REQUIRE(slice->receipt.pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+    REQUIRE_FALSE(slice->receipt.reproducible_grade);
+  }
+
+  // Base store has NO window; overlay has window at kT100 -> Pass 2 resolves overlay under grace!
+  auto base_empty = std::make_shared<MockConditionsStore>();
+  auto ovl = std::make_shared<MockConditionsStore>();
+  ovl->AddWindow(GasOperatingState::kTypeId, kTimelineReconciled, kT100, kOpenEndedValidToNs,
+                 std::nullopt, gas_doc);
+
+  ConditionsBindingConfig cfg{};
+  cfg.spec.defaults.condition_set = kConditionSetLatestReconciled;
+  cfg.spec.defaults.missing_policy = MissingPolicy::kFailFastProduction;
+  cfg.spec.bindings[GasOperatingState::kTypeId] = ConditionsBindingRule{
+      GasOperatingState::kTypeId, "", "", "", "", std::nullopt, std::nullopt, true};
+
+  std::unique_ptr<ConditionsProvider> prov;
+  REQUIRE(ConditionsProvider::OpenFromStores(cfg, base_empty, ovl, prov, err));
+
+  std::shared_ptr<const ConditionsSlice> slice;
+  REQUIRE(prov->AcquireSlice(kT90, slice, err, /*pre_iov_grace_s=*/20.0));
+  REQUIRE(slice != nullptr);
+  REQUIRE(slice->pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+  REQUIRE(slice->receipt.pre_iov_clamp_status == PreIovClampStatus::kClampedForward);
+  REQUIRE_FALSE(slice->receipt.reproducible_grade);
 }

@@ -2282,7 +2282,7 @@ bool SqliteConditionsStoreV3::AttachAndMergeBundle(const std::string& bundle_db_
       if (!exp_ch_sha.empty()) {
         std::string cur_ch_sha;
         if (!current_main_online_sha("planar.channel_map", cur_ch_sha)) return false;
-        if (!cur_ch_sha.empty() && cur_ch_sha != exp_ch_sha) {
+        if (cur_ch_sha != exp_ch_sha) {
           error_out = "bundle expected_channel_map_sha256 mismatch: expected '" + exp_ch_sha +
                       "', main='" + cur_ch_sha + "'";
           return false;
@@ -2291,7 +2291,7 @@ bool SqliteConditionsStoreV3::AttachAndMergeBundle(const std::string& bundle_db_
       if (!exp_geo_sha.empty()) {
         std::string cur_geo_sha;
         if (!current_main_online_sha("planar.geometry", cur_geo_sha)) return false;
-        if (!cur_geo_sha.empty() && cur_geo_sha != exp_geo_sha) {
+        if (cur_geo_sha != exp_geo_sha) {
           error_out = "bundle expected_geometry_sha256 mismatch: expected '" + exp_geo_sha +
                       "', main='" + cur_geo_sha + "'";
           return false;

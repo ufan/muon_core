@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <list>
 #include <map>
@@ -675,7 +676,33 @@ bool ParseConditionsBindingTomlFile(const std::string& file_path,
     error_out = "failed reading binding TOML file: " + file_path;
     return false;
   }
-  return ParseConditionsBindingToml(oss.str(), out, error_out);
+  if (!ParseConditionsBindingToml(oss.str(), out, error_out)) {
+    return false;
+  }
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path base_dir = fs::path(file_path).parent_path();
+  if (!base_dir.empty()) {
+    auto resolve_rel = [&](std::string& p) {
+      if (p.empty() || p.front() == '{') return;
+      const fs::path fp(p);
+      if (!fp.is_relative()) return;
+      const fs::path cand = (base_dir / fp).lexically_normal();
+      if (fs::exists(cand, ec) || !fs::exists(fp, ec)) {
+        p = cand.string();
+      }
+    };
+    for (auto& kv : out.spec.sources) {
+      resolve_rel(kv.second.path);
+    }
+    for (auto& kv : out.spec.bindings) {
+      resolve_rel(kv.second.file);
+    }
+    for (auto& kv : out.spec.overrides) {
+      resolve_rel(kv.second);
+    }
+  }
+  return true;
 }
 
 struct ConditionsProvider::Impl {
@@ -1659,6 +1686,7 @@ struct ConditionsProvider::Impl {
           if (win.has_value()) {
             slice->pre_iov_clamp_status = PreIovClampStatus::kClampedForward;
             slice->receipt.pre_iov_clamp_status = PreIovClampStatus::kClampedForward;
+            slice->receipt.reproducible_grade = false;
             slice->slice_from_ns = std::max(slice->slice_from_ns, utc_ns);
             slice->slice_to_ns = std::min(slice->slice_to_ns, eff_from);
             max_clamped_target_from_ns = std::max(max_clamped_target_from_ns, eff_from);
@@ -1844,6 +1872,7 @@ struct ConditionsProvider::Impl {
           slice->SetSlotPayload(slot, std::move(r2));
           slice->pre_iov_clamp_status = PreIovClampStatus::kClampedForward;
           slice->receipt.pre_iov_clamp_status = PreIovClampStatus::kClampedForward;
+          slice->receipt.reproducible_grade = false;
           slice->slice_from_ns = std::max(slice->slice_from_ns, utc_ns);
           slice->slice_to_ns = std::min(slice->slice_to_ns, best_from_ns);
           max_clamped_target_from_ns = std::max(max_clamped_target_from_ns, best_from_ns);
@@ -1853,7 +1882,6 @@ struct ConditionsProvider::Impl {
           entry.payload_sha256s.push_back(best_win->payload_sha256);
           entry.active_window = std::move(best_win);
           if (!best_is_p1) {
-            slice->receipt.reproducible_grade = false;
             query_base_for_overridden();
           }
           slice->receipt.entries.push_back(std::move(entry));

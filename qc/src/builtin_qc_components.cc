@@ -2178,6 +2178,11 @@ class AngularExposureQc final : public IQcComponent {
     bool any_masked_view = false;
     if (has_acc_snap_) {
       for (const auto& vs : acc_snap_.view_states) {
+        if (eff_geom_) {
+          const auto* ch = eff_geom_->FindChamber(vs.chamber_id);
+          if (ch != nullptr && !ch->enabled) continue;
+        }
+        if (vs.view_efficiency <= 0.0) continue;
         if (vs.total_channels > 0U && vs.active_channels < vs.total_channels) {
           any_masked_view = true;
           break;
@@ -2431,7 +2436,7 @@ class DutCalibrationQc final : public IQcComponent {
     if (cl_tbl != nullptr) {
       for (const auto& c : cl_tbl->rows()) {
         for (auto& da : duts_) {
-          if (c.layer != da.layer) continue;
+          if (!da.active || c.layer != da.layer) continue;
           const int s = static_cast<int>(std::lround(c.centroid_strip));
           if (c.axis == 'X' && s >= 0 && static_cast<std::uint32_t>(s) < da.n_strips_x) {
             ++da.total_strip_x[static_cast<std::size_t>(s)];
@@ -2462,7 +2467,7 @@ class DutCalibrationQc final : public IQcComponent {
         if (roles_.IsDut(sp.layer)) {
           dut_sp_by_ev[sp.event_key].push_back(&sp);
           for (auto& da : duts_) {
-            if (da.layer == sp.layer) {
+            if (da.active && da.layer == sp.layer) {
               da.z_mm = sp.z_mm;
             }
           }
@@ -2489,6 +2494,7 @@ class DutCalibrationQc final : public IQcComponent {
       const auto cl_it = dut_cl_by_ev.find(tr.event_key);
 
       for (auto& da : duts_) {
+        if (!da.active) continue;
         const auto* ch = eff_geom_->FindChamber(da.layer);
         if (ch == nullptr) continue;
         const double dz = da.z_mm - tr.ref_z_mm;
@@ -2649,6 +2655,7 @@ class DutCalibrationQc final : public IQcComponent {
     std::vector<double> scratch;
 
     for (const auto& da : duts_) {
+      if (!da.active && da.fiducial_tracks == 0U) continue;
       DutCalibrationSummary s{};
       s.layer = static_cast<std::int32_t>(da.layer);
       s.variant_id = da.variant_id;
@@ -2817,6 +2824,9 @@ class DutCalibrationQc final : public IQcComponent {
     eff_geom_ = eg;
     if (!eff_geom_) return;
     n_tracker_layers_ = roles_.TrackerCount(eff_geom_.get());
+    for (auto& da : duts_) {
+      da.active = false;
+    }
     const auto dut_indices = roles_.DutChambers(eff_geom_.get());
     for (std::int32_t dl : dut_indices) {
       const auto* ch = eff_geom_->FindChamber(dl);
@@ -2840,8 +2850,18 @@ class DutCalibrationQc final : public IQcComponent {
         }
       }
       if (existing != nullptr) {
+        existing->active = ch->enabled;
         existing->variant_id = var_id;
         existing->z_mm = z_mm;
+        const bool box_changed =
+            std::fabs(existing->illum_box.min_x_mm - illum_box.min_x_mm) > 1e-6 ||
+            std::fabs(existing->illum_box.max_x_mm - illum_box.max_x_mm) > 1e-6 ||
+            std::fabs(existing->illum_box.min_y_mm - illum_box.min_y_mm) > 1e-6 ||
+            std::fabs(existing->illum_box.max_y_mm - illum_box.max_y_mm) > 1e-6;
+        if (box_changed) {
+          existing->grid_expected.fill(0U);
+          existing->grid_matched.fill(0U);
+        }
         existing->illum_box = illum_box;
         if (existing->n_strips_x != nx) {
           existing->n_strips_x = nx;
@@ -2855,9 +2875,10 @@ class DutCalibrationQc final : public IQcComponent {
           existing->hit_strip_y.resize(ny, 0U);
           existing->total_strip_y.resize(ny, 0U);
         }
-      } else {
+      } else if (ch->enabled) {
         DutAccum da{};
         da.layer = static_cast<std::int8_t>(dl);
+        da.active = true;
         da.n_strips_x = nx;
         da.n_strips_y = ny;
         da.variant_id = var_id;
@@ -2879,6 +2900,7 @@ class DutCalibrationQc final : public IQcComponent {
   static constexpr int kGridN = 8;
   struct DutAccum {
     std::int8_t layer{-1};
+    bool active{true};
     std::string variant_id{};
     double z_mm{0.0};
     std::uint32_t n_strips_x{256U};

@@ -403,11 +403,33 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       }
     }
     if (!base && !cfg.spec.defaults.source.empty()) {
-      const auto it = source_stores.find(cfg.spec.defaults.source);
-      if (it != source_stores.end()) base = it->second;
+      const auto sit = source_stores.find(cfg.spec.defaults.source);
+      if (sit != source_stores.end()) {
+        base = sit->second;
+      } else if (!insp_o->explain) {
+        const auto sdef = cfg.spec.sources.find(cfg.spec.defaults.source);
+        if (sdef != cfg.spec.sources.end() && sdef->second.kind == "file") {
+          std::cerr << "conditions inspect error: defaults.source '" << cfg.spec.defaults.source
+                    << "' cannot be a 'file' source\n";
+          std::exit(1);
+        }
+      }
     }
 
-    if (!insp_o->explain && base == nullptr && source_stores.empty()) {
+    std::map<std::string, std::string> file_overrides = cfg.spec.overrides;
+    for (const auto& kv : cfg.spec.bindings) {
+      if (!kv.second.file.empty()) {
+        file_overrides[kv.first] = kv.second.file;
+      } else if (!kv.second.source_alias.empty()) {
+        const auto sit = cfg.spec.sources.find(kv.second.source_alias);
+        if (sit != cfg.spec.sources.end() && sit->second.kind == "file") {
+          file_overrides[kv.first] = sit->second.path;
+        }
+      }
+    }
+
+    if (!insp_o->explain && base == nullptr && source_stores.empty() &&
+        file_overrides.empty()) {
       std::cerr << "conditions inspect requires --db or --bind with at least one source\n";
       std::exit(2);
     }
@@ -503,13 +525,21 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       std::vector<std::string> types = insp_o->types;
       if (types.empty()) {
         std::set<std::string> tset;
-        if (base) {
+        auto add_store_types = [&](const std::shared_ptr<const v3::IConditionsStore>& st) {
+          if (!st) return;
           std::vector<v3::ConditionTypeTraits> reg;
-          if (base->ListRegisteredTypes(reg, err)) {
+          if (st->ListRegisteredTypes(reg, err)) {
             for (const auto& t : reg) tset.insert(t.condition_type);
           }
+        };
+        add_store_types(base);
+        for (const auto& kv : source_stores) {
+          add_store_types(kv.second);
         }
         for (const auto& kv : cfg.spec.bindings) {
+          tset.insert(kv.first);
+        }
+        for (const auto& kv : file_overrides) {
           tset.insert(kv.first);
         }
         for (const auto& ovl : overlays) {
@@ -530,6 +560,41 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
 
       std::vector<v3::SwimlaneSeries> series;
       for (const auto& ctype : types) {
+        if (const auto fo = file_overrides.find(ctype); fo != file_overrides.end()) {
+          v3::ConditionDocument doc;
+          if (!v3::ParseConditionFile(fo->second, doc, err)) {
+            std::cerr << "conditions inspect --timeline file error for '" << ctype
+                      << "': " << err << "\n";
+            std::exit(1);
+          }
+          if (const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec(ctype)) {
+            if (!codec->Validate(doc, err)) {
+              std::cerr << "conditions inspect --timeline file validation failed for '" << ctype
+                        << "': " << err << "\n";
+              std::exit(1);
+            }
+          }
+          std::string sha;
+          if (!doc.ComputeParamsCanonicalSha256(sha, err)) {
+            std::cerr << "conditions inspect --timeline sha error for '" << ctype
+                      << "': " << err << "\n";
+            std::exit(1);
+          }
+          v3::SwimlaneSeries ss{};
+          ss.condition_type = ctype;
+          v3::SwimlaneSpan sp{};
+          sp.timeline = "ephemeral_override";
+          sp.valid_from_ns = from_ns;
+          sp.valid_to_ns = to_ns;
+          sp.payload_sha256 = std::move(sha);
+          sp.epoch_id = 0U;
+          sp.origin_label = "ephemeral_override";
+          sp.stale = false;
+          sp.coalesced_count = 1U;
+          ss.spans.push_back(std::move(sp));
+          series.push_back(std::move(ss));
+          continue;
+        }
         std::shared_ptr<const v3::IConditionsStore> target_store;
         if (!resolve_store_for_type(ctype, target_store)) {
           std::cerr << "conditions inspect --timeline error: " << err << "\n";

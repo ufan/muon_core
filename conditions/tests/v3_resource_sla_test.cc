@@ -379,7 +379,8 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
                                    bool add_overlaps_and_reverts,
                                    int wide_count = 10,
                                    int revert_count = 5,
-                                   int open_ended_count = 0) {
+                                   int open_ended_count = 0,
+                                   std::int64_t narrow_width_ns = 1000000LL) {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
@@ -444,7 +445,7 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
       std::int64_t seq = 1;
       for (int i = 1; i <= 100000; ++i) {
         const std::int64_t vf = static_cast<std::int64_t>(i) * 1000000LL;
-        const std::int64_t vt = static_cast<std::int64_t>(i + 1) * 1000000LL;
+        const std::int64_t vt = vf + narrow_width_ns;
         sqlite3_bind_text(ins, 1, meta.db_instance_uuid.c_str(), -1, SQLITE_STATIC);
         sqlite3_bind_int64(ins, 2, seq);
         sqlite3_bind_int64(ins, 3, seq);
@@ -555,43 +556,79 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
     REQUIRE(WEXITSTATUS(status) == 0);
   };
 
+  const std::string db_disjoint = (tmp.dir / "rec_disjoint_100k.db").string();
+  const std::string db_mixed = (tmp.dir / "rec_mixed_100k.db").string();
+  const std::string db_wide_gt256 = (tmp.dir / "rec_wide_gt256_100k.db").string();
+  const std::string db_open_gt256 = (tmp.dir / "rec_open_gt256_100k.db").string();
+  const std::string db_dense_gt256 = (tmp.dir / "rec_dense_gt256_100k.db").string();
+  build_reconciled_100k(db_disjoint, false);
+  build_reconciled_100k(db_mixed, true);
+  // Round 14 P1-2: > 256 wide/open spans (1000 wide spans + 10000 reverts; and 500 open-ended)
+  build_reconciled_100k(db_wide_gt256, true, 1000, 10000, 0);
+  build_reconciled_100k(db_open_gt256, true, 0, 100, 500);
+  // Round 15 P1-5: 20 ms-wide narrow spans (triggers est_range_rows > 32 -> load_all pre-fix)
+  build_reconciled_100k(db_dense_gt256, true, 1000, 10000, 0, 20000000LL);
+
+  std::cout << std::flush;
+  bool sla_ok = true;
   auto bench_db = [&](const std::string& db_path, const char* label) {
-    const std::size_t rss_before = ReadProcVmRssKb();
-    std::unique_ptr<SqliteConditionsStoreV3> ro;
-    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(db_path, ro, err, false));
-    {
-      std::optional<EffectiveWindow> ew;
-      REQUIRE(ro->Resolve("gas.operating_state", kConditionSetLatestReconciled, true,
-                          50000000000LL, ew, err));
-      REQUIRE(ew.has_value());
-    }
-    constexpr int kQueries = 1000;
-    std::vector<double> lat_us;
-    lat_us.reserve(kQueries);
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < kQueries; ++i) {
-      const std::int64_t q =
-          (static_cast<std::int64_t>((i * 7919) % 100000) + 1) * 1000000LL + 500LL;
-      std::optional<EffectiveWindow> ew;
-      const auto qt0 = std::chrono::steady_clock::now();
-      REQUIRE(ro->Resolve("gas.operating_state", kConditionSetLatestReconciled, true, q, ew, err));
-      const double q_us =
-          std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - qt0).count();
-      lat_us.push_back(q_us);
-      REQUIRE(ew.has_value());
-    }
-    const double avg_us =
-        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
-        static_cast<double>(kQueries);
-    std::sort(lat_us.begin(), lat_us.end());
-    const double p99_us = lat_us[static_cast<std::size_t>(kQueries * 99 / 100)];
-    const std::size_t rss_after = ReadProcVmRssKb();
-    const std::int64_t rss_delta =
-        (rss_after > rss_before) ? static_cast<std::int64_t>(rss_after - rss_before) : 0;
-    std::cout << "[SLA] " << label << " avg=" << avg_us << " us, p99=" << p99_us
-              << " us, rss_delta=" << rss_delta << " KiB\n";
-    INFO(label << " 100k-row avg=" << avg_us << " us, p99=" << p99_us
-               << " us, rss_delta_kb=" << rss_delta);
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+      // Warm up shared-library .text/.rodata pages on a throwaway connection before RSS baseline
+      {
+        std::string werr;
+        std::unique_ptr<SqliteConditionsStoreV3> warm_ro;
+        if (!SqliteConditionsStoreV3::OpenReadOnly(db_disjoint, warm_ro, werr, false)) ::_exit(21);
+        std::optional<EffectiveWindow> wew;
+        if (!warm_ro->Resolve("gas.operating_state", kConditionSetLatestReconciled, true,
+                              50000000000LL, wew, werr)) {
+          ::_exit(22);
+        }
+        warm_ro->Close();
+      }
+      const std::size_t rss_before = ReadProcVmRssKb();
+      std::string berr;
+      std::unique_ptr<SqliteConditionsStoreV3> ro;
+      if (!SqliteConditionsStoreV3::OpenReadOnly(db_path, ro, berr, false)) ::_exit(23);
+      {
+        std::optional<EffectiveWindow> ew;
+        if (!ro->Resolve("gas.operating_state", kConditionSetLatestReconciled, true,
+                         50000000000LL, ew, berr) ||
+            !ew.has_value()) {
+          ::_exit(24);
+        }
+      }
+      constexpr int kQueries = 1000;
+      std::vector<double> lat_us;
+      lat_us.reserve(kQueries);
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < kQueries; ++i) {
+        const std::int64_t q =
+            (static_cast<std::int64_t>((i * 7919) % 100000) + 1) * 1000000LL + 500LL;
+        std::optional<EffectiveWindow> ew;
+        const auto qt0 = std::chrono::steady_clock::now();
+        if (!ro->Resolve("gas.operating_state", kConditionSetLatestReconciled, true, q, ew, berr) ||
+            !ew.has_value()) {
+          ::_exit(25);
+        }
+        const double q_us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - qt0)
+                .count();
+        lat_us.push_back(q_us);
+      }
+      const double avg_us =
+          std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+          static_cast<double>(kQueries);
+      std::sort(lat_us.begin(), lat_us.end());
+      const double p99_us = lat_us[static_cast<std::size_t>(kQueries * 99 / 100)];
+      const std::size_t rss_after = ReadProcVmRssKb();
+      const std::int64_t rss_delta =
+          (rss_after > rss_before) ? static_cast<std::int64_t>(rss_after - rss_before) : 0;
+      std::cout << "[SLA] " << label << " avg=" << avg_us << " us, p99=" << p99_us
+                << " us, rss_delta=" << rss_delta << " KiB\n"
+                << std::flush;
+      ro->Close();
 #if defined(__has_feature)
 #define MUON_R9_HAS_FEATURE(x) __has_feature(x)
 #else
@@ -599,39 +636,31 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
 #endif
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
     !MUON_R9_HAS_FEATURE(address_sanitizer) && !MUON_R9_HAS_FEATURE(thread_sanitizer)
-    REQUIRE(avg_us < 1000.0);
-    REQUIRE(p99_us < 1000.0);
-    REQUIRE(rss_delta <= 4096);
+      if (!(avg_us < 1000.0 && p99_us < 1000.0 && rss_delta <= 4096)) {
+        std::cerr << "[SLA FAIL] " << label << " avg=" << avg_us << " p99=" << p99_us
+                  << " rss_delta=" << rss_delta << "\n"
+                  << std::flush;
+        ::_exit(26);
+      }
 #else
-    REQUIRE(avg_us < 3000.0);
+      if (!(avg_us < 3000.0)) {
+        std::cerr << "[SLA FAIL] " << label << " avg=" << avg_us << "\n" << std::flush;
+        ::_exit(27);
+      }
 #endif
 #undef MUON_R9_HAS_FEATURE
-    ro->Close();
+      ::_exit(0);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    INFO(label << " child status=" << status);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) sla_ok = false;
   };
-
-  const std::string db_disjoint = (tmp.dir / "rec_disjoint_100k.db").string();
-  const std::string db_mixed = (tmp.dir / "rec_mixed_100k.db").string();
-  const std::string db_wide_gt256 = (tmp.dir / "rec_wide_gt256_100k.db").string();
-  const std::string db_open_gt256 = (tmp.dir / "rec_open_gt256_100k.db").string();
-  build_reconciled_100k(db_disjoint, false);
-  build_reconciled_100k(db_mixed, true);
-  // Round 14 P1-2: > 256 wide/open spans (1000 wide spans + 10000 reverts; and 500 open-ended)
-  build_reconciled_100k(db_wide_gt256, true, 1000, 10000, 0);
-  build_reconciled_100k(db_open_gt256, true, 0, 100, 500);
-
-  // Warm up shared-library demand-paged .text/.rodata pages (~2.5 MiB in Debug builds)
-  // so VmRSS delta measures the 100k-row store + cache=-2048 footprint identically when filtered.
-  {
-    std::unique_ptr<SqliteConditionsStoreV3> warm_ro;
-    REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(db_disjoint, warm_ro, err, false));
-    std::optional<EffectiveWindow> ew;
-    REQUIRE(warm_ro->Resolve("gas.operating_state", kConditionSetLatestReconciled, true,
-                               50000000000LL, ew, err));
-    warm_ro->Close();
-  }
 
   bench_db(db_disjoint, "disjoint");
   bench_db(db_mixed, "mixed_overlaps_reverts");
   bench_db(db_wide_gt256, "mixed_wide_gt256");
   bench_db(db_open_gt256, "mixed_open_gt256");
+  bench_db(db_dense_gt256, "mixed_dense_gt256");
+  REQUIRE(sla_ok);
 }

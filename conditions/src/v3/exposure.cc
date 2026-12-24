@@ -269,10 +269,15 @@ double PlanarAcceptanceModel::EvaluateRayAcceptance(
   const auto* gctx = static_cast<const PlanarAcceptanceGeomContext*>(state.geometry_context.get());
   if (gctx != nullptr && gctx->views.size() == state.view_states.size()) {
     double acc = 1.0;
+    bool any_enabled = false;
     for (std::size_t i = 0; i < state.view_states.size(); ++i) {
       const auto& vs = state.view_states[i];
       const auto& vg = gctx->views[i];
-      if (!vg.enabled || vs.total_channels == 0U || vs.active_channels == 0U ||
+      if (!vg.enabled) {
+        continue;
+      }
+      any_enabled = true;
+      if (vs.total_channels == 0U || vs.active_channels == 0U ||
           vs.view_efficiency <= 0.0 || vg.pitch_mm <= 0.0) {
         return 0.0;
       }
@@ -310,7 +315,7 @@ double PlanarAcceptanceModel::EvaluateRayAcceptance(
       }
       acc *= std::clamp(vs.view_efficiency, 0.0, 1.0);
     }
-    return std::clamp(acc, 0.0, 1.0);
+    return any_enabled ? std::clamp(acc, 0.0, 1.0) : 0.0;
   }
 
   double acc = 1.0;

@@ -1580,6 +1580,212 @@ int main() {
                " vs direct=" + std::to_string(rep_dir.angular_tvd_vs_cos2));
   }
 
+  // 14. Round 15 P1-1 & P1-2:
+  //     (a) PlanarAcceptanceModel::EvaluateRayAcceptance & AngularExposureQc skip disabled chambers
+  //         rather than zeroing acceptance across the whole detector.
+  //     (b) DutCalibrationQc stops accumulating a DUT disabled mid-run and resets 2D spatial grids
+  //         when illum_box changes.
+  {
+    std::string err;
+
+    // (a) Disabled DUT chamber must NOT zero acceptance or mask a 75-deg spike in AngularExposureQc
+    auto geom_dis = MakeEffGeom({
+        {0, 0.0, 1.6, 256U, true},
+        {1, 150.0, 1.6, 256U, true},
+        {2, 300.0, 1.6, 256U, true},
+        {3, -174.3, 1.6, 256U, false},
+    });
+    auto s_dis = MakeSlice(geom_dis, {0.0, 0.0, 0.0}, false, nullptr, "r15_dis_dut");
+    {
+      v3::PlanarAcceptanceModel acc_model;
+      v3::AcceptanceSnapshot snap;
+      Expect(acc_model.ComputeAcceptance(*s_dis, snap, err), err);
+      const double ray_acc = acc_model.EvaluateRayAcceptance(snap, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+      Expect(ray_acc > 0.0,
+             "R15 P1-1: PlanarAcceptanceModel must skip disabled chamber instead of returning 0.0");
+    }
+    {
+      auto f_spike = std::make_unique<BatchFrame>(schema);
+      f_spike->set_timestamp_ns(40'000'000'000ULL);
+      f_spike->SetConditionsSliceOpaque(s_dis);
+      auto& evs = f_spike->MutableColumn<EventHeader>(schema.FindSlot("events"));
+      auto& trs = f_spike->MutableColumn<Track>(schema.FindSlot("tracks"));
+      for (std::size_t i = 0U; i < 250U; ++i) {
+        EventHeader eh{};
+        eh.event_key = 9000ULL + i;
+        eh.t0_ns = 40'000'000'000ULL + i * 1000ULL;
+        evs.push_back(eh);
+        Track tr{};
+        tr.event_key = eh.event_key;
+        tr.frame_id = kTrackFrameDetector;
+        tr.x0_mm = 0.0;
+        tr.y0_mm = 0.0;
+        tr.kx = 3.7320508;  // tan(75 deg)
+        tr.ky = 0.0;
+        tr.n_layers_x = 3U;
+        tr.n_layers_y = 3U;
+        tr.ndf = 2U;
+        tr.chi2 = 1.0;
+        trs.push_back(tr);
+      }
+      f_spike->MarkSlotWritten(schema.FindSlot("events"));
+      f_spike->MarkSlotWritten(schema.FindSlot("tracks"));
+
+      QcProfile pang{};
+      pang.enabled_components = {"angular_exposure_qc"};
+      pang.enable_angular_tvd_check = true;
+      pang.min_tracks_qc = 10U;
+      QcEngine eng_spike;
+      muon::pipeline::ConditionsBundle cb_spike{};
+      cb_spike.initial_slice = s_dis;
+      Expect(eng_spike.Configure(pang, cb_spike, schema, err), err);
+      eng_spike.Observe(*f_spike);
+      const auto rep_spike = eng_spike.BuildReport();
+      Expect(rep_spike.angular_tvd_vs_cos2 > 0.5 && !rep_spike.overall_pass,
+             "R15 P1-1: AngularExposureQc must detect 75-deg spike when a spare/DUT chamber is disabled, tvd=" +
+                 std::to_string(rep_spike.angular_tvd_vs_cos2));
+    }
+
+    // Helper for point-targeted DutCalibrationQc frames
+    auto make_point_dut_frame = [&](const std::shared_ptr<v3::ConditionsSlice>& sl,
+                                    std::uint64_t ts_ns,
+                                    std::size_t n_ev,
+                                    double px_mm,
+                                    double py_mm,
+                                    bool include_dut_hits) {
+      auto frame = std::make_unique<BatchFrame>(schema);
+      frame->set_timestamp_ns(ts_ns);
+      frame->SetConditionsSliceOpaque(sl);
+      auto& evs = frame->MutableColumn<EventHeader>(schema.FindSlot("events"));
+      auto& cls = frame->MutableColumn<Cluster1D>(schema.FindSlot("clusters"));
+      auto& sps = frame->MutableColumn<SpacePoint>(schema.FindSlot("spacepoints"));
+      auto& trs = frame->MutableColumn<Track>(schema.FindSlot("tracks"));
+      for (std::size_t i = 0U; i < n_ev; ++i) {
+        EventHeader eh{};
+        eh.event_key = ts_ns + i;
+        eh.t0_ns = ts_ns + i * 1000ULL;
+        evs.push_back(eh);
+        const int max_l = include_dut_hits ? 4 : 3;
+        for (int l = 0; l < max_l; ++l) {
+          const double z = (l == 3) ? -174.3 : ((l - 1) * 70.0);
+          Cluster1D cx{};
+          cx.event_key = eh.event_key;
+          cx.layer = static_cast<std::int8_t>(l);
+          cx.axis = 'X';
+          cx.pos_local_mm = static_cast<float>(px_mm);
+          cx.strip_count = 2U;
+          cx.hit_count = 2U;
+          cx.total_charge_fc = 55.0f;
+          cls.push_back(cx);
+          Cluster1D cy = cx;
+          cy.axis = 'Y';
+          cy.pos_local_mm = static_cast<float>(py_mm);
+          cls.push_back(cy);
+
+          SpacePoint sp{};
+          sp.event_key = eh.event_key;
+          sp.layer = static_cast<std::int8_t>(l);
+          sp.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
+          sp.x_mm = px_mm;
+          sp.y_mm = py_mm;
+          sp.z_mm = z;
+          sp.cov_xx = 0.04f;
+          sp.cov_yy = 0.04f;
+          sp.x_charge_fc = 55.0f;
+          sp.y_charge_fc = 55.0f;
+          sps.push_back(sp);
+        }
+        Track tr{};
+        tr.event_key = eh.event_key;
+        tr.frame_id = kTrackFrameDetector;
+        tr.x0_mm = px_mm;
+        tr.y0_mm = py_mm;
+        tr.kx = 0.0;
+        tr.ky = 0.0;
+        tr.n_layers_x = 3U;
+        tr.n_layers_y = 3U;
+        tr.ndf = 2U;
+        tr.chi2 = 1.0;
+        trs.push_back(tr);
+      }
+      frame->MarkSlotWritten(schema.FindSlot("events"));
+      frame->MarkSlotWritten(schema.FindSlot("clusters"));
+      frame->MarkSlotWritten(schema.FindSlot("spacepoints"));
+      frame->MarkSlotWritten(schema.FindSlot("tracks"));
+      return frame;
+    };
+
+    // (b) DutCalibrationQc stops accumulating a DUT disabled mid-run
+    {
+      auto g_on = MakeEffGeom({
+          {0, -70.0, 0.4, 384U, true},
+          {1, 0.0, 0.4, 384U, true},
+          {2, 70.0, 0.4, 384U, true},
+          {3, -174.3, 1.6, 256U, true},
+      });
+      auto g_off = MakeEffGeom({
+          {0, -70.0, 0.4, 384U, true},
+          {1, 0.0, 0.4, 384U, true},
+          {2, 70.0, 0.4, 384U, true},
+          {3, -174.3, 1.6, 256U, false},
+      });
+      auto s_on = MakeSlice(g_on, {0.0, 0.0, 0.0}, false, nullptr, "r15_dut_on");
+      auto s_off = MakeSlice(g_off, {0.0, 0.0, 0.0}, false, nullptr, "r15_dut_off");
+
+      muon::pipeline::ConditionsBundle cb_dis{};
+      cb_dis.tuning.dut_chambers = {3};
+      cb_dis.initial_slice = s_on;
+      QcProfile pdut{};
+      pdut.enabled_components = {"dut_calibration_qc"};
+      QcEngine eng_dis;
+      Expect(eng_dis.Configure(pdut, cb_dis, schema, err), err);
+      eng_dis.Observe(*make_point_dut_frame(s_on, 50'000'000'000ULL, 20U, 0.0, 0.0, true));
+      eng_dis.Observe(*make_point_dut_frame(s_off, 60'000'000'000ULL, 20U, 0.0, 0.0, false));
+      const auto rep_dis = eng_dis.BuildReport();
+      Expect(rep_dis.dut_calibrations.size() == 1U &&
+                 rep_dis.dut_calibrations[0].fiducial_tracks == 20U &&
+                 rep_dis.dut_calibrations[0].eff_2d >= 0.99,
+             "R15 P1-2a: disabled mid-run DUT must stop accumulating fiducial_tracks (expected 20, eff 1.0), got fid=" +
+                 std::to_string(rep_dis.dut_calibrations.empty() ? 0U : rep_dis.dut_calibrations[0].fiducial_tracks) +
+                 " eff=" + std::to_string(rep_dis.dut_calibrations.empty() ? 0.0 : rep_dis.dut_calibrations[0].eff_2d));
+    }
+
+    // (c) DutCalibrationQc resets 2D spatial grids when illum_box changes mid-run
+    {
+      auto g_wide = MakeEffGeom({
+          {0, -70.0, 1.6, 256U, true},
+          {1, 0.0, 1.6, 256U, true},
+          {2, 70.0, 1.6, 256U, true},
+          {3, -174.3, 1.6, 256U, true},
+      });
+      auto g_narrow = MakeEffGeom({
+          {0, -70.0, 0.4, 256U, true},
+          {1, 0.0, 0.4, 256U, true},
+          {2, 70.0, 0.4, 256U, true},
+          {3, -174.3, 1.6, 256U, true},
+      });
+      auto s_wide = MakeSlice(g_wide, {0.0, 0.0, 0.0}, false, nullptr, "r15_wide");
+      auto s_narrow = MakeSlice(g_narrow, {0.0, 0.0, 0.0}, false, nullptr, "r15_narrow");
+
+      muon::pipeline::ConditionsBundle cb_box{};
+      cb_box.tuning.dut_chambers = {3};
+      cb_box.initial_slice = s_wide;
+      QcProfile pdut{};
+      pdut.enabled_components = {"dut_calibration_qc"};
+      QcEngine eng_box;
+      Expect(eng_box.Configure(pdut, cb_box, schema, err), err);
+      // Cell (7,7) in [-200.8, 200.8]: 15 unmatched tracks
+      eng_box.Observe(*make_point_dut_frame(s_wide, 70'000'000'000ULL, 15U, 180.0, 180.0, false));
+      // Epoch 2 resizes illum_box to [-47.2, 47.2]; cell (7,7) receives 15 matched tracks
+      eng_box.Observe(*make_point_dut_frame(s_narrow, 80'000'000'000ULL, 15U, 44.0, 44.0, true));
+      const auto rep_box = eng_box.BuildReport();
+      Expect(rep_box.dut_calibrations.size() == 1U &&
+                 std::fabs(rep_box.dut_calibrations[0].uniformity_2d_min_cell_eff - 1.0) < 1e-9,
+             "R15 P1-2b: resized illum_box must reset spatial grids (expected min_cell_eff=1.0), got " +
+                 std::to_string(rep_box.dut_calibrations.empty() ? 0.0 : rep_box.dut_calibrations[0].uniformity_2d_min_cell_eff));
+    }
+  }
+
   if (g_failures > 0) {
     std::cerr << g_failures << " test failure(s)\n";
     return EXIT_FAILURE;

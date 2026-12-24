@@ -895,6 +895,96 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       }
     }
     REQUIRE(exp_saw_ctx_aux);
+
+    // 12. Round 15 P2-1: `conditions inspect --bind` supports `file` sources, per-binding `file = ...`
+    //     overrides under `--timeline`, and relative paths resolved against `--bind` TOML parent dir.
+    const fs::path p21_dir = fs::path(scratch) / "p21_rel_dir";
+    std::error_code p21_ec;
+    fs::create_directories(p21_dir, p21_ec);
+    const std::string p21_gas_file = (p21_dir / "gas_ovr.cond.toml").string();
+    const std::string p21_ctx_file = (p21_dir / "ctx_ovr.cond.toml").string();
+    {
+      v3::GasOperatingState govr{};
+      govr.box_temp_c = 44.5;
+      govr.ambient_baro_kpa = 101.2;
+      govr.chamber_mesh_hv_v = {530.0};
+      govr.chamber_mesh_current_na = {10.0};
+      govr.hv_state = "on";
+      v3::ConditionDocument gdoc;
+      REQUIRE(gas_codec->Decompile(&govr, m, gdoc, err));
+      std::string toml_out;
+      REQUIRE(v3::FormatCondToml(gdoc, toml_out, err));
+      std::ofstream gf(p21_gas_file);
+      gf << toml_out;
+
+      const auto ctx_codec =
+          v3::ConditionTypeRegistry::Instance().FindCodec(v3::StationContext::kTypeId);
+      REQUIRE(ctx_codec != nullptr);
+      v3::StationContext covr{};
+      covr.noise_level = "quiet";
+      covr.motion_state = "stationary";
+      covr.regime_label = "P21_FILE_RULE";
+      covr.origin_tier = "commissioned_default";
+      v3::ConditionDocument cdoc;
+      REQUIRE(ctx_codec->Decompile(&covr, m, cdoc, err));
+      REQUIRE(v3::FormatCondToml(cdoc, toml_out, err));
+      std::ofstream cf(p21_ctx_file);
+      cf << toml_out;
+    }
+    fs::copy_file(r11_db, p21_dir / "local_base.cond.db", fs::copy_options::overwrite_existing, p21_ec);
+    const std::string bind_p21 = (p21_dir / "bind_p21.toml").string();
+    {
+      std::ofstream bf(bind_p21);
+      bf << "[conditions.sources.base]\ndb = \"local_base.cond.db\"\n"
+         << "[conditions.sources.gas_file]\nfile = \"gas_ovr.cond.toml\"\n"
+         << "[conditions.defaults]\nsource = \"base\"\nset = \"LIVE_ONLINE\"\n"
+         << "[conditions.bindings.\"gas.operating_state\"]\n"
+         << "source = \"gas_file\"\n"
+         << "[conditions.bindings.\"station.context\"]\n"
+         << "file = \"ctx_ovr.cond.toml\"\n";
+    }
+
+    std::string out_p21_exp;
+    const int rc_p21_exp = run_cmd(std::string(MUON_PIPE_BIN) + " conditions inspect --bind \"" +
+                                       bind_p21 + "\" --explain --at-utc 1000000000",
+                                   out_p21_exp);
+    INFO("r15 p21 --explain stdout:\n" << out_p21_exp);
+    REQUIRE(rc_p21_exp == 0);
+    const auto j_p21_exp = nlohmann::json::parse(out_p21_exp);
+    bool exp_gas_file = false;
+    bool exp_ctx_file = false;
+    for (const auto& e : j_p21_exp["entries"]) {
+      if (e["condition_type"] == "gas.operating_state" && e["authority_status"] == "EPHEMERAL_OVERRIDE") {
+        exp_gas_file = true;
+      }
+      if (e["condition_type"] == "station.context" && e["authority_status"] == "EPHEMERAL_OVERRIDE") {
+        exp_ctx_file = true;
+      }
+    }
+    REQUIRE(exp_gas_file);
+    REQUIRE(exp_ctx_file);
+
+    std::string out_p21_tl;
+    const int rc_p21_tl = run_cmd(std::string(MUON_PIPE_BIN) + " conditions inspect --bind \"" +
+                                      bind_p21 + "\" --timeline --from-utc 0 --to-utc 2000000000",
+                                  out_p21_tl);
+    INFO("r15 p21 --timeline stdout:\n" << out_p21_tl);
+    REQUIRE(rc_p21_tl == 0);
+    const auto j_p21_tl = nlohmann::json::parse(out_p21_tl);
+    bool tl_gas_file = false;
+    bool tl_ctx_file = false;
+    for (const auto& s : j_p21_tl["series"]) {
+      if (s["condition_type"] == "gas.operating_state" && !s["spans"].empty() &&
+          s["spans"][0]["timeline"] == "ephemeral_override") {
+        tl_gas_file = true;
+      }
+      if (s["condition_type"] == "station.context" && !s["spans"].empty() &&
+          s["spans"][0]["timeline"] == "ephemeral_override") {
+        tl_ctx_file = true;
+      }
+    }
+    REQUIRE(tl_gas_file);
+    REQUIRE(tl_ctx_file);
   }
 
   std::error_code ec;
