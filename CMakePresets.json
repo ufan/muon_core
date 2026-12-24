@@ -44,6 +44,28 @@
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
       }
+    },
+    {
+      "name": "cross",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cross",
+      "toolchainFile": "${sourceDir}/../platform/cmake/toolchains/target-cross.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_INSTALL_PREFIX": "/usr",
+        "CMAKE_INSTALL_LIBDIR": "lib",
+        "BUILD_TESTING": "OFF"
+      }
+    },
+    {
+      "name": "cross-test",
+      "inherits": "cross",
+      "binaryDir": "${sourceDir}/build/cross-test",
+      "cacheVariables": {
+        "BUILD_TESTING": "ON",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g"
+      }
     }
   ],
   "buildPresets": [
@@ -62,6 +84,14 @@
     {
       "name": "tsan",
       "configurePreset": "tsan"
+    },
+    {
+      "name": "cross",
+      "configurePreset": "cross"
+    },
+    {
+      "name": "cross-test",
+      "configurePreset": "cross-test"
     }
   ],
   "testPresets": [
