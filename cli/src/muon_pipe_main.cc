@@ -1536,34 +1536,6 @@ int HandleExport(const std::string& input_path,
             std::cerr << "export conditions error: " << err << "\n";
             return 1;
           }
-          if (!cfg.base_dir.empty()) {
-            const std::filesystem::path bd(cfg.base_dir);
-            auto resolve_toml_rel = [&](std::string& p, bool is_pkg) {
-              if (p.empty() || p.front() == '{' || p.rfind("inline:", 0) == 0) return;
-              const std::filesystem::path fp(p);
-              if (!fp.is_relative()) return;
-              if (is_pkg) {
-                const bool is_bare =
-                    p != "." && p != ".." && p.find('/') == std::string::npos &&
-                    p.find('\\') == std::string::npos;
-                std::error_code ec;
-                const auto cand = (bd / fp).lexically_normal();
-                if (!is_bare || std::filesystem::exists(cand / "condition_package.toml", ec)) {
-                  p = cand.string();
-                }
-              } else {
-                p = (bd / fp).lexically_normal().string();
-              }
-            };
-            if (bind.db_path.has_value()) resolve_toml_rel(*bind.db_path, false);
-            if (bind.package_dir.has_value()) resolve_toml_rel(*bind.package_dir, true);
-            for (auto& ov : bind.candidate_overlay_paths) resolve_toml_rel(ov, false);
-            for (auto& kv : bind.spec.sources) {
-              resolve_toml_rel(kv.second.path, kv.second.kind == "package");
-            }
-            for (auto& kv : bind.spec.bindings) resolve_toml_rel(kv.second.file, false);
-            for (auto& kv : bind.spec.overrides) resolve_toml_rel(kv.second, false);
-          }
 
           std::unique_ptr<v3::ConditionsProvider> prov;
           if (!v3::ConditionsProvider::Open(bind, prov, err)) {

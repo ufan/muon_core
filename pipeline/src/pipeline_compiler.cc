@@ -51,22 +51,22 @@ std::string ResolveConfigPath(const std::string& base_dir, const std::string& ra
   if (!base_dir.empty()) {
     const fs::path candidate = fs::path(base_dir) / p;
     if (fs::exists(candidate)) {
-      return candidate.lexically_normal().string();
+      return fs::absolute(candidate).lexically_normal().string();
     }
     fs::path cur(base_dir);
     for (int depth = 0; depth < 5 && cur.has_parent_path(); ++depth) {
       cur = cur.parent_path();
       const fs::path up = cur / p;
       if (fs::exists(up)) {
-        return up.lexically_normal().string();
+        return fs::absolute(up).lexically_normal().string();
       }
     }
   }
   if (fs::exists(p)) {
-    return p.lexically_normal().string();
+    return fs::absolute(p).lexically_normal().string();
   }
   if (!base_dir.empty()) {
-    return (fs::path(base_dir) / p).lexically_normal().string();
+    return (fs::absolute(fs::path(base_dir)) / p).lexically_normal().string();
   }
   return raw_path;
 }
@@ -164,7 +164,7 @@ std::string ResolveConditionsArtifactPath(const std::string& base_dir,
     const fs::path bd(base_dir);
     for (const fs::path& cand : {bd / p, bd / "conditions" / p}) {
       if (matches(cand)) {
-        return cand.lexically_normal().string();
+        return fs::absolute(cand).lexically_normal().string();
       }
     }
     if (is_package_dir) {
@@ -174,7 +174,7 @@ std::string ResolveConditionsArtifactPath(const std::string& base_dir,
         for (const fs::path& cand :
              {cur / p, cur / "conditions" / p, cur / "configs" / "conditions" / p}) {
           if (matches(cand)) {
-            return cand.lexically_normal().string();
+            return fs::absolute(cand).lexically_normal().string();
           }
         }
       }
@@ -185,7 +185,7 @@ std::string ResolveConditionsArtifactPath(const std::string& base_dir,
       env_cond != nullptr && env_cond[0] != '\0') {
     const fs::path env_cand = fs::path(env_cond) / p;
     if (matches(env_cand)) {
-      return env_cand.lexically_normal().string();
+      return fs::absolute(env_cand).lexically_normal().string();
     }
   }
 
@@ -194,7 +194,7 @@ std::string ResolveConditionsArtifactPath(const std::string& base_dir,
     const fs::path prefix = fs::path(exe_dir).parent_path();
     const fs::path inst_cand = prefix / "share" / "muon_core" / "conditions" / p;
     if (matches(inst_cand)) {
-      return inst_cand.lexically_normal().string();
+      return fs::absolute(inst_cand).lexically_normal().string();
     }
   }
 
@@ -202,16 +202,16 @@ std::string ResolveConditionsArtifactPath(const std::string& base_dir,
   {
     const fs::path src_cand = fs::path(MUON_CORE_CONDITIONS_SOURCE_DIR) / p;
     if (matches(src_cand)) {
-      return src_cand.lexically_normal().string();
+      return fs::absolute(src_cand).lexically_normal().string();
     }
   }
 #endif
 
   if (base_dir.empty() && !is_package_dir && matches(p)) {
-    return p.lexically_normal().string();
+    return fs::absolute(p).lexically_normal().string();
   }
   if (!base_dir.empty()) {
-    return (fs::path(base_dir) / p).lexically_normal().string();
+    return (fs::absolute(fs::path(base_dir)) / p).lexically_normal().string();
   }
   return raw;
 }
@@ -2252,7 +2252,8 @@ bool LoadPipelineConfigFromToml(const std::string& toml_path,
   std::ostringstream oss;
   oss << ifs.rdbuf();
   const fs::path p(toml_path);
-  return LoadPipelineConfigFromTomlString(oss.str(), p.parent_path().string(), out, error_out);
+  const std::string abs_base = fs::absolute(p).lexically_normal().parent_path().string();
+  return LoadPipelineConfigFromTomlString(oss.str(), abs_base, out, error_out);
 }
 
 bool LoadPipelineConfigFromTomlString(std::string_view toml_text,

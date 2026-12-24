@@ -1885,6 +1885,116 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       REQUIRE(std::abs(kx_rot - kx_plain) > 1e-3);
       REQUIRE(std::abs(kx_ovr - kx_rot) < 1e-6);
     }
+
+    // 28. Round 21 P1-1: Relative or omitted `--config` (when `ResolveDefaultTopologyConfig`
+    //     returns relative `core/configs/topologies/T1_standard_muon.toml`) must not cause
+    //     double relative path resolution (`core/configs/topologies/core/configs/conditions/...`).
+    {
+      std::error_code r21_ec;
+      const fs::path wt_root =
+          fs::weakly_canonical(fs::path(MUON_CORE_CONDITIONS_DIR) / "../../..", r21_ec);
+      const std::string rel_topo = "core/configs/topologies/T1_standard_muon.toml";
+      REQUIRE(fs::exists(wt_root / rel_topo, r21_ec));
+
+      const fs::path r21_iso = fs::path(scratch) / "r21_iso";
+      const fs::path r21_cos = r21_iso / "run" / "cosmic";
+      fs::create_directories(r21_cos, r21_ec);
+      const fs::path g2026 =
+          wt_root / "testdata/golden/shentie/v1/device_3/20260311_1835";
+      if (fs::exists(g2026 / "run-220.dat", r21_ec)) {
+        for (int idx = 0; idx < 6; ++idx) {
+          const fs::path seg = g2026 / ("run-" + std::to_string(220 + idx) + ".dat");
+          if (fs::exists(seg, r21_ec)) {
+            fs::create_symlink(seg, r21_cos / seg.filename(), r21_ec);
+          }
+        }
+      } else {
+        for (int rep = 0; rep < 8; ++rep) {
+          fs::copy_file(dat_path, r21_cos / ("seg_" + std::to_string(rep) + ".dat"),
+                        fs::copy_options::overwrite_existing, r21_ec);
+        }
+      }
+
+      const std::string r21_run_edm = (r21_iso / "r21_run.edm").string();
+      const std::string r21_al_toml = (r21_iso / "r21_al.toml").string();
+      const std::string r21_tune_toml = (r21_iso / "r21_tune.toml").string();
+      const std::string r21_rec_json = (r21_iso / "r21_rec.json").string();
+      const std::string r21_qc_json = (r21_iso / "r21_qc.json").string();
+      const std::string r21_exp_csv = (r21_iso / "r21_exp.csv").string();
+
+      auto run_from_wt = [&](const std::string& args, std::string& out) -> int {
+        return run_cmd("cd \"" + wt_root.string() + "\" && \"" + std::string(MUON_PIPE_BIN) +
+                           "\" " + args + " 2>&1",
+                       out);
+      };
+
+      std::string out1;
+      const int rc1 = run_from_wt("run --config \"" + rel_topo + "\" --input \"" + dat_path +
+                                      "\" -o \"" + r21_run_edm + "\"",
+                                  out1);
+      INFO("r21 run stdout:\n" << out1);
+      REQUIRE(rc1 == 0);
+      REQUIRE(fs::exists(r21_run_edm));
+
+      std::string out2;
+      const int rc2 = run_from_wt("align --config \"" + rel_topo + "\" -i \"" + r21_cos.string() +
+                                      "\" --max-segments 4 --force -o \"" + r21_al_toml + "\"",
+                                  out2);
+      INFO("r21 align stdout:\n" << out2);
+      REQUIRE(rc2 == 0);
+      REQUIRE(fs::exists(r21_al_toml));
+
+      std::string out3;
+      const int rc3 = run_from_wt("tune --config \"" + rel_topo + "\" -i \"" + r21_cos.string() +
+                                      "\" --max-segments 6 --force -o \"" + r21_tune_toml + "\"",
+                                  out3);
+      INFO("r21 tune stdout:\n" << out3);
+      REQUIRE(rc3 == 0);
+      REQUIRE(fs::exists(r21_tune_toml));
+
+      std::string out4;
+      const int rc4 = run_from_wt("recalibrate --config \"" + rel_topo + "\" -r \"" +
+                                      r21_cos.string() + "\" --max-segments 2 --max-calib-segments 2 "
+                                      "--min-calib-tracks 20 -o \"" +
+                                      r21_rec_json + "\"",
+                                  out4);
+      INFO("r21 recalibrate rc=" << rc4 << " stdout:\n" << out4);
+      REQUIRE(out4.find("core/configs/topologies/core/configs/conditions") == std::string::npos);
+      REQUIRE(fs::exists(r21_rec_json));
+      {
+        std::ifstream ifs(r21_rec_json);
+        const auto j4 = nlohmann::json::parse(ifs);
+        REQUIRE(j4.value("ok", false));
+        REQUIRE(j4.contains("initial_qc"));
+      }
+
+      std::string out5;
+      const int rc5 = run_from_wt("qc --auto-recalibrate --config \"" + rel_topo + "\" -r \"" +
+                                      r21_cos.string() + "\" --max-segments 2 --max-calib-segments 2 "
+                                      "--min-calib-tracks 20 -o \"" +
+                                      r21_qc_json + "\"",
+                                  out5);
+      INFO("r21 qc --auto-recalibrate rc=" << rc5 << " stdout:\n" << out5);
+      REQUIRE(out5.find("core/configs/topologies/core/configs/conditions") == std::string::npos);
+      REQUIRE(fs::exists(r21_qc_json));
+      {
+        std::ifstream ifs(r21_qc_json);
+        const auto j5 = nlohmann::json::parse(ifs);
+        REQUIRE(j5.value("ok", false));
+        REQUIRE(j5.contains("initial_qc"));
+      }
+
+      std::string out6;
+      const int rc6 = run_from_wt("export --input \"" + r21_run_edm +
+                                      "\" --mount-rotation 0,30,0 -o \"" + r21_exp_csv + "\"",
+                                  out6);
+      INFO("r21 export (omitted -c) stdout:\n" << out6);
+      REQUIRE(rc6 == 0);
+      REQUIRE(fs::exists(r21_exp_csv));
+      const auto j6 = nlohmann::json::parse(out6);
+      REQUIRE(j6.value("pose_source", "") == "cli_mount_rotation");
+      REQUIRE(j6.value("coordinate_frame", "") == "site_world");
+    }
   }
 
   std::error_code ec;
