@@ -1029,47 +1029,52 @@ bool CheckEdmFromProvenanceContinuity(const std::string& upstream_prov_json,
       return true;
     }
     const auto& layers = up["layers"];
-    const nlohmann::json* up_layer = nullptr;
+    std::vector<const nlohmann::json*> up_layers;
     if (layers.contains("L1_preprocess") && layers["L1_preprocess"].is_object()) {
-      up_layer = &layers["L1_preprocess"];
-    } else if (layers.contains("L2_recon") && layers["L2_recon"].is_object()) {
-      up_layer = &layers["L2_recon"];
+      up_layers.push_back(&layers["L1_preprocess"]);
     }
-    if (up_layer == nullptr || !up_layer->contains("receipts") ||
-        !(*up_layer)["receipts"].is_array()) {
+    if (layers.contains("L2_recon") && layers["L2_recon"].is_object()) {
+      up_layers.push_back(&layers["L2_recon"]);
+    }
+    if (up_layers.empty()) {
       return true;
     }
     std::map<std::string, const muon::conditions::v3::ConditionResolutionEntry*> cur_by_type;
     for (const auto& ce : cur_rec.entries) {
       cur_by_type[ce.condition_type] = &ce;
     }
-    for (const auto& ur : (*up_layer)["receipts"]) {
-      if (!ur.is_object() || !ur.contains("condition_type")) {
+    for (const nlohmann::json* up_layer : up_layers) {
+      if (!up_layer->contains("receipts") || !(*up_layer)["receipts"].is_array()) {
         continue;
       }
-      const std::string ctype = ur["condition_type"].get<std::string>();
-      const auto it = cur_by_type.find(ctype);
-      if (it == cur_by_type.end()) {
-        error_out = "--from provenance continuity mismatch: upstream .edm used condition_type '" +
-                    ctype + "' which is missing from active conditions";
-        return false;
-      }
-      const auto* ce = it->second;
-      if (ur.contains("authority_status") &&
-          ur["authority_status"].get<std::string>() !=
-              muon::conditions::v3::ToString(ce->authority_status)) {
-        error_out = "--from provenance continuity mismatch on '" + ctype +
-                    "': authority_status differs (" +
-                    ur["authority_status"].get<std::string>() + " vs " +
-                    muon::conditions::v3::ToString(ce->authority_status) + ")";
-        return false;
-      }
-      if (ur.contains("payload_sha256s") && ur["payload_sha256s"].is_array()) {
-        const auto up_shas = ur["payload_sha256s"].get<std::vector<std::string>>();
-        if (up_shas != ce->payload_sha256s) {
-          error_out = "--from provenance continuity mismatch on '" + ctype +
-                      "': payload_sha256s differ between upstream .edm and current conditions";
+      for (const auto& ur : (*up_layer)["receipts"]) {
+        if (!ur.is_object() || !ur.contains("condition_type")) {
+          continue;
+        }
+        const std::string ctype = ur["condition_type"].get<std::string>();
+        const auto it = cur_by_type.find(ctype);
+        if (it == cur_by_type.end()) {
+          error_out = "--from provenance continuity mismatch: upstream .edm used condition_type '" +
+                      ctype + "' which is missing from active conditions";
           return false;
+        }
+        const auto* ce = it->second;
+        if (ur.contains("authority_status") &&
+            ur["authority_status"].get<std::string>() !=
+                muon::conditions::v3::ToString(ce->authority_status)) {
+          error_out = "--from provenance continuity mismatch on '" + ctype +
+                      "': authority_status differs (" +
+                      ur["authority_status"].get<std::string>() + " vs " +
+                      muon::conditions::v3::ToString(ce->authority_status) + ")";
+          return false;
+        }
+        if (ur.contains("payload_sha256s") && ur["payload_sha256s"].is_array()) {
+          const auto up_shas = ur["payload_sha256s"].get<std::vector<std::string>>();
+          if (up_shas != ce->payload_sha256s) {
+            error_out = "--from provenance continuity mismatch on '" + ctype +
+                        "': payload_sha256s differ between upstream .edm and current conditions";
+            return false;
+          }
         }
       }
     }
@@ -3305,7 +3310,7 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
   if (HasConfiguredConditionsSource(compiled->impl_->conditions.binding) ||
       compiled->impl_->conditions.binding.spec.defaults.missing_policy ==
           muon::conditions::v3::MissingPolicy::kAllowSyntheticDefaults) {
-    std::int64_t probe_ts_ns = 0;
+    std::vector<std::int64_t> probe_timestamps;
     if (opts.resume_source) {
       const std::string up_prov = opts.resume_source->SourceProvenanceJson();
       if (!up_prov.empty()) {
@@ -3313,25 +3318,39 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
           const auto upj = nlohmann::json::parse(up_prov);
           if (upj.contains("exposure_epochs") && upj["exposure_epochs"].is_array() &&
               !upj["exposure_epochs"].empty()) {
-            const auto& ep0 = upj["exposure_epochs"][0];
-            if (ep0.contains("valid_from_utc_ns")) {
-              probe_ts_ns = ep0["valid_from_utc_ns"].get<std::int64_t>();
+            for (const auto& ep : upj["exposure_epochs"]) {
+              if (ep.is_object() && ep.contains("valid_from_utc_ns")) {
+                probe_timestamps.push_back(ep["valid_from_utc_ns"].get<std::int64_t>());
+              }
             }
           }
         } catch (...) {
         }
       }
     }
+    if (probe_timestamps.empty()) {
+      probe_timestamps.push_back(0);
+    }
     std::shared_ptr<const muon::conditions::v3::ConditionsSlice> init_slice;
-    std::string probe_err;
-    if (compiled->impl_->provider->AcquireSlice(
-            probe_ts_ns, init_slice, probe_err,
-            compiled->impl_->conditions.tuning.pre_iov_grace_s)) {
+    muon::conditions::v3::ConditionsReceipt probe_receipt{};
+    for (std::size_t pi = 0U; pi < probe_timestamps.size(); ++pi) {
+      std::shared_ptr<const muon::conditions::v3::ConditionsSlice> ep_slice;
+      std::string probe_err;
+      if (compiled->impl_->provider->AcquireSlice(
+              probe_timestamps[pi], ep_slice, probe_err,
+              compiled->impl_->conditions.tuning.pre_iov_grace_s)) {
+        if (!init_slice) {
+          init_slice = ep_slice;
+        }
+        if (ep_slice) {
+          MergeConditionsReceipt(probe_receipt, ep_slice->receipt);
+        }
+      }
+    }
+    if (init_slice) {
       compiled->impl_->initial_slice = init_slice;
       compiled->impl_->conditions.initial_slice = init_slice;
-      if (init_slice) {
-        compiled->impl_->latest_receipt = init_slice->receipt;
-      }
+      compiled->impl_->latest_receipt = std::move(probe_receipt);
     }
   }
 

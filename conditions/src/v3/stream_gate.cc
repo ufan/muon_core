@@ -391,6 +391,15 @@ bool ContinuousStreamGate::Evaluate(const ConditionDocument& candidate_doc,
       out.reason = "discrete_bypass";
       out.gated_doc = candidate_doc;
       return true;
+    } else {
+      // Discrete state reverted/matches last emitted value: cancel any queued trailing recovery
+      // so PollTrailingRecovery or subsequent Evaluate cannot emit a stale intermediate value.
+      if (impl_->has_pending_recovery) {
+        impl_->has_pending_recovery = false;
+        impl_->pending_recovery_ready_mono_ns = 0;
+        impl_->pending_recovery_doc = ConditionDocument{};
+        impl_->pending_recovery_sha.clear();
+      }
     }
 
     // If a trailing discrete recovery was queued and we're now past its ready time:
@@ -629,7 +638,9 @@ bool ContinuousStreamGate::PollTrailingRecovery(std::int64_t mono_ns,
   try {
     const jsoncons::ojson p = jsoncons::ojson::parse(params_json);
     ConditionDocument doc = std::move(impl_->pending_recovery_doc);
+    impl_->pending_recovery_doc = ConditionDocument{};
     std::string sha = std::move(impl_->pending_recovery_sha);
+    impl_->pending_recovery_sha.clear();
     impl_->has_pending_recovery = false;
     impl_->RecordEmission(doc, p, sha, mono_ns, true);
     out.should_emit = true;

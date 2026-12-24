@@ -570,11 +570,17 @@ ConditionDocument::ConditionDocument() : impl_(std::make_unique<Impl>()) {}
 ConditionDocument::~ConditionDocument() = default;
 
 ConditionDocument::ConditionDocument(const ConditionDocument& other)
-    : impl_(std::make_unique<Impl>(*other.impl_)) {}
+    : impl_(other.impl_ ? std::make_unique<Impl>(*other.impl_) : std::make_unique<Impl>()) {}
 
 ConditionDocument& ConditionDocument::operator=(const ConditionDocument& other) {
   if (this != &other) {
-    *impl_ = *other.impl_;
+    if (!other.impl_) {
+      impl_ = std::make_unique<Impl>();
+    } else if (!impl_) {
+      impl_ = std::make_unique<Impl>(*other.impl_);
+    } else {
+      *impl_ = *other.impl_;
+    }
   }
   return *this;
 }

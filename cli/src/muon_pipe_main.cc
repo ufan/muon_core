@@ -1510,7 +1510,70 @@ int HandleExport(const std::string& input_path,
           file_prov_json =
               !einfo.provenance_json.empty() ? einfo.provenance_json : esrc.SourceProvenanceJson();
           if (has_tracks_world) {
-            any_station_extrinsics = true;
+            bool ep_site_differs_from_level = false;
+            std::string ext_auth_status;
+            const auto pj = nlohmann::json::parse(file_prov_json, nullptr, false);
+            if (!pj.is_discarded() && pj.is_object()) {
+              if (pj.contains("exposure_epochs") && pj["exposure_epochs"].is_array()) {
+                for (const auto& ep : pj["exposure_epochs"]) {
+                  if (!ep.is_object() || !ep.contains("T_site_from_det") ||
+                      !ep.contains("T_level_from_det")) {
+                    continue;
+                  }
+                  const auto& ts = ep["T_site_from_det"];
+                  const auto& tl = ep["T_level_from_det"];
+                  if (ts.contains("q_xyzw") && tl.contains("q_xyzw") &&
+                      ts["q_xyzw"].is_array() && tl["q_xyzw"].is_array() &&
+                      ts["q_xyzw"].size() == 4U && tl["q_xyzw"].size() == 4U) {
+                    for (std::size_t k = 0U; k < 4U; ++k) {
+                      if (std::abs(ts["q_xyzw"][k].get<double>() -
+                                   tl["q_xyzw"][k].get<double>()) > 1e-9) {
+                        ep_site_differs_from_level = true;
+                      }
+                    }
+                  }
+                  if (ts.contains("t_m") && tl.contains("t_m") &&
+                      ts["t_m"].is_array() && tl["t_m"].is_array() &&
+                      ts["t_m"].size() == 3U && tl["t_m"].size() == 3U) {
+                    for (std::size_t k = 0U; k < 3U; ++k) {
+                      if (std::abs(ts["t_m"][k].get<double>() -
+                                   tl["t_m"][k].get<double>()) > 1e-9) {
+                        ep_site_differs_from_level = true;
+                      }
+                    }
+                  }
+                }
+              }
+              if (pj.contains("layers") && pj["layers"].is_object()) {
+                const auto& layers = pj["layers"];
+                const nlohmann::json* rec_layer = nullptr;
+                if (layers.contains("L2_recon") && layers["L2_recon"].is_object() &&
+                    layers["L2_recon"].contains("receipts")) {
+                  rec_layer = &layers["L2_recon"];
+                } else if (layers.contains("L1_preprocess") &&
+                           layers["L1_preprocess"].is_object() &&
+                           layers["L1_preprocess"].contains("receipts")) {
+                  rec_layer = &layers["L1_preprocess"];
+                }
+                if (rec_layer != nullptr && (*rec_layer)["receipts"].is_array()) {
+                  for (const auto& re : (*rec_layer)["receipts"]) {
+                    if (re.is_object() &&
+                        re.value("condition_type", std::string{}) == "station.extrinsics") {
+                      ext_auth_status = re.value("authority_status", std::string{});
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            if (ext_auth_status == "EPHEMERAL_OVERRIDE") {
+              any_cli_rot = true;
+            } else if (ep_site_differs_from_level &&
+                       (ext_auth_status == "AUTHORITATIVE_STORE" ||
+                        ext_auth_status == "CANDIDATE_OVERLAY" ||
+                        ext_auth_status.empty())) {
+              any_station_extrinsics = true;
+            }
           }
           handled_direct_edm = true;
         } else {

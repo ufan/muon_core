@@ -1830,7 +1830,7 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       REQUIRE(rc_plain20 == 0);
       const auto j_plain20 = nlohmann::json::parse(out_plain20);
       REQUIRE(j_plain20.value("coordinate_frame", "") == "site_world");
-      REQUIRE(j_plain20.value("pose_source", "") == "station_extrinsics");
+      REQUIRE(j_plain20.value("pose_source", "") == "identity");
       REQUIRE(j_plain20["conditions_receipt"].contains("receipts"));
       REQUIRE(!j_plain20["conditions_receipt"]["receipts"].empty());
 
@@ -2643,6 +2643,170 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       REQUIRE(j_iedm_dir["provenance"]["exposure_epochs"].size() == 2U);
       REQUIRE(j_iedm_dir["provenance"]["layers"]["L2_recon"].value("reproducible_grade", true) ==
               false);
+    }
+
+    // 35. Round 26 P1-1: Multi-epoch `.edm` checkpoint resume (`--from`) and pre-`track_fitter`
+    //     `.edm` `export` must probe ALL upstream `exposure_epochs` timestamps so matching `--db`
+    //     and `--condition-set` do NOT fail with false provenance mismatch, while a genuine `--db`
+    //     hash mismatch still fails cleanly without `--allow-provenance-mismatch`.
+    {
+      std::string r26_err;
+      const std::string r26_db = (fs::path(scratch) / "r26_2ep.cond.db").string();
+      const std::string r26_bad_db = (fs::path(scratch) / "r26_2ep_bad.cond.db").string();
+      const std::string shentie_pkg26 = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+      REQUIRE(v3::ConditionsEditor::InitStore(r26_db, shentie_pkg26, "st-r26", "r26", r26_err));
+
+      std::string gas0_sha26, gas1_sha26, ext1_sha26;
+      {
+        std::unique_ptr<v3::SqliteConditionsStoreV3> w26;
+        REQUIRE(v3::SqliteConditionsStoreV3::OpenWriter(r26_db, w26, r26_err));
+        std::optional<v3::EffectiveWindow> wg0;
+        REQUIRE(w26->Resolve(
+            "gas.operating_state", v3::kConditionSetLiveOnline, true, 1000000000LL, wg0, r26_err));
+        gas0_sha26 = wg0->payload_sha256;
+
+        v3::ConditionMeta gm{};
+        gm.author = "r26";
+        gm.created_utc = "2026-12-24T00:00:00Z";
+        gm.pedigree = "CALIBRATED";
+        v3::ConditionDocument gd1;
+        REQUIRE(v3::ConditionDocument::FromJsonTreeString(
+            "gas.operating_state", "gas.operating_state.v1", gm, std::nullopt,
+            R"({"box_temp_c":37.5,"box_humidity_rh":30.0,"ambient_baro_kpa":101.325,"box_gauge_kpa":0.05,"gas_mode":"continuous","effective_flow_in_sccm":50.0,"effective_flow_out_sccm":49.5,"gas_protection_state":"normal","chamber_mesh_hv_v":[880.0,880.0,880.0],"chamber_mesh_current_na":[120.0,115.0,110.0],"drift_hv_v":1500.0,"hv_state":"on"})",
+            gd1, r26_err));
+        std::uint64_t gseq = 0U;
+        REQUIRE(w26->AppendStreamWindow(
+            "gas.operating_state", gd1, 20000000000LL, 0U, 20000000000LL,
+            v3::ClockQuality::kSyncedNtp, 2U, gas1_sha26, gseq, r26_err));
+
+        v3::ConditionDocument ed1;
+        REQUIRE(v3::ConditionDocument::FromJsonTreeString(
+            "station.extrinsics", "station.extrinsics.v1", gm, std::nullopt,
+            R"({"parent_frame_id":"site_metric","child_frame_id":"detector_local","site_origin_id":"station","position_source":"static_survey","t_m":[1.2,-0.8,0.4],"q_xyzw":[0.0,0.25881904510252074,0.0,0.9659258262890683],"cov_6x6":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]})",
+            ed1, r26_err));
+        REQUIRE(w26->PutPayload(ed1, v3::PayloadFormat::kJsonZst, 20000000000LL, ext1_sha26, r26_err));
+        v3::WindowInsertSpec ws{};
+        ws.condition_type = "station.extrinsics";
+        ws.timeline = v3::kTimelineOnline;
+        ws.valid_from_ns = 20000000000LL;
+        ws.is_epoch_promotion = true;
+        ws.epoch_id = 2U;
+        ws.payload_sha256 = ext1_sha26;
+        ws.clock_quality = v3::ClockQuality::kOfflineAuthored;
+        ws.committed_utc_ns = 20000000000LL;
+        ws.author = "r26";
+        std::uint64_t oseq = 0U, lseq = 0U;
+        REQUIRE(w26->InsertWindow(ws, oseq, lseq, r26_err));
+      }
+
+      // Build a second DB whose epoch 1 gas.operating_state differs.
+      fs::copy_file(r26_db, r26_bad_db, fs::copy_options::overwrite_existing);
+      {
+        std::unique_ptr<v3::SqliteConditionsStoreV3> wb;
+        REQUIRE(v3::SqliteConditionsStoreV3::OpenWriter(r26_bad_db, wb, r26_err));
+        v3::ConditionMeta gm{};
+        gm.author = "r26";
+        gm.created_utc = "2026-12-24T00:00:00Z";
+        gm.pedigree = "CALIBRATED";
+        v3::ConditionDocument gd_bad;
+        REQUIRE(v3::ConditionDocument::FromJsonTreeString(
+            "gas.operating_state", "gas.operating_state.v1", gm, std::nullopt,
+            R"({"box_temp_c":49.5,"box_humidity_rh":30.0,"ambient_baro_kpa":101.325,"box_gauge_kpa":0.05,"gas_mode":"continuous","effective_flow_in_sccm":50.0,"effective_flow_out_sccm":49.5,"gas_protection_state":"normal","chamber_mesh_hv_v":[880.0,880.0,880.0],"chamber_mesh_current_na":[120.0,115.0,110.0],"drift_hv_v":1500.0,"hv_state":"on"})",
+            gd_bad, r26_err));
+        std::string gbad_sha;
+        std::uint64_t gbad_seq = 0U;
+        REQUIRE(wb->AppendStreamWindow(
+            "gas.operating_state", gd_bad, 20000000000LL, 0U, 20000000000LL,
+            v3::ClockQuality::kSyncedNtp, 3U, gbad_sha, gbad_seq, r26_err));
+      }
+
+      const std::string r26_ckpt = (fs::path(scratch) / "r26_ckpt_sc.edm").string();
+      std::string out_r26_ckpt;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --db \"" +
+                          r26_db + "\" --input \"" + dat_path +
+                          "\" --until strip_cluster --output \"" + r26_ckpt + "\"",
+                      out_r26_ckpt) == 0);
+
+      // (a) Resume with `--from spacepoint_builder` using the SAME 2-epoch `--db` must succeed
+      const std::string r26_resumed = (fs::path(scratch) / "r26_resumed.edm").string();
+      std::string out_r26_res;
+      const int rc_r26_res = run_cmd(
+          std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --db \"" + r26_db +
+              "\" --input \"" + r26_ckpt + "\" --from spacepoint_builder --output \"" +
+              r26_resumed + "\"",
+          out_r26_res);
+      INFO("r26 resume stdout:\n" << out_r26_res);
+      REQUIRE(rc_r26_res == 0);
+
+      std::string insp_r26_res;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " inspect \"" + r26_resumed + "\"",
+                      insp_r26_res) == 0);
+      const auto j_r26_res = nlohmann::json::parse(insp_r26_res);
+      REQUIRE(j_r26_res["provenance"]["exposure_epochs"].size() == 2U);
+      bool saw_g0 = false, saw_g1 = false;
+      for (const auto& r : j_r26_res["provenance"]["layers"]["L2_recon"]["receipts"]) {
+        if (r.value("condition_type", "") == "gas.operating_state") {
+          for (const auto& s : r["payload_sha256s"]) {
+            if (s.get<std::string>() == gas0_sha26) saw_g0 = true;
+            if (s.get<std::string>() == gas1_sha26) saw_g1 = true;
+          }
+        }
+      }
+      REQUIRE(saw_g0);
+      REQUIRE(saw_g1);
+
+      // (b) `muon-pipe export` on pre-track_fitter 2-epoch `.edm` with the SAME `--db` must succeed
+      const std::string r26_ckpt_csv = (fs::path(scratch) / "r26_ckpt.csv").string();
+      std::string out_r26_exp;
+      const int rc_r26_exp = run_cmd(
+          std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --db \"" + r26_db +
+              "\" --input \"" + r26_ckpt + "\" --output \"" + r26_ckpt_csv + "\"",
+          out_r26_exp);
+      INFO("r26 pre-track_fitter export stdout:\n" << out_r26_exp);
+      REQUIRE(rc_r26_exp == 0);
+      const auto j_r26_exp = nlohmann::json::parse(out_r26_exp);
+      REQUIRE(j_r26_exp.value("rows_exported", 0U) > 0U);
+      REQUIRE(j_r26_exp.value("pose_source", "") == "station_extrinsics");
+
+      // (c) Resuming with a DIFFERENT epoch-1 DB without `--allow-provenance-mismatch` must fail
+      const std::string r26_bad_edm = (fs::path(scratch) / "r26_bad_res.edm").string();
+      std::string out_r26_bad;
+      const int rc_r26_bad = run_cmd(
+          std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --db \"" + r26_bad_db +
+              "\" --input \"" + r26_ckpt + "\" --from spacepoint_builder --output \"" +
+              r26_bad_edm + "\"",
+          out_r26_bad);
+      REQUIRE(rc_r26_bad != 0);
+
+      // 36. Round 26 P2-2: Direct `.edm` export of `tracks.world` `.edm` must distinguish
+      //     identity (`w0`), `--mount-rotation` (`w1` -> `cli_mount_rotation`), and
+      //     store/overlay extrinsics (`w2` -> `station_extrinsics`) from provenance JSON.
+      const std::string w0_edm = (fs::path(scratch) / "r26_w0_id.edm").string();
+      const std::string w1_edm = (fs::path(scratch) / "r26_w1_rot.edm").string();
+      const std::string w2_edm = (fs::path(scratch) / "r26_w2_ext.edm").string();
+      std::string tmp_out;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --output \"" + w0_edm + "\"",
+                      tmp_out) == 0);
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --mount-rotation 0,30,0 --output \"" + w1_edm + "\"",
+                      tmp_out) == 0);
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --db \"" +
+                          r26_db + "\" --input \"" + dat_path + "\" --output \"" + w2_edm + "\"",
+                      tmp_out) == 0);
+
+      auto export_pose_source = [&](const std::string& in_edm, const std::string& tag) {
+        const std::string csv_p = (fs::path(scratch) / ("r26_" + tag + ".csv")).string();
+        std::string out_p;
+        REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " export -i \"" + in_edm + "\" -o \"" + csv_p +
+                            "\"",
+                        out_p) == 0);
+        const auto jp = nlohmann::json::parse(out_p);
+        return jp.value("pose_source", std::string{});
+      };
+      REQUIRE(export_pose_source(w0_edm, "w0") == "identity");
+      REQUIRE(export_pose_source(w1_edm, "w1") == "cli_mount_rotation");
+      REQUIRE(export_pose_source(w2_edm, "w2") == "station_extrinsics");
     }
   }
 

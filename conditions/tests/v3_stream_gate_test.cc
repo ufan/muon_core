@@ -216,3 +216,52 @@ TEST_CASE("ContinuousStreamGate station.attitude and station.extrinsics angular/
   CHECK(dec.should_emit);
   CHECK(dec.immediate_discrete_bypass);
 }
+
+TEST_CASE("ContinuousStreamGate cancels queued trailing recovery when state reverts",
+          "[v3][stream_gate][context][r26]") {
+  RegisterBuiltinConditionTypes();
+  auto gate = ContinuousStreamGate::CreateForType(StationContext::kTypeId);
+  REQUIRE(gate.has_value());
+
+  const auto ctx_codec = ConditionTypeRegistry::Instance().FindCodec(StationContext::kTypeId);
+  REQUIRE(ctx_codec != nullptr);
+
+  auto make_ctx = [&](std::string noise, std::string regime) {
+    StationContext c{};
+    c.noise_level = std::move(noise);
+    c.motion_state = "stationary";
+    c.regime_label = std::move(regime);
+    c.origin_tier = "muon_intrinsic";
+    ConditionDocument doc;
+    std::string err;
+    REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), doc, err));
+    return doc;
+  };
+
+  StreamGateDecision dec{};
+  std::string err;
+
+  // 1) Initial "quiet" at 0.0 s
+  REQUIRE(gate->Evaluate(make_ctx("quiet", "IDLE_QUIET"), Sec(0.0), Sec(0.0), dec, err));
+  REQUIRE(dec.should_emit);
+
+  // 2) Escalate to "moderate" at 1.0 s -> immediate discrete bypass (hard_min_interval_s = 1.0 s -> ready at 2.0 s)
+  REQUIRE(gate->Evaluate(make_ctx("moderate", "MODERATE"), Sec(1.0), Sec(1.0), dec, err));
+  REQUIRE(dec.should_emit);
+  REQUIRE(dec.immediate_discrete_bypass);
+
+  // 3) Transient "quiet" at 1.5 s (within 1.0 s hard min) -> queued trailing recovery
+  REQUIRE(gate->Evaluate(make_ctx("quiet", "IDLE_QUIET"), Sec(1.5), Sec(1.5), dec, err));
+  REQUIRE_FALSE(dec.should_emit);
+  REQUIRE(dec.queued_trailing_recovery);
+
+  // 4) State reverts to "moderate" at 1.8 s before cooldown elapses -> must cancel queued "quiet"
+  REQUIRE(gate->Evaluate(make_ctx("moderate", "MODERATE"), Sec(1.8), Sec(1.8), dec, err));
+  REQUIRE_FALSE(dec.should_emit);
+
+  // 5) After ready time (2.5 s), neither PollTrailingRecovery nor Evaluate("moderate") may emit stale "quiet"
+  REQUIRE(gate->PollTrailingRecovery(Sec(2.5), Sec(2.5), dec, err));
+  CHECK_FALSE(dec.should_emit);
+  REQUIRE(gate->Evaluate(make_ctx("moderate", "MODERATE"), Sec(2.5), Sec(2.5), dec, err));
+  CHECK_FALSE(dec.should_emit);
+}
