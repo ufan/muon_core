@@ -3020,6 +3020,157 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
               0U);
       REQUIRE(thdoc.calibration()->inputs.upstream_conditions.count("planar.pedestal") == 1U);
     }
+
+    // 41. Round 29 P1-1: `PipelineCompiler::Compile` with `--from` must bind secondary
+    //     sources (`cfg.sources[1..N]`) used by kept stages (e.g. `T5_multi_source_fusion.toml`
+    //     `--from multi_sync --input-aux ...`) AND omit unused secondary sources when resuming
+    //     downstream of the join (`--from voxel_fusion` without `--input-aux`).
+    {
+      const std::string t5_toml =
+          (fs::path(MUON_CORE_TOPOLOGIES_DIR) / "T5_multi_source_fusion.toml").string();
+      const std::string t5_aux_csv = (fs::path(scratch) / "r29_aux.csv").string();
+      {
+        std::ofstream ofs(t5_aux_csv);
+        ofs << "sync_key,timestamp_ns,sensor_id,pos_x_mm,pos_y_mm,pos_z_mm,pitch_deg,roll_deg,yaw_deg,temp_c,pressure_kpa\n";
+        for (int i = 0; i < 8; ++i) {
+          ofs << i << "," << (1000000 + i * 1000) << ",1,0.0,0.0,0.0,0.0,0.0,0.0,"
+              << (24.0 + i * 0.2) << ",101.3\n";
+        }
+      }
+      const std::string demo_plugin_dir =
+          (fs::path(MUON_PIPE_BIN).parent_path().parent_path() / "plugins/demo_voxel").string();
+      const std::string env_prefix =
+          "LD_LIBRARY_PATH=\"" + demo_plugin_dir + ":${LD_LIBRARY_PATH:-}\" ";
+
+      const std::string t5_full = (fs::path(scratch) / "r29_t5_full.edm").string();
+      const std::string t5_site = (fs::path(scratch) / "r29_t5_site.edm").string();
+      const std::string t5_resumed = (fs::path(scratch) / "r29_t5_resumed.edm").string();
+      const std::string t5_sync = (fs::path(scratch) / "r29_t5_sync.edm").string();
+      const std::string t5_after = (fs::path(scratch) / "r29_t5_after.edm").string();
+
+      std::string out_t5;
+      REQUIRE(run_cmd(env_prefix + std::string(MUON_PIPE_BIN) + " run --config \"" + t5_toml +
+                          "\" --input \"" + dat_path + "\" --input-aux \"" + t5_aux_csv +
+                          "\" --output \"" + t5_full + "\"",
+                      out_t5) == 0);
+      REQUIRE(run_cmd(env_prefix + std::string(MUON_PIPE_BIN) + " run --config \"" + t5_toml +
+                          "\" --input \"" + dat_path + "\" --input-aux \"" + t5_aux_csv +
+                          "\" --until site_transform --output \"" + t5_site + "\"",
+                      out_t5) == 0);
+
+      std::string out_t5_res;
+      const int rc_t5_res = run_cmd(
+          env_prefix + std::string(MUON_PIPE_BIN) + " run --config \"" + t5_toml +
+              "\" --input \"" + t5_site + "\" --input-aux \"" + t5_aux_csv +
+              "\" --from multi_sync --output \"" + t5_resumed + "\" 2>&1",
+          out_t5_res);
+      INFO("r29 T5 --from multi_sync stdout:\n" << out_t5_res);
+      REQUIRE(rc_t5_res == 0);
+
+      muon::io::EdmInspectSummary ei_full, ei_res;
+      std::string ei_err;
+      REQUIRE(muon::io::InspectEdmFile(t5_full, ei_full, ei_err));
+      REQUIRE(muon::io::InspectEdmFile(t5_resumed, ei_res, ei_err));
+      auto has_col = [](const muon::io::EdmInspectSummary& info, const std::string& tag) {
+        for (const auto& c : info.columns) {
+          if (c.tag == tag) return true;
+        }
+        return false;
+      };
+      REQUIRE(has_col(ei_full, "voxels.grid"));
+      REQUIRE(has_col(ei_res, "voxels.grid"));
+      REQUIRE(ei_res.frame_count == ei_full.frame_count);
+      REQUIRE(ei_res.frame_count > 0U);
+
+      // Resuming downstream of `multi_sync` without `--input-aux` must also succeed cleanly.
+      REQUIRE(run_cmd(env_prefix + std::string(MUON_PIPE_BIN) + " run --config \"" + t5_toml +
+                          "\" --input \"" + dat_path + "\" --input-aux \"" + t5_aux_csv +
+                          "\" --until multi_sync --output \"" + t5_sync + "\"",
+                      out_t5) == 0);
+      std::string out_t5_after;
+      const int rc_t5_after = run_cmd(
+          env_prefix + std::string(MUON_PIPE_BIN) + " run --config \"" + t5_toml +
+              "\" --input \"" + t5_sync + "\" --from voxel_fusion --output \"" + t5_after +
+              "\" 2>&1",
+          out_t5_after);
+      INFO("r29 T5 --from voxel_fusion stdout:\n" << out_t5_after);
+      REQUIRE(rc_t5_after == 0);
+      muon::io::EdmInspectSummary ei_after;
+      REQUIRE(muon::io::InspectEdmFile(t5_after, ei_after, ei_err));
+      REQUIRE(has_col(ei_after, "voxels.grid"));
+      REQUIRE(ei_after.frame_count == ei_full.frame_count);
+    }
+
+    // 42. Round 29 P2-1 & P2-2: `tune` and `align` infer exact `detector_model` from `--db`
+    //     for all 4 canonical detectors (`shentie`, `150only`, `150fullsys`, `nankeda`) when
+    //     `--detector` is omitted, and strip self-types from `inputs.upstream_conditions`.
+    {
+      const fs::path f3_dat =
+          fs::path(MUON_CORE_CONDITIONS_DIR) /
+          "../../../testdata/golden/fx3-gen1-raw/v1/f3_cosmic_150fullsys_4adm.dat";
+      std::string err29;
+      struct SiteCase {
+        std::string pkg_name;
+        std::string input_file;
+      };
+      std::vector<SiteCase> sites{
+          {"shentie", dat_path},
+          {"150only", dat_path},
+      };
+      if (fs::exists(f3_dat)) {
+        sites.push_back({"150fullsys", f3_dat.string()});
+        sites.push_back({"nankeda", f3_dat.string()});
+      }
+
+      for (const auto& sc : sites) {
+        const std::string pkg_dir = std::string(MUON_CORE_CONDITIONS_DIR) + "/" + sc.pkg_name;
+        const std::string db_p = (fs::path(scratch) / ("r29_" + sc.pkg_name + ".cond.db")).string();
+        REQUIRE(v3::ConditionsEditor::InitStore(db_p, pkg_dir, "st-" + sc.pkg_name, "r29", err29));
+
+        const std::string tune_p =
+            (fs::path(scratch) / ("r29_tune_" + sc.pkg_name + ".cond.toml")).string();
+        std::string out_t;
+        (void)run_cmd(std::string(MUON_PIPE_BIN) + " tune --config \"" + topo_path + "\" --db \"" +
+                          db_p + "\" -i \"" + sc.input_file + "\" --max-segments 1 --force -o \"" +
+                          tune_p + "\"",
+                      out_t);
+        INFO("r29 tune pkg=" << sc.pkg_name << " out:\n" << out_t);
+        REQUIRE(fs::exists(tune_p));
+        v3::ConditionDocument tdoc;
+        REQUIRE(v3::ParseCondTomlFile(tune_p, tdoc, err29));
+        REQUIRE(tdoc.meta().detector_model == sc.pkg_name);
+        REQUIRE(tdoc.calibration().has_value());
+        REQUIRE(tdoc.calibration()->inputs.upstream_conditions.count("planar.chamber_response") ==
+                0U);
+      }
+
+      const fs::path f4_dat =
+          fs::path(MUON_CORE_CONDITIONS_DIR) /
+          "../../../testdata/golden/fx3-gen1-raw/v1/f4_cosmic_nankeda_4adm.dat";
+      if (fs::exists(f4_dat)) {
+        const std::string nankeda_db = (fs::path(scratch) / "r29_nankeda.cond.db").string();
+        if (!fs::exists(nankeda_db)) {
+          const std::string nankeda_pkg = std::string(MUON_CORE_CONDITIONS_DIR) + "/nankeda";
+          REQUIRE(v3::ConditionsEditor::InitStore(nankeda_db, nankeda_pkg, "st-nankeda", "r29",
+                                                  err29));
+        }
+        const std::string al_nk_toml = (fs::path(scratch) / "r29_align_nankeda.cond.toml").string();
+        std::string out_al;
+        const int rc_al = run_cmd(
+            std::string(MUON_PIPE_BIN) + " align --config \"" + topo_path + "\" --db \"" +
+                nankeda_db + "\" -i \"" + f4_dat.string() +
+                "\" --target-tracks 80 --force -o \"" + al_nk_toml + "\"",
+            out_al);
+        INFO("r29 align nankeda rc=" << rc_al << " out:\n" << out_al);
+        REQUIRE(rc_al == 0);
+        REQUIRE(fs::exists(al_nk_toml));
+        v3::ConditionDocument adoc;
+        REQUIRE(v3::ParseCondTomlFile(al_nk_toml, adoc, err29));
+        REQUIRE(adoc.meta().detector_model == "nankeda");
+        REQUIRE(adoc.calibration().has_value());
+        REQUIRE(adoc.calibration()->inputs.upstream_conditions.count("planar.alignment") == 0U);
+      }
+    }
   }
 
   std::error_code ec;

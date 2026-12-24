@@ -3410,8 +3410,75 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
 
   auto& schema = compiled->impl_->schema;
 
-  // When `--from` is used, switch upstream pruned writers into source columns from primary/resume.
+  // When `--from` is used, bind kept secondary sources (`cfg.sources[1..N]`) first so their
+  // columns retain their native owner_stage even if an upstream checkpoint `.edm` carries them,
+  // then switch upstream pruned writers into source columns from primary/resume. Unused secondary
+  // sources are omitted when `--from` or `--until` prunes all of their consumers.
+  auto bind_source_spec = [&](const SourceSpec& s) -> bool {
+    auto pre_it = opts.preattached_sources.find(s.id);
+    if (pre_it != opts.preattached_sources.end() && pre_it->second) {
+      if (!pre_it->second->DeclareOutputColumns(schema, s.id, error_out)) {
+        return false;
+      }
+      compiled->impl_->sources[s.id] = pre_it->second;
+      return true;
+    }
+
+    PipelineCompiler::SourceSchemaReader reader;
+    {
+      auto& holder = SourceSchemaReaders();
+      std::lock_guard<std::mutex> lock(holder.mu);
+      auto rit = holder.readers.find(s.kind);
+      if (rit != holder.readers.end()) {
+        reader = rit->second;
+      }
+    }
+    if (reader && !s.path.empty()) {
+      if (!reader(s, schema, error_out)) {
+        return false;
+      }
+      return true;
+    }
+
+    const auto [col_tag, col_type] = DefaultSourceColumn(s);
+    if (!col_tag.empty() && !col_type.empty()) {
+      if (schema.DeclareColumn(col_tag, col_type, s.id, &error_out) ==
+          muon::edm::kInvalidSlotId) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  auto secondary_source_used_by_kept = [&](const std::string& src_id) -> bool {
+    for (std::size_t k = 0U; k < cfg.stages.size(); ++k) {
+      if (!keep_mask[k]) continue;
+      for (const auto& up : resolved_from[k]) {
+        if (up == src_id) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   if (!opts.from_stage.empty()) {
+    std::vector<SourceSpec> active_sources;
+    if (!cfg.sources.empty()) {
+      active_sources.push_back(cfg.sources[0]);
+    }
+    for (std::size_t si = 1U; si < cfg.sources.size(); ++si) {
+      const auto& s = cfg.sources[si];
+      if (!secondary_source_used_by_kept(s.id)) {
+        continue;
+      }
+      active_sources.push_back(s);
+      if (!bind_source_spec(s)) {
+        return false;
+      }
+    }
+    compiled->impl_->config.sources = std::move(active_sources);
+
     if (opts.resume_source) {
       if (!opts.resume_source->DeclareOutputColumns(schema, cfg.sources[0].id, error_out)) {
         return false;
@@ -3447,40 +3514,18 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
       }
     }
   } else {
-    for (const auto& s : cfg.sources) {
-      auto pre_it = opts.preattached_sources.find(s.id);
-      if (pre_it != opts.preattached_sources.end() && pre_it->second) {
-        if (!pre_it->second->DeclareOutputColumns(schema, s.id, error_out)) {
-          return false;
-        }
-        compiled->impl_->sources[s.id] = pre_it->second;
+    std::vector<SourceSpec> active_sources;
+    for (std::size_t si = 0U; si < cfg.sources.size(); ++si) {
+      const auto& s = cfg.sources[si];
+      if (si >= 1U && !opts.until_stage.empty() && !secondary_source_used_by_kept(s.id)) {
         continue;
       }
-
-      PipelineCompiler::SourceSchemaReader reader;
-      {
-        auto& holder = SourceSchemaReaders();
-        std::lock_guard<std::mutex> lock(holder.mu);
-        auto rit = holder.readers.find(s.kind);
-        if (rit != holder.readers.end()) {
-          reader = rit->second;
-        }
-      }
-      if (reader && !s.path.empty()) {
-        if (!reader(s, schema, error_out)) {
-          return false;
-        }
-        continue;
-      }
-
-      const auto [col_tag, col_type] = DefaultSourceColumn(s);
-      if (!col_tag.empty() && !col_type.empty()) {
-        if (schema.DeclareColumn(col_tag, col_type, s.id, &error_out) ==
-            muon::edm::kInvalidSlotId) {
-          return false;
-        }
+      active_sources.push_back(s);
+      if (!bind_source_spec(s)) {
+        return false;
       }
     }
+    compiled->impl_->config.sources = std::move(active_sources);
   }
 
   // Filter kept stages in topological order and validate ports + single-writer claims.

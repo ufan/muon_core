@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -304,6 +305,55 @@ bool LoadV3ChannelMapAndLogic(
   return true;
 }
 
+std::string InferCliDetectorModel(const std::string& explicit_model,
+                                  const std::string& conditions_db_path,
+                                  const std::string& conditions_package_dir,
+                                  const v3::PlanarChannelMap* cmap,
+                                  const v3::PlanarGeometry* geom = nullptr) {
+  if (!explicit_model.empty()) {
+    return explicit_model;
+  }
+  if (!conditions_package_dir.empty()) {
+    const std::string bn =
+        std::filesystem::path(conditions_package_dir).filename().string();
+    if (!bn.empty() && bn != "." && bn != "..") {
+      return bn;
+    }
+  }
+  if (cmap != nullptr && !cmap->entries.empty()) {
+    std::size_t connected_count = 0U;
+    std::set<std::int16_t> connected_chambers;
+    for (const auto& e : cmap->entries) {
+      if (e.connected && e.channel_idx >= 0) {
+        ++connected_count;
+        if (e.chamber >= 0) {
+          connected_chambers.insert(e.chamber);
+        }
+      }
+    }
+    const std::size_t n_ch =
+        (geom != nullptr && !geom->chambers.empty()) ? geom->chambers.size()
+                                                     : connected_chambers.size();
+    if (n_ch >= 4U) {
+      return (connected_count >= 2944U) ? "nankeda" : "150fullsys";
+    }
+    if (n_ch == 3U) {
+      return (connected_count >= 2048U) ? "150only" : "shentie";
+    }
+  }
+  if (!conditions_db_path.empty()) {
+    std::unique_ptr<v3::SqliteConditionsStoreV3> ro;
+    std::string e;
+    if (v3::SqliteConditionsStoreV3::OpenReadOnly(conditions_db_path, ro, e) && ro) {
+      v3::StationMetaRecord sm{};
+      if (ro->ReadStationMeta(sm, e) && !sm.station_id.empty()) {
+        return sm.station_id;
+      }
+    }
+  }
+  return {};
+}
+
 }  // namespace
 
 int RunCalibExtract(const ExtractCliOptions& opt) {
@@ -354,10 +404,12 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
   }
 
   upstream.erase(v3::PlanarPedestal::kTypeId);
+  const std::string eff_detector_model = InferCliDetectorModel(
+      opt.detector_model, opt.conditions_db_path, opt.conditions_package_dir, cmap.get());
 
   v3::ConditionDocument ped_doc;
   if (!muon::calibration::ToPlanarPedestalConditionDocument(
-          res.snapshot, {opt.input_path}, upstream, opt.detector_model, opt.polarity, ped_doc,
+          res.snapshot, {opt.input_path}, upstream, eff_detector_model, opt.polarity, ped_doc,
           err)) {
     PrintErrorJson("extract", err);
     return kCalibExitFail;
@@ -531,9 +583,12 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
     return kCalibExitFail;
   }
 
+  const std::string eff_detector_model = InferCliDetectorModel(
+      opt.detector_model, opt.conditions_db_path, opt.conditions_package_dir, cmap.get());
+
   v3::ConditionDocument th_doc;
   if (!muon::calibration::ToPlanarTriggerThresholdConditionDocument(
-          res.snapshot, {opt.pedestal_path}, upstream, opt.detector_model, th_doc, err)) {
+          res.snapshot, {opt.pedestal_path}, upstream, eff_detector_model, th_doc, err)) {
     PrintErrorJson("build-thresholds", err);
     return kCalibExitFail;
   }

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -85,6 +86,56 @@ inline muon::conditions::v3::CalibrationCertificate BuildCalibrationCertificate(
   cert.residual_warnings = residual_warnings;
   cert.diagnostics_json = diagnostics.is_object() ? diagnostics.dump() : std::string("{}");
   return cert;
+}
+
+inline std::string InferDetectorModelFromConditions(
+    const muon::conditions::v3::ConditionsBindingConfig& binding,
+    const muon::conditions::v3::PlanarEffectiveGeometry* eff_geom,
+    const muon::conditions::v3::PlanarChannelMap* cmap) {
+  if (binding.package_dir.has_value() && !binding.package_dir->empty()) {
+    const std::string bn =
+        std::filesystem::path(*binding.package_dir).filename().string();
+    if (!bn.empty() && bn != "." && bn != "..") {
+      return bn;
+    }
+  } else if (!binding.spec.defaults.source.empty()) {
+    const auto sit = binding.spec.sources.find(binding.spec.defaults.source);
+    if (sit != binding.spec.sources.end() && sit->second.kind == "package" &&
+        !sit->second.path.empty()) {
+      const std::string bn =
+          std::filesystem::path(sit->second.path).filename().string();
+      if (!bn.empty() && bn != "." && bn != "..") {
+        return bn;
+      }
+    }
+  }
+  if (cmap != nullptr && !cmap->entries.empty()) {
+    std::size_t connected_count = 0U;
+    std::set<std::int16_t> connected_chambers;
+    for (const auto& e : cmap->entries) {
+      if (e.connected && e.channel_idx >= 0) {
+        ++connected_count;
+        if (e.chamber >= 0) {
+          connected_chambers.insert(e.chamber);
+        }
+      }
+    }
+    const std::size_t n_ch =
+        (eff_geom != nullptr && !eff_geom->chambers.empty())
+            ? eff_geom->chambers.size()
+            : connected_chambers.size();
+    if (n_ch >= 4U) {
+      // 150fullsys has 2816 connected channels (3*768 + 512), nankeda has 3072 (4*768).
+      return (connected_count >= 2944U) ? "nankeda" : "150fullsys";
+    }
+    if (n_ch == 3U) {
+      // shentie has 1536 connected channels (3*512), 150only has 2304 (3*768).
+      return (connected_count >= 2048U) ? "150only" : "shentie";
+    }
+  } else if (eff_geom != nullptr && eff_geom->chambers.size() >= 4U) {
+    return "150fullsys";
+  }
+  return "shentie";
 }
 
 inline void PopulateUpstreamFromReceipt(

@@ -236,7 +236,8 @@ bool CollectAlignmentSamplesForPass(
     std::vector<muon::recon::AlignmentTrackSample>& samples_out,
     std::string& error_out,
     std::size_t* files_processed_out = nullptr,
-    std::string* stop_reason_out = nullptr) {
+    std::string* stop_reason_out = nullptr,
+    std::string* inferred_detector_model_out = nullptr) {
   samples_out.clear();
   std::size_t processed = 0U;
   std::string stop_reason = "all_files_processed";
@@ -260,6 +261,14 @@ bool CollectAlignmentSamplesForPass(
     if (!geom_out && pipe->initial_conditions_slice()) {
       geom_out = pipe->initial_conditions_slice()->GetDerived<v3::PlanarEffectiveGeometry>();
       receipt_out = pipe->conditions_receipt();
+      if (inferred_detector_model_out != nullptr && inferred_detector_model_out->empty()) {
+        const auto cslot =
+            v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChannelMap::kTypeId);
+        const auto cmap = pipe->initial_conditions_slice()->Get<v3::PlanarChannelMap>(cslot);
+        *inferred_detector_model_out =
+            muon::calibration::detail::InferDetectorModelFromConditions(
+                pipe->config().conditions.binding, geom_out.get(), cmap.get());
+      }
     }
     if (opts.source_factory && !pipe->config().sources.empty()) {
       auto src = opts.source_factory(pipe->config().sources[0], error_out);
@@ -450,6 +459,7 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
   }
 
   std::shared_ptr<const v3::PlanarEffectiveGeometry> eff_geom;
+  std::string inferred_detector_model = opts.detector_model;
   v3::ConditionsReceipt receipt{};
   muon::recon::CosmicAlignmentOptions aopts1{};
   muon::recon::CosmicAlignmentSolution best_sol{};
@@ -471,11 +481,19 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     }
     if (pipe->initial_conditions_slice()) {
       eff_geom = pipe->initial_conditions_slice()->GetDerived<v3::PlanarEffectiveGeometry>();
+      if (inferred_detector_model.empty()) {
+        const auto cslot =
+            v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChannelMap::kTypeId);
+        const auto cmap = pipe->initial_conditions_slice()->Get<v3::PlanarChannelMap>(cslot);
+        inferred_detector_model = muon::calibration::detail::InferDetectorModelFromConditions(
+            pipe->config().conditions.binding, eff_geom.get(), cmap.get());
+      }
     }
     receipt = pipe->conditions_receipt();
     aopts1.layer_count = (eff_geom && !eff_geom->chambers.empty()) ? eff_geom->chambers.size() : 3U;
     aopts1.max_iterations = opts.max_iterations;
-    aopts1.detector_model = opts.detector_model;
+    aopts1.detector_model =
+        inferred_detector_model.empty() ? std::string("shentie") : inferred_detector_model;
     aopts1.trigger_reason = opts.trigger_reason;
     aopts1.eff_geometry = eff_geom.get();
     aopts1.dut_chambers = opts.dut_layers;
@@ -498,14 +516,15 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     std::vector<muon::recon::AlignmentTrackSample> pass1_samples;
     if (!CollectAlignmentSamplesForPass(pass1_cfg, opts, /*fine_closest_inlier=*/false, eff_geom,
                                         receipt, pass1_samples, err, &rep.files_processed,
-                                        &rep.stop_reason)) {
+                                        &rep.stop_reason, &inferred_detector_model)) {
       rep.error = err;
       return rep;
     }
 
     aopts1.layer_count = (eff_geom && !eff_geom->chambers.empty()) ? eff_geom->chambers.size() : 3U;
     aopts1.max_iterations = opts.max_iterations;
-    aopts1.detector_model = opts.detector_model;
+    aopts1.detector_model =
+        inferred_detector_model.empty() ? std::string("shentie") : inferred_detector_model;
     aopts1.trigger_reason = opts.trigger_reason;
     aopts1.eff_geometry = eff_geom.get();
     aopts1.dut_chambers = opts.dut_layers;
@@ -515,6 +534,11 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
   }
 
   muon::calibration::detail::PopulateUpstreamFromReceipt(receipt, rep.upstream_conditions);
+  rep.upstream_conditions.erase(std::string(v3::PlanarAlignment::kTypeId));
+
+  AlignmentCalibrationOptions eff_opts = opts;
+  eff_opts.detector_model =
+      inferred_detector_model.empty() ? std::string("shentie") : inferred_detector_model;
 
   if (opts.enable_two_pass_refinement && best_sol.ok && best_sol.payload.tracks_used >= 20U &&
       opts.dut_layers.empty()) {
@@ -523,7 +547,7 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     for (int fine_pass = start_pass; fine_pass < end_pass; ++fine_pass) {
       v3::ConditionDocument tmp_doc;
       std::string tmp_toml;
-      if (!BuildAlignmentDocument(best_sol, opts, rep.upstream_conditions, "PASS", {}, tmp_doc,
+      if (!BuildAlignmentDocument(best_sol, eff_opts, rep.upstream_conditions, "PASS", {}, tmp_doc,
                                   tmp_toml, err)) {
         break;
       }
@@ -634,7 +658,7 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
   }
 
   v3::ConditionDocument doc;
-  if (!BuildAlignmentDocument(rep.solution, opts, rep.upstream_conditions, rep.quality_grade,
+  if (!BuildAlignmentDocument(rep.solution, eff_opts, rep.upstream_conditions, rep.quality_grade,
                               rep.residual_warnings, doc, rep.payload_toml, err)) {
     if (rep.error.empty()) {
       rep.error = "failed building v3 planar.alignment document: " + err;
@@ -654,7 +678,8 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     }
     if (!muon::calibration::detail::WriteCandidateDocumentAndOverlay(
             doc, opts.out_candidate_file_or_dir, opts.out_candidate_overlay_db,
-            opts.valid_from_utc_ns, opts.detector_model, rep.written_file, rep.blob_sha256, err)) {
+            opts.valid_from_utc_ns, eff_opts.detector_model, rep.written_file, rep.blob_sha256,
+            err)) {
       rep.error = "failed writing planar.alignment candidate: " + err;
       rep.ok = false;
       return rep;
