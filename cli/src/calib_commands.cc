@@ -472,19 +472,32 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
       return kCalibExitFail;
     }
     const auto* tbl = static_cast<const v3::PlanarPedestal*>(compiled.get());
+    std::uint32_t ped_n_samples = 1U;
+    if (ped_doc.calibration().has_value() && !ped_doc.calibration()->diagnostics_json.empty()) {
+      const auto dj = nlohmann::json::parse(ped_doc.calibration()->diagnostics_json, nullptr, false);
+      if (!dj.is_discarded() && dj.is_object()) {
+        const auto frames = dj.value("frames_per_adm_min", 0U);
+        if (frames > 0U) {
+          ped_n_samples = frames;
+        }
+      }
+    }
     pedestals.reserve(tbl->entries.size());
     for (const auto& pe : tbl->entries) {
       muon::calibration::ChannelPedestalResult r{};
       r.adm = pe.adm;
       r.chip = pe.chip;
       r.ch = pe.ch;
+      r.n_samples = ped_n_samples;
       r.fit_mean = pe.mean_adc;
       r.fit_sigma = pe.sigma_adc;
       if (pe.status == "unconnected") {
         r.quality_flag = muon::calibration::ChannelQualityFlag::kUnconnected;
       } else if (pe.status == "dead") {
         r.quality_flag = muon::calibration::ChannelQualityFlag::kDeadStuck;
-      } else if (pe.status == "noisy" || pe.status == "masked") {
+      } else if (pe.status == "noisy" || pe.status == "masked" ||
+                 pe.status == "non_gaussian" || pe.status == "out_of_range" ||
+                 pe.status == "underflow") {
         r.quality_flag = muon::calibration::ChannelQualityFlag::kNoisyEmi;
       } else {
         r.quality_flag = muon::calibration::ChannelQualityFlag::kGood;

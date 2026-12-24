@@ -8,12 +8,16 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#define MCAP_IMPLEMENTATION
+#include <mcap/mcap.hpp>
 
 #include <nlohmann/json.hpp>
 
@@ -27,7 +31,9 @@
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/column_schema.hh"
+#include "muon/edm/flat_table.hh"
 #include "muon/edm/provenance.hh"
+#include "muon/edm/readout_edm.hh"
 #include "muon/io/data_sinks.hh"
 #include "muon/io/data_sources.hh"
 #include "muon/io/edm_io.hh"
@@ -1198,6 +1204,213 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
           out_run_decoy);
       INFO("r17 p2-1 run decoy stdout:\n" << out_run_decoy);
       REQUIRE(rc_run_decoy != 0);
+    }
+
+    // 17. Round 18 P1-1: `muon-pipe build-thresholds --pedestal <file.cond.ecsv>` preserves
+    //     n_samples & statuses so channels do not fail as 2304/2304 missing_pedestal.
+    {
+      const fs::path golden_ped_dat =
+          fs::path(MUON_CORE_CONDITIONS_DIR) / "../../../testdata/golden/fx3-gen1-raw/v1/f1_baseline_shentie.dat";
+      std::error_code g_ec;
+      const std::string base_dat =
+          fs::exists(golden_ped_dat, g_ec)
+              ? golden_ped_dat.string()
+              : (std::string(MUON_CORE_FIXTURES_DIR) + "/f1_baseline_t0.dat");
+      const std::string tz_db = (fs::path(scratch) / "r18_tz.db").string();
+      const std::string ped_ecsv = (fs::path(scratch) / "r18_ped.cond.ecsv").string();
+      const std::string thr_ecsv = (fs::path(scratch) / "r18_thr.cond.ecsv").string();
+      const std::string thr_ovl = (fs::path(scratch) / "r18_thr_ovl.db").string();
+
+      std::string out_init18;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " conditions init --db \"" + tz_db +
+                          "\" --station-id shentie --conditions-package shentie",
+                      out_init18) == 0);
+
+      std::string out_ext18;
+      const int rc_ext18 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " extract --input \"" + base_dat + "\" --db \"" + tz_db +
+              "\" -o \"" + ped_ecsv + "\"",
+          out_ext18);
+      INFO("r18 p1-1 extract stdout:\n" << out_ext18);
+      REQUIRE(rc_ext18 == 0);
+      REQUIRE(fs::exists(ped_ecsv));
+
+      std::string out_bt18;
+      const int rc_bt18 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " build-thresholds --pedestal \"" + ped_ecsv +
+              "\" --db \"" + tz_db + "\" -o \"" + thr_ecsv + "\" --out-candidate \"" + thr_ovl + "\"",
+          out_bt18);
+      INFO("r18 p1-1 build-thresholds stdout:\n" << out_bt18);
+      REQUIRE(rc_bt18 == 0);
+      const auto j_bt18 = nlohmann::json::parse(out_bt18);
+      REQUIRE(j_bt18.value("ok", false));
+      REQUIRE(j_bt18.value("budget_passed", false));
+      REQUIRE(j_bt18.value("channel_count", 0U) > 0U);
+      REQUIRE(j_bt18.value("masked_total_count", 999999U) < j_bt18.value("channel_count", 0U));
+    }
+
+    // 18. Round 18 P1-2: `McapFileSource::Open` MUST NOT double-apply `/daq/clock_corr` anchors.
+    {
+      const std::string clk_mcap = (fs::path(scratch) / "r18_clock_corr.mcap").string();
+      std::ifstream f2ifs(dat_path, std::ios::binary);
+      const std::vector<std::byte> f2_bytes = [&]() {
+        std::vector<char> raw((std::istreambuf_iterator<char>(f2ifs)),
+                              std::istreambuf_iterator<char>());
+        std::vector<std::byte> out(raw.size());
+        std::memcpy(out.data(), raw.data(), raw.size());
+        return out;
+      }();
+      REQUIRE(!f2_bytes.empty());
+
+      mcap::McapWriterOptions wopts("mcap.v1");
+      wopts.compression = mcap::Compression::None;
+      mcap::McapWriter writer;
+      REQUIRE(writer.open(clk_mcap, wopts).ok());
+
+      mcap::Schema sc_clk("muon.daq.clock_corr.v1", "jsonschema", "{}");
+      writer.addSchema(sc_clk);
+      mcap::Channel ch_clk("/daq/clock_corr", "json", sc_clk.id);
+      writer.addChannel(ch_clk);
+
+      mcap::Schema sc_raw("muon.daq.raw_bytes.v1", "raw", "");
+      writer.addSchema(sc_raw);
+      mcap::Channel ch_raw("/daq/raw_frames", "raw", sc_raw.id);
+      writer.addChannel(ch_raw);
+
+      const std::string clk_payload =
+          R"({"mono_ns":10000000000,"utc_ns":1767225600000000000,"slope":1.0})";
+      mcap::Message m_clk;
+      m_clk.channelId = ch_clk.id;
+      m_clk.sequence = 0U;
+      m_clk.logTime = 10000000000ULL;
+      m_clk.publishTime = 10000000000ULL;
+      m_clk.data = reinterpret_cast<const std::byte*>(clk_payload.data());
+      m_clk.dataSize = clk_payload.size();
+      REQUIRE(writer.write(m_clk).ok());
+
+      mcap::Message m_raw1;
+      m_raw1.channelId = ch_raw.id;
+      m_raw1.sequence = 1U;
+      m_raw1.logTime = 10000000000ULL;
+      m_raw1.publishTime = 10000000000ULL;
+      m_raw1.data = f2_bytes.data();
+      m_raw1.dataSize = f2_bytes.size();
+      REQUIRE(writer.write(m_raw1).ok());
+
+      mcap::Message m_raw2;
+      m_raw2.channelId = ch_raw.id;
+      m_raw2.sequence = 2U;
+      m_raw2.logTime = 15000000000ULL;
+      m_raw2.publishTime = 15000000000ULL;
+      m_raw2.data = f2_bytes.data();
+      m_raw2.dataSize = f2_bytes.size();
+      REQUIRE(writer.write(m_raw2).ok());
+      writer.close();
+
+      BatchSchema rschema;
+      McapFileSource msrc(clk_mcap, 512U);
+      std::string merr;
+      REQUIRE(msrc.DeclareOutputColumns(rschema, "primary", merr));
+      REQUIRE(msrc.Open(rschema, merr));
+      const SlotId rslot = rschema.FindSlot("raw.bytes");
+      REQUIRE(rslot != kInvalidSlotId);
+
+      BatchFrame bf(rschema);
+      std::uint64_t bid = 0, seq = 0, ekey = 0;
+      bool eof = false;
+      REQUIRE(msrc.NextBatch(bf, bid, seq, ekey, eof, merr));
+      REQUIRE_FALSE(eof);
+      REQUIRE(bf.timestamp_ns() == 1767225600000000000ULL);
+      REQUIRE(bf.ConstColumn<RawBytesSlice>(rslot).rows().size() == 1U);
+      const auto& s1 = bf.ConstColumn<RawBytesSlice>(rslot).rows()[0];
+      REQUIRE(s1.host_mono_ns == 1767225600000000000ULL);
+      REQUIRE(s1.recorded_mono_ns == 1767225600000000000ULL);
+
+      REQUIRE(msrc.NextBatch(bf, bid, seq, ekey, eof, merr));
+      REQUIRE_FALSE(eof);
+      REQUIRE(bf.timestamp_ns() == 1767225605000000000ULL);
+      REQUIRE(bf.ConstColumn<RawBytesSlice>(rslot).rows().size() == 1U);
+      const auto& s2 = bf.ConstColumn<RawBytesSlice>(rslot).rows()[0];
+      REQUIRE(s2.host_mono_ns == 1767225605000000000ULL);
+      REQUIRE(s2.recorded_mono_ns == 1767225605000000000ULL);
+      msrc.Close();
+    }
+
+    // 19. Round 18 P1-3: `muon-pipe export --input <file.edm>` supports both track-bearing `.edm`
+    //     (direct export) and intermediate `--until fx3_framer` `.edm` (resume compile).
+    {
+      const std::string t1_edm = (fs::path(scratch) / "r18_t1.edm").string();
+      const std::string fx3_edm = (fs::path(scratch) / "r18_only_fx3.edm").string();
+      const std::string exp_full_csv = (fs::path(scratch) / "r18_exp_full.csv").string();
+      const std::string exp_fx3_csv = (fs::path(scratch) / "r18_exp_fx3.csv").string();
+
+      std::string out_run_full;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --output \"" + t1_edm + "\"",
+                      out_run_full) == 0);
+      REQUIRE(fs::exists(t1_edm));
+
+      std::string out_exp_full;
+      const int rc_exp_full = run_cmd(
+          std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --input \"" +
+              t1_edm + "\" --output \"" + exp_full_csv + "\"",
+          out_exp_full);
+      INFO("r18 p1-3 export full edm stdout:\n" << out_exp_full);
+      REQUIRE(rc_exp_full == 0);
+      const auto j_exp_full = nlohmann::json::parse(out_exp_full);
+      REQUIRE(j_exp_full.value("ok", false));
+      REQUIRE(j_exp_full.value("rows_exported", 0ULL) > 0ULL);
+
+      std::string out_run_fx3;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --until fx3_framer --output \"" + fx3_edm + "\"",
+                      out_run_fx3) == 0);
+      REQUIRE(fs::exists(fx3_edm));
+
+      std::string out_exp_fx3;
+      const int rc_exp_fx3 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --input \"" +
+              fx3_edm + "\" --output \"" + exp_fx3_csv + "\"",
+          out_exp_fx3);
+      INFO("r18 p1-3 export fx3 edm stdout:\n" << out_exp_fx3);
+      REQUIRE(rc_exp_fx3 == 0);
+      const auto j_exp_fx3 = nlohmann::json::parse(out_exp_fx3);
+      REQUIRE(j_exp_fx3.value("ok", false));
+      REQUIRE(j_exp_fx3.value("rows_exported", 0ULL) == j_exp_full.value("rows_exported", 0ULL));
+    }
+
+    // 20. Round 18 P2-1: `muon-pipe run --config <parent/sub/run.toml>` referencing
+    //     `db = "missing_station.db"` MUST fail even when `parent/missing_station.db` exists.
+    {
+      const fs::path anc_parent = fs::path(scratch) / "r18_anc_parent";
+      const fs::path anc_sub = anc_parent / "sub";
+      std::error_code anc_ec;
+      fs::create_directories(anc_sub, anc_ec);
+      fs::copy_file(r11_db, anc_parent / "missing_station.db",
+                    fs::copy_options::overwrite_existing, anc_ec);
+      REQUIRE(!anc_ec);
+      std::string t1_text;
+      {
+        std::ifstream t1_ifs(topo_path);
+        std::ostringstream t1_oss;
+        t1_oss << t1_ifs.rdbuf();
+        t1_text = t1_oss.str();
+      }
+      const auto pkg_pos = t1_text.find("package = \"shentie\"");
+      REQUIRE(pkg_pos != std::string::npos);
+      t1_text.replace(pkg_pos, std::string("package = \"shentie\"").size(),
+                      "db = \"missing_station.db\"");
+      const std::string anc_cfg = (anc_sub / "run.toml").string();
+      {
+        std::ofstream cf(anc_cfg);
+        cf << t1_text;
+      }
+      std::string out_anc;
+      const int rc_anc = run_cmd(
+          std::string(MUON_PIPE_BIN) + " run --config \"" + anc_cfg + "\" --input \"" + dat_path + "\"",
+          out_anc);
+      INFO("r18 p2-1 ancestor decoy stdout:\n" << out_anc);
+      REQUIRE(rc_anc != 0);
     }
   }
 

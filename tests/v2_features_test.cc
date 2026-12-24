@@ -1,11 +1,13 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -105,20 +107,40 @@ ProcessResult RunProcessCapture(
 
   ::close(out_pipe[1]);
   ::close(err_pipe[1]);
-  auto drain_fd = [](int fd) {
-    std::string s;
-    char buf[4096];
-    for (;;) {
-      const ssize_t n = ::read(fd, buf, sizeof(buf));
-      if (n <= 0) break;
-      s.append(buf, static_cast<std::size_t>(n));
-    }
-    ::close(fd);
-    return s;
-  };
+  std::array<struct pollfd, 2> fds{{
+      {out_pipe[0], POLLIN, 0},
+      {err_pipe[0], POLLIN, 0},
+  }};
   ProcessResult res;
-  res.stdout_str = drain_fd(out_pipe[0]);
-  res.stderr_str = drain_fd(err_pipe[0]);
+  int open_cnt = 2;
+  char buf[4096];
+  while (open_cnt > 0) {
+    const int prc = ::poll(fds.data(), fds.size(), -1);
+    if (prc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    for (std::size_t i = 0U; i < fds.size(); ++i) {
+      if (fds[i].fd < 0) continue;
+      if ((fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        const ssize_t n = ::read(fds[i].fd, buf, sizeof(buf));
+        if (n > 0) {
+          if (i == 0U) {
+            res.stdout_str.append(buf, static_cast<std::size_t>(n));
+          } else {
+            res.stderr_str.append(buf, static_cast<std::size_t>(n));
+          }
+        } else if (n == 0 || (n < 0 && errno != EINTR)) {
+          ::close(fds[i].fd);
+          fds[i].fd = -1;
+          --open_cnt;
+        }
+      }
+    }
+  }
+  for (auto& pfd : fds) {
+    if (pfd.fd >= 0) ::close(pfd.fd);
+  }
   int status = 0;
   REQUIRE(::waitpid(pid, &status, 0) == pid);
   res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;

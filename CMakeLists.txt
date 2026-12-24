@@ -323,10 +323,12 @@ if(BUILD_TESTING)
       MUON_CORE_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/topologies"
       MUON_CORE_CONDITIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/conditions"
       MUON_PIPE_BIN="$<TARGET_FILE:muon-pipe>"
+      MCAP_COMPRESSION_NO_LZ4=1
   )
   target_link_libraries(muon_core_mcap_standalone_and_provenance_test
     PRIVATE
       Muon::Core
+      Muon::Mcap
       nlohmann_json::nlohmann_json
       Catch2::Catch2WithMain
   )

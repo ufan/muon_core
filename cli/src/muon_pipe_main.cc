@@ -19,6 +19,7 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <boost/histogram.hpp>
@@ -978,6 +979,51 @@ bool CompileSingleFilePipeline(const std::string& config_path,
   if (!cond_flags.ApplyTuning(tun, err_out)) return false;
   opts.override_tuning = tun;
 
+  if (ext == ".edm") {
+    muon::io::EdmInspectSummary einfo;
+    if (!muon::io::InspectEdmFile(file_path, einfo, err_out)) {
+      return false;
+    }
+    std::unordered_set<std::string> present_tags;
+    for (const auto& cs : einfo.columns) {
+      present_tags.insert(cs.tag);
+    }
+    std::optional<std::size_t> last_present;
+    for (std::size_t i = 0U; i < cfg.stages.size(); ++i) {
+      auto st = muon::pipeline::StageRegistry::Instance().Create(cfg.stages[i].type);
+      if (!st) continue;
+      const auto desc = st->Describe();
+      bool has_outputs = false;
+      bool all_present = true;
+      for (const auto& p : desc.ports) {
+        if (!p.is_output) continue;
+        has_outputs = true;
+        const std::string eff_tag =
+            muon::pipeline::ResolveEffectivePortTag(cfg.stages[i], desc, p.port);
+        if (present_tags.count(eff_tag) == 0U) {
+          all_present = false;
+          break;
+        }
+      }
+      if (has_outputs && all_present) {
+        last_present = i;
+      }
+    }
+    if (!last_present.has_value()) {
+      err_out = "edm file '" + file_path + "' does not contain any complete stage output";
+      return false;
+    }
+    if (*last_present + 1U >= cfg.stages.size()) {
+      err_out = "edm file '" + file_path +
+                "' already contains final stage output (no downstream stage to resume)";
+      return false;
+    }
+    opts.from_stage = cfg.stages[*last_present + 1U].id;
+    opts.resume_source = std::make_shared<muon::io::EdmFileSource>(file_path);
+    opts.preattached_sources[cfg.sources[0].id] = opts.resume_source;
+    return muon::pipeline::PipelineCompiler::Compile(cfg, opts, pipe_out, err_out);
+  }
+
   for (const auto& s : cfg.sources) {
     if (s.path.empty()) continue;
     auto src = muon::io::CreateDataSourceFromSpec(s, err_out);
@@ -1310,40 +1356,110 @@ int HandleExport(const std::string& input_path,
 
   for (std::size_t fi = 0U; fi < files.size(); ++fi) {
     const auto& f = files[fi];
-    std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
-    if (!CompileSingleFilePipeline(cfg_path, f, cond_flags, "", pipe, err)) {
-      std::cerr << "export compile error (" << f << "): " << err << "\n";
-      return 1;
-    }
+    const std::filesystem::path fp(f);
+    const std::string ext = fp.extension().string();
     std::vector<muon::edm::Track> file_tracks;
-    auto sink = std::make_shared<MemoryTrackExportCollector>(file_tracks);
-    if (!pipe->AttachSink("default", sink, err) || !pipe->Run(err)) {
-      std::cerr << "export run error (" << f << "): " << err << "\n";
-      return 1;
-    }
-    if (!captured_meta) {
-      provenance_json = pipe->provenance_json();
-      receipt_json = ReceiptToSummaryJson(pipe->conditions_receipt());
-      bool has_rot = false;
-      std::array<double, 3> cli_rot{0.0, 0.0, 0.0};
-      if (ParseMountRotationCsv(cond_flags.mount_rotation_csv, has_rot, cli_rot, err) && has_rot) {
-        resolved_mount_rot = cli_rot;
-        pose_source = "cli_mount_rotation";
-      } else if (auto slice = pipe->initial_conditions_slice()) {
-        if (const auto fc = slice->GetDerived<v3::StationFrameChain>()) {
-          if (fc->has_extrinsics) pose_source = "station_extrinsics";
+    bool handled_direct_edm = false;
+
+    if (ext == ".edm") {
+      muon::io::EdmInspectSummary einfo;
+      if (!muon::io::InspectEdmFile(f, einfo, err)) {
+        std::cerr << "export edm inspect error (" << f << "): " << err << "\n";
+        return 1;
+      }
+      std::string track_col_tag;
+      for (const auto& cs : einfo.columns) {
+        if (cs.tag == "tracks.world") {
+          track_col_tag = "tracks.world";
+          break;
+        }
+        if (cs.tag == "tracks" && track_col_tag.empty()) {
+          track_col_tag = "tracks";
         }
       }
-      captured_meta = true;
+      if (!track_col_tag.empty()) {
+        muon::io::EdmFileSource esrc(f);
+        muon::edm::BatchSchema eschema;
+        if (!esrc.DeclareOutputColumns(eschema, "edm_input", err) ||
+            !esrc.Open(eschema, err)) {
+          std::cerr << "export edm open error (" << f << "): " << err << "\n";
+          return 1;
+        }
+        const auto tr_slot = eschema.FindSlot(track_col_tag);
+        muon::edm::BatchFrame frame(eschema);
+        while (true) {
+          std::uint64_t bid = 0U, seq = 0U, ekey = 0U;
+          bool eof = false;
+          if (!esrc.NextBatch(frame, bid, seq, ekey, eof, err)) {
+            esrc.Close();
+            std::cerr << "export edm read error (" << f << "): " << err << "\n";
+            return 1;
+          }
+          if (eof) break;
+          if (tr_slot != muon::edm::kInvalidSlotId && frame.SlotWritten(tr_slot)) {
+            const auto& tbl = frame.ConstColumn<muon::edm::Track>(tr_slot);
+            file_tracks.insert(file_tracks.end(), tbl.rows().begin(), tbl.rows().end());
+          }
+        }
+        esrc.Close();
+        if (!captured_meta) {
+          provenance_json =
+              !einfo.provenance_json.empty() ? einfo.provenance_json : esrc.SourceProvenanceJson();
+          if (!provenance_json.empty()) {
+            const auto pj = nlohmann::json::parse(provenance_json, nullptr, false);
+            if (!pj.is_discarded() && pj.is_object() &&
+                pj.contains("conditions_receipt") && pj["conditions_receipt"].is_object()) {
+              receipt_json = pj["conditions_receipt"];
+            }
+          }
+          bool has_rot = false;
+          std::array<double, 3> cli_rot{0.0, 0.0, 0.0};
+          if (ParseMountRotationCsv(cond_flags.mount_rotation_csv, has_rot, cli_rot, err) &&
+              has_rot) {
+            resolved_mount_rot = cli_rot;
+            pose_source = "cli_mount_rotation";
+          } else if (track_col_tag == "tracks.world") {
+            pose_source = "station_extrinsics";
+          }
+          captured_meta = true;
+        }
+        handled_direct_edm = true;
+      }
     }
 
-    const std::filesystem::path fp(f);
+    if (!handled_direct_edm) {
+      std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
+      if (!CompileSingleFilePipeline(cfg_path, f, cond_flags, "", pipe, err)) {
+        std::cerr << "export compile error (" << f << "): " << err << "\n";
+        return 1;
+      }
+      auto sink = std::make_shared<MemoryTrackExportCollector>(file_tracks);
+      if (!pipe->AttachSink("default", sink, err) || !pipe->Run(err)) {
+        std::cerr << "export run error (" << f << "): " << err << "\n";
+        return 1;
+      }
+      if (!captured_meta) {
+        provenance_json = pipe->provenance_json();
+        receipt_json = ReceiptToSummaryJson(pipe->conditions_receipt());
+        bool has_rot = false;
+        std::array<double, 3> cli_rot{0.0, 0.0, 0.0};
+        if (ParseMountRotationCsv(cond_flags.mount_rotation_csv, has_rot, cli_rot, err) && has_rot) {
+          resolved_mount_rot = cli_rot;
+          pose_source = "cli_mount_rotation";
+        } else if (auto slice = pipe->initial_conditions_slice()) {
+          if (const auto fc = slice->GetDerived<v3::StationFrameChain>()) {
+            if (fc->has_extrinsics) pose_source = "station_extrinsics";
+          }
+        }
+        captured_meta = true;
+      }
+    }
+
     std::string rel_name = fp.filename().string();
     if (input_is_dir) {
       const auto r = std::filesystem::relative(fp, base_in, rel_ec);
       if (!rel_ec && !r.empty()) rel_name = r.generic_string();
     }
-    const std::string ext = fp.extension().string();
     const bool is_native_container = (ext == ".mcap" || ext == ".edm");
 
     std::uint64_t manifest_base_ns = 0U;

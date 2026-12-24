@@ -372,8 +372,9 @@ bool McapFileSource::Open(const BatchSchema& schema, std::string& error_out) {
     for (auto& ck : chunks) {
       if (!ck.is_control_status) {
         if (!clock_anchors.empty()) {
-          ck.timestamp_ns = ApplyClockAnchors(
-              (ck.host_mono_ns > 0U) ? ck.host_mono_ns : ck.timestamp_ns, clock_anchors);
+          ck.timestamp_ns = (ck.host_mono_ns > 0U)
+                                ? ck.host_mono_ns
+                                : ApplyClockAnchors(ck.timestamp_ns, clock_anchors);
         }
         impl_->batches.push_back(std::move(ck));
       }
@@ -385,8 +386,9 @@ bool McapFileSource::Open(const BatchSchema& schema, std::string& error_out) {
     for (auto& ck : tail) {
       if (!ck.is_control_status) {
         if (!clock_anchors.empty()) {
-          ck.timestamp_ns = ApplyClockAnchors(
-              (ck.host_mono_ns > 0U) ? ck.host_mono_ns : ck.timestamp_ns, clock_anchors);
+          ck.timestamp_ns = (ck.host_mono_ns > 0U)
+                                ? ck.host_mono_ns
+                                : ApplyClockAnchors(ck.timestamp_ns, clock_anchors);
         }
         impl_->batches.push_back(std::move(ck));
       }

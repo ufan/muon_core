@@ -166,13 +166,15 @@ std::string ResolveConditionsArtifactPath(const std::string& base_dir,
         return cand.lexically_normal().string();
       }
     }
-    fs::path cur = bd;
-    for (int depth = 0; depth < 5 && cur.has_parent_path(); ++depth) {
-      cur = cur.parent_path();
-      for (const fs::path& cand :
-           {cur / p, cur / "conditions" / p, cur / "configs" / "conditions" / p}) {
-        if (matches(cand)) {
-          return cand.lexically_normal().string();
+    if (is_package_dir) {
+      fs::path cur = bd;
+      for (int depth = 0; depth < 5 && cur.has_parent_path(); ++depth) {
+        cur = cur.parent_path();
+        for (const fs::path& cand :
+             {cur / p, cur / "conditions" / p, cur / "configs" / "conditions" / p}) {
+          if (matches(cand)) {
+            return cand.lexically_normal().string();
+          }
         }
       }
     }
