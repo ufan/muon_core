@@ -1066,6 +1066,139 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
                 out_decoy);
     INFO("r16 p2-1 CWD decoy stdout:\n" << out_decoy);
     REQUIRE(rc_decoy != 0);
+
+    // 15. Round 17 P1-1: Canonical package resolution works from any CWD and ignores CWD `./shentie`
+    //     decoys across `conditions inspect --bind`, `conditions init --conditions-package`, and
+    //     `ConditionsProvider::Open(ParseConditionsBindingTomlFile)`.
+    {
+      auto pkg_cmap_sha = [&](const std::string& pkg_dir) {
+        std::string perr;
+        v3::ConditionsBindingConfig bind{};
+        bind.package_dir = pkg_dir;
+        std::unique_ptr<v3::ConditionsProvider> prov;
+        REQUIRE(v3::ConditionsProvider::Open(bind, prov, perr));
+        std::shared_ptr<const v3::ConditionsSlice> slice;
+        REQUIRE(prov->AcquireSlice(1000000000LL, slice, perr));
+        for (const auto& e : slice->receipt.entries) {
+          if (e.condition_type == "planar.channel_map" && !e.payload_sha256s.empty()) {
+            return e.payload_sha256s[0];
+          }
+        }
+        return std::string{};
+      };
+      const std::string canon_shentie_cmap = pkg_cmap_sha(shentie_pkg);
+      const std::string decoy_150_cmap = pkg_cmap_sha(only150_pkg);
+      REQUIRE(!canon_shentie_cmap.empty());
+      REQUIRE(!decoy_150_cmap.empty());
+      REQUIRE(canon_shentie_cmap != decoy_150_cmap);
+
+      const fs::path unrelated_cwd = fs::path(scratch) / "r17_unrelated_cwd";
+      const fs::path decoy_cwd = fs::path(scratch) / "r17_decoy_cwd";
+      std::error_code r17_ec;
+      fs::create_directories(unrelated_cwd, r17_ec);
+      fs::create_directories(decoy_cwd, r17_ec);
+      fs::copy(only150_pkg, decoy_cwd / "shentie",
+               fs::copy_options::recursive | fs::copy_options::overwrite_existing, r17_ec);
+      REQUIRE(!r17_ec);
+
+      for (const fs::path& cwd : {unrelated_cwd, decoy_cwd}) {
+        // (a) `conditions inspect --bind <T1_standard_muon.toml> --explain --at-utc 1000000000`
+        std::string out_exp17;
+        const int rc_exp17 = run_cmd(
+            "cd \"" + cwd.string() + "\" && " + std::string(MUON_PIPE_BIN) +
+                " conditions inspect --bind \"" + topo_path + "\" --explain --at-utc 1000000000",
+            out_exp17);
+        INFO("r17 p1-1 explain cwd=" << cwd << " stdout:\n" << out_exp17);
+        REQUIRE(rc_exp17 == 0);
+        const auto j_exp17 = nlohmann::json::parse(out_exp17);
+        std::string got_cmap_sha;
+        for (const auto& e : j_exp17["entries"]) {
+          if (e["condition_type"] == "planar.channel_map" && !e["payload_sha256s"].empty()) {
+            got_cmap_sha = e["payload_sha256s"][0].get<std::string>();
+          }
+        }
+        REQUIRE(got_cmap_sha == canon_shentie_cmap);
+
+        // (b) `conditions inspect --bind <T1_standard_muon.toml>` summary mode
+        std::string out_sum17;
+        const int rc_sum17 =
+            run_cmd("cd \"" + cwd.string() + "\" && " + std::string(MUON_PIPE_BIN) +
+                        " conditions inspect --bind \"" + topo_path + "\"",
+                    out_sum17);
+        INFO("r17 p1-1 summary cwd=" << cwd << " stdout:\n" << out_sum17);
+        REQUIRE(rc_sum17 == 0);
+        const auto j_sum17 = nlohmann::json::parse(out_sum17);
+        REQUIRE(j_sum17.value("ok", false));
+        REQUIRE(!j_sum17["registered_types"].empty());
+      }
+
+      // (c) `conditions init --db ... --station-id ST1 --conditions-package shentie` from unrelated CWD
+      const std::string init_db = (unrelated_cwd / "init_shentie.db").string();
+      std::string out_init17;
+      const int rc_init17 = run_cmd(
+          "cd \"" + unrelated_cwd.string() + "\" && " + std::string(MUON_PIPE_BIN) +
+              " conditions init --db \"" + init_db + "\" --station-id ST1 --conditions-package shentie",
+          out_init17);
+      INFO("r17 p1-1 init stdout:\n" << out_init17);
+      REQUIRE(rc_init17 == 0);
+      REQUIRE(fs::exists(init_db));
+
+      // (d) `ConditionsProvider::Open(ParseConditionsBindingTomlFile(T1_standard_muon.toml))` from decoy CWD
+      struct CwdRestore {
+        fs::path orig;
+        ~CwdRestore() {
+          std::error_code ec;
+          fs::current_path(orig, ec);
+        }
+      } restore{fs::current_path()};
+      fs::current_path(decoy_cwd);
+      v3::ConditionsBindingConfig t1_cfg{};
+      std::string perr;
+      REQUIRE(v3::ParseConditionsBindingTomlFile(topo_path, t1_cfg, perr));
+      std::unique_ptr<v3::ConditionsProvider> t1_prov;
+      INFO("r17 p1-1 provider open err=" << perr);
+      REQUIRE(v3::ConditionsProvider::Open(t1_cfg, t1_prov, perr));
+      std::shared_ptr<const v3::ConditionsSlice> t1_slice;
+      REQUIRE(t1_prov->AcquireSlice(1000000000LL, t1_slice, perr));
+      std::string prov_cmap_sha;
+      for (const auto& e : t1_slice->receipt.entries) {
+        if (e.condition_type == "planar.channel_map" && !e.payload_sha256s.empty()) {
+          prov_cmap_sha = e.payload_sha256s[0];
+        }
+      }
+      REQUIRE(prov_cmap_sha == canon_shentie_cmap);
+
+      // 16. Round 17 P2-1: `muon-pipe run --config <cfg_dir/t1_decoy.toml>` referencing missing
+      //     `missing_station.db` MUST fail non-zero even when a decoy `missing_station.db` exists in CWD.
+      const fs::path cfg_dir = fs::path(scratch) / "r17_cfg_dir";
+      fs::create_directories(cfg_dir, r17_ec);
+      fs::copy_file(r11_db, decoy_cwd / "missing_station.db",
+                    fs::copy_options::overwrite_existing, r17_ec);
+      REQUIRE(!r17_ec);
+      std::string t1_text;
+      {
+        std::ifstream t1_ifs(topo_path);
+        std::ostringstream t1_oss;
+        t1_oss << t1_ifs.rdbuf();
+        t1_text = t1_oss.str();
+      }
+      const auto pkg_pos = t1_text.find("package = \"shentie\"");
+      REQUIRE(pkg_pos != std::string::npos);
+      t1_text.replace(pkg_pos, std::string("package = \"shentie\"").size(),
+                      "db = \"missing_station.db\"");
+      const std::string t1_decoy_cfg = (cfg_dir / "t1_decoy.toml").string();
+      {
+        std::ofstream cf(t1_decoy_cfg);
+        cf << t1_text;
+      }
+      std::string out_run_decoy;
+      const int rc_run_decoy = run_cmd(
+          "cd \"" + decoy_cwd.string() + "\" && " + std::string(MUON_PIPE_BIN) +
+              " run --config \"" + t1_decoy_cfg + "\" --input \"" + dat_path + "\"",
+          out_run_decoy);
+      INFO("r17 p2-1 run decoy stdout:\n" << out_run_decoy);
+      REQUIRE(rc_run_decoy != 0);
+    }
   }
 
   std::error_code ec;

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -376,8 +377,59 @@ bool BaselineGenerator::ExpandPlanarPackage(const std::string& package_dir,
                                             std::string& error_out) {
   error_out.clear();
   docs_out.clear();
-  const std::filesystem::path dir(package_dir);
-  const std::filesystem::path manifest = dir / "condition_package.toml";
+  if (package_dir.empty()) {
+    error_out = "ExpandPlanarPackage requires non-empty package_dir";
+    return false;
+  }
+
+  namespace fs = std::filesystem;
+  const bool is_bare_canonical =
+      package_dir != "." && package_dir != ".." &&
+      package_dir.find('/') == std::string::npos &&
+      package_dir.find('\\') == std::string::npos &&
+      !fs::path(package_dir).is_absolute();
+
+  fs::path dir;
+  if (is_bare_canonical) {
+    std::error_code ec;
+    auto has_manifest = [&](const fs::path& cand) -> bool {
+      return fs::exists(cand / "condition_package.toml", ec);
+    };
+    if (const char* env_dir = std::getenv("MUON_CORE_CONDITIONS_DIR");
+        env_dir != nullptr && env_dir[0] != '\0') {
+      const fs::path cand = fs::path(env_dir) / package_dir;
+      if (has_manifest(cand)) {
+        dir = cand;
+      }
+    }
+    if (dir.empty()) {
+      const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+      if (!ec && !exe.empty()) {
+        const fs::path cand = exe.parent_path().parent_path() / "share" / "muon_core" /
+                              "conditions" / package_dir;
+        if (has_manifest(cand)) {
+          dir = cand;
+        }
+      }
+    }
+#ifdef MUON_CORE_CONDITIONS_DIR
+    if (dir.empty()) {
+      const fs::path cand = fs::path(MUON_CORE_CONDITIONS_DIR) / package_dir;
+      if (has_manifest(cand)) {
+        dir = cand;
+      }
+    }
+#endif
+    if (dir.empty()) {
+      error_out = "unknown canonical conditions package '" + package_dir +
+                  "' (not found in MUON_CORE_CONDITIONS_DIR, install prefix, or built-in conditions dir)";
+      return false;
+    }
+  } else {
+    dir = fs::path(package_dir);
+  }
+
+  const fs::path manifest = dir / "condition_package.toml";
   std::string toml_text;
   if (!ReadFileToString(manifest.string(), toml_text, error_out)) {
     return false;

@@ -178,6 +178,14 @@ std::string ResolveConditionsArtifactPath(const std::string& base_dir,
     }
   }
 
+  if (const char* env_cond = std::getenv("MUON_CORE_CONDITIONS_DIR");
+      env_cond != nullptr && env_cond[0] != '\0') {
+    const fs::path env_cand = fs::path(env_cond) / p;
+    if (matches(env_cand)) {
+      return env_cand.lexically_normal().string();
+    }
+  }
+
   const std::string exe_dir = ExecutableDir();
   if (!exe_dir.empty()) {
     const fs::path prefix = fs::path(exe_dir).parent_path();
@@ -196,7 +204,7 @@ std::string ResolveConditionsArtifactPath(const std::string& base_dir,
   }
 #endif
 
-  if (matches(p)) {
+  if (base_dir.empty() && !is_package_dir && matches(p)) {
     return p.lexically_normal().string();
   }
   if (!base_dir.empty()) {

@@ -87,6 +87,11 @@ add_dependencies(muon_core_conditions muon_conditions_embedded_schemas)
 
 muon_apply_compile_options(muon_core_conditions)
 
+target_compile_definitions(muon_core_conditions
+  PRIVATE
+    MUON_CORE_CONDITIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../configs/conditions"
+)
+
 target_include_directories(muon_core_conditions
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

@@ -688,7 +688,7 @@ bool ParseConditionsBindingTomlFile(const std::string& file_path,
       const fs::path fp(p);
       if (!fp.is_relative()) return;
       const fs::path cand = (base_dir / fp).lexically_normal();
-      if (!is_package || fs::exists(cand, ec)) {
+      if (!is_package || fs::exists(cand / "condition_package.toml", ec)) {
         p = cand.string();
       }
     };
