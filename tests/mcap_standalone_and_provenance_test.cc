@@ -2144,6 +2144,233 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       const std::string bad_out = (fs::path(scratch) / "r23_bad.mcap").string();
       REQUIRE(!muon::io::PackStandaloneMcap(raw_mcap23, bad_bundle, bad_out, perr));
     }
+
+    // 31. Round 24 P1-1 (3 sub-cases):
+    //     1) Direct `.edm` export against a 2-epoch `--db` splits upstream epoch dynamically,
+    //        rewrites `Track::exposure_epoch_idx`, and emits 2 `exposure_epochs`.
+    //     2) Multi-epoch `CompiledPipeline::Run` AND `HandleExport` retain ALL non-duplicate
+    //        `payload_sha256s` per condition_type across epochs (`COND-009`), and report
+    //        `pose_source == "station_extrinsics"` when any epoch uses extrinsics.
+    //     3) Direct `.edm` export with `-c/--config` omitted does NOT substitute `shentie`,
+    //        preserving `150fullsys` `planar.geometry` SHA and 8-view / 384-ch `acceptance_state`.
+    {
+      std::string r24_err;
+      const std::string r24_db = (fs::path(scratch) / "r24_2ep.cond.db").string();
+      const std::string shentie_pkg24 = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+      REQUIRE(v3::ConditionsEditor::InitStore(r24_db, shentie_pkg24, "st-r24-2ep", "r24", r24_err));
+
+      std::string gas_ep0_sha, gas_ep1_sha, ext_ep0_sha, ext_ep1_sha;
+      {
+        std::unique_ptr<v3::SqliteConditionsStoreV3> w24;
+        REQUIRE(v3::SqliteConditionsStoreV3::OpenWriter(r24_db, w24, r24_err));
+
+        std::optional<v3::EffectiveWindow> w_gas0, w_ext0;
+        REQUIRE(w24->Resolve(
+            "gas.operating_state", v3::kConditionSetLiveOnline, true, 1000000000LL, w_gas0, r24_err));
+        REQUIRE(w24->Resolve(
+            "station.extrinsics", v3::kConditionSetLiveOnline, true, 1000000000LL, w_ext0, r24_err));
+        REQUIRE(w_gas0.has_value());
+        REQUIRE(w_ext0.has_value());
+        gas_ep0_sha = w_gas0->payload_sha256;
+        ext_ep0_sha = w_ext0->payload_sha256;
+
+        v3::ConditionMeta gm{};
+        gm.author = "r24";
+        gm.created_utc = "2026-12-24T00:00:00Z";
+        gm.pedigree = "CALIBRATED";
+        v3::ConditionDocument gdoc1;
+        REQUIRE(v3::ConditionDocument::FromJsonTreeString(
+            "gas.operating_state", "gas.operating_state.v1", gm, std::nullopt,
+            R"({"box_temp_c":35.0,"box_humidity_rh":30.0,"ambient_baro_kpa":101.325,"box_gauge_kpa":0.05,"gas_mode":"continuous","effective_flow_in_sccm":50.0,"effective_flow_out_sccm":49.5,"gas_protection_state":"normal","chamber_mesh_hv_v":[880.0,880.0,880.0],"chamber_mesh_current_na":[120.0,115.0,110.0],"drift_hv_v":1500.0,"hv_state":"on"})",
+            gdoc1, r24_err));
+        std::uint64_t seq_g = 0U;
+        REQUIRE(w24->AppendStreamWindow(
+            "gas.operating_state", gdoc1, 20000000000LL, 0U, 20000000000LL,
+            v3::ClockQuality::kSyncedNtp, 2U, gas_ep1_sha, seq_g, r24_err));
+
+        v3::ConditionDocument edoc1;
+        REQUIRE(v3::ConditionDocument::FromJsonTreeString(
+            "station.extrinsics", "station.extrinsics.v1", gm, std::nullopt,
+            R"({"parent_frame_id":"site_metric","child_frame_id":"detector_local","site_origin_id":"station","position_source":"static_survey","t_m":[2.5,-1.0,0.5],"q_xyzw":[0.0,0.25881904510252074,0.0,0.9659258262890683],"cov_6x6":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]})",
+            edoc1, r24_err));
+        REQUIRE(w24->PutPayload(edoc1, v3::PayloadFormat::kJsonZst, 20000000000LL, ext_ep1_sha, r24_err));
+        v3::WindowInsertSpec ws_e1{};
+        ws_e1.condition_type = "station.extrinsics";
+        ws_e1.timeline = v3::kTimelineOnline;
+        ws_e1.valid_from_ns = 20000000000LL;
+        ws_e1.is_epoch_promotion = true;
+        ws_e1.epoch_id = 2U;
+        ws_e1.payload_sha256 = ext_ep1_sha;
+        ws_e1.clock_quality = v3::ClockQuality::kOfflineAuthored;
+        ws_e1.committed_utc_ns = 20000000000LL;
+        ws_e1.author = "r24";
+        std::uint64_t oseq_e = 0U, lseq_e = 0U;
+        REQUIRE(w24->InsertWindow(ws_e1, oseq_e, lseq_e, r24_err));
+      }
+      REQUIRE(gas_ep0_sha != gas_ep1_sha);
+      REQUIRE(ext_ep0_sha != ext_ep1_sha);
+
+      // 31a (Sub-case 1 & 2): 1-epoch `.edm` exported against 2-epoch `--db`
+      const std::string r24_1ep_edm = (fs::path(scratch) / "r24_1ep.edm").string();
+      const std::string r24_split_arrow = (fs::path(scratch) / "r24_split.arrow").string();
+      const std::string r24_split_csv = (fs::path(scratch) / "r24_split.csv").string();
+      std::string out_1ep;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --until track_fitter --output \"" + r24_1ep_edm + "\"",
+                      out_1ep) == 0);
+      std::string out_split_arr;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --db \"" +
+                          r24_db + "\" --input \"" + r24_1ep_edm + "\" --output \"" +
+                          r24_split_arrow + "\"",
+                      out_split_arr) == 0);
+      std::string out_split_csv;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --db \"" +
+                          r24_db + "\" --input \"" + r24_1ep_edm + "\" --output \"" +
+                          r24_split_csv + "\"",
+                      out_split_csv) == 0);
+
+      std::string insp_split;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " inspect \"" + r24_split_arrow + "\"",
+                      insp_split) == 0);
+      INFO("r24 split arrow inspect:\n" << insp_split);
+      const auto j_split = nlohmann::json::parse(insp_split);
+      REQUIRE(j_split.value("pose_source", "") == "station_extrinsics");
+      muon::conditions::SchemaValidator prov_val24("");
+      std::string verr24;
+      REQUIRE(prov_val24.ValidateJsonString(
+          "conditions_provenance.schema.json", j_split["provenance"].dump(), verr24));
+      REQUIRE(j_split["provenance"]["exposure_epochs"].size() == 2U);
+
+      auto receipt_has_both = [](const nlohmann::json& receipts,
+                                 const std::string& ctype,
+                                 const std::string& sha0,
+                                 const std::string& sha1) {
+        for (const auto& r : receipts) {
+          if (r.value("condition_type", "") == ctype && r.contains("payload_sha256s")) {
+            bool h0 = false, h1 = false;
+            for (const auto& s : r["payload_sha256s"]) {
+              if (s.get<std::string>() == sha0) h0 = true;
+              if (s.get<std::string>() == sha1) h1 = true;
+            }
+            return h0 && h1;
+          }
+        }
+        return false;
+      };
+      REQUIRE(receipt_has_both(
+          j_split["provenance"]["layers"]["L2_recon"]["receipts"], "gas.operating_state",
+          gas_ep0_sha, gas_ep1_sha));
+      REQUIRE(receipt_has_both(
+          j_split["provenance"]["layers"]["L2_recon"]["receipts"], "station.extrinsics",
+          ext_ep0_sha, ext_ep1_sha));
+
+      {
+        std::ifstream cfs(r24_split_csv);
+        std::string hdr, row;
+        REQUIRE(std::getline(cfs, hdr));
+        bool saw_ep0 = false, saw_ep1 = false;
+        while (std::getline(cfs, row)) {
+          if (row.empty()) continue;
+          const auto pos = row.rfind(',');
+          if (pos != std::string::npos) {
+            const int ep_val = std::stoi(row.substr(pos + 1U));
+            if (ep_val == 0) saw_ep0 = true;
+            if (ep_val == 1) saw_ep1 = true;
+          }
+        }
+        REQUIRE(saw_ep0);
+        REQUIRE(saw_ep1);
+      }
+
+      // 31b (Sub-case 2): `muon-pipe run` 2-epoch `.edm` retains both epochs' payload_sha256s
+      const std::string r24_2ep_edm = (fs::path(scratch) / "r24_2ep.edm").string();
+      std::string out_2ep;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --db \"" +
+                          r24_db + "\" --input \"" + dat_path + "\" --output \"" +
+                          r24_2ep_edm + "\"",
+                      out_2ep) == 0);
+      std::string insp_2ep;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " inspect \"" + r24_2ep_edm + "\"",
+                      insp_2ep) == 0);
+      INFO("r24 2ep edm inspect:\n" << insp_2ep);
+      const auto j_2ep = nlohmann::json::parse(insp_2ep);
+      REQUIRE(prov_val24.ValidateJsonString(
+          "conditions_provenance.schema.json", j_2ep["provenance"].dump(), verr24));
+      REQUIRE(j_2ep["provenance"]["exposure_epochs"].size() == 2U);
+      REQUIRE(receipt_has_both(
+          j_2ep["provenance"]["layers"]["L2_recon"]["receipts"], "gas.operating_state",
+          gas_ep0_sha, gas_ep1_sha));
+      REQUIRE(receipt_has_both(
+          j_2ep["provenance"]["layers"]["L2_recon"]["receipts"], "station.extrinsics",
+          ext_ep0_sha, ext_ep1_sha));
+
+      // 31c (Sub-case 3): `150fullsys` `.edm` exported WITHOUT `-c/--config` must preserve
+      //     `150fullsys` `planar.geometry` SHA and 8-view / ch0=384 `acceptance_state`.
+      const fs::path t9_topo =
+          fs::path(MUON_CORE_TOPOLOGIES_DIR) / "T9_dut_calibration_bench.toml";
+      const fs::path f3_dat =
+          fs::path(MUON_CORE_CONDITIONS_DIR) /
+          "../../../testdata/golden/fx3-gen1-raw/v1/f3_cosmic_150fullsys_4adm.dat";
+      if (fs::exists(t9_topo) && fs::exists(f3_dat)) {
+        const std::string r24_150_edm = (fs::path(scratch) / "r24_150.edm").string();
+        const std::string r24_150_arrow = (fs::path(scratch) / "r24_150_rot.arrow").string();
+        std::string out_150;
+        REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + t9_topo.string() +
+                            "\" --input \"" + f3_dat.string() +
+                            "\" --until track_fitter --output \"" + r24_150_edm + "\"",
+                        out_150) == 0);
+
+        muon::io::EdmInspectSummary info_150;
+        REQUIRE(muon::io::InspectEdmFile(r24_150_edm, info_150, r24_err));
+        const auto pj_150 = nlohmann::json::parse(info_150.provenance_json);
+        std::string orig_150_geom_sha;
+        for (const auto& r : pj_150["layers"]["L2_recon"]["receipts"]) {
+          if (r.value("condition_type", "") == "planar.geometry" && !r["payload_sha256s"].empty()) {
+            orig_150_geom_sha = r["payload_sha256s"][0].get<std::string>();
+          }
+        }
+        REQUIRE(!orig_150_geom_sha.empty());
+        REQUIRE(pj_150["exposure_epochs"][0]["acceptance_state"]["view_states"].size() == 8U);
+        REQUIRE(pj_150["exposure_epochs"][0]["acceptance_state"]["view_states"][0]
+                    .value("total_channels", 0U) == 384U);
+
+        std::string out_150_exp;
+        REQUIRE(run_cmd("cd /tmp && \"" + std::string(MUON_PIPE_BIN) + "\" export -i \"" +
+                            r24_150_edm + "\" --mount-rotation 0,30,0 -o \"" + r24_150_arrow + "\"",
+                        out_150_exp) == 0);
+
+        std::string insp_150;
+        REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " inspect \"" + r24_150_arrow + "\"",
+                        insp_150) == 0);
+        INFO("r24 150fullsys export no-config inspect:\n" << insp_150);
+        const auto j_150 = nlohmann::json::parse(insp_150);
+        REQUIRE(j_150.value("pose_source", "") == "cli_mount_rotation");
+        REQUIRE(prov_val24.ValidateJsonString(
+            "conditions_provenance.schema.json", j_150["provenance"].dump(), verr24));
+        REQUIRE(j_150["provenance"]["layers"]["L2_recon"].value("reproducible_grade", true) ==
+                false);
+        std::string got_150_geom_sha;
+        bool got_ext_ephem = false;
+        for (const auto& r : j_150["provenance"]["layers"]["L2_recon"]["receipts"]) {
+          if (r.value("condition_type", "") == "planar.geometry" && !r["payload_sha256s"].empty()) {
+            got_150_geom_sha = r["payload_sha256s"][0].get<std::string>();
+          }
+          if (r.value("condition_type", "") == "station.extrinsics" &&
+              r.value("authority_status", "") == "EPHEMERAL_OVERRIDE") {
+            got_ext_ephem = true;
+          }
+        }
+        REQUIRE(got_150_geom_sha == orig_150_geom_sha);
+        REQUIRE(got_ext_ephem);
+        REQUIRE(j_150["provenance"]["exposure_epochs"][0]["acceptance_state"]["view_states"]
+                    .size() == 8U);
+        REQUIRE(j_150["provenance"]["exposure_epochs"][0]["acceptance_state"]["view_states"][0]
+                    .value("total_channels", 0U) == 384U);
+        const double qy_150 =
+            j_150["provenance"]["exposure_epochs"][0]["T_site_from_det"]["q_xyzw"][1].get<double>();
+        REQUIRE(std::abs(qy_150 - std::sin(15.0 * 3.14159265358979323846 / 180.0)) < 1e-6);
+      }
+    }
   }
 
   std::error_code ec;

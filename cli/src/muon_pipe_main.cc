@@ -1526,15 +1526,25 @@ int HandleExport(const std::string& input_path,
                       << f << "'\n";
             return 1;
           }
+          const bool explicit_cond_source =
+              !config_path.empty() || !cond_flags.detector_model.empty() ||
+              !cond_flags.db_path.empty() || !cond_flags.conditions_package.empty() ||
+              !cond_flags.site_config_dir.empty() || !cond_flags.bind_file.empty();
           muon::pipeline::PipelineConfig cfg;
-          if (!muon::pipeline::LoadPipelineConfigFromToml(cfg_path, cfg, err)) {
-            std::cerr << "export config error: " << err << "\n";
-            return 1;
+          if (!config_path.empty()) {
+            const std::string resolved_cfg = ResolveDefaultTopologyConfig(config_path);
+            if (!muon::pipeline::LoadPipelineConfigFromToml(resolved_cfg, cfg, err)) {
+              std::cerr << "export config error: " << err << "\n";
+              return 1;
+            }
           }
           v3::ConditionsBindingConfig bind{};
           if (!cond_flags.BuildBinding(cfg.conditions.binding, bind, err)) {
             std::cerr << "export conditions error: " << err << "\n";
             return 1;
+          }
+          if (!explicit_cond_source) {
+            bind.spec.defaults.missing_policy = v3::MissingPolicy::kAllowSyntheticDefaults;
           }
 
           std::unique_ptr<v3::ConditionsProvider> prov;
@@ -1572,9 +1582,12 @@ int HandleExport(const std::string& input_path,
           const auto tr_slot = eschema.FindSlot("tracks");
           muon::edm::BatchFrame frame(eschema);
           std::shared_ptr<const v3::ConditionsSlice> first_slice;
-          std::vector<std::shared_ptr<const v3::ConditionsSlice>> epoch_slices;
+          std::vector<muon::pipeline::ReprojectedExportEpoch> export_epochs;
+          std::map<std::pair<std::uint32_t, std::string>, std::uint32_t> epoch_key_to_idx;
           bool any_pre_iov_clamp = false;
           bool any_use_cli_override = false;
+          bool any_has_extrinsics = false;
+          constexpr std::int64_t kUtcEpochFloorNsLocal = 1000000000000000000LL;
           while (true) {
             std::uint64_t bid = 0U, seq = 0U, ekey = 0U;
             bool eof = false;
@@ -1600,6 +1613,9 @@ int HandleExport(const std::string& input_path,
               any_pre_iov_clamp = true;
             }
             const auto chain = slice ? slice->GetDerived<v3::StationFrameChain>() : nullptr;
+            if (chain && chain->has_extrinsics) {
+              any_has_extrinsics = true;
+            }
             const bool use_override =
                 has_rot && (chain == nullptr || !chain->has_extrinsics);
             if (use_override) any_use_cli_override = true;
@@ -1612,16 +1628,40 @@ int HandleExport(const std::string& input_path,
                             chain->T_site_from_det.t_m[1] * 1000.0,
                             chain->T_site_from_det.t_m[2] * 1000.0}};
             }
+            const std::string slice_digest =
+                slice ? slice->slice_digest_sha256 : std::string{};
             const auto& tbl = frame.ConstColumn<muon::edm::Track>(tr_slot);
             for (auto tr : tbl.rows()) {
-              if (tr.exposure_epoch_idx < 4096U) {
-                if (tr.exposure_epoch_idx >= epoch_slices.size()) {
-                  epoch_slices.resize(static_cast<std::size_t>(tr.exposure_epoch_idx) + 1U);
+              const std::uint32_t up_ep_idx = tr.exposure_epoch_idx;
+              const std::pair<std::uint32_t, std::string> ep_key{up_ep_idx, slice_digest};
+              std::uint32_t new_ep_idx = 0U;
+              const auto eit = epoch_key_to_idx.find(ep_key);
+              std::int64_t ts_ns = q_ns;
+              const std::int64_t tr_t0 = static_cast<std::int64_t>(tr.t0_ns);
+              if (tr_t0 > 0 &&
+                  (q_ns == 0 || q_ns < kUtcEpochFloorNsLocal || tr_t0 >= kUtcEpochFloorNsLocal)) {
+                ts_ns = tr_t0;
+              }
+              if (eit == epoch_key_to_idx.end()) {
+                new_ep_idx = static_cast<std::uint32_t>(export_epochs.size());
+                epoch_key_to_idx.emplace(ep_key, new_ep_idx);
+                muon::pipeline::ReprojectedExportEpoch ep_rec{};
+                ep_rec.upstream_epoch_idx = up_ep_idx;
+                ep_rec.min_ts_ns = ts_ns;
+                ep_rec.max_ts_ns = ts_ns;
+                ep_rec.slice = slice;
+                export_epochs.push_back(std::move(ep_rec));
+              } else {
+                new_ep_idx = eit->second;
+                auto& ep_rec = export_epochs[new_ep_idx];
+                if (ts_ns > 0 && (ep_rec.min_ts_ns == 0 || ts_ns < ep_rec.min_ts_ns)) {
+                  ep_rec.min_ts_ns = ts_ns;
                 }
-                if (!epoch_slices[tr.exposure_epoch_idx]) {
-                  epoch_slices[tr.exposure_epoch_idx] = slice;
+                if (ts_ns > ep_rec.max_ts_ns) {
+                  ep_rec.max_ts_ns = ts_ns;
                 }
               }
+              tr.exposure_epoch_idx = new_ep_idx;
               if (use_override) {
                 muon::recon::TransformTrackToWorldFrame(
                     cli_rot, origin_mm, tr, muon::edm::kTrackFrameWorld);
@@ -1647,6 +1687,9 @@ int HandleExport(const std::string& input_path,
               any_pre_iov_clamp = true;
             }
             const auto chain = slice ? slice->GetDerived<v3::StationFrameChain>() : nullptr;
+            if (chain && chain->has_extrinsics) {
+              any_has_extrinsics = true;
+            }
             if (has_rot && (chain == nullptr || !chain->has_extrinsics)) {
               any_use_cli_override = true;
             }
@@ -1655,17 +1698,25 @@ int HandleExport(const std::string& input_path,
             const std::string base_prov =
                 !einfo.provenance_json.empty() ? einfo.provenance_json : esrc.SourceProvenanceJson();
             provenance_json = muon::pipeline::BuildReprojectedEdmProvenanceV1Json(
-                base_prov, f, first_slice, epoch_slices, any_pre_iov_clamp, any_use_cli_override,
-                cli_rot);
+                base_prov, f, first_slice, export_epochs, any_pre_iov_clamp, any_use_cli_override,
+                cli_rot, !explicit_cond_source);
+            v3::ConditionsReceipt merged_summary{};
             if (first_slice) {
-              receipt_json = ReceiptToSummaryJson(first_slice->receipt);
+              muon::pipeline::MergeConditionsReceipt(merged_summary, first_slice->receipt);
+            }
+            for (const auto& ep_rec : export_epochs) {
+              if (ep_rec.slice) {
+                muon::pipeline::MergeConditionsReceipt(merged_summary, ep_rec.slice->receipt);
+              }
+            }
+            if (!merged_summary.entries.empty()) {
+              receipt_json = ReceiptToSummaryJson(merged_summary);
             }
             if (has_rot) {
               resolved_mount_rot = cli_rot;
               pose_source = "cli_mount_rotation";
-            } else if (first_slice) {
-              const auto fc = first_slice->GetDerived<v3::StationFrameChain>();
-              pose_source = (fc && fc->has_extrinsics) ? "station_extrinsics" : "identity";
+            } else {
+              pose_source = any_has_extrinsics ? "station_extrinsics" : "identity";
             }
             captured_meta = true;
           }
@@ -1693,10 +1744,28 @@ int HandleExport(const std::string& input_path,
         if (ParseMountRotationCsv(cond_flags.mount_rotation_csv, has_rot, cli_rot, err) && has_rot) {
           resolved_mount_rot = cli_rot;
           pose_source = "cli_mount_rotation";
-        } else if (auto slice = pipe->initial_conditions_slice()) {
-          if (const auto fc = slice->GetDerived<v3::StationFrameChain>()) {
-            if (fc->has_extrinsics) pose_source = "station_extrinsics";
+        } else {
+          bool any_ext = false;
+          if (auto slice = pipe->initial_conditions_slice()) {
+            if (const auto fc = slice->GetDerived<v3::StationFrameChain>()) {
+              if (fc->has_extrinsics) any_ext = true;
+            }
           }
+          if (!any_ext) {
+            for (const auto& ep : pipe->exposure_epochs()) {
+              for (int k = 0; k < 4; ++k) {
+                if (std::abs(ep.T_site_from_det.q_xyzw[k] - ep.T_level_from_det.q_xyzw[k]) > 1e-9) {
+                  any_ext = true;
+                }
+              }
+              for (int k = 0; k < 3; ++k) {
+                if (std::abs(ep.T_site_from_det.t_m[k] - ep.T_level_from_det.t_m[k]) > 1e-9) {
+                  any_ext = true;
+                }
+              }
+            }
+          }
+          if (any_ext) pose_source = "station_extrinsics";
         }
         captured_meta = true;
       }

@@ -101,14 +101,25 @@ struct DepotStatsSnapshot {
                                                     PipelineConfig& out,
                                                     std::string& error_out);
 
+struct ReprojectedExportEpoch {
+  std::uint32_t upstream_epoch_idx{0U};
+  std::int64_t min_ts_ns{0};
+  std::int64_t max_ts_ns{0};
+  std::shared_ptr<const muon::conditions::v3::ConditionsSlice> slice{};
+};
+
+void MergeConditionsReceipt(muon::conditions::v3::ConditionsReceipt& dst,
+                            const muon::conditions::v3::ConditionsReceipt& src);
+
 [[nodiscard]] std::string BuildReprojectedEdmProvenanceV1Json(
     std::string_view upstream_provenance_json,
     const std::string& input_edm_path,
     const std::shared_ptr<const muon::conditions::v3::ConditionsSlice>& first_slice,
-    const std::vector<std::shared_ptr<const muon::conditions::v3::ConditionsSlice>>& epoch_slices,
+    const std::vector<ReprojectedExportEpoch>& export_epochs,
     bool has_pre_iov_clamp,
     bool use_cli_rot_override,
-    const std::array<double, 3>& cli_rot_deg);
+    const std::array<double, 3>& cli_rot_deg,
+    bool preserve_upstream_conditions = false);
 
 class CompiledPipeline {
  public:
