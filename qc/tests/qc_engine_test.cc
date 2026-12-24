@@ -1786,6 +1786,160 @@ int main() {
     }
   }
 
+  // 15. Round 16 P1-1: AngularExposureQc MUST NOT silently pass (tvd=0, kPass) when expected
+  //     acceptance collapses to zero due to view_efficiency == 0.0, active_channels == 0, or
+  //     hv_state == tripped (gain_scale == 0.0).
+  {
+    std::string err;
+    v3::RegisterBuiltinConditionTypes();
+    const auto& reg = v3::ConditionTypeRegistry::Instance();
+
+    auto make_4ch_cmap = [&](std::uint32_t n_strips) {
+      auto cmap = std::make_shared<v3::PlanarChannelMap>();
+      cmap->adm_count = 4U;
+      cmap->chips_per_adm_list = {2U, 2U, 2U, 2U};
+      cmap->adc_fc_per_lsb = {0.05, 0.05, 0.05, 0.05};
+      for (std::int32_t ch = 0; ch < 4; ++ch) {
+        for (int v = 0; v < 2; ++v) {
+          const char* vname = (v == 0) ? "X" : "Y";
+          for (std::uint32_t s = 0U; s < n_strips; ++s) {
+            v3::PlanarChannelMapEntry e{};
+            e.adm = static_cast<std::uint8_t>(ch);
+            e.chip = static_cast<std::uint8_t>(v);
+            e.ch = static_cast<std::uint8_t>(s);
+            e.connected = true;
+            e.chamber = ch;
+            e.view = vname;
+            e.channel_idx = static_cast<std::int16_t>(s);
+            cmap->entries.push_back(e);
+          }
+        }
+      }
+      return cmap;
+    };
+
+    auto make_ped = [&](std::int32_t dead_ch, int dead_view_idx, bool dead_all, std::uint32_t n_strips) {
+      auto ped = std::make_shared<v3::PlanarPedestal>();
+      for (std::int32_t ch = 0; ch < 4; ++ch) {
+        for (int v = 0; v < 2; ++v) {
+          for (std::uint32_t s = 0U; s < n_strips; ++s) {
+            v3::PlanarPedestalEntry pe{};
+            pe.adm = static_cast<std::uint8_t>(ch);
+            pe.chip = static_cast<std::uint8_t>(v);
+            pe.ch = static_cast<std::uint8_t>(s);
+            pe.mean_adc = 16384.0;
+            pe.sigma_adc = 3.0;
+            const bool is_dead =
+                (ch == dead_ch && v == dead_view_idx && (dead_all || s == 0U));
+            pe.status = is_dead ? "dead" : "ok";
+            ped->entries.push_back(std::move(pe));
+          }
+        }
+      }
+      return ped;
+    };
+
+    constexpr std::uint32_t kNStrips = 128U;
+    auto base_geom = MakeEffGeom({
+        {0, 0.0, 1.6, kNStrips, true},
+        {1, 150.0, 1.6, kNStrips, true},
+        {2, 300.0, 1.6, kNStrips, true},
+        {3, 450.0, 1.6, kNStrips, true},
+    });
+    auto fr = MakeSyntheticFrame(schema, *base_geom, 200U, -1, -1, 0.0);
+    fr->set_timestamp_ns(90'000'000'000ULL);
+
+    auto run_ang_case = [&](const std::string& label,
+                            const std::shared_ptr<v3::ConditionsSlice>& sl,
+                            double reject_tvd = 0.30) {
+      fr->SetConditionsSliceOpaque(sl);
+      QcProfile pang{};
+      pang.enabled_components = {"angular_exposure_qc"};
+      pang.enable_angular_tvd_check = true;
+      pang.min_tracks_qc = 10U;
+      pang.reject_angular_tvd_vs_cos2 = reject_tvd;
+      QcEngine eng;
+      muon::pipeline::ConditionsBundle cb{};
+      cb.initial_slice = sl;
+      Expect(eng.Configure(pang, cb, schema, err), label + " configure: " + err);
+      eng.Observe(*fr);
+      const auto rep = eng.BuildReport();
+      Expect(std::fabs(rep.angular_tvd_vs_cos2 - 1.0) < 1e-12 &&
+                 !rep.angular_tvd_ok && !rep.overall_pass,
+             label + ": expected tvd==1.0, !angular_tvd_ok, !overall_pass, got tvd=" +
+                 std::to_string(rep.angular_tvd_vs_cos2) +
+                 " tvd_ok=" + std::to_string(rep.angular_tvd_ok) +
+                 " pass=" + std::to_string(rep.overall_pass));
+      bool saw_fail = false;
+      for (const auto& f : rep.findings) {
+        if (f.check_id == "angular_tvd_vs_cos2" && f.severity == QcSeverity::kFail) {
+          saw_fail = true;
+        }
+      }
+      Expect(saw_fail, label + ": expected angular_tvd_vs_cos2 QcSeverity::kFail");
+    };
+
+    // Case 1a: ch3 X view_efficiency == 0.0 alongside a masked strip on ch0 X
+    {
+      auto g_zero_eff = MakeEffGeom({
+          {0, 0.0, 1.6, kNStrips, true},
+          {1, 150.0, 1.6, kNStrips, true},
+          {2, 300.0, 1.6, kNStrips, true},
+          {3, 450.0, 1.6, kNStrips, true},
+      });
+      g_zero_eff->chambers[3].views[0].eff = 0.0;
+      auto sl = MakeSlice(g_zero_eff, {0.0, 0.0, 0.0}, false,
+                          make_ped(0, 0, false, kNStrips), "r16_zero_eff_masked");
+      sl->SetSlotPayload(reg.SlotForType(v3::PlanarChannelMap::kTypeId), make_4ch_cmap(kNStrips));
+      run_ang_case("R16 P1-1 Case 1a (ch3 X eff=0 + ch0 strip0 dead)", sl);
+    }
+
+    // Case 1b: ch3 X view_efficiency == 0.0 with ch0 unmasked (and reject_tvd == 1.0)
+    {
+      auto g_zero_eff = MakeEffGeom({
+          {0, 0.0, 1.6, kNStrips, true},
+          {1, 150.0, 1.6, kNStrips, true},
+          {2, 300.0, 1.6, kNStrips, true},
+          {3, 450.0, 1.6, kNStrips, true},
+      });
+      g_zero_eff->chambers[3].views[0].eff = 0.0;
+      auto sl = MakeSlice(g_zero_eff, {0.0, 0.0, 0.0}, false, nullptr, "r16_zero_eff_unmasked");
+      run_ang_case("R16 P1-1 Case 1b (ch3 X eff=0 unmasked, reject=1.0)", sl, 1.0);
+    }
+
+    // Case 2: ch3 X active_channels == 0 (all strips masked)
+    {
+      auto sl = MakeSlice(base_geom, {0.0, 0.0, 0.0}, false,
+                          make_ped(3, 0, true, kNStrips), "r16_all_masked");
+      sl->SetSlotPayload(reg.SlotForType(v3::PlanarChannelMap::kTypeId), make_4ch_cmap(kNStrips));
+      run_ang_case("R16 P1-1 Case 2 (ch3 X all strips masked)", sl);
+    }
+
+    // Case 3: all chambers have zero gain scale (hv_state == tripped)
+    {
+      const auto gain_deriv = reg.FindDerivation(v3::PlanarGasGainTable::kDerivationId);
+      Expect(gain_deriv != nullptr, "missing planar.gas_gain_table derivation");
+      v3::GasOperatingState gas{};
+      gas.box_temp_c = 22.0;
+      gas.ambient_baro_kpa = 101.3;
+      gas.hv_state = "tripped";
+      gas.chamber_mesh_hv_v = {0.0, 0.0, 0.0, 0.0};
+      v3::PlanarChamberResponse resp{};
+      for (std::int32_t ch = 0; ch < 4; ++ch) {
+        v3::PlanarChamberResponseEntry re{};
+        re.chamber_id = ch;
+        re.enabled = true;
+        re.ref_mesh_hv_v = 530.0;
+        resp.chambers.push_back(re);
+      }
+      v3::CompiledPayloadPtr gain_ptr;
+      Expect(gain_deriv->Derive({&gas, &resp}, gain_ptr, err), "gain derive: " + err);
+      auto sl = MakeSlice(base_geom, {0.0, 0.0, 0.0}, false, nullptr, "r16_hv_tripped");
+      sl->SetDerivedPayload(v3::PlanarGasGainTable::kDerivationId, std::move(gain_ptr));
+      run_ang_case("R16 P1-1 Case 3 (hv_state == tripped, all gain_scale=0)", sl);
+    }
+  }
+
   if (g_failures > 0) {
     std::cerr << g_failures << " test failure(s)\n";
     return EXIT_FAILURE;

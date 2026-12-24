@@ -2182,8 +2182,8 @@ class AngularExposureQc final : public IQcComponent {
           const auto* ch = eff_geom_->FindChamber(vs.chamber_id);
           if (ch != nullptr && !ch->enabled) continue;
         }
-        if (vs.view_efficiency <= 0.0) continue;
-        if (vs.total_channels > 0U && vs.active_channels < vs.total_channels) {
+        if (vs.view_efficiency <= 0.0 ||
+            (vs.total_channels > 0U && vs.active_channels < vs.total_channels)) {
           any_masked_view = true;
           break;
         }
@@ -2270,10 +2270,14 @@ class AngularExposureQc final : public IQcComponent {
         tvd += 0.5 * std::fabs(obs_p[static_cast<std::size_t>(b)] / obs_tot -
                                exp_p[static_cast<std::size_t>(b)] / exp_tot);
       }
+    } else if (obs_tot > 0.0 && exp_tot <= 0.0) {
+      tvd = 1.0;
     }
+    const bool zero_exp_with_obs = (obs_tot > 0.0 && exp_tot <= 0.0);
     report.angular_tvd_vs_cos2 = tvd;
     report.angular_tvd_ok =
-        (!ctx.profile->enable_angular_tvd_check || tvd <= ctx.profile->max_angular_tvd_vs_cos2);
+        (!ctx.profile->enable_angular_tvd_check ||
+         (!zero_exp_with_obs && tvd <= ctx.profile->max_angular_tvd_vs_cos2));
 
     if (ctx.profile->enable_angular_tvd_check) {
       QcCheckFinding f{};
@@ -2284,6 +2288,9 @@ class AngularExposureQc final : public IQcComponent {
       if (entries_ < ctx.profile->min_tracks_qc) {
         f.severity = QcSeverity::kInconclusiveLowStats;
         f.message = "Insufficient tracks for angular spectrum TVD";
+      } else if (zero_exp_with_obs) {
+        f.severity = QcSeverity::kFail;
+        f.message = "Zero expected geometric/chamber acceptance despite observed tracks";
       } else if (tvd <= ctx.profile->max_angular_tvd_vs_cos2) {
         f.severity = QcSeverity::kPass;
         f.message = "Zenith distribution matches cos^2(theta) geometric acceptance";

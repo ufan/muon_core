@@ -683,23 +683,23 @@ bool ParseConditionsBindingTomlFile(const std::string& file_path,
   std::error_code ec;
   const fs::path base_dir = fs::path(file_path).parent_path();
   if (!base_dir.empty()) {
-    auto resolve_rel = [&](std::string& p) {
+    auto resolve_rel = [&](std::string& p, bool is_package) {
       if (p.empty() || p.front() == '{') return;
       const fs::path fp(p);
       if (!fp.is_relative()) return;
       const fs::path cand = (base_dir / fp).lexically_normal();
-      if (fs::exists(cand, ec) || !fs::exists(fp, ec)) {
+      if (!is_package || fs::exists(cand, ec)) {
         p = cand.string();
       }
     };
     for (auto& kv : out.spec.sources) {
-      resolve_rel(kv.second.path);
+      resolve_rel(kv.second.path, kv.second.kind == "package");
     }
     for (auto& kv : out.spec.bindings) {
-      resolve_rel(kv.second.file);
+      resolve_rel(kv.second.file, false);
     }
     for (auto& kv : out.spec.overrides) {
-      resolve_rel(kv.second);
+      resolve_rel(kv.second, false);
     }
   }
   return true;

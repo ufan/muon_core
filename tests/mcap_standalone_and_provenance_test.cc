@@ -1046,6 +1046,26 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
         out_mismatch_reg);
     INFO("gate2 p2-1 mismatch reg stdout:\n" << out_mismatch_reg);
     REQUIRE(rc_mismatch_reg != 0);
+
+    // 14. Round 16 P2-1: `ParseConditionsBindingTomlFile` MUST NOT fall back to CWD decoy
+    //     when a `--bind`-relative path is missing next to `bind.toml`.
+    const fs::path p21_sub = p21_dir / "missing_rel_sub";
+    fs::create_directories(p21_sub, p21_ec);
+    const std::string bind_decoy = (p21_sub / "bind_decoy.toml").string();
+    {
+      std::ofstream bf(bind_decoy);
+      bf << "[conditions.sources.gas_file]\nfile = \"gas_ovr.cond.toml\"\n"
+         << "[conditions.bindings.\"gas.operating_state\"]\n"
+         << "source = \"gas_file\"\n";
+    }
+    std::string out_decoy;
+    const int rc_decoy =
+        run_cmd("cd \"" + p21_dir.string() + "\" && " + std::string(MUON_PIPE_BIN) +
+                    " conditions inspect --bind \"" + bind_decoy +
+                    "\" --timeline --from-utc 0 --to-utc 2000000000",
+                out_decoy);
+    INFO("r16 p2-1 CWD decoy stdout:\n" << out_decoy);
+    REQUIRE(rc_decoy != 0);
   }
 
   std::error_code ec;

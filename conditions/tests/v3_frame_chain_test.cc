@@ -369,13 +369,14 @@ TEST_CASE("P1-5: PlanarAcceptanceModel::ComputeAcceptance scales O(N) (<15 ms fo
 #else
 #define MUON_FC_HAS_FEATURE(x) 0
 #endif
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
-    !MUON_FC_HAS_FEATURE(address_sanitizer) && !MUON_FC_HAS_FEATURE(thread_sanitizer)
-  REQUIRE(ms < 15.0);
-#elif defined(__SANITIZE_THREAD__) || MUON_FC_HAS_FEATURE(thread_sanitizer)
+#if defined(__SANITIZE_THREAD__) || MUON_FC_HAS_FEATURE(thread_sanitizer)
   REQUIRE(ms < 120.0);
-#else
+#elif defined(__SANITIZE_ADDRESS__) || MUON_FC_HAS_FEATURE(address_sanitizer)
   REQUIRE(ms < 60.0);
+#elif defined(NDEBUG)
+  REQUIRE(ms < 15.0);
+#else
+  REQUIRE(ms < 40.0);
 #endif
 #undef MUON_FC_HAS_FEATURE
 }
