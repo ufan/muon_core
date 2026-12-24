@@ -360,7 +360,16 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
     std::shared_ptr<const v3::IConditionsStore> base;
     if (cfg.db_path.has_value() && !cfg.db_path->empty()) {
       std::unique_ptr<v3::SqliteConditionsStoreV3> raw_base;
-      if (!v3::SqliteConditionsStoreV3::OpenReadOnly(*cfg.db_path, raw_base, err)) {
+      if (EndsWith(*cfg.db_path, ".mcap")) {
+        std::string zst_bytes;
+        if (!muon::io::ExtractMcapConditionsBundleZstd(*cfg.db_path, zst_bytes, err) ||
+            !v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(zst_bytes, raw_base, err)) {
+          std::cerr << "conditions inspect error: " << err << "\n";
+          std::exit(1);
+        }
+        cfg.mcap_bundle_zstd_bytes = std::move(zst_bytes);
+        cfg.db_path.reset();
+      } else if (!v3::SqliteConditionsStoreV3::OpenReadOnly(*cfg.db_path, raw_base, err)) {
         std::cerr << "conditions inspect error: " << err << "\n";
         std::exit(1);
       }

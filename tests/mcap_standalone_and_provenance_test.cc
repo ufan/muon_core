@@ -1995,6 +1995,155 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       REQUIRE(j6.value("pose_source", "") == "cli_mount_rotation");
       REQUIRE(j6.value("coordinate_frame", "") == "site_world");
     }
+
+    // 29. Round 23 P1-1: Direct `.edm` export with `--mount-rotation` or `--override` must
+    //     update `muon.provenance.v1` (`layers.L2_recon` + `exposure_epochs[0]`) embedded in the
+    //     exported `.arrow` output and pass `conditions_provenance.schema.json`.
+    {
+      const std::string r23_edm = (fs::path(scratch) / "r23_full.edm").string();
+      const std::string r23_rot_arrow = (fs::path(scratch) / "r23_rot.arrow").string();
+      const std::string r23_ovr_arrow = (fs::path(scratch) / "r23_ovr.arrow").string();
+
+      std::string out_run23;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --output \"" + r23_edm + "\"",
+                      out_run23) == 0);
+
+      muon::io::EdmInspectSummary orig_edm_info;
+      std::string ierr;
+      REQUIRE(muon::io::InspectEdmFile(r23_edm, orig_edm_info, ierr));
+      const auto orig_pj = nlohmann::json::parse(orig_edm_info.provenance_json);
+      const std::string orig_digest =
+          orig_pj["exposure_epochs"][0].value("slice_digest_sha256", "");
+      REQUIRE(orig_pj["layers"]["L2_recon"].value("reproducible_grade", false) == true);
+
+      std::string out_rot23;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path +
+                          "\" --input \"" + r23_edm +
+                          "\" --mount-rotation 0,30,0 --output \"" + r23_rot_arrow + "\"",
+                      out_rot23) == 0);
+
+      std::string insp_rot23;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " inspect \"" + r23_rot_arrow + "\"",
+                      insp_rot23) == 0);
+      INFO("r23 rot arrow inspect:\n" << insp_rot23);
+      const auto j_rot = nlohmann::json::parse(insp_rot23);
+      REQUIRE(j_rot.value("pose_source", "") == "cli_mount_rotation");
+      REQUIRE(j_rot.value("coordinate_frame", "") == "site_world");
+      REQUIRE(j_rot.contains("provenance"));
+      muon::conditions::SchemaValidator prov_val23("");
+      std::string verr23;
+      REQUIRE(prov_val23.ValidateJsonString(
+          "conditions_provenance.schema.json", j_rot["provenance"].dump(), verr23));
+      REQUIRE(j_rot["provenance"]["layers"]["L2_recon"].value("reproducible_grade", true) == false);
+      bool saw_ext_ephem = false;
+      for (const auto& r : j_rot["provenance"]["layers"]["L2_recon"]["receipts"]) {
+        if (r.value("condition_type", "") == "station.extrinsics" &&
+            r.value("authority_status", "") == "EPHEMERAL_OVERRIDE") {
+          saw_ext_ephem = true;
+        }
+      }
+      REQUIRE(saw_ext_ephem);
+      REQUIRE(!j_rot["provenance"]["exposure_epochs"].empty());
+      const auto& ep0_rot = j_rot["provenance"]["exposure_epochs"][0];
+      REQUIRE(ep0_rot.value("slice_digest_sha256", "") != orig_digest);
+      const double qy_rot = ep0_rot["T_site_from_det"]["q_xyzw"][1].get<double>();
+      const double qw_rot = ep0_rot["T_site_from_det"]["q_xyzw"][3].get<double>();
+      REQUIRE(std::abs(qy_rot - std::sin(15.0 * 3.14159265358979323846 / 180.0)) < 1e-6);
+      REQUIRE(std::abs(qw_rot - std::cos(15.0 * 3.14159265358979323846 / 180.0)) < 1e-6);
+
+      const std::string ext_json23 =
+          R"({"parent_frame_id":"site_metric","child_frame_id":"detector_local","site_origin_id":"station","position_source":"static_survey","t_m":[1.5,-2.0,0.25],"q_xyzw":[0.0,0.25881904510252074,0.0,0.9659258262890683],"cov_6x6":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]})";
+      std::string out_ovr23;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path +
+                          "\" --input \"" + r23_edm + "\" --override 'station.extrinsics=inline:" +
+                          ext_json23 + "' --output \"" + r23_ovr_arrow + "\"",
+                      out_ovr23) == 0);
+      std::string insp_ovr23;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " inspect \"" + r23_ovr_arrow + "\"",
+                      insp_ovr23) == 0);
+      INFO("r23 ovr arrow inspect:\n" << insp_ovr23);
+      const auto j_ovr23 = nlohmann::json::parse(insp_ovr23);
+      REQUIRE(j_ovr23.value("pose_source", "") == "station_extrinsics");
+      REQUIRE(prov_val23.ValidateJsonString(
+          "conditions_provenance.schema.json", j_ovr23["provenance"].dump(), verr23));
+      REQUIRE(j_ovr23["provenance"]["layers"]["L2_recon"].value("reproducible_grade", true) ==
+              false);
+      REQUIRE(std::abs(
+                  j_ovr23["provenance"]["exposure_epochs"][0]["T_site_from_det"]["t_m"][0]
+                      .get<double>() -
+                  1.5) < 1e-6);
+    }
+
+    // 30. Round 23 P1-2: `PackStandaloneMcap` and `mcap pack-standalone` given a live WAL-mode
+    //     `.cond.db` (with committed rows still in `-wal`, uncheckpointed) must serialize via
+    //     `journal_mode=DELETE` so `OpenInMemoryFromZstd` and `conditions inspect --db` succeed.
+    {
+      std::string perr;
+      const std::string wal_db = (fs::path(scratch) / "r23_wal.cond.db").string();
+      const std::string raw_mcap23 = (fs::path(scratch) / "r23_raw.mcap").string();
+      const std::string packed_mcap23 = (fs::path(scratch) / "r23_packed.mcap").string();
+      const std::string shentie_pkg23 = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+      REQUIRE(v3::ConditionsEditor::InitStore(wal_db, shentie_pkg23, "st-wal-23", "r23", perr));
+      REQUIRE(muon::io::ConvertDatToMcap(
+          dat_path, raw_mcap23, "r23-wal-run", 64U, perr, 1781409600000000000ULL));
+
+      std::unique_ptr<v3::SqliteConditionsStoreV3> wstore;
+      REQUIRE(v3::SqliteConditionsStoreV3::OpenWriter(wal_db, wstore, perr));
+      v3::ConditionMeta gmeta{};
+      gmeta.author = "r23";
+      gmeta.created_utc = "2026-12-24T00:00:00Z";
+      gmeta.pedigree = "CALIBRATED";
+      v3::ConditionDocument gdoc;
+      REQUIRE(v3::ConditionDocument::FromJsonTreeString(
+          "gas.operating_state", "gas.operating_state.v1", gmeta, std::nullopt,
+          R"({"box_temp_c":42.5,"box_humidity_rh":30.0,"ambient_baro_kpa":101.325,"box_gauge_kpa":0.05,"gas_mode":"continuous","effective_flow_in_sccm":50.0,"effective_flow_out_sccm":49.5,"gas_protection_state":"normal","chamber_mesh_hv_v":[880.0,880.0,880.0],"chamber_mesh_current_na":[120.0,115.0,110.0],"drift_hv_v":1500.0,"hv_state":"on"})",
+          gdoc, perr));
+      std::string gsha;
+      std::uint64_t gseq = 0U;
+      INFO("AppendStreamWindow perr=" << perr);
+      REQUIRE(wstore->AppendStreamWindow(
+          "gas.operating_state", gdoc, 2000000000LL, 0U, 2000000000LL,
+          v3::ClockQuality::kSyncedNtp, 1U, gsha, gseq, perr));
+      std::error_code wal_ec;
+      REQUIRE(fs::exists(wal_db + "-wal", wal_ec));
+      REQUIRE(fs::file_size(wal_db + "-wal", wal_ec) > 0U);
+
+      REQUIRE(muon::io::PackStandaloneMcap(raw_mcap23, wal_db, packed_mcap23, perr));
+      const std::string packed_cli23 = (fs::path(scratch) / "r23_packed_cli.mcap").string();
+      std::string out_ps23;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " mcap pack-standalone \"" + raw_mcap23 +
+                          "\" --db \"" + wal_db + "\" -o \"" + packed_cli23 + "\"",
+                      out_ps23) == 0);
+      wstore.reset();
+
+      std::string zst_extracted;
+      REQUIRE(muon::io::ExtractMcapConditionsBundleZstd(packed_cli23, zst_extracted, perr));
+      std::unique_ptr<v3::SqliteConditionsStoreV3> mem_ro;
+      REQUIRE(v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(zst_extracted, mem_ro, perr));
+      std::optional<v3::EffectiveWindow> gwin;
+      REQUIRE(mem_ro->Resolve(
+          "gas.operating_state", v3::kConditionSetLiveOnline, true, 2500000000LL, gwin, perr));
+      REQUIRE(gwin.has_value());
+      REQUIRE(gwin->payload_sha256 == gsha);
+
+      std::string out_cond_insp;
+      const int rc_ci = run_cmd(
+          std::string(MUON_PIPE_BIN) + " conditions inspect --db \"" + packed_mcap23 +
+              "\" --explain --at-utc 2500000000",
+          out_cond_insp);
+      INFO("r23 conditions inspect mcap stdout:\n" << out_cond_insp);
+      REQUIRE(rc_ci == 0);
+      REQUIRE(out_cond_insp.find(gsha) != std::string::npos);
+
+      const std::string bad_bundle = (fs::path(scratch) / "r23_bad.bin").string();
+      {
+        std::ofstream ofs(bad_bundle);
+        ofs << "not a sqlite or zstd file";
+      }
+      const std::string bad_out = (fs::path(scratch) / "r23_bad.mcap").string();
+      REQUIRE(!muon::io::PackStandaloneMcap(raw_mcap23, bad_bundle, bad_out, perr));
+    }
   }
 
   std::error_code ec;

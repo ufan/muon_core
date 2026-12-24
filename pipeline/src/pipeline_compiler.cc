@@ -1208,6 +1208,184 @@ std::string BuildPipelineProvenanceV1Json(
 
 }  // namespace
 
+std::string BuildReprojectedEdmProvenanceV1Json(
+    std::string_view upstream_provenance_json,
+    const std::string& input_edm_path,
+    const std::shared_ptr<const muon::conditions::v3::ConditionsSlice>& first_slice,
+    const std::vector<std::shared_ptr<const muon::conditions::v3::ConditionsSlice>>& epoch_slices,
+    bool has_pre_iov_clamp,
+    bool use_cli_rot_override,
+    const std::array<double, 3>& cli_rot_deg) {
+  nlohmann::json root = nlohmann::json::object();
+  if (!upstream_provenance_json.empty()) {
+    const auto parsed = nlohmann::json::parse(upstream_provenance_json, nullptr, false);
+    if (!parsed.is_discarded() && parsed.is_object()) {
+      if (parsed.contains("layers") && parsed["layers"].is_object()) {
+        root["layers"] = parsed["layers"];
+      }
+      if (parsed.contains("exposure_epochs") && parsed["exposure_epochs"].is_array()) {
+        root["exposure_epochs"] = parsed["exposure_epochs"];
+      }
+    }
+  }
+  root["schema"] = muon::conditions::v3::kProvenanceSchemaV1;
+  if (!root.contains("layers") || !root["layers"].is_object()) {
+    root["layers"] = nlohmann::json::object();
+  }
+  if (!root["layers"].contains("L0_acquisition") ||
+      !root["layers"]["L0_acquisition"].is_object()) {
+    nlohmann::json segs = nlohmann::json::array();
+    if (!input_edm_path.empty()) {
+      const std::string sha = FileSha256HexSafe(input_edm_path);
+      if (sha.size() == 64U) {
+        segs.push_back(nlohmann::json{{"path", input_edm_path}, {"sha256", sha}});
+      } else {
+        segs.push_back(input_edm_path);
+      }
+    }
+    root["layers"]["L0_acquisition"] = nlohmann::json{
+        {"run_id", "edm-export"},
+        {"segment_files", std::move(segs)},
+    };
+  }
+
+  std::string l2_sha;
+  if (root["layers"].contains("L2_recon") && root["layers"]["L2_recon"].is_object()) {
+    const std::string existing =
+        root["layers"]["L2_recon"].value("algo_config_sha256", std::string{});
+    if (existing.size() == 64U) {
+      l2_sha = existing;
+    }
+  }
+  if (l2_sha.size() != 64U) {
+    l2_sha = muon::edm::ComputeSha256Hex("site_transform");
+  }
+  const muon::conditions::v3::ConditionsReceipt empty_rec{};
+  const auto& rec = first_slice ? first_slice->receipt : empty_rec;
+  const bool clamped =
+      has_pre_iov_clamp ||
+      (first_slice &&
+       first_slice->pre_iov_clamp_status ==
+           muon::conditions::v3::PreIovClampStatus::kClampedForward);
+  root["layers"]["L2_recon"] = BuildProcessingLayerJson(rec, clamped, l2_sha);
+
+  auto cli_rot_quat = [&]() -> std::array<double, 4> {
+    constexpr double kPi = 3.14159265358979323846;
+    const double r = cli_rot_deg[0] * (kPi / 180.0) * 0.5;
+    const double p = cli_rot_deg[1] * (kPi / 180.0) * 0.5;
+    const double y = cli_rot_deg[2] * (kPi / 180.0) * 0.5;
+    const double cr = std::cos(r), sr = std::sin(r);
+    const double cp = std::cos(p), sp = std::sin(p);
+    const double cy = std::cos(y), sy = std::sin(y);
+    return {{
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy,
+    }};
+  };
+
+  auto fill_epoch_from_slice =
+      [&](nlohmann::json& ep_j,
+          std::uint32_t idx,
+          const std::shared_ptr<const muon::conditions::v3::ConditionsSlice>& s,
+          bool is_new) {
+        muon::conditions::v3::Transform3d t_level{};
+        muon::conditions::v3::Transform3d t_site{};
+        std::string digest = s ? s->slice_digest_sha256 : std::string{};
+        if (digest.size() != 64U) {
+          digest = muon::edm::ComputeSha256Hex(digest);
+        }
+        if (s) {
+          if (const auto fc = s->GetDerived<muon::conditions::v3::StationFrameChain>()) {
+            t_level = fc->T_level_from_det;
+            t_site = fc->T_site_from_det;
+            if (use_cli_rot_override && !fc->has_extrinsics) {
+              t_site.q_xyzw = cli_rot_quat();
+              t_site.t_m = {{0.0, 0.0, 0.0}};
+            }
+          } else if (use_cli_rot_override) {
+            t_site.q_xyzw = cli_rot_quat();
+            t_site.t_m = {{0.0, 0.0, 0.0}};
+          }
+        } else if (use_cli_rot_override) {
+          t_site.q_xyzw = cli_rot_quat();
+          t_site.t_m = {{0.0, 0.0, 0.0}};
+        }
+
+        if (is_new) {
+          ep_j = nlohmann::json{
+              {"epoch_idx", idx},
+              {"valid_from_utc_ns", 0},
+              {"valid_to_utc_ns", 0},
+              {"valid_live_seconds", 0.0},
+              {"daq_deadtime_seconds", 0.0},
+          };
+        }
+        ep_j["slice_digest_sha256"] = digest;
+        ep_j["T_level_from_det"] = {{"q_xyzw", t_level.q_xyzw}, {"t_m", t_level.t_m}};
+        ep_j["T_site_from_det"] = {{"q_xyzw", t_site.q_xyzw}, {"t_m", t_site.t_m}};
+
+        muon::conditions::v3::PlanarAcceptanceModel acc_model;
+        muon::conditions::v3::AcceptanceSnapshot acc_snap;
+        std::string acc_err;
+        if (s && acc_model.ComputeAcceptance(*s, acc_snap, acc_err)) {
+          nlohmann::json views_arr = nlohmann::json::array();
+          for (const auto& vs : acc_snap.view_states) {
+            views_arr.push_back(nlohmann::json{
+                {"chamber_id", vs.chamber_id},
+                {"view_id", vs.view_id},
+                {"view_efficiency", vs.view_efficiency},
+                {"relative_gain_scale", vs.relative_gain_scale},
+                {"total_channels", vs.total_channels},
+                {"active_channels", vs.active_channels},
+                {"active_channel_mask", vs.active_channel_mask},
+            });
+          }
+          const std::string model_str =
+              acc_snap.model_id.empty() ? std::string(acc_model.ModelId()) : acc_snap.model_id;
+          ep_j["acceptance_model"] = model_str;
+          ep_j["acceptance_state"] = nlohmann::json{
+              {"model_id", model_str},
+              {"view_states", std::move(views_arr)},
+          };
+        } else if (is_new || !ep_j.contains("acceptance_model")) {
+          ep_j["acceptance_model"] = "planar.acceptance.v1";
+          ep_j["acceptance_state"] = nlohmann::json{
+              {"model_id", "planar.acceptance.v1"},
+              {"view_states", nlohmann::json::array()},
+          };
+        }
+      };
+
+  if (root.contains("exposure_epochs") && root["exposure_epochs"].is_array() &&
+      !root["exposure_epochs"].empty()) {
+    for (std::size_t idx = 0U; idx < root["exposure_epochs"].size(); ++idx) {
+      auto& ep_j = root["exposure_epochs"][idx];
+      if (!ep_j.is_object()) continue;
+      const auto s =
+          (idx < epoch_slices.size() && epoch_slices[idx]) ? epoch_slices[idx] : first_slice;
+      fill_epoch_from_slice(ep_j, static_cast<std::uint32_t>(idx), s, false);
+    }
+  } else if (first_slice || !epoch_slices.empty()) {
+    nlohmann::json ep_arr = nlohmann::json::array();
+    if (!epoch_slices.empty()) {
+      for (std::size_t idx = 0U; idx < epoch_slices.size(); ++idx) {
+        const auto s = epoch_slices[idx] ? epoch_slices[idx] : first_slice;
+        nlohmann::json ep_j;
+        fill_epoch_from_slice(ep_j, static_cast<std::uint32_t>(idx), s, true);
+        ep_arr.push_back(std::move(ep_j));
+      }
+    } else {
+      nlohmann::json ep_j;
+      fill_epoch_from_slice(ep_j, 0U, first_slice, true);
+      ep_arr.push_back(std::move(ep_j));
+    }
+    root["exposure_epochs"] = std::move(ep_arr);
+  }
+  return root.dump(2);
+}
+
 bool CompiledPipeline::Run(std::string& error_out) {
   if (impl_->config.sources.empty()) {
     error_out = "Pipeline has no configured sources";

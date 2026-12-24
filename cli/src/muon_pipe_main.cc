@@ -1572,6 +1572,9 @@ int HandleExport(const std::string& input_path,
           const auto tr_slot = eschema.FindSlot("tracks");
           muon::edm::BatchFrame frame(eschema);
           std::shared_ptr<const v3::ConditionsSlice> first_slice;
+          std::vector<std::shared_ptr<const v3::ConditionsSlice>> epoch_slices;
+          bool any_pre_iov_clamp = false;
+          bool any_use_cli_override = false;
           while (true) {
             std::uint64_t bid = 0U, seq = 0U, ekey = 0U;
             bool eof = false;
@@ -1592,9 +1595,14 @@ int HandleExport(const std::string& input_path,
               return 1;
             }
             if (!first_slice) first_slice = slice;
+            if (slice &&
+                slice->pre_iov_clamp_status == v3::PreIovClampStatus::kClampedForward) {
+              any_pre_iov_clamp = true;
+            }
             const auto chain = slice ? slice->GetDerived<v3::StationFrameChain>() : nullptr;
             const bool use_override =
                 has_rot && (chain == nullptr || !chain->has_extrinsics);
+            if (use_override) any_use_cli_override = true;
             std::array<double, 9> mat{{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}};
             std::array<double, 3> origin_mm{{0.0, 0.0, 0.0}};
             if (!use_override && chain != nullptr) {
@@ -1606,6 +1614,14 @@ int HandleExport(const std::string& input_path,
             }
             const auto& tbl = frame.ConstColumn<muon::edm::Track>(tr_slot);
             for (auto tr : tbl.rows()) {
+              if (tr.exposure_epoch_idx < 4096U) {
+                if (tr.exposure_epoch_idx >= epoch_slices.size()) {
+                  epoch_slices.resize(static_cast<std::size_t>(tr.exposure_epoch_idx) + 1U);
+                }
+                if (!epoch_slices[tr.exposure_epoch_idx]) {
+                  epoch_slices[tr.exposure_epoch_idx] = slice;
+                }
+              }
               if (use_override) {
                 muon::recon::TransformTrackToWorldFrame(
                     cli_rot, origin_mm, tr, muon::edm::kTrackFrameWorld);
@@ -1626,18 +1642,30 @@ int HandleExport(const std::string& input_path,
               return 1;
             }
             first_slice = slice;
+            if (slice &&
+                slice->pre_iov_clamp_status == v3::PreIovClampStatus::kClampedForward) {
+              any_pre_iov_clamp = true;
+            }
+            const auto chain = slice ? slice->GetDerived<v3::StationFrameChain>() : nullptr;
+            if (has_rot && (chain == nullptr || !chain->has_extrinsics)) {
+              any_use_cli_override = true;
+            }
           }
           if (!captured_meta) {
-            provenance_json =
+            const std::string base_prov =
                 !einfo.provenance_json.empty() ? einfo.provenance_json : esrc.SourceProvenanceJson();
+            provenance_json = muon::pipeline::BuildReprojectedEdmProvenanceV1Json(
+                base_prov, f, first_slice, epoch_slices, any_pre_iov_clamp, any_use_cli_override,
+                cli_rot);
             if (first_slice) {
               receipt_json = ReceiptToSummaryJson(first_slice->receipt);
             }
             if (has_rot) {
               resolved_mount_rot = cli_rot;
               pose_source = "cli_mount_rotation";
-            } else {
-              pose_source = "station_extrinsics";
+            } else if (first_slice) {
+              const auto fc = first_slice->GetDerived<v3::StationFrameChain>();
+              pose_source = (fc && fc->has_extrinsics) ? "station_extrinsics" : "identity";
             }
             captured_meta = true;
           }

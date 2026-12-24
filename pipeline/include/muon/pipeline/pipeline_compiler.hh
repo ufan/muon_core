@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -99,6 +100,15 @@ struct DepotStatsSnapshot {
                                                     const std::string& base_dir,
                                                     PipelineConfig& out,
                                                     std::string& error_out);
+
+[[nodiscard]] std::string BuildReprojectedEdmProvenanceV1Json(
+    std::string_view upstream_provenance_json,
+    const std::string& input_edm_path,
+    const std::shared_ptr<const muon::conditions::v3::ConditionsSlice>& first_slice,
+    const std::vector<std::shared_ptr<const muon::conditions::v3::ConditionsSlice>>& epoch_slices,
+    bool has_pre_iov_clamp,
+    bool use_cli_rot_override,
+    const std::array<double, 3>& cli_rot_deg);
 
 class CompiledPipeline {
  public:

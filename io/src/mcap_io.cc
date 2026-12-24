@@ -22,6 +22,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "muon/conditions/v3/store.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
@@ -897,18 +898,30 @@ bool PackStandaloneMcap(const std::string& in_mcap_path,
       static_cast<unsigned char>(raw_or_zst[1]) == 0xB5U &&
       static_cast<unsigned char>(raw_or_zst[2]) == 0x2FU &&
       static_cast<unsigned char>(raw_or_zst[3]) == 0xFDU;
+  const bool is_sqlite =
+      raw_or_zst.size() >= 16U &&
+      std::memcmp(raw_or_zst.data(), "SQLite format 3\0", 16U) == 0;
   if (is_zstd) {
     zstd_bytes = std::move(raw_or_zst);
-  } else {
-    const std::size_t bound = ZSTD_compressBound(raw_or_zst.size());
-    zstd_bytes.resize(bound);
-    const std::size_t rc =
-        ZSTD_compress(zstd_bytes.data(), bound, raw_or_zst.data(), raw_or_zst.size(), 3);
-    if (ZSTD_isError(rc)) {
-      error_out = std::string("PackStandaloneMcap Zstd compress failed: ") + ZSTD_getErrorName(rc);
+  } else if (is_sqlite) {
+    std::unique_ptr<muon::conditions::v3::SqliteConditionsStoreV3> store;
+    if (!muon::conditions::v3::SqliteConditionsStoreV3::OpenReadOnly(
+            cond_db_or_zst_path, store, error_out)) {
+      error_out = "PackStandaloneMcap failed opening SQLite conditions DB '" +
+                  cond_db_or_zst_path + "': " + error_out;
       return false;
     }
-    zstd_bytes.resize(rc);
+    std::vector<std::uint8_t> exported_zst;
+    if (!store->ExportZstdBundle(exported_zst, error_out)) {
+      error_out = "PackStandaloneMcap failed exporting SQLite conditions DB '" +
+                  cond_db_or_zst_path + "': " + error_out;
+      return false;
+    }
+    zstd_bytes.assign(reinterpret_cast<const char*>(exported_zst.data()), exported_zst.size());
+  } else {
+    error_out = "PackStandaloneMcap: bundle '" + cond_db_or_zst_path +
+                "' is neither Zstd-compressed nor a SQLite3 database";
+    return false;
   }
 
   mcap::McapReader reader;
