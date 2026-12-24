@@ -3224,6 +3224,7 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
   }
 
   std::unordered_set<std::string> pruned_upstream_tags;
+  std::vector<bool> pruned_upstream_mask(cfg.stages.size(), false);
   if (!opts.from_stage.empty()) {
     auto it = orig_stage_idx.find(opts.from_stage);
     if (it == orig_stage_idx.end() || !keep_mask[it->second]) {
@@ -3247,6 +3248,7 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
     for (std::size_t i = 0; i < cfg.stages.size(); ++i) {
       if (keep_mask[i] && !desc_mask[i]) {
         keep_mask[i] = false;
+        pruned_upstream_mask[i] = true;
         for (const auto& p : all_descs[i].ports) {
           if (p.is_output) {
             pruned_upstream_tags.insert(
@@ -3376,7 +3378,7 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
     }
     // Ensure every output column previously produced by pruned upstream stages exists in schema.
     for (std::size_t i : topo_all) {
-      if (!keep_mask[i]) {
+      if (pruned_upstream_mask[i]) {
         for (const auto& p : all_descs[i].ports) {
           if (p.is_output) {
             const std::string tag = ResolveEffectivePortTag(cfg.stages[i], all_descs[i], p.port);

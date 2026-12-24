@@ -2808,6 +2808,87 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       REQUIRE(export_pose_source(w1_edm, "w1") == "cli_mount_rotation");
       REQUIRE(export_pose_source(w2_edm, "w2") == "station_extrinsics");
     }
+
+    // 37. Round 27 P1-1: Combined `--from` + `--until` must ONLY ensure upstream-pruned
+    //     stage output columns in schema, never leaking downstream `--until`-pruned columns
+    //     (which breaks chained `--from` and causes `muon-pipe export` to output 0 rows).
+    {
+      const std::string ckpt_ped = (fs::path(scratch) / "r27_ckpt_ped.edm").string();
+      const std::string res_chain1 = (fs::path(scratch) / "r27_res_chain1.edm").string();
+      const std::string res_chain2 = (fs::path(scratch) / "r27_res_chain2.edm").string();
+      const std::string res_chain1_csv = (fs::path(scratch) / "r27_res_chain1.csv").string();
+      const std::string res_eb1 = (fs::path(scratch) / "r27_res_eb1.edm").string();
+      const std::string res_eb2 = (fs::path(scratch) / "r27_res_eb2.edm").string();
+      std::string out_r27;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --until ped_sub --output \"" + ckpt_ped + "\"",
+                      out_r27) == 0);
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          ckpt_ped + "\" --from cm_filter --until strip_cluster --output \"" +
+                          res_chain1 + "\"",
+                      out_r27) == 0);
+
+      muon::io::EdmInspectSummary ei1;
+      std::string ei1_err;
+      REQUIRE(muon::io::InspectEdmFile(res_chain1, ei1, ei1_err));
+      auto has_col = [](const muon::io::EdmInspectSummary& info, const std::string& tag) {
+        for (const auto& c : info.columns) {
+          if (c.tag == tag) return true;
+        }
+        return false;
+      };
+      REQUIRE(has_col(ei1, "clusters.raw"));
+      REQUIRE(!has_col(ei1, "clusters"));
+      REQUIRE(!has_col(ei1, "events"));
+      REQUIRE(!has_col(ei1, "spacepoints"));
+      REQUIRE(!has_col(ei1, "tracks"));
+      REQUIRE(!has_col(ei1, "tracks.world"));
+
+      std::string out_c2;
+      const int rc_c2 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+              res_chain1 + "\" --from centroid_fitter --output \"" + res_chain2 + "\"",
+          out_c2);
+      INFO("r27 chained centroid_fitter stdout:\n" << out_c2);
+      REQUIRE(rc_c2 == 0);
+      muon::io::EdmInspectSummary ei2;
+      REQUIRE(muon::io::InspectEdmFile(res_chain2, ei2, ei1_err));
+      REQUIRE(has_col(ei2, "tracks.world"));
+      REQUIRE(ei2.frame_count > 0U);
+
+      std::string out_exp1;
+      const int rc_exp1 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --input \"" +
+              res_chain1 + "\" --output \"" + res_chain1_csv + "\"",
+          out_exp1);
+      INFO("r27 export res_chain1 stdout:\n" << out_exp1);
+      REQUIRE(rc_exp1 == 0);
+      const auto j_exp1 = nlohmann::json::parse(out_exp1);
+      REQUIRE(j_exp1.value("rows_exported", 0U) > 0U);
+
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          ckpt_ped + "\" --from cm_filter --until event_builder --output \"" +
+                          res_eb1 + "\"",
+                      out_r27) == 0);
+      muon::io::EdmInspectSummary eb_info;
+      REQUIRE(muon::io::InspectEdmFile(res_eb1, eb_info, ei1_err));
+      REQUIRE(has_col(eb_info, "events"));
+      REQUIRE(!has_col(eb_info, "spacepoints"));
+      REQUIRE(!has_col(eb_info, "tracks"));
+      REQUIRE(!has_col(eb_info, "tracks.world"));
+
+      std::string out_eb2;
+      const int rc_eb2 = run_cmd(
+          std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" + res_eb1 +
+              "\" --from spacepoint_builder --output \"" + res_eb2 + "\"",
+          out_eb2);
+      INFO("r27 chained spacepoint_builder stdout:\n" << out_eb2);
+      REQUIRE(rc_eb2 == 0);
+      muon::io::EdmInspectSummary eb2_info;
+      REQUIRE(muon::io::InspectEdmFile(res_eb2, eb2_info, ei1_err));
+      REQUIRE(has_col(eb2_info, "tracks.world"));
+      REQUIRE(eb2_info.frame_count > 0U);
+    }
   }
 
   std::error_code ec;
