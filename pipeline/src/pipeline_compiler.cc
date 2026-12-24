@@ -3223,6 +3223,13 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
     }
   }
 
+  muon::edm::BatchSchema resume_probe_schema;
+  if (!opts.from_stage.empty() && opts.resume_source) {
+    if (!opts.resume_source->DeclareOutputColumns(resume_probe_schema, cfg.sources[0].id, error_out)) {
+      return false;
+    }
+  }
+
   std::unordered_set<std::string> pruned_upstream_tags;
   std::vector<bool> pruned_upstream_mask(cfg.stages.size(), false);
   if (!opts.from_stage.empty()) {
@@ -3245,14 +3252,59 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
         }
       }
     }
+    std::vector<bool> ancestors_of_from(cfg.stages.size(), false);
+    {
+      std::queue<std::size_t> rbfs;
+      for (const auto& up : resolved_from[it->second]) {
+        auto uit = orig_stage_idx.find(up);
+        if (uit != orig_stage_idx.end() && keep_mask[uit->second] &&
+            !ancestors_of_from[uit->second]) {
+          ancestors_of_from[uit->second] = true;
+          rbfs.push(uit->second);
+        }
+      }
+      while (!rbfs.empty()) {
+        const std::size_t cur = rbfs.front();
+        rbfs.pop();
+        for (const auto& up : resolved_from[cur]) {
+          auto uit = orig_stage_idx.find(up);
+          if (uit != orig_stage_idx.end() && keep_mask[uit->second] &&
+              !ancestors_of_from[uit->second]) {
+            ancestors_of_from[uit->second] = true;
+            rbfs.push(uit->second);
+          }
+        }
+      }
+    }
     for (std::size_t i = 0; i < cfg.stages.size(); ++i) {
       if (keep_mask[i] && !desc_mask[i]) {
-        keep_mask[i] = false;
-        pruned_upstream_mask[i] = true;
-        for (const auto& p : all_descs[i].ports) {
-          if (p.is_output) {
-            pruned_upstream_tags.insert(
-                ResolveEffectivePortTag(cfg.stages[i], all_descs[i], p.port));
+        bool prune_stage = !opts.resume_source || ancestors_of_from[i];
+        if (!prune_stage) {
+          // Parallel sibling branch: prune ONLY if all of its output columns are already
+          // present in opts.resume_source; otherwise keep it active in parallel.
+          bool has_output = false;
+          bool all_outputs_present = true;
+          for (const auto& p : all_descs[i].ports) {
+            if (p.is_output) {
+              has_output = true;
+              const std::string tag =
+                  ResolveEffectivePortTag(cfg.stages[i], all_descs[i], p.port);
+              if (resume_probe_schema.FindSlot(tag) == muon::edm::kInvalidSlotId) {
+                all_outputs_present = false;
+                break;
+              }
+            }
+          }
+          prune_stage = has_output && all_outputs_present;
+        }
+        if (prune_stage) {
+          keep_mask[i] = false;
+          pruned_upstream_mask[i] = true;
+          for (const auto& p : all_descs[i].ports) {
+            if (p.is_output) {
+              pruned_upstream_tags.insert(
+                  ResolveEffectivePortTag(cfg.stages[i], all_descs[i], p.port));
+            }
           }
         }
       }
@@ -3376,16 +3428,18 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
       }
       compiled->impl_->sources[cfg.sources[0].id] = opts.resume_source;
     }
-    // Ensure every output column previously produced by pruned upstream stages exists in schema.
-    for (std::size_t i : topo_all) {
-      if (pruned_upstream_mask[i]) {
-        for (const auto& p : all_descs[i].ports) {
-          if (p.is_output) {
-            const std::string tag = ResolveEffectivePortTag(cfg.stages[i], all_descs[i], p.port);
-            if (schema.FindSlot(tag) == muon::edm::kInvalidSlotId) {
-              if (schema.DeclareColumn(tag, p.type_name, cfg.sources[0].id, &error_out) ==
-                  muon::edm::kInvalidSlotId) {
-                return false;
+    if (!opts.resume_source) {
+      // Synthetic compile without a concrete resume_source: ensure upstream-pruned columns exist.
+      for (std::size_t i : topo_all) {
+        if (pruned_upstream_mask[i]) {
+          for (const auto& p : all_descs[i].ports) {
+            if (p.is_output) {
+              const std::string tag = ResolveEffectivePortTag(cfg.stages[i], all_descs[i], p.port);
+              if (schema.FindSlot(tag) == muon::edm::kInvalidSlotId) {
+                if (schema.DeclareColumn(tag, p.type_name, cfg.sources[0].id, &error_out) ==
+                    muon::edm::kInvalidSlotId) {
+                  return false;
+                }
               }
             }
           }

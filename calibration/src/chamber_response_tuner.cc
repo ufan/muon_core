@@ -572,6 +572,8 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
 
   std::shared_ptr<const v3::PlanarEffectiveGeometry> eff_geom;
   std::shared_ptr<const v3::PlanarChamberResponse> prev_resp;
+  std::shared_ptr<const v3::PlanarChannelMap> cmap;
+  std::string inferred_detector_model = opts.detector_model;
   v3::ConditionsReceipt receipt{};
   std::shared_ptr<TuningCollectorSink> collector;
 
@@ -591,11 +593,32 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
       rep.error = "tuning pipeline compile failed on '" + fpath + "': " + err;
       return rep;
     }
+    if (inferred_detector_model.empty()) {
+      const auto& pbind = pipe->config().conditions.binding;
+      if (pbind.package_dir.has_value() && !pbind.package_dir->empty()) {
+        const std::string bn = std::filesystem::path(*pbind.package_dir).filename().string();
+        if (!bn.empty() && bn != "." && bn != "..") {
+          inferred_detector_model = bn;
+        }
+      } else if (!pbind.spec.defaults.source.empty()) {
+        auto sit = pbind.spec.sources.find(pbind.spec.defaults.source);
+        if (sit != pbind.spec.sources.end() && sit->second.kind == "package" &&
+            !sit->second.path.empty()) {
+          const std::string bn = std::filesystem::path(sit->second.path).filename().string();
+          if (!bn.empty() && bn != "." && bn != "..") {
+            inferred_detector_model = bn;
+          }
+        }
+      }
+    }
     if (!eff_geom && pipe->initial_conditions_slice()) {
       eff_geom = pipe->initial_conditions_slice()->GetDerived<v3::PlanarEffectiveGeometry>();
       const auto rslot =
           v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChamberResponse::kTypeId);
       prev_resp = pipe->initial_conditions_slice()->Get<v3::PlanarChamberResponse>(rslot);
+      const auto cslot =
+          v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChannelMap::kTypeId);
+      cmap = pipe->initial_conditions_slice()->Get<v3::PlanarChannelMap>(cslot);
       receipt = pipe->conditions_receipt();
       collector = std::make_shared<TuningCollectorSink>(eff_geom, opts.dut_layers,
                                                         opts.disabled_layers);
@@ -901,8 +924,28 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
                 std::to_string(opts.min_tracks_for_qualification);
   }
 
+  if (inferred_detector_model.empty() && eff_geom) {
+    if (eff_geom->chambers.size() == 4U) {
+      inferred_detector_model = "150fullsys";
+    } else if (eff_geom->chambers.size() == 3U && cmap) {
+      const std::size_t n_mapped = cmap->entries.size();
+      if (n_mapped >= 2304U) {
+        inferred_detector_model = "150only";
+      } else if (n_mapped >= 1920U) {
+        inferred_detector_model = "nankeda";
+      } else {
+        inferred_detector_model = "shentie";
+      }
+    }
+  }
+  if (inferred_detector_model.empty()) {
+    inferred_detector_model = "shentie";
+  }
+  ChamberResponseTuningOptions eff_opts = opts;
+  eff_opts.detector_model = inferred_detector_model;
+
   v3::ConditionDocument doc;
-  if (!BuildChamberResponseDoc(rep, opts, doc, rep.payload_toml, err)) {
+  if (!BuildChamberResponseDoc(rep, eff_opts, doc, rep.payload_toml, err)) {
     rep.error = "failed building v3 planar.chamber_response document: " + err;
     rep.ok = false;
     return rep;
@@ -919,7 +962,8 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
     }
     if (!muon::calibration::detail::WriteCandidateDocumentAndOverlay(
             doc, opts.out_candidate_file_or_dir, opts.out_candidate_overlay_db,
-            opts.valid_from_utc_ns, opts.detector_model, rep.written_file, rep.blob_sha256, err)) {
+            opts.valid_from_utc_ns, eff_opts.detector_model, rep.written_file, rep.blob_sha256,
+            err)) {
       rep.error = "failed writing planar.chamber_response candidate: " + err;
       rep.ok = false;
       return rep;

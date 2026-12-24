@@ -629,10 +629,16 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
                 "), condition_number=" + std::to_string(rep.solution.payload.condition_number);
   }
 
+  if (!rep.ok && rep.solution.alignment.chambers.empty()) {
+    return rep;
+  }
+
   v3::ConditionDocument doc;
   if (!BuildAlignmentDocument(rep.solution, opts, rep.upstream_conditions, rep.quality_grade,
                               rep.residual_warnings, doc, rep.payload_toml, err)) {
-    rep.error = "failed building v3 planar.alignment document: " + err;
+    if (rep.error.empty()) {
+      rep.error = "failed building v3 planar.alignment document: " + err;
+    }
     rep.ok = false;
     return rep;
   }

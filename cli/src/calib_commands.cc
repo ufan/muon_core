@@ -353,6 +353,8 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
     return kCalibExitFail;
   }
 
+  upstream.erase(v3::PlanarPedestal::kTypeId);
+
   v3::ConditionDocument ped_doc;
   if (!muon::calibration::ToPlanarPedestalConditionDocument(
           res.snapshot, {opt.input_path}, upstream, opt.detector_model, opt.polarity, ped_doc,
@@ -519,6 +521,8 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
     }
     opts.pedestal_calibration_sha256 = muon::edm::ComputeSha256Hex(ped_csv_text);
   }
+
+  upstream.erase(v3::PlanarTriggerThreshold::kTypeId);
 
   const muon::calibration::ThresholdBuilder builder;
   const auto res = builder.Build(pedestals, policy, cmap.get(), opts, tlogic.get());

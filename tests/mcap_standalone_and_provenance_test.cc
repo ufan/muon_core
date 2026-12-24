@@ -2720,11 +2720,11 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
             v3::ClockQuality::kSyncedNtp, 3U, gbad_sha, gbad_seq, r26_err));
       }
 
-      const std::string r26_ckpt = (fs::path(scratch) / "r26_ckpt_sc.edm").string();
+      const std::string r26_ckpt = (fs::path(scratch) / "r26_ckpt_eb.edm").string();
       std::string out_r26_ckpt;
       REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --db \"" +
                           r26_db + "\" --input \"" + dat_path +
-                          "\" --until strip_cluster --output \"" + r26_ckpt + "\"",
+                          "\" --until event_builder --output \"" + r26_ckpt + "\"",
                       out_r26_ckpt) == 0);
 
       // (a) Resume with `--from spacepoint_builder` using the SAME 2-epoch `--db` must succeed
@@ -2888,6 +2888,137 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       REQUIRE(muon::io::InspectEdmFile(res_eb2, eb2_info, ei1_err));
       REQUIRE(has_col(eb2_info, "tracks.world"));
       REQUIRE(eb2_info.frame_count > 0U);
+    }
+
+    // 38. Round 28 P1-1: `--from` with `EdmFileSource` must NOT fabricate missing intermediate
+    //     columns (so skipping stages fails cleanly), and must NOT prune parallel sibling
+    //     branches whose outputs are absent from the checkpoint `.edm` (T3 mux_resolver).
+    {
+      // Case A: Resuming `ckpt_ped.edm` (up to `ped_sub`) directly at `track_fitter` must fail
+      const std::string r28_ckpt_ped = (fs::path(scratch) / "r28_ckpt_ped.edm").string();
+      const std::string r28_bad_tf = (fs::path(scratch) / "r28_bad_tf.edm").string();
+      std::string out_r28;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --until ped_sub --output \"" + r28_ckpt_ped + "\"",
+                      out_r28) == 0);
+      std::string out_bad_tf;
+      const int rc_bad_tf = run_cmd(
+          std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+              r28_ckpt_ped + "\" --from track_fitter --output \"" + r28_bad_tf + "\" 2>&1",
+          out_bad_tf);
+      INFO("r28 skipped stage stdout:\n" << out_bad_tf);
+      REQUIRE(rc_bad_tf != 0);
+      REQUIRE(out_bad_tf.find("spacepoints") != std::string::npos);
+      REQUIRE(out_bad_tf.find("missing from upstream schema") != std::string::npos);
+
+      // Case B: Branching DAG `T3_parallel_branches_mux.toml` resume at `direct_mapper` must keep
+      // parallel sibling `mux_resolver` when resuming from `zero_suppress` checkpoint.
+      const std::string t3_toml =
+          (fs::path(MUON_CORE_TOPOLOGIES_DIR) / "T3_parallel_branches_mux.toml").string();
+      const std::string t3_full_edm = (fs::path(scratch) / "r28_t3_full.edm").string();
+      const std::string t3_full_csv = (fs::path(scratch) / "r28_t3_full.csv").string();
+      const std::string t3_zs_edm = (fs::path(scratch) / "r28_t3_zs.edm").string();
+      const std::string t3_hj_edm = (fs::path(scratch) / "r28_t3_hj.edm").string();
+      const std::string t3_end_edm = (fs::path(scratch) / "r28_t3_end.edm").string();
+      const std::string t3_end_csv = (fs::path(scratch) / "r28_t3_end.csv").string();
+
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + t3_toml + "\" --input \"" +
+                          dat_path + "\" --output \"" + t3_full_edm + "\"",
+                      out_r28) == 0);
+      std::string out_t3_full_exp;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " export --config \"" + t3_toml +
+                          "\" --input \"" + t3_full_edm + "\" --output \"" + t3_full_csv + "\"",
+                      out_t3_full_exp) == 0);
+      const std::size_t t3_full_rows =
+          nlohmann::json::parse(out_t3_full_exp).value("rows_exported", 0U);
+      REQUIRE(t3_full_rows > 0U);
+
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + t3_toml + "\" --input \"" +
+                          dat_path + "\" --until zero_suppress --output \"" + t3_zs_edm + "\"",
+                      out_r28) == 0);
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + t3_toml + "\" --input \"" +
+                          t3_zs_edm + "\" --from direct_mapper --until hit_join --output \"" +
+                          t3_hj_edm + "\"",
+                      out_r28) == 0);
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + t3_toml + "\" --input \"" +
+                          t3_hj_edm + "\" --from strip_cluster --output \"" + t3_end_edm + "\"",
+                      out_r28) == 0);
+      std::string out_t3_end_exp;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " export --config \"" + t3_toml +
+                          "\" --input \"" + t3_end_edm + "\" --output \"" + t3_end_csv + "\"",
+                      out_t3_end_exp) == 0);
+      const std::size_t t3_end_rows =
+          nlohmann::json::parse(out_t3_end_exp).value("rows_exported", 0U);
+      INFO("t3_full_rows=" << t3_full_rows << " t3_end_rows=" << t3_end_rows);
+      REQUIRE(t3_end_rows == t3_full_rows);
+    }
+
+    // 39. Round 28 P2-1: `RunAlignmentCalibration` insufficient-track Stage-2 failure must NOT be
+    //     overwritten by `/chambers` schema validation error.
+    {
+      const std::string f1_dat = (fs::path(MUON_CORE_FIXTURES_DIR) / "f1_baseline_t0.dat").string();
+      std::string out_al_fail;
+      const int rc_al_fail = run_cmd(
+          std::string(MUON_PIPE_BIN) + " align --config \"" + topo_path + "\" --input \"" +
+              f1_dat + "\" --max-segments 1",
+          out_al_fail);
+      INFO("r28 align fail stdout:\n" << out_al_fail);
+      REQUIRE(rc_al_fail != 0);
+      const auto j_al_fail = nlohmann::json::parse(out_al_fail);
+      REQUIRE(j_al_fail.value("ok", true) == false);
+      const std::string al_err = j_al_fail.value("error", std::string{});
+      REQUIRE(al_err.find("Stage-2 alignment gate failed") != std::string::npos);
+      REQUIRE(al_err.find("Minimum number of items") == std::string::npos);
+    }
+
+    // 40. Round 28 P2-2: `muon-pipe tune` infers `detector_model` from active `150fullsys`
+    //     conditions when `--detector` is omitted, and `extract`/`build-thresholds` exclude
+    //     self-type from `inputs.upstream_conditions`.
+    {
+      const fs::path t9_topo =
+          fs::path(MUON_CORE_TOPOLOGIES_DIR) / "T9_dut_calibration_bench.toml";
+      const fs::path f3_dat =
+          fs::path(MUON_CORE_CONDITIONS_DIR) /
+          "../../../testdata/golden/fx3-gen1-raw/v1/f3_cosmic_150fullsys_4adm.dat";
+      if (fs::exists(t9_topo) && fs::exists(f3_dat)) {
+        const std::string r28_tune_toml = (fs::path(scratch) / "r28_tune.cond.toml").string();
+        std::string out_tune;
+        const int rc_tune = run_cmd(
+            std::string(MUON_PIPE_BIN) + " tune --config \"" + t9_topo.string() + "\" -i \"" +
+                f3_dat.string() + "\" --max-segments 1 --force -o \"" + r28_tune_toml + "\"",
+            out_tune);
+        INFO("r28 tune rc=" << rc_tune << " stdout:\n" << out_tune);
+        REQUIRE(fs::exists(r28_tune_toml));
+        v3::ConditionDocument tdoc;
+        std::string terr;
+        REQUIRE(v3::ParseCondTomlFile(r28_tune_toml, tdoc, terr));
+        REQUIRE(tdoc.meta().detector_model == "150fullsys");
+      }
+
+      const std::string r28_db = (fs::path(scratch) / "r28_calib.cond.db").string();
+      std::string err28;
+      REQUIRE(v3::ConditionsEditor::InitStore(r28_db, shentie_pkg, "st-r28", "r28", err28));
+      const std::string f1_dat = (fs::path(MUON_CORE_FIXTURES_DIR) / "f1_baseline_t0.dat").string();
+      const std::string r28_ped = (fs::path(scratch) / "r28_ped.cond.ecsv").string();
+      const std::string r28_thr = (fs::path(scratch) / "r28_thr.cond.ecsv").string();
+      std::string out_ex, out_th;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " extract -i \"" + f1_dat + "\" --db \"" +
+                          r28_db + "\" -o \"" + r28_ped + "\"",
+                      out_ex) == 0);
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " build-thresholds --pedestal \"" + r28_ped +
+                          "\" --db \"" + r28_db + "\" -o \"" + r28_thr + "\"",
+                      out_th) == 0);
+
+      v3::ConditionDocument pdoc, thdoc;
+      REQUIRE(v3::ParseCondEcsvFile(r28_ped, pdoc, err28));
+      REQUIRE(pdoc.calibration().has_value());
+      REQUIRE(pdoc.calibration()->inputs.upstream_conditions.count("planar.pedestal") == 0U);
+
+      REQUIRE(v3::ParseCondEcsvFile(r28_thr, thdoc, err28));
+      REQUIRE(thdoc.calibration().has_value());
+      REQUIRE(thdoc.calibration()->inputs.upstream_conditions.count("planar.trigger_threshold") ==
+              0U);
+      REQUIRE(thdoc.calibration()->inputs.upstream_conditions.count("planar.pedestal") == 1U);
     }
   }
 
