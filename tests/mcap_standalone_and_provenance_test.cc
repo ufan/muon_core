@@ -2371,6 +2371,279 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
         REQUIRE(std::abs(qy_150 - std::sin(15.0 * 3.14159265358979323846 / 180.0)) < 1e-6);
       }
     }
+
+    // 32. Round 25 P1-1 CLI: `apply-overlay` with `[condition_set] name = "LATEST_RECONCILED"`
+    //     mapping `"gas.operating_state" = "ovl_gas"` must take effect across `muon-pipe run` and
+    //     `muon-pipe export` (CANDIDATE_OVERLAY + reproducible_grade == false + ovl_gas SHA).
+    {
+      std::string r25_err;
+      const std::string r25_base_db = (fs::path(scratch) / "r25_base.cond.db").string();
+      const std::string r25_ovl_db = (fs::path(scratch) / "r25_ovl.cond.db").string();
+      const std::string r25_gas_toml = (fs::path(scratch) / "r25_gas.cond.toml").string();
+      const std::string r25_patch_toml = (fs::path(scratch) / "r25_patch.toml").string();
+      const std::string shentie_pkg25 = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+      REQUIRE(v3::ConditionsEditor::InitStore(
+          r25_base_db, shentie_pkg25, "st-r25-cli", "r25-cli", r25_err));
+
+      v3::ConditionMeta gm25{};
+      gm25.author = "r25-cli";
+      gm25.created_utc = "2026-12-24T00:00:00Z";
+      gm25.detector_model = "shentie";
+      gm25.pedigree = "CALIBRATED";
+      v3::ConditionDocument gdoc25;
+      REQUIRE(v3::ConditionDocument::FromJsonTreeString(
+          "gas.operating_state", "gas.operating_state.v1", gm25, std::nullopt,
+          R"({"box_temp_c":39.25,"box_humidity_rh":30.0,"ambient_baro_kpa":101.325,"box_gauge_kpa":0.05,"gas_mode":"continuous","effective_flow_in_sccm":50.0,"effective_flow_out_sccm":49.5,"gas_protection_state":"normal","chamber_mesh_hv_v":[880.0,880.0,880.0],"chamber_mesh_current_na":[120.0,115.0,110.0],"drift_hv_v":1500.0,"hv_state":"on"})",
+          gdoc25, r25_err));
+      std::string ovl_gas_sha25;
+      REQUIRE(v3::ComputeParamsCanonicalSha256(gdoc25, ovl_gas_sha25, r25_err));
+      std::string gas_toml_str25;
+      REQUIRE(v3::FormatCondToml(gdoc25, gas_toml_str25, r25_err));
+      {
+        std::ofstream ofs(r25_gas_toml, std::ios::binary | std::ios::trunc);
+        ofs << gas_toml_str25;
+      }
+      {
+        std::ofstream ofs(r25_patch_toml, std::ios::binary | std::ios::trunc);
+        ofs << "[patch]\n"
+            << "station_id = \"st-r25-cli\"\n"
+            << "author = \"r25-cli\"\n"
+            << "reason = \"Route gas to ovl_gas in LATEST_RECONCILED\"\n\n"
+            << "[[timelines]]\n"
+            << "name = \"ovl_gas\"\n"
+            << "condition_type = \"gas.operating_state\"\n"
+            << "parent_timeline = \"online\"\n\n"
+            << "[[edits]]\n"
+            << "op = \"put_window\"\n"
+            << "condition_type = \"gas.operating_state\"\n"
+            << "timeline = \"ovl_gas\"\n"
+            << "valid_from = \"1970-01-01T00:00:00Z\"\n"
+            << "valid_to = \"inf\"\n"
+            << "payload_path = \"r25_gas.cond.toml\"\n"
+            << "epoch_id = 1\n\n"
+            << "[condition_set]\n"
+            << "name = \"LATEST_RECONCILED\"\n"
+            << "base_set = \"LATEST_RECONCILED\"\n\n"
+            << "[condition_set.members]\n"
+            << "\"gas.operating_state\" = \"ovl_gas\"\n";
+      }
+      std::string out_ao25;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " conditions apply-overlay --db \"" +
+                          r25_base_db + "\" --patch \"" + r25_patch_toml + "\" --out \"" +
+                          r25_ovl_db + "\"",
+                      out_ao25) == 0);
+
+      const std::string r25_run_edm = (fs::path(scratch) / "r25_ovl.edm").string();
+      std::string out_r25_run;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --db \"" +
+                          r25_base_db + "\" --overlay \"" + r25_ovl_db +
+                          "\" --condition-set LATEST_RECONCILED --input \"" + dat_path +
+                          "\" --output \"" + r25_run_edm + "\"",
+                      out_r25_run) == 0);
+      const auto j_r25_run = nlohmann::json::parse(out_r25_run);
+      bool saw_ovl_run25 = false;
+      for (const auto& re : j_r25_run["conditions_receipt"]["entries"]) {
+        if (re["condition_type"] == "gas.operating_state" &&
+            re["authority_status"] == "CANDIDATE_OVERLAY" &&
+            !re["payload_sha256s"].empty() && re["payload_sha256s"][0] == ovl_gas_sha25) {
+          saw_ovl_run25 = true;
+        }
+      }
+      REQUIRE(saw_ovl_run25);
+
+      const std::string r25_exp_arr = (fs::path(scratch) / "r25_ovl.arrow").string();
+      std::string out_r25_exp;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --db \"" +
+                          r25_base_db + "\" --overlay \"" + r25_ovl_db +
+                          "\" --condition-set LATEST_RECONCILED --input \"" + dat_path +
+                          "\" --output \"" + r25_exp_arr + "\"",
+                      out_r25_exp) == 0);
+      const auto j_r25_exp = nlohmann::json::parse(out_r25_exp);
+      bool saw_ovl_exp25 = false;
+      for (const auto& re : j_r25_exp["conditions_receipt"]["entries"]) {
+        if (re["condition_type"] == "gas.operating_state" &&
+            re["authority_status"] == "CANDIDATE_OVERLAY" &&
+            !re["payload_sha256s"].empty() && re["payload_sha256s"][0] == ovl_gas_sha25) {
+          saw_ovl_exp25 = true;
+        }
+      }
+      REQUIRE(saw_ovl_exp25);
+    }
+
+    // 33. Round 25 P1-2: Multi-file directory `muon-pipe export` across `{seg0.dat, seg1.dat}`
+    //     spanning Epoch 0 (identity) and Epoch 1 (`station.extrinsics` + changed
+    //     `gas.operating_state`) merges `L0_acquisition.segment_files`, `L2_recon.receipts`
+    //     (preserving both epochs' SHAs), `exposure_epochs`, `pose_source`, and offsets
+    //     `Track::exposure_epoch_idx` across files.
+    {
+      std::string r25d_err;
+      const fs::path r25_dir = fs::path(scratch) / "r25_dat_dir";
+      fs::create_directories(r25_dir);
+      const fs::path seg0 = r25_dir / "seg0.dat";
+      const fs::path seg1 = r25_dir / "seg1.dat";
+      fs::copy_file(dat_path, seg0, fs::copy_options::overwrite_existing);
+      fs::copy_file(dat_path, seg1, fs::copy_options::overwrite_existing);
+
+      const std::string r25_db = (fs::path(scratch) / "r25_multifile.cond.db").string();
+      const std::string shentie_pkg25d = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+      REQUIRE(v3::ConditionsEditor::InitStore(r25_db, shentie_pkg25d, "st-r25-dir", "r25", r25d_err));
+
+      std::string gas0_sha, gas1_sha, ext0_sha, ext1_sha;
+      {
+        std::unique_ptr<v3::SqliteConditionsStoreV3> w25;
+        REQUIRE(v3::SqliteConditionsStoreV3::OpenWriter(r25_db, w25, r25d_err));
+        std::optional<v3::EffectiveWindow> wg0, we0;
+        REQUIRE(w25->Resolve(
+            "gas.operating_state", v3::kConditionSetLiveOnline, true, 1781409600000000000LL, wg0,
+            r25d_err));
+        REQUIRE(w25->Resolve(
+            "station.extrinsics", v3::kConditionSetLiveOnline, true, 1781409600000000000LL, we0,
+            r25d_err));
+        gas0_sha = wg0->payload_sha256;
+        ext0_sha = we0->payload_sha256;
+
+        v3::ConditionMeta gm{};
+        gm.author = "r25";
+        gm.created_utc = "2026-12-24T00:00:00Z";
+        gm.pedigree = "CALIBRATED";
+        v3::ConditionDocument gd1;
+        REQUIRE(v3::ConditionDocument::FromJsonTreeString(
+            "gas.operating_state", "gas.operating_state.v1", gm, std::nullopt,
+            R"({"box_temp_c":41.0,"box_humidity_rh":30.0,"ambient_baro_kpa":101.325,"box_gauge_kpa":0.05,"gas_mode":"continuous","effective_flow_in_sccm":50.0,"effective_flow_out_sccm":49.5,"gas_protection_state":"normal","chamber_mesh_hv_v":[880.0,880.0,880.0],"chamber_mesh_current_na":[120.0,115.0,110.0],"drift_hv_v":1500.0,"hv_state":"on"})",
+            gd1, r25d_err));
+        std::uint64_t gseq = 0U;
+        REQUIRE(w25->AppendStreamWindow(
+            "gas.operating_state", gd1, 1781413200000000000LL, 0U, 1781413200000000000LL,
+            v3::ClockQuality::kSyncedNtp, 2U, gas1_sha, gseq, r25d_err));
+
+        v3::ConditionDocument ed1;
+        REQUIRE(v3::ConditionDocument::FromJsonTreeString(
+            "station.extrinsics", "station.extrinsics.v1", gm, std::nullopt,
+            R"({"parent_frame_id":"site_metric","child_frame_id":"detector_local","site_origin_id":"station","position_source":"static_survey","t_m":[1.0,2.0,-0.5],"q_xyzw":[0.0,0.25881904510252074,0.0,0.9659258262890683],"cov_6x6":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]})",
+            ed1, r25d_err));
+        REQUIRE(w25->PutPayload(ed1, v3::PayloadFormat::kJsonZst, 1781413200000000000LL, ext1_sha, r25d_err));
+        v3::WindowInsertSpec ws{};
+        ws.condition_type = "station.extrinsics";
+        ws.timeline = v3::kTimelineOnline;
+        ws.valid_from_ns = 1781413200000000000LL;
+        ws.is_epoch_promotion = true;
+        ws.epoch_id = 2U;
+        ws.payload_sha256 = ext1_sha;
+        ws.clock_quality = v3::ClockQuality::kOfflineAuthored;
+        ws.committed_utc_ns = 1781413200000000000LL;
+        ws.author = "r25";
+        std::uint64_t oseq = 0U, lseq = 0U;
+        REQUIRE(w25->InsertWindow(ws, oseq, lseq, r25d_err));
+      }
+
+      const std::string r25_manifest = (fs::path(scratch) / "r25_manifest.csv").string();
+      {
+        std::ofstream mfs(r25_manifest, std::ios::binary | std::ios::trunc);
+        mfs << "source_file,start_utc_ns\n"
+            << "seg0.dat,1781409600000000000\n"
+            << "seg1.dat,1781413200000000000\n";
+      }
+
+      const std::string r25_dir_arrow = (fs::path(scratch) / "r25_dir.arrow").string();
+      const std::string r25_dir_csv = (fs::path(scratch) / "r25_dir.csv").string();
+      std::string out_dir_arr, out_dir_csv;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --db \"" +
+                          r25_db + "\" --time-manifest \"" + r25_manifest + "\" --input \"" +
+                          r25_dir.string() + "\" --output \"" + r25_dir_arrow + "\"",
+                      out_dir_arr) == 0);
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " export --config \"" + topo_path + "\" --db \"" +
+                          r25_db + "\" --time-manifest \"" + r25_manifest + "\" --input \"" +
+                          r25_dir.string() + "\" --output \"" + r25_dir_csv + "\"",
+                      out_dir_csv) == 0);
+
+      std::string insp_dir;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " inspect \"" + r25_dir_arrow + "\"",
+                      insp_dir) == 0);
+      INFO("r25 dir arrow inspect:\n" << insp_dir);
+      const auto j_dir = nlohmann::json::parse(insp_dir);
+      REQUIRE(j_dir.value("pose_source", "") == "station_extrinsics");
+      muon::conditions::SchemaValidator prov_val25("");
+      std::string verr25;
+      REQUIRE(prov_val25.ValidateJsonString(
+          "conditions_provenance.schema.json", j_dir["provenance"].dump(), verr25));
+      REQUIRE(j_dir["provenance"]["layers"]["L0_acquisition"]["segment_files"].size() == 2U);
+      REQUIRE(j_dir["provenance"]["exposure_epochs"].size() == 2U);
+      REQUIRE(j_dir["provenance"]["exposure_epochs"][0].value("epoch_idx", 99) == 0);
+      REQUIRE(j_dir["provenance"]["exposure_epochs"][1].value("epoch_idx", 99) == 1);
+
+      auto receipt_has_both25 = [](const nlohmann::json& receipts,
+                                   const std::string& ctype,
+                                   const std::string& s0,
+                                   const std::string& s1) {
+        for (const auto& r : receipts) {
+          if (r.value("condition_type", "") == ctype && r.contains("payload_sha256s")) {
+            bool h0 = false, h1 = false;
+            for (const auto& x : r["payload_sha256s"]) {
+              if (x.get<std::string>() == s0) h0 = true;
+              if (x.get<std::string>() == s1) h1 = true;
+            }
+            return h0 && h1;
+          }
+        }
+        return false;
+      };
+      REQUIRE(receipt_has_both25(
+          j_dir["provenance"]["layers"]["L2_recon"]["receipts"], "gas.operating_state",
+          gas0_sha, gas1_sha));
+      REQUIRE(receipt_has_both25(
+          j_dir["provenance"]["layers"]["L2_recon"]["receipts"], "station.extrinsics",
+          ext0_sha, ext1_sha));
+
+      {
+        std::ifstream cfs(r25_dir_csv);
+        std::string hdr, row;
+        REQUIRE(std::getline(cfs, hdr));
+        bool saw0 = false, saw1 = false;
+        while (std::getline(cfs, row)) {
+          if (row.empty()) continue;
+          const auto pos = row.rfind(',');
+          if (pos != std::string::npos) {
+            const int ep_v = std::stoi(row.substr(pos + 1U));
+            if (ep_v == 0) saw0 = true;
+            if (ep_v == 1) saw1 = true;
+          }
+        }
+        REQUIRE(saw0);
+        REQUIRE(saw1);
+      }
+
+      // 34. Round 25 P2-1: `CollectInputFiles` must collect `.edm` files in directory mode so
+      //     `muon-pipe export -i edm_dir` processes all `.edm` segments cleanly.
+      const fs::path r25_edm_dir = fs::path(scratch) / "r25_edm_dir";
+      fs::create_directories(r25_edm_dir);
+      const std::string edm_a = (r25_edm_dir / "part_a.edm").string();
+      const std::string edm_b = (r25_edm_dir / "part_b.edm").string();
+      std::string out_ea, out_eb;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --output \"" + edm_a + "\"",
+                      out_ea) == 0);
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " run --config \"" + topo_path + "\" --input \"" +
+                          dat_path + "\" --mount-rotation 0,20,0 --output \"" + edm_b + "\"",
+                      out_eb) == 0);
+
+      const std::string r25_edm_dir_arrow = (fs::path(scratch) / "r25_edm_dir.arrow").string();
+      std::string out_edm_dir;
+      const int rc_edm_dir = run_cmd(
+          std::string(MUON_PIPE_BIN) + " export -i \"" + r25_edm_dir.string() + "\" -o \"" +
+              r25_edm_dir_arrow + "\"",
+          out_edm_dir);
+      INFO("r25 edm_dir export stdout:\n" << out_edm_dir);
+      REQUIRE(rc_edm_dir == 0);
+      const auto j_edm_dir = nlohmann::json::parse(out_edm_dir);
+      REQUIRE(j_edm_dir.value("files_processed", 0U) == 2U);
+      std::string insp_edm_dir;
+      REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " inspect \"" + r25_edm_dir_arrow + "\"",
+                      insp_edm_dir) == 0);
+      const auto j_iedm_dir = nlohmann::json::parse(insp_edm_dir);
+      REQUIRE(j_iedm_dir["provenance"]["exposure_epochs"].size() == 2U);
+      REQUIRE(j_iedm_dir["provenance"]["layers"]["L2_recon"].value("reproducible_grade", true) ==
+              false);
+    }
   }
 
   std::error_code ec;

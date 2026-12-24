@@ -1012,19 +1012,29 @@ std::vector<std::string> CollectInputFiles(const std::string& input_path, std::s
   std::error_code ec;
   if (std::filesystem::is_directory(input_path, ec)) {
     std::vector<std::string> mcaps;
+    std::vector<std::string> edms;
     std::vector<std::string> dats;
     for (const auto& entry : std::filesystem::directory_iterator(input_path, ec)) {
       if (!entry.is_regular_file(ec)) continue;
       const std::string ext = entry.path().extension().string();
       if (ext == ".mcap") {
         mcaps.push_back(entry.path().string());
+      } else if (ext == ".edm") {
+        edms.push_back(entry.path().string());
       } else if (ext == ".dat") {
         dats.push_back(entry.path().string());
       }
     }
     std::sort(mcaps.begin(), mcaps.end());
+    std::sort(edms.begin(), edms.end());
     std::sort(dats.begin(), dats.end());
-    files = !mcaps.empty() ? std::move(mcaps) : std::move(dats);
+    if (!mcaps.empty()) {
+      files = std::move(mcaps);
+    } else if (!edms.empty()) {
+      files = std::move(edms);
+    } else {
+      files = std::move(dats);
+    }
   } else if (!input_path.empty()) {
     files.push_back(input_path);
   }
@@ -1440,10 +1450,12 @@ int HandleExport(const std::string& input_path,
   std::vector<muon::io::ArrowExportTrackRow> all_rows;
   nlohmann::json file_manifest_arr = nlohmann::json::array();
   nlohmann::json receipt_json = nlohmann::json::object();
+  v3::ConditionsReceipt accum_receipt{};
   std::string provenance_json;
   std::array<double, 3> resolved_mount_rot{{0.0, 0.0, 0.0}};
-  std::string pose_source = "identity";
-  bool captured_meta = false;
+  bool any_cli_rot = false;
+  bool any_station_extrinsics = false;
+  std::size_t epoch_offset = 0U;
 
   for (std::size_t fi = 0U; fi < files.size(); ++fi) {
     const auto& f = files[fi];
@@ -1451,6 +1463,8 @@ int HandleExport(const std::string& input_path,
     const std::string ext = fp.extension().string();
     std::vector<muon::edm::Track> file_tracks;
     bool handled_direct_edm = false;
+    std::string file_prov_json;
+    std::optional<v3::ConditionsReceipt> file_receipt;
 
     if (ext == ".edm") {
       muon::io::EdmInspectSummary einfo;
@@ -1493,29 +1507,10 @@ int HandleExport(const std::string& input_path,
             }
           }
           esrc.Close();
-          if (!captured_meta) {
-            provenance_json =
-                !einfo.provenance_json.empty() ? einfo.provenance_json : esrc.SourceProvenanceJson();
-            if (!provenance_json.empty()) {
-              const auto pj = nlohmann::json::parse(provenance_json, nullptr, false);
-              if (!pj.is_discarded() && pj.is_object()) {
-                if (pj.contains("conditions_receipt") && pj["conditions_receipt"].is_object()) {
-                  receipt_json = pj["conditions_receipt"];
-                } else if (pj.contains("layers") && pj["layers"].is_object()) {
-                  const auto& layers = pj["layers"];
-                  if (layers.contains("L2_recon") && layers["L2_recon"].is_object() &&
-                      layers["L2_recon"].contains("receipts")) {
-                    receipt_json = layers["L2_recon"];
-                  } else if (layers.contains("L1_preprocess") &&
-                             layers["L1_preprocess"].is_object() &&
-                             layers["L1_preprocess"].contains("receipts")) {
-                    receipt_json = layers["L1_preprocess"];
-                  }
-                }
-              }
-            }
-            pose_source = has_tracks_world ? "station_extrinsics" : "identity";
-            captured_meta = true;
+          file_prov_json =
+              !einfo.provenance_json.empty() ? einfo.provenance_json : esrc.SourceProvenanceJson();
+          if (has_tracks_world) {
+            any_station_extrinsics = true;
           }
           handled_direct_edm = true;
         } else {
@@ -1694,31 +1689,28 @@ int HandleExport(const std::string& input_path,
               any_use_cli_override = true;
             }
           }
-          if (!captured_meta) {
-            const std::string base_prov =
-                !einfo.provenance_json.empty() ? einfo.provenance_json : esrc.SourceProvenanceJson();
-            provenance_json = muon::pipeline::BuildReprojectedEdmProvenanceV1Json(
-                base_prov, f, first_slice, export_epochs, any_pre_iov_clamp, any_use_cli_override,
-                cli_rot, !explicit_cond_source);
-            v3::ConditionsReceipt merged_summary{};
-            if (first_slice) {
-              muon::pipeline::MergeConditionsReceipt(merged_summary, first_slice->receipt);
+          const std::string base_prov =
+              !einfo.provenance_json.empty() ? einfo.provenance_json : esrc.SourceProvenanceJson();
+          file_prov_json = muon::pipeline::BuildReprojectedEdmProvenanceV1Json(
+              base_prov, f, first_slice, export_epochs, any_pre_iov_clamp, any_use_cli_override,
+              cli_rot, !explicit_cond_source);
+          v3::ConditionsReceipt merged_summary{};
+          if (first_slice) {
+            muon::pipeline::MergeConditionsReceipt(merged_summary, first_slice->receipt);
+          }
+          for (const auto& ep_rec : export_epochs) {
+            if (ep_rec.slice) {
+              muon::pipeline::MergeConditionsReceipt(merged_summary, ep_rec.slice->receipt);
             }
-            for (const auto& ep_rec : export_epochs) {
-              if (ep_rec.slice) {
-                muon::pipeline::MergeConditionsReceipt(merged_summary, ep_rec.slice->receipt);
-              }
-            }
-            if (!merged_summary.entries.empty()) {
-              receipt_json = ReceiptToSummaryJson(merged_summary);
-            }
-            if (has_rot) {
-              resolved_mount_rot = cli_rot;
-              pose_source = "cli_mount_rotation";
-            } else {
-              pose_source = any_has_extrinsics ? "station_extrinsics" : "identity";
-            }
-            captured_meta = true;
+          }
+          if (!merged_summary.entries.empty()) {
+            file_receipt = std::move(merged_summary);
+          }
+          if (has_rot) {
+            resolved_mount_rot = cli_rot;
+            any_cli_rot = true;
+          } else if (any_has_extrinsics) {
+            any_station_extrinsics = true;
           }
           handled_direct_edm = true;
         }
@@ -1736,40 +1728,49 @@ int HandleExport(const std::string& input_path,
         std::cerr << "export run error (" << f << "): " << err << "\n";
         return 1;
       }
-      if (!captured_meta) {
-        provenance_json = pipe->provenance_json();
-        receipt_json = ReceiptToSummaryJson(pipe->conditions_receipt());
-        bool has_rot = false;
-        std::array<double, 3> cli_rot{0.0, 0.0, 0.0};
-        if (ParseMountRotationCsv(cond_flags.mount_rotation_csv, has_rot, cli_rot, err) && has_rot) {
-          resolved_mount_rot = cli_rot;
-          pose_source = "cli_mount_rotation";
-        } else {
-          bool any_ext = false;
-          if (auto slice = pipe->initial_conditions_slice()) {
-            if (const auto fc = slice->GetDerived<v3::StationFrameChain>()) {
-              if (fc->has_extrinsics) any_ext = true;
-            }
+      file_prov_json = pipe->provenance_json();
+      file_receipt = pipe->conditions_receipt();
+      bool has_rot = false;
+      std::array<double, 3> cli_rot{0.0, 0.0, 0.0};
+      if (ParseMountRotationCsv(cond_flags.mount_rotation_csv, has_rot, cli_rot, err) && has_rot) {
+        resolved_mount_rot = cli_rot;
+        any_cli_rot = true;
+      } else {
+        bool any_ext = false;
+        if (auto slice = pipe->initial_conditions_slice()) {
+          if (const auto fc = slice->GetDerived<v3::StationFrameChain>()) {
+            if (fc->has_extrinsics) any_ext = true;
           }
-          if (!any_ext) {
-            for (const auto& ep : pipe->exposure_epochs()) {
-              for (int k = 0; k < 4; ++k) {
-                if (std::abs(ep.T_site_from_det.q_xyzw[k] - ep.T_level_from_det.q_xyzw[k]) > 1e-9) {
-                  any_ext = true;
-                }
-              }
-              for (int k = 0; k < 3; ++k) {
-                if (std::abs(ep.T_site_from_det.t_m[k] - ep.T_level_from_det.t_m[k]) > 1e-9) {
-                  any_ext = true;
-                }
-              }
-            }
-          }
-          if (any_ext) pose_source = "station_extrinsics";
         }
-        captured_meta = true;
+        if (!any_ext) {
+          for (const auto& ep : pipe->exposure_epochs()) {
+            for (int k = 0; k < 4; ++k) {
+              if (std::abs(ep.T_site_from_det.q_xyzw[k] - ep.T_level_from_det.q_xyzw[k]) > 1e-9) {
+                any_ext = true;
+              }
+            }
+            for (int k = 0; k < 3; ++k) {
+              if (std::abs(ep.T_site_from_det.t_m[k] - ep.T_level_from_det.t_m[k]) > 1e-9) {
+                any_ext = true;
+              }
+            }
+          }
+        }
+        if (any_ext) any_station_extrinsics = true;
       }
     }
+
+    const std::size_t file_epoch_count =
+        muon::pipeline::MergePipelineProvenanceV1Json(provenance_json, file_prov_json);
+    if (file_receipt.has_value() && !file_receipt->entries.empty()) {
+      muon::pipeline::MergeConditionsReceipt(accum_receipt, *file_receipt);
+    }
+    if (epoch_offset > 0U && file_epoch_count > 0U) {
+      for (auto& tr : file_tracks) {
+        tr.exposure_epoch_idx += static_cast<std::uint32_t>(epoch_offset);
+      }
+    }
+    epoch_offset += file_epoch_count;
 
     std::string rel_name = fp.filename().string();
     if (input_is_dir) {
@@ -1862,6 +1863,26 @@ int HandleExport(const std::string& input_path,
     if (working_point == "mva" && !p_t2) continue;
     if (working_point == "mva_guarded" && !p_gd) continue;
     rows.push_back(std::move(r));
+  }
+
+  const std::string pose_source =
+      any_cli_rot ? "cli_mount_rotation"
+                  : (any_station_extrinsics ? "station_extrinsics" : "identity");
+  if (!accum_receipt.entries.empty()) {
+    receipt_json = ReceiptToSummaryJson(accum_receipt);
+  } else if (!provenance_json.empty()) {
+    const auto pj = nlohmann::json::parse(provenance_json, nullptr, false);
+    if (!pj.is_discarded() && pj.is_object() && pj.contains("layers") &&
+        pj["layers"].is_object()) {
+      const auto& layers = pj["layers"];
+      if (layers.contains("L2_recon") && layers["L2_recon"].is_object() &&
+          layers["L2_recon"].contains("receipts")) {
+        receipt_json = layers["L2_recon"];
+      } else if (layers.contains("L1_preprocess") && layers["L1_preprocess"].is_object() &&
+                 layers["L1_preprocess"].contains("receipts")) {
+        receipt_json = layers["L1_preprocess"];
+      }
+    }
   }
 
   FineQuantileHist1D td_rmse(4000U, 0.0, 40.0);

@@ -1956,10 +1956,9 @@ struct ResolvedRaw {
     leaf_tl = std::string(timeline_or_set);
   } else if (timeline_or_set == kConditionSetLiveOnline) {
     leaf_tl = kTimelineOnline;
-  } else if (timeline_or_set == kConditionSetLatestReconciled) {
-    leaf_tl = kTimelineReconciled;
-    latest_reconciled_fallback = true;
   } else {
+    const bool allow_latest_reconciled_fallback =
+        (timeline_or_set == kConditionSetLatestReconciled);
     if (!EnsurePrepared(
             db,
             cache.stmt_cond_set,
@@ -1968,6 +1967,7 @@ struct ResolvedRaw {
       return false;
     }
     bool locked = false;
+    bool found_set = false;
     {
       ScopedStmtReset guard(cache.stmt_cond_set.get());
       if (!BindText(cache.stmt_cond_set.get(), 1, timeline_or_set)) {
@@ -1975,47 +1975,67 @@ struct ResolvedRaw {
         return false;
       }
       const int rc = sqlite3_step(cache.stmt_cond_set.get());
-      if (rc == SQLITE_DONE) {
-        error_out = "unknown condition_set: " + std::string(timeline_or_set);
-        return false;
-      }
-      if (rc != SQLITE_ROW) {
+      if (rc == SQLITE_ROW) {
+        found_set = true;
+        locked = (sqlite3_column_int(cache.stmt_cond_set.get(), 0) != 0);
+      } else if (rc != SQLITE_DONE) {
         error_out = std::string("condition_set lookup failed: ") + sqlite3_errmsg(db);
         return false;
       }
-      locked = (sqlite3_column_int(cache.stmt_cond_set.get(), 0) != 0);
     }
 
-    if (!EnsurePrepared(
-            db,
-            cache.stmt_cond_set_member,
-            "SELECT timeline FROM cond_set_members "
-            "WHERE condition_set = ?1 AND condition_type = ?2;",
-            error_out)) {
-      return false;
-    }
-    {
-      ScopedStmtReset guard(cache.stmt_cond_set_member.get());
-      if (!BindText(cache.stmt_cond_set_member.get(), 1, timeline_or_set) ||
-          !BindText(cache.stmt_cond_set_member.get(), 2, condition_type)) {
-        error_out = "failed binding cond_set_members lookup";
+    if (!found_set) {
+      if (allow_latest_reconciled_fallback) {
+        leaf_tl = kTimelineReconciled;
+        latest_reconciled_fallback = true;
+      } else {
+        error_out = "unknown condition_set: " + std::string(timeline_or_set);
         return false;
       }
-      const int rc = sqlite3_step(cache.stmt_cond_set_member.get());
-      if (rc == SQLITE_DONE) {
-        entry.missing_member = true;
-        auto [ins_it, _] = cache.chain_cache.insert_or_assign(cache.tmp_key, std::move(entry));
-        entry_out = &ins_it->second;
-        return true;
-      }
-      if (rc != SQLITE_ROW) {
-        error_out = std::string("cond_set_members lookup failed: ") + sqlite3_errmsg(db);
+    } else {
+      if (!EnsurePrepared(
+              db,
+              cache.stmt_cond_set_member,
+              "SELECT timeline FROM cond_set_members "
+              "WHERE condition_set = ?1 AND condition_type = ?2;",
+              error_out)) {
         return false;
       }
-      leaf_tl = ColText(cache.stmt_cond_set_member.get(), 0);
-    }
-    if (locked) {
-      entry.cut_set = std::string(timeline_or_set);
+      bool found_member = false;
+      {
+        ScopedStmtReset guard(cache.stmt_cond_set_member.get());
+        if (!BindText(cache.stmt_cond_set_member.get(), 1, timeline_or_set) ||
+            !BindText(cache.stmt_cond_set_member.get(), 2, condition_type)) {
+          error_out = "failed binding cond_set_members lookup";
+          return false;
+        }
+        const int rc = sqlite3_step(cache.stmt_cond_set_member.get());
+        if (rc == SQLITE_ROW) {
+          found_member = true;
+          leaf_tl = ColText(cache.stmt_cond_set_member.get(), 0);
+        } else if (rc != SQLITE_DONE) {
+          error_out = std::string("cond_set_members lookup failed: ") + sqlite3_errmsg(db);
+          return false;
+        }
+      }
+      if (!found_member) {
+        if (allow_latest_reconciled_fallback) {
+          leaf_tl = kTimelineReconciled;
+          latest_reconciled_fallback = true;
+        } else {
+          entry.missing_member = true;
+          auto [ins_it, _] = cache.chain_cache.insert_or_assign(cache.tmp_key, std::move(entry));
+          entry_out = &ins_it->second;
+          return true;
+        }
+      } else {
+        if (allow_latest_reconciled_fallback) {
+          latest_reconciled_fallback = true;
+        }
+        if (locked) {
+          entry.cut_set = std::string(timeline_or_set);
+        }
+      }
     }
   }
 

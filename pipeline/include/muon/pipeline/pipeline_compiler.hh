@@ -111,6 +111,13 @@ struct ReprojectedExportEpoch {
 void MergeConditionsReceipt(muon::conditions::v3::ConditionsReceipt& dst,
                             const muon::conditions::v3::ConditionsReceipt& src);
 
+// Merges `next_provenance_json` (`muon.provenance.v1`) into `accum_provenance_json` across
+// multi-file exports (combining `L0_acquisition.segment_files`, merging `L1_preprocess` /
+// `L2_recon` receipts while retaining all non-duplicate `payload_sha256s`, and appending/
+// renumbering `exposure_epochs` `0..M-1`). Returns `exposure_epochs.size()` of `next`.
+std::size_t MergePipelineProvenanceV1Json(std::string& accum_provenance_json,
+                                          std::string_view next_provenance_json);
+
 [[nodiscard]] std::string BuildReprojectedEdmProvenanceV1Json(
     std::string_view upstream_provenance_json,
     const std::string& input_edm_path,

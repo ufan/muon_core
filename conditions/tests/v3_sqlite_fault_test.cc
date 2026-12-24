@@ -1274,3 +1274,151 @@ TEST_CASE("Round 12 P1-1: AttachAndMergeBundle rejects cross-station, anti-rollb
     REQUIRE(fiw->AttachAndMergeBundle(p_fresh_nobm, err, true));
   }
 }
+
+TEST_CASE("R25-P1-1: LATEST_RECONCILED resolves cond_set_members in overlays and base DBs",
+          "[conditions][v3][r25]") {
+  RegisterBuiltinConditionTypes();
+  TempDirGuard tmp("muon_v3_r25_latest_rec");
+  std::string err;
+
+  const std::string pkg_150 =
+      (std::filesystem::path(MUON_CORE_CONFIGS_DIR) / "conditions" / "150only").string();
+  const std::string base_db = (tmp.dir / "base_150.cond.db").string();
+  const std::string ovl_db = (tmp.dir / "ovl_gas.cond.db").string();
+  const std::string gas_toml_path = (tmp.dir / "ovl_gas.cond.toml").string();
+
+  REQUIRE(ConditionsEditor::InitStore(base_db, pkg_150, "st-r25", "r25-test", err));
+
+  ConditionMeta gm25{};
+  gm25.author = "r25-test";
+  gm25.created_utc = "2026-12-24T00:00:00Z";
+  gm25.detector_model = "150only";
+  gm25.pedigree = "CALIBRATED";
+  gm25.label = "ovl-gas-37.5";
+  ConditionDocument ovl_gas_doc;
+  REQUIRE(ConditionDocument::FromJsonTreeString(
+      "gas.operating_state", "gas.operating_state.v1", gm25, std::nullopt,
+      R"({"box_temp_c":37.5,"box_humidity_rh":30.0,"ambient_baro_kpa":101.325,"box_gauge_kpa":0.05,"gas_mode":"continuous","effective_flow_in_sccm":50.0,"effective_flow_out_sccm":49.5,"gas_protection_state":"normal","chamber_mesh_hv_v":[880.0,880.0,880.0],"chamber_mesh_current_na":[120.0,115.0,110.0],"drift_hv_v":1500.0,"hv_state":"on"})",
+      ovl_gas_doc, err));
+  std::string ovl_gas_toml;
+  REQUIRE(FormatCondToml(ovl_gas_doc, ovl_gas_toml, err));
+  {
+    std::ofstream ofs(gas_toml_path, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.is_open());
+    ofs << ovl_gas_toml;
+    REQUIRE(ofs.good());
+  }
+  std::string ovl_gas_sha;
+  REQUIRE(ComputeParamsCanonicalSha256(ovl_gas_doc, ovl_gas_sha, err));
+
+  const std::string patch_toml = R"toml(
+[patch]
+station_id = "st-r25"
+author = "r25-test"
+reason = "Route gas.operating_state in LATEST_RECONCILED to ovl_gas"
+
+[[timelines]]
+name = "ovl_gas"
+condition_type = "gas.operating_state"
+parent_timeline = "online"
+
+[[edits]]
+op = "put_window"
+condition_type = "gas.operating_state"
+timeline = "ovl_gas"
+valid_from = "2026-01-01T00:00:00Z"
+valid_to = "2026-12-31T00:00:00Z"
+payload_path = "ovl_gas.cond.toml"
+epoch_id = 1
+
+[condition_set]
+name = "LATEST_RECONCILED"
+base_set = "LATEST_RECONCILED"
+description = "Overlay routing gas.operating_state to ovl_gas"
+
+[condition_set.members]
+"gas.operating_state" = "ovl_gas"
+)toml";
+
+  ConditionsPatchSpec patch_spec;
+  REQUIRE(ParseConditionsPatchToml(patch_toml, patch_spec, err));
+
+  std::unique_ptr<SqliteConditionsStoreV3> base_ro_uptr;
+  REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(base_db, base_ro_uptr, err));
+  std::shared_ptr<const IConditionsStore> base_ro(std::move(base_ro_uptr));
+  REQUIRE(ConditionsEditor::ApplyOverlay(
+      *base_ro, patch_spec, tmp.dir.string(), ovl_db, err, false));
+
+  const std::int64_t query_ns = 1780000000000000000LL;  // ~2026-05-28 UTC
+
+  // 1. Direct overlay store Resolve & ResolveBracketed honor cond_set_members["LATEST_RECONCILED"].
+  std::unique_ptr<SqliteConditionsStoreV3> ovl_ro;
+  REQUIRE(SqliteConditionsStoreV3::OpenReadOnly(ovl_db, ovl_ro, err));
+  std::optional<EffectiveWindow> direct_win;
+  REQUIRE(ovl_ro->Resolve(
+      "gas.operating_state", kConditionSetLatestReconciled, true, query_ns, direct_win, err));
+  REQUIRE(direct_win.has_value());
+  REQUIRE(direct_win->timeline == "ovl_gas");
+  REQUIRE(direct_win->payload_sha256 == ovl_gas_sha);
+
+  std::optional<BracketedWindows> direct_bw;
+  REQUIRE(ovl_ro->ResolveBracketed(
+      "gas.operating_state", kConditionSetLatestReconciled, true, query_ns, 3600LL * 1000000000LL,
+      direct_bw, err));
+  REQUIRE(direct_bw.has_value());
+  REQUIRE(direct_bw->before.timeline == "ovl_gas");
+  REQUIRE(direct_bw->before.payload_sha256 == ovl_gas_sha);
+
+  std::optional<EffectiveWindow> non_member_ovl;
+  REQUIRE(ovl_ro->Resolve(
+      "planar.geometry", kConditionSetLatestReconciled, true, query_ns, non_member_ovl, err));
+  REQUIRE(!non_member_ovl.has_value());
+
+  // 2. ConditionsProvider::Open + AcquireSlice + ExplainAt + QuerySwimlanes all agree.
+  ConditionsBindingConfig bind{};
+  bind.db_path = base_db;
+  bind.candidate_overlay_paths = {ovl_db};
+  bind.spec.defaults.condition_set = kConditionSetLatestReconciled;
+
+  std::unique_ptr<ConditionsProvider> prov;
+  REQUIRE(ConditionsProvider::Open(bind, prov, err));
+  std::shared_ptr<const ConditionsSlice> slice;
+  REQUIRE(prov->AcquireSlice(query_ns, slice, err));
+  REQUIRE(!slice->receipt.reproducible_grade);
+  const auto gas_slot = prov->ResolveSlot("gas.operating_state");
+  const auto gas_ptr = slice->Get<GasOperatingState>(gas_slot);
+  REQUIRE(gas_ptr != nullptr);
+  REQUIRE(std::abs(gas_ptr->box_temp_c - 37.5) < 1e-6);
+
+  bool saw_gas_ovl = false;
+  bool saw_geom_base = false;
+  for (const auto& re : slice->receipt.entries) {
+    if (re.condition_type == "gas.operating_state") {
+      REQUIRE(re.authority_status == AuthorityStatus::kCandidateOverlay);
+      REQUIRE(!re.payload_sha256s.empty());
+      REQUIRE(re.payload_sha256s[0] == ovl_gas_sha);
+      saw_gas_ovl = true;
+    }
+    if (re.condition_type == "planar.geometry") {
+      REQUIRE(re.authority_status == AuthorityStatus::kAuthoritativeStore);
+      saw_geom_base = true;
+    }
+  }
+  REQUIRE(saw_gas_ovl);
+  REQUIRE(saw_geom_base);
+
+  const ConditionsInspector insp(base_ro);
+  ConditionsReceipt exp_rec{};
+  std::shared_ptr<const IConditionsStore> ovl_sp(std::move(ovl_ro));
+  REQUIRE(insp.ExplainAt(bind, query_ns, exp_rec, err));
+  bool exp_saw_gas = false;
+  for (const auto& re : exp_rec.entries) {
+    if (re.condition_type == "gas.operating_state") {
+      REQUIRE(re.authority_status == AuthorityStatus::kCandidateOverlay);
+      REQUIRE(!re.payload_sha256s.empty());
+      REQUIRE(re.payload_sha256s[0] == ovl_gas_sha);
+      exp_saw_gas = true;
+    }
+  }
+  REQUIRE(exp_saw_gas);
+}

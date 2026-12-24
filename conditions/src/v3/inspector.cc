@@ -349,7 +349,12 @@ bool ConditionsInspector::QuerySwimlanes(
     if (base_has_cs) {
       const auto mit = base_cs_rec.members.find(ctype);
       if (mit == base_cs_rec.members.end()) {
-        query_base = false;
+        if (condition_set == kConditionSetLatestReconciled) {
+          ResolveTargetTimelineForType(*store_, overlay_stores, ctype, condition_set, cs_ptr,
+                                       base_tl, base_parent_tl);
+        } else {
+          query_base = false;
+        }
       } else {
         base_tl = mit->second;
         std::vector<TimelineRecord> btls;

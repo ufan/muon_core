@@ -1534,6 +1534,184 @@ std::string BuildReprojectedEdmProvenanceV1Json(
   return root.dump(2);
 }
 
+std::size_t MergePipelineProvenanceV1Json(std::string& accum_provenance_json,
+                                          std::string_view next_provenance_json) {
+  if (next_provenance_json.empty()) {
+    return 0U;
+  }
+  const auto next = nlohmann::json::parse(next_provenance_json, nullptr, false);
+  if (next.is_discarded() || !next.is_object()) {
+    return 0U;
+  }
+  const std::size_t next_ep_count =
+      (next.contains("exposure_epochs") && next["exposure_epochs"].is_array())
+          ? next["exposure_epochs"].size()
+          : 0U;
+
+  if (accum_provenance_json.empty()) {
+    nlohmann::json init = nlohmann::json::object();
+    init["schema"] = muon::conditions::v3::kProvenanceSchemaV1;
+    init["layers"] = (next.contains("layers") && next["layers"].is_object())
+                         ? next["layers"]
+                         : nlohmann::json::object();
+    if (next.contains("exposure_epochs") && next["exposure_epochs"].is_array()) {
+      nlohmann::json eps = next["exposure_epochs"];
+      for (std::size_t i = 0U; i < eps.size(); ++i) {
+        if (eps[i].is_object()) {
+          eps[i]["epoch_idx"] = static_cast<std::uint64_t>(i);
+        }
+      }
+      init["exposure_epochs"] = std::move(eps);
+    }
+    accum_provenance_json = init.dump(2);
+    return next_ep_count;
+  }
+
+  nlohmann::json accum = nlohmann::json::parse(accum_provenance_json, nullptr, false);
+  if (accum.is_discarded() || !accum.is_object()) {
+    accum = nlohmann::json{{"schema", muon::conditions::v3::kProvenanceSchemaV1},
+                           {"layers", nlohmann::json::object()}};
+  }
+  accum["schema"] = muon::conditions::v3::kProvenanceSchemaV1;
+  if (!accum.contains("layers") || !accum["layers"].is_object()) {
+    accum["layers"] = nlohmann::json::object();
+  }
+
+  if (next.contains("layers") && next["layers"].is_object()) {
+    const auto& nl = next["layers"];
+    auto& al = accum["layers"];
+
+    if (nl.contains("L0_acquisition") && nl["L0_acquisition"].is_object()) {
+      if (!al.contains("L0_acquisition") || !al["L0_acquisition"].is_object()) {
+        al["L0_acquisition"] = nl["L0_acquisition"];
+      } else {
+        auto& al0 = al["L0_acquisition"];
+        if (!al0.contains("segment_files") || !al0["segment_files"].is_array()) {
+          al0["segment_files"] = nlohmann::json::array();
+        }
+        if (nl["L0_acquisition"].contains("segment_files") &&
+            nl["L0_acquisition"]["segment_files"].is_array()) {
+          for (const auto& sf : nl["L0_acquisition"]["segment_files"]) {
+            al0["segment_files"].push_back(sf);
+          }
+        }
+      }
+    }
+
+    auto auth_rank = [](const std::string& s) noexcept -> int {
+      if (s == "EPHEMERAL_OVERRIDE") return 3;
+      if (s == "SYNTHETIC_UNINITIALIZED") return 2;
+      if (s == "CANDIDATE_OVERLAY") return 1;
+      return 0;
+    };
+    auto tier_for_auth = [](const std::string& s) noexcept -> const char* {
+      if (s == "EPHEMERAL_OVERRIDE") return "P3";
+      if (s == "CANDIDATE_OVERLAY") return "P2";
+      return "P1";
+    };
+
+    for (const char* lname : {"L1_preprocess", "L2_recon"}) {
+      if (!nl.contains(lname) || !nl[lname].is_object()) continue;
+      if (!al.contains(lname) || !al[lname].is_object()) {
+        al[lname] = nl[lname];
+        continue;
+      }
+      auto& alayer = al[lname];
+      const auto& nlayer = nl[lname];
+      if (!alayer.contains("receipts") || !alayer["receipts"].is_array()) {
+        alayer["receipts"] = nlohmann::json::array();
+      }
+      if (nlayer.contains("receipts") && nlayer["receipts"].is_array()) {
+        auto& arecs = alayer["receipts"];
+        for (const auto& nr : nlayer["receipts"]) {
+          if (!nr.is_object()) continue;
+          const std::string ctype = nr.value("condition_type", std::string{});
+          auto it = std::find_if(arecs.begin(), arecs.end(), [&](const nlohmann::json& ar) {
+            return ar.value("condition_type", std::string{}) == ctype;
+          });
+          if (it == arecs.end()) {
+            arecs.push_back(nr);
+            continue;
+          }
+          auto& ar = *it;
+          if (!ar.contains("payload_sha256s") || !ar["payload_sha256s"].is_array()) {
+            ar["payload_sha256s"] = nlohmann::json::array();
+          }
+          if (nr.contains("payload_sha256s") && nr["payload_sha256s"].is_array()) {
+            for (const auto& sha_v : nr["payload_sha256s"]) {
+              if (!sha_v.is_string()) continue;
+              bool dup = false;
+              for (const auto& ex : ar["payload_sha256s"]) {
+                if (ex == sha_v) {
+                  dup = true;
+                  break;
+                }
+              }
+              if (!dup) ar["payload_sha256s"].push_back(sha_v);
+            }
+          }
+          const std::size_t wc = std::max<std::size_t>(
+              {ar.value("window_count", std::size_t{0}),
+               nr.value("window_count", std::size_t{0}),
+               ar["payload_sha256s"].size()});
+          ar["window_count"] = wc;
+          const std::string a_auth = ar.value("authority_status", std::string{});
+          const std::string n_auth = nr.value("authority_status", std::string{});
+          if (auth_rank(n_auth) > auth_rank(a_auth)) {
+            ar["authority_status"] = n_auth;
+            ar["tier"] = tier_for_auth(n_auth);
+            if (nr.contains("source_alias")) ar["source_alias"] = nr["source_alias"];
+            if (nr.contains("condition_set")) ar["condition_set"] = nr["condition_set"];
+            if (nr.contains("timeline")) ar["timeline"] = nr["timeline"];
+            if (nr.contains("overridden_store_window_sha256")) {
+              ar["overridden_store_window_sha256"] = nr["overridden_store_window_sha256"];
+            }
+          } else if (!ar.contains("overridden_store_window_sha256") &&
+                     nr.contains("overridden_store_window_sha256")) {
+            ar["overridden_store_window_sha256"] = nr["overridden_store_window_sha256"];
+          }
+        }
+      }
+      const bool clamped =
+          (alayer.value("pre_iov_clamp_status", std::string{}) == "CLAMPED_FORWARD") ||
+          (nlayer.value("pre_iov_clamp_status", std::string{}) == "CLAMPED_FORWARD");
+      alayer["pre_iov_clamp_status"] = clamped ? "CLAMPED_FORWARD" : "NONE";
+      bool repro = !clamped && !alayer["receipts"].empty() &&
+                   alayer.value("reproducible_grade", true) &&
+                   nlayer.value("reproducible_grade", true);
+      for (const auto& ar : alayer["receipts"]) {
+        if (ar.value("authority_status", std::string{}) != "AUTHORITATIVE_STORE") {
+          repro = false;
+          break;
+        }
+      }
+      alayer["reproducible_grade"] = repro;
+      const std::string asha = alayer.value("algo_config_sha256", std::string{});
+      if (asha.size() != 64U) {
+        const std::string nsha = nlayer.value("algo_config_sha256", std::string{});
+        alayer["algo_config_sha256"] =
+            (nsha.size() == 64U) ? nsha : muon::edm::ComputeSha256Hex("default");
+      }
+    }
+  }
+
+  if (next.contains("exposure_epochs") && next["exposure_epochs"].is_array() &&
+      !next["exposure_epochs"].empty()) {
+    if (!accum.contains("exposure_epochs") || !accum["exposure_epochs"].is_array()) {
+      accum["exposure_epochs"] = nlohmann::json::array();
+    }
+    for (const auto& ep : next["exposure_epochs"]) {
+      if (!ep.is_object()) continue;
+      nlohmann::json ep_copy = ep;
+      ep_copy["epoch_idx"] = static_cast<std::uint64_t>(accum["exposure_epochs"].size());
+      accum["exposure_epochs"].push_back(std::move(ep_copy));
+    }
+  }
+
+  accum_provenance_json = accum.dump(2);
+  return next_ep_count;
+}
+
 bool CompiledPipeline::Run(std::string& error_out) {
   if (impl_->config.sources.empty()) {
     error_out = "Pipeline has no configured sources";

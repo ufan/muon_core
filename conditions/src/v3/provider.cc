@@ -1183,8 +1183,7 @@ struct ConditionsProvider::Impl {
         return false;
       };
 
-      if (is_set && target_name != kConditionSetLiveOnline &&
-          target_name != kConditionSetLatestReconciled) {
+      if (is_set && target_name != kConditionSetLiveOnline) {
         std::string ignore_err;
         p1_has_set = p1_store && p1_store->GetConditionSet(target_name, base_cs, ignore_err);
         if (p1_has_set) {
@@ -1196,7 +1195,7 @@ struct ConditionsProvider::Impl {
               (mit != base_cs.members.end()) ? mit->second : std::string(kTimelineReconciled);
           ovl_fallback_is_set = false;
         } else {
-          // CS-02 / P1-2 / P2-1: Overlay-defined ConditionSet absent from p1_store.
+          // CS-02 / P1-2 / P2-1 / R25-P1-1: Overlay-defined ConditionSet absent from p1_store.
           ConditionSetRecord top_ovl_cs{};
           const IConditionsStore* defining_ovl = nullptr;
           for (auto oit_s = overlay_stores.rbegin(); oit_s != overlay_stores.rend(); ++oit_s) {
@@ -1246,8 +1245,7 @@ struct ConditionsProvider::Impl {
                                       bool& st_is_set) {
         st_target = target_name;
         st_is_set = is_set;
-        if (is_set && target_name != kConditionSetLiveOnline &&
-            target_name != kConditionSetLatestReconciled) {
+        if (is_set && target_name != kConditionSetLiveOnline) {
           ConditionSetRecord dummy_cs{};
           std::string ignore_err;
           if (!ovl.GetConditionSet(target_name, dummy_cs, ignore_err)) {
@@ -1279,8 +1277,13 @@ struct ConditionsProvider::Impl {
           if (ovl.GetConditionSet(ovl_target, cs, ignore_err)) {
             if (cs.locked) cut_ptr = &cs.cuts;
             const auto mit = cs.members.find(ctype);
-            if (mit == cs.members.end()) return false;
-            tl_name = mit->second;
+            if (mit != cs.members.end()) {
+              tl_name = mit->second;
+            } else if (ovl_target == kConditionSetLatestReconciled) {
+              tl_name = kTimelineReconciled;
+            } else {
+              return false;
+            }
           } else if (ovl_target == kConditionSetLatestReconciled) {
             tl_name = kTimelineReconciled;
           } else {
@@ -1392,10 +1395,13 @@ struct ConditionsProvider::Impl {
               cut_ptr = &cs.cuts;
             }
             const auto mit = cs.members.find(ctype);
-            if (mit == cs.members.end()) {
+            if (mit != cs.members.end()) {
+              tl_to_scan = mit->second;
+            } else if (st_target == kConditionSetLatestReconciled) {
+              tl_to_scan = kTimelineReconciled;
+            } else {
               return;
             }
-            tl_to_scan = mit->second;
           } else if (st_target == kConditionSetLiveOnline) {
             tl_to_scan = kTimelineOnline;
           } else if (st_target == kConditionSetLatestReconciled) {
@@ -1458,8 +1464,13 @@ struct ConditionsProvider::Impl {
               } else if (ovl_sp->GetConditionSet(ovl_t, ocs, ignore_err)) {
                 if (ocs.locked) ovl_cut = &ocs.cuts;
                 const auto mit = ocs.members.find(ctype);
-                if (mit == ocs.members.end()) continue;
-                ovl_tl = mit->second;
+                if (mit != ocs.members.end()) {
+                  ovl_tl = mit->second;
+                } else if (ovl_t == kConditionSetLatestReconciled) {
+                  ovl_tl = kTimelineReconciled;
+                } else {
+                  continue;
+                }
               } else if (ovl_t == kConditionSetLatestReconciled) {
                 ovl_tl = kTimelineReconciled;
               } else {
@@ -1548,8 +1559,13 @@ struct ConditionsProvider::Impl {
             } else if (ovl_sp->GetConditionSet(ovl_t, ocs, ignore_err)) {
               if (ocs.locked) ovl_cut = &ocs.cuts;
               const auto mit = ocs.members.find(ctype);
-              if (mit == ocs.members.end()) continue;
-              ovl_tl = mit->second;
+              if (mit != ocs.members.end()) {
+                ovl_tl = mit->second;
+              } else if (ovl_t == kConditionSetLatestReconciled) {
+                ovl_tl = kTimelineReconciled;
+              } else {
+                continue;
+              }
             } else if (ovl_t == kConditionSetLatestReconciled) {
               ovl_tl = kTimelineReconciled;
             } else {
@@ -1732,8 +1748,13 @@ struct ConditionsProvider::Impl {
           } else if (hi_ovl.GetConditionSet(hi_target, cs, ignore_err)) {
             if (cs.locked) cut_ptr = &cs.cuts;
             const auto mit = cs.members.find(ctype);
-            if (mit == cs.members.end()) return;
-            hi_tl = mit->second;
+            if (mit != cs.members.end()) {
+              hi_tl = mit->second;
+            } else if (hi_target == kConditionSetLatestReconciled) {
+              hi_tl = kTimelineReconciled;
+            } else {
+              return;
+            }
           } else if (hi_target == kConditionSetLatestReconciled) {
             hi_tl = kTimelineReconciled;
           } else {
