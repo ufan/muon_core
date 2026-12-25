@@ -37,6 +37,7 @@ enum class ComponentKind : std::uint8_t {
   kConditionType = 6,
   kConditionDerivation = 7,
   kAcceptanceModel = 8,
+  kDomainBackend = 9,
 };
 
 [[nodiscard]] inline const char* ComponentKindName(ComponentKind kind) noexcept {
@@ -57,6 +58,8 @@ enum class ComponentKind : std::uint8_t {
       return "condition_derivation";
     case ComponentKind::kAcceptanceModel:
       return "acceptance_model";
+    case ComponentKind::kDomainBackend:
+      return "domain_backend";
     case ComponentKind::kUnspecified:
       return "unspecified";
   }
