@@ -6,6 +6,7 @@
 #include <map>
 #include <mutex>
 
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
@@ -22,6 +23,37 @@ struct RegistryState {
 RegistryState& GetRegistryState() {
   static RegistryState st;
   return st;
+}
+
+bool IsChamberExcludedAsDutOrDisabled(
+    std::int32_t chamber_id,
+    const muon::conditions::v3::PlanarEffectiveChamber& ch,
+    const muon::pipeline::PipelineTuningConfig& tuning) noexcept {
+  if (!ch.enabled) return true;
+  if (std::find(tuning.disabled_chambers.begin(), tuning.disabled_chambers.end(), chamber_id) !=
+      tuning.disabled_chambers.end()) {
+    return true;
+  }
+  if (std::find(tuning.dut_chambers.begin(), tuning.dut_chambers.end(), chamber_id) !=
+      tuning.dut_chambers.end()) {
+    return true;
+  }
+  return false;
+}
+
+std::string MakeRegimeKey(const muon::conditions::v3::ConditionsSlice* slice) {
+  if (slice == nullptr) return {};
+  const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+  std::string key;
+  if (const auto ctx = slice->Get<muon::conditions::v3::StationContext>(
+          reg.SlotForType(muon::conditions::v3::StationContext::kTypeId))) {
+    key += ctx->noise_level + "|" + ctx->motion_state + "|" + ctx->regime_label;
+  }
+  if (const auto gas = slice->Get<muon::conditions::v3::GasOperatingState>(
+          reg.SlotForType(muon::conditions::v3::GasOperatingState::kTypeId))) {
+    key += "|" + gas->hv_state + "|" + gas->gas_protection_state + "|" + gas->gas_mode;
+  }
+  return key;
 }
 
 UsabilityStatus ClassifyUsability(const QcProfile& profile,
@@ -110,21 +142,46 @@ std::vector<std::string> QcComponentRegistry::ListIds() const {
   return out;
 }
 
-QcEngine::QcEngine() { RegisterBuiltinQcComponents(); }
+QcEngine::QcEngine() {
+  RegisterBuiltinQcComponents();
+  muon::conditions::v3::RegisterBuiltinAcceptanceModels();
+}
 
 QcEngine::~QcEngine() = default;
+
+bool QcEngine::Configure(
+    const QcProfile& profile,
+    std::shared_ptr<const muon::conditions::v3::ConditionsSlice> slice,
+    const muon::pipeline::PipelineTuningConfig& tuning,
+    const muon::edm::BatchSchema& schema,
+    std::string& error_out) {
+  muon::pipeline::ConditionsBundle bundle{};
+  bundle.initial_slice = std::move(slice);
+  bundle.tuning = tuning;
+  return Configure(profile, bundle, schema, error_out);
+}
 
 bool QcEngine::Configure(const QcProfile& profile,
                          const muon::pipeline::ConditionsBundle& conds,
                          const muon::edm::BatchSchema& schema,
                          std::string& error_out) {
   RegisterBuiltinQcComponents();
+  muon::conditions::v3::RegisterBuiltinAcceptanceModels();
   std::lock_guard<std::mutex> lk(mu_);
   profile_ = profile;
   conds_ = conds;
+  tuning_ = conds.tuning;
   schema_ = schema;
   configured_ = false;
-  geom_ = conds.geometry;
+  initial_slice_ = conds.initial_slice;
+  latest_slice_ = initial_slice_;
+  eff_geom_ = initial_slice_
+                  ? initial_slice_->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                  : nullptr;
+  acceptance_model_ =
+      muon::conditions::v3::AcceptanceModelRegistry::Instance().Create("planar.acceptance");
+  epochs_.clear();
+  last_regime_key_.clear();
   events_slot_ = schema.FindSlot("events");
   clusters_slot_ = schema.FindSlot("event.clusters");
   if (clusters_slot_ == muon::edm::kInvalidSlotId) {
@@ -149,7 +206,7 @@ bool QcEngine::Configure(const QcProfile& profile,
       error_out = "unknown QC component: '" + id + "'";
       return false;
     }
-    if (!comp->Configure(profile_, conds, schema, error_out)) {
+    if (!comp->Configure(profile_, conds_, schema, error_out)) {
       return false;
     }
     components_.push_back(std::move(comp));
@@ -158,10 +215,81 @@ bool QcEngine::Configure(const QcProfile& profile,
   return true;
 }
 
+void QcEngine::UpdateExposureEpochLocked(
+    const std::shared_ptr<const muon::conditions::v3::ConditionsSlice>& frame_slice,
+    std::int64_t frame_t0_ns,
+    std::int64_t frame_t1_ns) {
+  const std::string digest = frame_slice ? frame_slice->slice_digest_sha256 : std::string{};
+  const std::string regime = MakeRegimeKey(frame_slice.get());
+
+  bool start_new = epochs_.empty();
+  if (!start_new) {
+    const auto& cur = epochs_.back();
+    if (digest != cur.slice_digest_sha256 || regime != last_regime_key_) {
+      start_new = true;
+    } else if (epoch_gap_ns_ > 0 && frame_t0_ns > cur.valid_to_utc_ns &&
+               (frame_t0_ns - cur.valid_to_utc_ns) > epoch_gap_ns_) {
+      start_new = true;
+    }
+  }
+
+  if (start_new) {
+    muon::conditions::v3::ExposureEpochSummary ep{};
+    ep.epoch_idx = static_cast<std::uint32_t>(epochs_.size());
+    ep.valid_from_utc_ns = frame_t0_ns;
+    ep.valid_to_utc_ns = std::max(frame_t0_ns, frame_t1_ns);
+    ep.valid_live_seconds =
+        (ep.valid_to_utc_ns > ep.valid_from_utc_ns)
+            ? static_cast<double>(ep.valid_to_utc_ns - ep.valid_from_utc_ns) * 1e-9
+            : 0.0;
+    ep.slice_digest_sha256 = digest;
+    if (frame_slice) {
+      if (const auto fc =
+              frame_slice->GetDerived<muon::conditions::v3::StationFrameChain>()) {
+        ep.T_level_from_det = fc->T_level_from_det;
+        ep.T_site_from_det = fc->T_site_from_det;
+      }
+      if (acceptance_model_) {
+        ep.acceptance_model = std::string(acceptance_model_->ModelId());
+        std::string acc_err;
+        (void)acceptance_model_->ComputeAcceptance(*frame_slice, ep.acceptance_state, acc_err);
+      }
+    }
+    epochs_.push_back(std::move(ep));
+    last_regime_key_ = regime;
+  } else {
+    auto& cur = epochs_.back();
+    if (frame_t0_ns > 0 && (cur.valid_from_utc_ns == 0 || frame_t0_ns < cur.valid_from_utc_ns)) {
+      cur.valid_from_utc_ns = frame_t0_ns;
+    }
+    if (frame_t1_ns > cur.valid_to_utc_ns) {
+      cur.valid_to_utc_ns = frame_t1_ns;
+    }
+    if (cur.valid_to_utc_ns > cur.valid_from_utc_ns && cur.valid_from_utc_ns > 0) {
+      cur.valid_live_seconds =
+          static_cast<double>(cur.valid_to_utc_ns - cur.valid_from_utc_ns) * 1e-9;
+    }
+  }
+}
+
 void QcEngine::Observe(const muon::edm::BatchFrame& frame) {
   std::lock_guard<std::mutex> lk(mu_);
+  constexpr std::int64_t kUtcEpochFloorNs = 1000000000000000000LL;
+  const std::int64_t frame_ts = static_cast<std::int64_t>(frame.timestamp_ns());
+  std::int64_t t_min = frame_ts;
+  std::int64_t t_max = t_min;
   if (events_slot_ != muon::edm::kInvalidSlotId && frame.SlotWritten(events_slot_)) {
-    total_events_ += frame.ConstColumn<muon::edm::EventHeader>(events_slot_).size();
+    const auto& evs = frame.ConstColumn<muon::edm::EventHeader>(events_slot_);
+    total_events_ += evs.size();
+    for (const auto& ev : evs.rows()) {
+      if (ev.t0_ns > 0U) {
+        const auto ts = static_cast<std::int64_t>(ev.t0_ns);
+        if (frame_ts == 0 || frame_ts < kUtcEpochFloorNs || ts >= kUtcEpochFloorNs) {
+          if (t_min == 0 || ts < t_min) t_min = ts;
+          if (ts > t_max) t_max = ts;
+        }
+      }
+    }
   }
   if (clusters_slot_ != muon::edm::kInvalidSlotId && frame.SlotWritten(clusters_slot_)) {
     total_clusters_ += frame.ConstColumn<muon::edm::Cluster1D>(clusters_slot_).size();
@@ -169,6 +297,22 @@ void QcEngine::Observe(const muon::edm::BatchFrame& frame) {
   if (tracks_slot_ != muon::edm::kInvalidSlotId && frame.SlotWritten(tracks_slot_)) {
     total_tracks_ += frame.ConstColumn<muon::edm::Track>(tracks_slot_).size();
   }
+
+  auto frame_slice = std::static_pointer_cast<const muon::conditions::v3::ConditionsSlice>(
+      frame.conditions_slice_opaque());
+  if (frame_slice) {
+    latest_slice_ = frame_slice;
+  } else {
+    frame_slice = initial_slice_;
+  }
+  if (frame_slice) {
+    if (const auto eg =
+            frame_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()) {
+      eff_geom_ = eg;
+    }
+  }
+  UpdateExposureEpochLocked(frame_slice, t_min, t_max);
+
   for (auto& c : components_) {
     c->Observe(frame);
   }
@@ -183,6 +327,11 @@ void QcEngine::SetRunMetadata(std::string run_id,
   run_dir_ = std::move(run_dir);
   segments_checked_ = segments_checked;
   geometry_epoch_id_ = geometry_epoch_id;
+}
+
+void QcEngine::SetEpochGapThresholdNs(std::int64_t gap_ns) noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  epoch_gap_ns_ = gap_ns;
 }
 
 void QcEngine::SetProfile(const QcProfile& profile) {
@@ -217,6 +366,11 @@ QcProfile QcEngine::ActiveProfile() const {
   return profile_;
 }
 
+std::vector<muon::conditions::v3::ExposureEpochSummary> QcEngine::BuildExposureEpochs() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return epochs_;
+}
+
 QcReport QcEngine::BuildReport() const {
   std::lock_guard<std::mutex> lk(mu_);
   QcReport report{};
@@ -228,41 +382,80 @@ QcReport QcEngine::BuildReport() const {
   report.events_evaluated = total_events_;
   report.clusters_evaluated = total_clusters_;
   report.tracks_total = total_tracks_;
+  report.exposure_epochs = epochs_;
 
-  if (geom_ && geom_->layer_count() > 0U) {
+  const auto* slice = latest_slice_ ? latest_slice_.get() : initial_slice_.get();
+  const auto* eg = eff_geom_.get();
+  if (eg != nullptr && !eg->chambers.empty()) {
     double min_wx = std::numeric_limits<double>::max();
     double min_wy = std::numeric_limits<double>::max();
     double min_z = std::numeric_limits<double>::max();
     double max_z = std::numeric_limits<double>::lowest();
-    double fc_per_adc = 0.0;
-    for (const auto& lg : geom_->layers()) {
-      if (lg.role != muon::conditions::LayerRole::kTracker) continue;
-      if (lg.size_x_mm > 0.0) min_wx = std::min(min_wx, lg.size_x_mm);
-      if (lg.size_y_mm > 0.0) min_wy = std::min(min_wy, lg.size_y_mm);
-      const double z_eff = lg.z_mm + lg.alignment_params[2];
+    for (const auto& ch : eg->chambers) {
+      if (IsChamberExcludedAsDutOrDisabled(ch.chamber_id, ch, tuning_)) continue;
+      const double wx = ch.apertures.readout.max_x_mm - ch.apertures.readout.min_x_mm;
+      const double wy = ch.apertures.readout.max_y_mm - ch.apertures.readout.min_y_mm;
+      if (wx > 0.0) min_wx = std::min(min_wx, wx);
+      if (wy > 0.0) min_wy = std::min(min_wy, wy);
+      const double z_eff = ch.z_center_mm + ch.dz_mm;
       min_z = std::min(min_z, z_eff);
       max_z = std::max(max_z, z_eff);
-      if (fc_per_adc <= 0.0 && lg.x_plane.fc_per_adc() > 0.0) {
-        fc_per_adc = lg.x_plane.fc_per_adc();
-      }
     }
     if (min_wx < std::numeric_limits<double>::max()) report.detector_aperture_x_mm = min_wx;
     if (min_wy < std::numeric_limits<double>::max()) report.detector_aperture_y_mm = min_wy;
     if (max_z > min_z) report.detector_lever_arm_z_mm = max_z - min_z;
-    if (fc_per_adc > 0.0) report.adc_clip_charge_fc = 16384.0 * fc_per_adc;
-    const auto rot = geom_->site_rotation_deg();
-    const double eff_roll = live_roll_override_deg_.value_or(rot[0]);
-    const double eff_pitch = live_pitch_override_deg_.value_or(rot[1]);
-    // Net polar tilt from zenith cos(tilt) = cos(roll)*cos(pitch)
-    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+  }
+
+  double fc_per_adc = 0.0;
+  if (slice != nullptr) {
+    const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+    if (const auto cmap = slice->Get<muon::conditions::v3::PlanarChannelMap>(
+            reg.SlotForType(muon::conditions::v3::PlanarChannelMap::kTypeId))) {
+      for (double v : cmap->adc_fc_per_lsb) {
+        if (v > 0.0) {
+          fc_per_adc = v;
+          break;
+        }
+      }
+    }
+  }
+  if (fc_per_adc > 0.0) {
+    report.adc_clip_charge_fc = 16384.0 * fc_per_adc;
+  }
+
+  constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+  if (live_roll_override_deg_.has_value() || live_pitch_override_deg_.has_value()) {
+    const double eff_roll = live_roll_override_deg_.value_or(0.0);
+    const double eff_pitch = live_pitch_override_deg_.value_or(0.0);
     const double cos_tilt =
         std::clamp(std::cos(eff_roll * kDegToRad) * std::cos(eff_pitch * kDegToRad), -1.0, 1.0);
+    report.detector_pitch_tilt_deg = std::acos(std::fabs(cos_tilt)) / kDegToRad;
+  } else if (slice != nullptr) {
+    const auto fc = slice->GetDerived<muon::conditions::v3::StationFrameChain>();
+    const bool use_override = tuning_.has_override_pose_deg && (!fc || !fc->has_extrinsics);
+    if (use_override) {
+      const double cos_tilt = std::clamp(
+          std::cos(tuning_.override_pose_deg[0] * kDegToRad) *
+              std::cos(tuning_.override_pose_deg[1] * kDegToRad),
+          -1.0, 1.0);
+      report.detector_pitch_tilt_deg = std::acos(std::fabs(cos_tilt)) / kDegToRad;
+    } else if (fc) {
+      const double cos_tilt = std::clamp(fc->T_site_from_det.matrix_4x4[10], -1.0, 1.0);
+      report.detector_pitch_tilt_deg = std::acos(std::fabs(cos_tilt)) / kDegToRad;
+    }
+  } else if (tuning_.has_override_pose_deg) {
+    const double cos_tilt = std::clamp(
+        std::cos(tuning_.override_pose_deg[0] * kDegToRad) *
+            std::cos(tuning_.override_pose_deg[1] * kDegToRad),
+        -1.0, 1.0);
     report.detector_pitch_tilt_deg = std::acos(std::fabs(cos_tilt)) / kDegToRad;
   }
 
   QcEvalContext ctx{};
   ctx.profile = &profile_;
-  ctx.geometry = geom_.get();
+  ctx.eff_geometry = eg;
+  ctx.slice = slice;
+  ctx.tuning = &tuning_;
   ctx.total_events = total_events_;
   ctx.total_clusters = total_clusters_;
   ctx.total_tracks = total_tracks_;
@@ -279,9 +472,15 @@ QcReport QcEngine::BuildReport() const {
 
 void QcEngine::Reset() {
   std::lock_guard<std::mutex> lk(mu_);
+  latest_slice_ = initial_slice_;
+  eff_geom_ = initial_slice_
+                  ? initial_slice_->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                  : nullptr;
   total_events_ = 0U;
   total_clusters_ = 0U;
   total_tracks_ = 0U;
+  epochs_.clear();
+  last_regime_key_.clear();
   components_.clear();
   if (!configured_) {
     return;
@@ -297,6 +496,16 @@ void QcEngine::Reset() {
       components_.push_back(std::move(comp));
     }
   }
+}
+
+QcCollectorSink::QcCollectorSink(
+    std::shared_ptr<QcEngine> engine,
+    QcProfile profile,
+    std::shared_ptr<const muon::conditions::v3::ConditionsSlice> slice,
+    muon::pipeline::PipelineTuningConfig tuning)
+    : engine_(std::move(engine)), profile_(std::move(profile)) {
+  conds_.initial_slice = std::move(slice);
+  conds_.tuning = std::move(tuning);
 }
 
 QcCollectorSink::QcCollectorSink(std::shared_ptr<QcEngine> engine,

@@ -5,9 +5,12 @@
 #include <limits>
 #include <map>
 #include <random>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/provider.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
@@ -25,18 +28,45 @@ using namespace muon::edm;
 using namespace muon::pipeline;
 using namespace muon::recon;
 
-double DefaultFiducialHalfWidth(const ConditionsBundle& conds) noexcept {
-  double default_fid = 215.0;
-  if (conds.geometry && conds.geometry->layer_count() > 0U) {
-    double max_dim = 0.0;
-    for (const auto& lg : conds.geometry->layers()) {
-      max_dim = std::max({max_dim, lg.size_x_mm, lg.size_y_mm});
-    }
-    if (max_dim > 0.0) {
-      default_fid = 0.5 * max_dim + 15.0;
+const muon::conditions::v3::PlanarEffectiveGeometry* ResolveEffGeom(
+    const BatchFrame& frame,
+    const StageExecContext& ctx) noexcept {
+  const muon::conditions::v3::ConditionsSlice* slice = nullptr;
+  if (const auto& op = frame.conditions_slice_opaque()) {
+    slice = static_cast<const muon::conditions::v3::ConditionsSlice*>(op.get());
+  } else if (ctx.slice != nullptr) {
+    slice = ctx.slice;
+  } else if (ctx.conditions != nullptr && ctx.conditions->initial_slice) {
+    slice = ctx.conditions->initial_slice.get();
+  }
+  return slice ? slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>().get() : nullptr;
+}
+
+double MaxHalfApertureMm(const muon::conditions::v3::PlanarEffectiveGeometry* geom) noexcept {
+  if (geom == nullptr || geom->chambers.empty()) {
+    return 215.0;
+  }
+  double max_dim = 0.0;
+  for (const auto& ch : geom->chambers) {
+    const auto& r = ch.apertures.readout;
+    max_dim = std::max({max_dim, r.max_x_mm - r.min_x_mm, r.max_y_mm - r.min_y_mm});
+  }
+  return (max_dim > 0.0) ? (0.5 * max_dim + 15.0) : 215.0;
+}
+
+bool IsExcludedChamber(std::int32_t cid,
+                       const muon::conditions::v3::PlanarEffectiveGeometry* geom,
+                       const std::unordered_set<std::int32_t>& dut_chambers,
+                       const std::unordered_set<std::int32_t>& disabled_chambers,
+                       bool exclude_dut) noexcept {
+  if (disabled_chambers.count(cid) > 0U) return true;
+  if (exclude_dut && dut_chambers.count(cid) > 0U) return true;
+  if (geom != nullptr) {
+    if (const auto* ec = geom->FindChamber(cid); ec != nullptr && !ec->enabled) {
+      return true;
     }
   }
-  return default_fid;
+  return false;
 }
 
 // Standalone 2D decoupled (offset-only alignment, independent XZ and YZ projections) WLS fitter.
@@ -74,10 +104,21 @@ class Decoupled2dLinearTrackFitter final : public IStage {
         std::max<std::int64_t>(64, cfg.params.GetInt("max_combinations", 16384)));
     allow_single_missing_plane_ = cfg.params.GetBool("allow_single_missing_plane", true);
     exclude_dut_layers_ = cfg.params.GetBool("exclude_dut_layers", true);
-    max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.max_track_rmse_mm);
+    max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.tuning.max_track_rmse_mm);
+    mcs_momentum_prior_gev_ =
+        cfg.params.GetDouble("mcs_momentum_prior_gev", conds.tuning.mcs_momentum_prior_gev);
+    has_explicit_fiducial_ = cfg.params.Has("fiducial_half_width_mm");
+    const auto* init_geom = conds.initial_slice
+                                ? conds.initial_slice
+                                      ->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                                      .get()
+                                : nullptr;
     fiducial_half_width_mm_ =
-        cfg.params.GetDouble("fiducial_half_width_mm", DefaultFiducialHalfWidth(conds));
-    geom_ = conds.geometry;
+        cfg.params.GetDouble("fiducial_half_width_mm", MaxHalfApertureMm(init_geom));
+    dut_chambers_.clear();
+    for (std::int32_t c : conds.tuning.dut_chambers) dut_chambers_.insert(c);
+    disabled_chambers_.clear();
+    for (std::int32_t c : conds.tuning.disabled_chambers) disabled_chambers_.insert(c);
     if (!wp_eval_.ConfigureFromStage(cfg, conds, error_out)) {
       error_out = "Decoupled2dLinearTrackFitter " + error_out;
       return false;
@@ -97,13 +138,17 @@ class Decoupled2dLinearTrackFitter final : public IStage {
             ? &frame.ConstColumn<EventHeader>(events_slot_)
             : nullptr;
 
+    const auto* eff_geom = ResolveEffGeom(frame, ctx);
     TrackFitOptions full_opts{};
     full_opts.min_layers_x = min_layers_;
     full_opts.min_layers_y = min_layers_;
     full_opts.allow_single_missing_plane = false;
     full_opts.max_rmse_mm = max_rmse_mm_;
-    full_opts.fiducial_half_width_mm = fiducial_half_width_mm_;
-    full_opts.geometry = geom_.get();
+    full_opts.fiducial_half_width_mm =
+        (!has_explicit_fiducial_ && eff_geom != nullptr) ? MaxHalfApertureMm(eff_geom)
+                                                         : fiducial_half_width_mm_;
+    full_opts.geometry = eff_geom;
+    full_opts.mcs_momentum_prior_gev = mcs_momentum_prior_gev_;
     full_opts.frame_id = kTrackFrameDetector;
 
     TrackFitOptions rescue_opts = full_opts;
@@ -123,12 +168,12 @@ class Decoupled2dLinearTrackFitter final : public IStage {
       if (slice.empty()) continue;
 
       std::map<std::int8_t, std::vector<const SpacePoint*>> per_layer;
-      const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
       std::uint32_t ev_max_plane_mult = 1U;
       std::size_t ev_n_2d_anchors = 0U;
       for (const auto& sp : slice) {
-        if (filter_dut && sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
-            geom_->IsDutLayer(sp.layer)) {
+        if (sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
+            IsExcludedChamber(sp.layer, eff_geom, dut_chambers_, disabled_chambers_,
+                              exclude_dut_layers_)) {
           continue;
         }
         ev_max_plane_mult = std::max<std::uint32_t>(
@@ -316,7 +361,7 @@ class Decoupled2dLinearTrackFitter final : public IStage {
             Track cand{};
             if (FitDecoupled2dTrackFromPoints(combined, opts, cand)) {
               const auto wdec = wp_eval_.EvaluateCandidate(
-                  cand, combined.data(), combined.size(), geom_.get(), ev_occ);
+                  cand, combined.data(), combined.size(), eff_geom, ev_occ);
               if (wdec.passes_tier2) {
                 ev_has_mva_any = true;
                 if (IsTrackFullPlane(wdec.base_quality_flags)) ev_has_mva_full = true;
@@ -360,6 +405,7 @@ class Decoupled2dLinearTrackFitter final : public IStage {
         wp_eval_.UpdateAndCheckRegimeGuard(batch_mva_full, batch_mva_total);
     for (auto& st : staged_tracks) {
       if (!wp_eval_.FinalizeTrack(st.tr, st.dec, regime_guard_ok)) continue;
+      st.tr.exposure_epoch_idx = frame.exposure_epoch_idx();
       tracks_out.push_back(st.tr);
       if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
         ctx.metrics->ObservePhysics("track_theta_deg", st.tr.theta_deg, 0.0, 90.0, 45U);
@@ -378,7 +424,10 @@ class Decoupled2dLinearTrackFitter final : public IStage {
   bool allow_single_missing_plane_{true};
   double max_rmse_mm_{10.0};
   double fiducial_half_width_mm_{215.0};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::unordered_set<std::int32_t> dut_chambers_{};
+  std::unordered_set<std::int32_t> disabled_chambers_{};
+  bool has_explicit_fiducial_{false};
+  double mcs_momentum_prior_gev_{3.0};
   TrackWorkingPointEvaluator wp_eval_{};
   bool exclude_dut_layers_{true};
 };
@@ -413,13 +462,24 @@ class Decoupled2dRansacTrackFitter final : public IStage {
     max_iterations_ = static_cast<std::size_t>(
         std::max<std::int64_t>(16, cfg.params.GetInt("max_iterations", 256)));
     inlier_threshold_mm_ = cfg.params.GetDouble("inlier_threshold_mm", 5.0);
-    max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.max_track_rmse_mm);
+    max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.tuning.max_track_rmse_mm);
+    mcs_momentum_prior_gev_ =
+        cfg.params.GetDouble("mcs_momentum_prior_gev", conds.tuning.mcs_momentum_prior_gev);
+    has_explicit_fiducial_ = cfg.params.Has("fiducial_half_width_mm");
+    const auto* init_geom = conds.initial_slice
+                                ? conds.initial_slice
+                                      ->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+                                      .get()
+                                : nullptr;
     fiducial_half_width_mm_ =
-        cfg.params.GetDouble("fiducial_half_width_mm", DefaultFiducialHalfWidth(conds));
+        cfg.params.GetDouble("fiducial_half_width_mm", MaxHalfApertureMm(init_geom));
     allow_single_missing_plane_ = cfg.params.GetBool("allow_single_missing_plane", true);
     exclude_dut_layers_ = cfg.params.GetBool("exclude_dut_layers", true);
     seed_ = static_cast<std::uint64_t>(cfg.params.GetInt("seed", 12345));
-    geom_ = conds.geometry;
+    dut_chambers_.clear();
+    for (std::int32_t c : conds.tuning.dut_chambers) dut_chambers_.insert(c);
+    disabled_chambers_.clear();
+    for (std::int32_t c : conds.tuning.disabled_chambers) disabled_chambers_.insert(c);
     if (!wp_eval_.ConfigureFromStage(cfg, conds, error_out)) {
       error_out = "Decoupled2dRansacTrackFitter " + error_out;
       return false;
@@ -439,13 +499,17 @@ class Decoupled2dRansacTrackFitter final : public IStage {
             ? &frame.ConstColumn<EventHeader>(events_slot_)
             : nullptr;
 
+    const auto* eff_geom = ResolveEffGeom(frame, ctx);
     TrackFitOptions fit_opts{};
     fit_opts.min_layers_x = min_layers_;
     fit_opts.min_layers_y = min_layers_;
     fit_opts.allow_single_missing_plane = allow_single_missing_plane_;
     fit_opts.max_rmse_mm = max_rmse_mm_;
-    fit_opts.fiducial_half_width_mm = fiducial_half_width_mm_;
-    fit_opts.geometry = geom_.get();
+    fit_opts.fiducial_half_width_mm =
+        (!has_explicit_fiducial_ && eff_geom != nullptr) ? MaxHalfApertureMm(eff_geom)
+                                                         : fiducial_half_width_mm_;
+    fit_opts.geometry = eff_geom;
+    fit_opts.mcs_momentum_prior_gev = mcs_momentum_prior_gev_;
     fit_opts.frame_id = kTrackFrameDetector;
 
     struct LayerSel {
@@ -478,11 +542,11 @@ class Decoupled2dRansacTrackFitter final : public IStage {
 
       anchors.clear();
       all_pts.clear();
-      const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
       std::uint32_t ev_max_plane_mult = 1U;
       for (const auto& sp : slice) {
-        if (filter_dut && sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
-            geom_->IsDutLayer(sp.layer)) {
+        if (sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
+            IsExcludedChamber(sp.layer, eff_geom, dut_chambers_, disabled_chambers_,
+                              exclude_dut_layers_)) {
           continue;
         }
         ev_max_plane_mult = std::max<std::uint32_t>(
@@ -582,7 +646,7 @@ class Decoupled2dRansacTrackFitter final : public IStage {
         Track refit{};
         if (!FitDecoupled2dTrackFromPoints(consensus, fit_opts, refit)) continue;
         const auto wdec = wp_eval_.EvaluateCandidate(
-            refit, consensus.data(), consensus.size(), geom_.get(), ev_occ);
+            refit, consensus.data(), consensus.size(), eff_geom, ev_occ);
         if (wdec.passes_tier2) {
           ev_has_mva_any = true;
           if (IsTrackFullPlane(wdec.base_quality_flags)) ev_has_mva_full = true;
@@ -632,6 +696,7 @@ class Decoupled2dRansacTrackFitter final : public IStage {
         wp_eval_.UpdateAndCheckRegimeGuard(batch_mva_full, batch_mva_total);
     for (auto& st : staged_tracks) {
       if (!wp_eval_.FinalizeTrack(st.tr, st.dec, regime_guard_ok)) continue;
+      st.tr.exposure_epoch_idx = frame.exposure_epoch_idx();
       tracks_out.push_back(st.tr);
       if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
         ctx.metrics->ObservePhysics("track_theta_deg", st.tr.theta_deg, 0.0, 90.0, 45U);
@@ -651,7 +716,10 @@ class Decoupled2dRansacTrackFitter final : public IStage {
   double fiducial_half_width_mm_{215.0};
   bool allow_single_missing_plane_{true};
   std::uint64_t seed_{12345ULL};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  std::unordered_set<std::int32_t> dut_chambers_{};
+  std::unordered_set<std::int32_t> disabled_chambers_{};
+  bool has_explicit_fiducial_{false};
+  double mcs_momentum_prior_gev_{3.0};
   TrackWorkingPointEvaluator wp_eval_{};
   bool exclude_dut_layers_{true};
 };

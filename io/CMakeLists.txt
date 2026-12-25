@@ -1,6 +1,7 @@
 muon_provide_mcap()
 muon_provide_zstd()
 muon_provide_nlohmann_json()
+muon_provide_nanoarrow()
 muon_provide_threads()
 
 option(MUON_WITH_ROOT "Enable optional ROOT RDataFrame/TTree export hook" OFF)
@@ -12,6 +13,7 @@ add_library(muon_core_io SHARED
   src/mcap_io.cc
   src/edm_io.cc
   src/data_sinks.cc
+  src/arrow_export.cc
 )
 add_library(Muon::Io ALIAS muon_core_io)
 set_target_properties(muon_core_io PROPERTIES EXPORT_NAME Io)
@@ -46,6 +48,7 @@ target_link_libraries(muon_core_io
     Muon::Mcap
     Muon::WireFx3
     Muon::Zstd
+    Muon::Nanoarrow
     nlohmann_json::nlohmann_json
     Threads::Threads
 )

@@ -1,9 +1,8 @@
 #pragma once
 
 #include <cstdint>
-#include <memory>
 
-#include "muon/conditions/channel_map.hh"
+#include "muon/conditions/v3/types.hh"
 #include "muon/pipeline/stage.hh"
 
 namespace muon::recon {
@@ -26,7 +25,7 @@ class TpcDriftHitBuilder final : public muon::pipeline::IStage {
  private:
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId out_slot_{muon::edm::kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::ChannelMap> cmap_{};
+  muon::conditions::v3::CondSlotId cmap_slot_{muon::conditions::v3::kInvalidCondSlotId};
   std::int8_t layer_{3};
   double v_drift_mm_per_ns_{0.05};
   double t0_ns_{0.0};

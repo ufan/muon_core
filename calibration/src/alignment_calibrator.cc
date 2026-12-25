@@ -9,7 +9,8 @@
 #include <memory>
 #include <unordered_map>
 
-#include "muon/conditions/conditions_store.hh"
+#include "calib_v3_helpers.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/ids.hh"
 #include "muon/pipeline/stage_registry.hh"
@@ -20,12 +21,71 @@ namespace {
 
 using namespace muon::edm;
 using namespace muon::pipeline;
+namespace v3 = muon::conditions::v3;
+
+void ApplyBindingOverridesToConfig(PipelineConfig& cfg,
+                                   const AlignmentCalibrationOptions& opts) {
+  if (opts.conditions_binding.has_value()) {
+    cfg.conditions.binding = *opts.conditions_binding;
+  }
+  if (!opts.conditions_db_path.empty()) {
+    cfg.conditions.binding.db_path = opts.conditions_db_path;
+    cfg.conditions.binding.package_dir.reset();
+    if (!cfg.conditions.binding.spec.defaults.source.empty()) {
+      cfg.conditions.binding.spec.sources.erase(cfg.conditions.binding.spec.defaults.source);
+      cfg.conditions.binding.spec.defaults.source.clear();
+    }
+    cfg.conditions.binding.spec.sources.erase("base");
+  }
+  if (!opts.conditions_package_dir.empty()) {
+    cfg.conditions.binding.package_dir = opts.conditions_package_dir;
+    cfg.conditions.binding.db_path.reset();
+    if (!cfg.conditions.binding.spec.defaults.source.empty()) {
+      cfg.conditions.binding.spec.sources.erase(cfg.conditions.binding.spec.defaults.source);
+      cfg.conditions.binding.spec.defaults.source.clear();
+    }
+    cfg.conditions.binding.spec.sources.erase("base");
+  }
+  if (!opts.candidate_overlays.empty()) {
+    cfg.conditions.binding.candidate_overlay_paths = opts.candidate_overlays;
+    if (cfg.conditions.binding.spec.defaults.condition_set.empty() ||
+        cfg.conditions.binding.spec.defaults.condition_set == v3::kConditionSetLiveOnline) {
+      for (const auto& ov : opts.candidate_overlays) {
+        if (muon::calibration::detail::OverlayPrefersLatestReconciled(ov)) {
+          cfg.conditions.binding.spec.defaults.condition_set = v3::kConditionSetLatestReconciled;
+          break;
+        }
+      }
+    }
+  }
+  for (const auto& ov : opts.cli_overrides) {
+    cfg.conditions.binding.cli_overrides.push_back(ov);
+  }
+  if (!opts.run_id.empty()) {
+    cfg.conditions.run_id = opts.run_id;
+    cfg.conditions.binding.run_id = opts.run_id;
+  }
+  if (!opts.dut_layers.empty()) cfg.tuning.dut_chambers = opts.dut_layers;
+  if (!opts.disabled_layers.empty()) cfg.tuning.disabled_chambers = opts.disabled_layers;
+  if (!opts.hot_mask_spec.empty()) cfg.tuning.hot_mask_spec = opts.hot_mask_spec;
+  if (opts.hot_strip_occupancy_limit > 0.0) {
+    cfg.tuning.hot_strip_occupancy_limit = opts.hot_strip_occupancy_limit;
+  }
+  if (!opts.clip_box.empty()) cfg.tuning.clip_box = opts.clip_box;
+  if (opts.has_mount_rotation_deg) {
+    cfg.tuning.has_override_pose_deg = true;
+    cfg.tuning.override_pose_deg = opts.mount_rotation_deg;
+  }
+}
 
 class AlignSampleCollectorSink final : public IDataSink {
  public:
-  AlignSampleCollectorSink(std::shared_ptr<const muon::conditions::DetectorGeometry> geom,
+  AlignSampleCollectorSink(std::shared_ptr<const v3::PlanarEffectiveGeometry> eff_geom,
+                           std::vector<std::int32_t> dut_chambers,
                            bool fine_closest_inlier)
-      : geom_(std::move(geom)), fine_closest_inlier_(fine_closest_inlier) {}
+      : eff_geom_(std::move(eff_geom)),
+        dut_chambers_(std::move(dut_chambers)),
+        fine_closest_inlier_(fine_closest_inlier) {}
 
   std::string_view Name() const noexcept override { return "align_sample_collector"; }
 
@@ -46,11 +106,32 @@ class AlignSampleCollectorSink final : public IDataSink {
     if (!frame.SlotWritten(sp_slot_) || !frame.SlotWritten(tracks_slot_)) {
       return true;
     }
+    const v3::PlanarEffectiveGeometry* frame_geom = eff_geom_.get();
+    if (const auto& op = frame.conditions_slice_opaque()) {
+      const auto* sl = static_cast<const v3::ConditionsSlice*>(op.get());
+      if (sl != nullptr) {
+        if (const auto dg = sl->GetDerived<v3::PlanarEffectiveGeometry>()) {
+          frame_geom = dg.get();
+        }
+      }
+    }
+
     const auto& sp_tbl = frame.ConstColumn<SpacePoint>(sp_slot_);
     const auto& tr_tbl = frame.ConstColumn<Track>(tracks_slot_);
-    const std::size_t n_layers = geom_ ? geom_->layer_count() : 3U;
-    const std::size_t n_ref_layers =
-        (geom_ && geom_->HasDutLayers()) ? geom_->TrackerLayerCount() : n_layers;
+    const std::size_t n_layers =
+        (frame_geom != nullptr && !frame_geom->chambers.empty()) ? frame_geom->chambers.size() : 3U;
+
+    auto is_dut_fn = [&](std::int32_t cid) -> bool {
+      return std::find(dut_chambers_.begin(), dut_chambers_.end(), cid) != dut_chambers_.end();
+    };
+    std::size_t n_ref_layers = n_layers;
+    if (frame_geom != nullptr && !dut_chambers_.empty()) {
+      std::size_t trk = 0U;
+      for (const auto& ch : frame_geom->chambers) {
+        if (ch.enabled && !is_dut_fn(ch.chamber_id)) ++trk;
+      }
+      if (trk >= 2U) n_ref_layers = trk;
+    }
 
     std::unordered_map<std::uint64_t, std::vector<const SpacePoint*>> by_ev;
     by_ev.reserve(sp_tbl.size() / 3U + 16U);
@@ -74,7 +155,7 @@ class AlignSampleCollectorSink final : public IDataSink {
       std::vector<double> best_q(n_layers, -1.0);
       for (const SpacePoint* sp : it->second) {
         const auto l = static_cast<std::size_t>(sp->layer);
-        const bool is_dut = geom_ && geom_->IsDutLayer(static_cast<std::int8_t>(l));
+        const bool is_dut = is_dut_fn(sp->layer);
         const double max_d2 =
             fine_closest_inlier_ ? (is_dut ? 225.0 : 25.0) : (is_dut ? 900.0 : 100.0);
         const double dz = sp->z_mm - tr.ref_z_mm;
@@ -85,34 +166,25 @@ class AlignSampleCollectorSink final : public IDataSink {
         const double q = static_cast<double>(sp->x_charge_fc) + static_cast<double>(sp->y_charge_fc);
         bool better = false;
         if (fine_closest_inlier_) {
-          // Pass 2 (post-coarse alignment): match RansacWeightedTrackFitter & TrackingStatisticalQc
-          // exact closest-inlier selection within a 5 mm road so wide delta-ray blobs never pull
-          // fine layer offsets.
           better = (chosen[l] == nullptr) || (d2 < best_d2[l]);
         } else {
-          // Pass 1 (unaligned coarse capture): prefer highest-charge muon SpacePoint within 10 mm
-          // road so low-charge satellite clusters near zero pre-alignment residual never mask a
-          // multi-mm physical misalignment (e.g. S06_150only, S02/S23 -3.2 mm shift).
-          better = (chosen[l] == nullptr) ||
-                   (q > best_q[l] + 1e-6) ||
+          better = (chosen[l] == nullptr) || (q > best_q[l] + 1e-6) ||
                    (std::fabs(q - best_q[l]) <= 1e-6 && d2 < best_d2[l]);
         }
         if (better) {
+          chosen[l] = sp;
           best_d2[l] = d2;
           best_q[l] = q;
-          chosen[l] = sp;
         }
       }
-      bool complete = true;
-      for (std::size_t l = 0U; l < n_layers; ++l) {
-        if (chosen[l] == nullptr) {
-          complete = false;
-          break;
-        }
-      }
-      if (!complete) continue;
 
-      muon::recon::AlignmentTrackSample sample{};
+      std::size_t count = 0U;
+      for (const auto* sp : chosen) {
+        if (sp != nullptr) ++count;
+      }
+      if (count < n_layers) continue;
+
+      muon::recon::AlignmentTrackSample sample;
       sample.layers.reserve(n_layers);
       sample.x_mm.reserve(n_layers);
       sample.y_mm.reserve(n_layers);
@@ -121,34 +193,12 @@ class AlignSampleCollectorSink final : public IDataSink {
       sample.sigma_y_mm.reserve(n_layers);
       for (std::size_t l = 0U; l < n_layers; ++l) {
         const SpacePoint* sp = chosen[l];
-        double drift_broad = 0.58;
-        double mcs_sigma = 0.15;
-        if (geom_ && l < geom_->layer_count()) {
-          const auto& lg = geom_->layers()[l];
-          if (lg.drift_broadening_mm_per_slope > 0.0) {
-            drift_broad = lg.drift_broadening_mm_per_slope;
-          } else if (lg.drift_gap_mm > 0.0) {
-            drift_broad = 0.116 * lg.drift_gap_mm;
-          }
-          if (lg.mcs_sigma_mm >= 0.0) {
-            mcs_sigma = lg.mcs_sigma_mm;
-          }
-        }
-        const double eff_var_x =
-            static_cast<double>(sp->cov_xx) + mcs_sigma * mcs_sigma +
-            tr.kx * tr.kx * (static_cast<double>(sp->cov_zz) + drift_broad * drift_broad) -
-            2.0 * tr.kx * static_cast<double>(sp->cov_xz);
-        const double eff_var_y =
-            static_cast<double>(sp->cov_yy) + mcs_sigma * mcs_sigma +
-            tr.ky * tr.ky * (static_cast<double>(sp->cov_zz) + drift_broad * drift_broad) -
-            2.0 * tr.ky * static_cast<double>(sp->cov_yz);
-
         sample.layers.push_back(static_cast<std::int32_t>(l));
         sample.x_mm.push_back(sp->x_mm);
         sample.y_mm.push_back(sp->y_mm);
         sample.z_mm.push_back(sp->z_mm);
-        sample.sigma_x_mm.push_back(std::sqrt(std::max(1e-3, eff_var_x)));
-        sample.sigma_y_mm.push_back(std::sqrt(std::max(1e-3, eff_var_y)));
+        sample.sigma_x_mm.push_back(std::sqrt(std::max(1e-4, static_cast<double>(sp->cov_xx))));
+        sample.sigma_y_mm.push_back(std::sqrt(std::max(1e-4, static_cast<double>(sp->cov_yy))));
       }
       samples.push_back(std::move(sample));
     }
@@ -160,7 +210,8 @@ class AlignSampleCollectorSink final : public IDataSink {
   std::vector<muon::recon::AlignmentTrackSample> samples{};
 
  private:
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_;
+  std::shared_ptr<const v3::PlanarEffectiveGeometry> eff_geom_;
+  std::vector<std::int32_t> dut_chambers_;
   bool fine_closest_inlier_{false};
   SlotId sp_slot_{kInvalidSlotId};
   SlotId tracks_slot_{kInvalidSlotId};
@@ -177,61 +228,28 @@ struct TempFileGuard {
 };
 
 bool CollectAlignmentSamplesForPass(
-    const PipelineConfig& pass_base_cfg,
+    const PipelineConfig& template_cfg,
     const AlignmentCalibrationOptions& opts,
     bool fine_closest_inlier,
-    std::shared_ptr<const muon::conditions::DetectorGeometry>& geom_out,
+    std::shared_ptr<const v3::PlanarEffectiveGeometry>& geom_out,
+    v3::ConditionsReceipt& receipt_out,
     std::vector<muon::recon::AlignmentTrackSample>& samples_out,
     std::string& error_out,
     std::size_t* files_processed_out = nullptr,
-    std::string* stop_reason_out = nullptr) {
+    std::string* stop_reason_out = nullptr,
+    std::string* inferred_detector_model_out = nullptr) {
   samples_out.clear();
   std::size_t processed = 0U;
   std::string stop_reason = "all_files_processed";
+
   for (const auto& fpath : opts.input_files) {
-    PipelineConfig cfg = pass_base_cfg;
+    PipelineConfig cfg = template_cfg;
     if (!cfg.sources.empty()) {
       cfg.sources[0].path = fpath;
       const auto ext = std::filesystem::path(fpath).extension().string();
-      if (ext == ".mcap") {
-        cfg.sources[0].kind = "mcap";
-      } else if (ext == ".edm") {
-        cfg.sources[0].kind = "edm";
-      } else {
-        cfg.sources[0].kind = "raw_dat";
-      }
+      cfg.sources[0].kind = (ext == ".mcap") ? "mcap" : ((ext == ".edm") ? "edm" : "raw_dat");
     }
-    if (!opts.site_config_dir.empty()) {
-      cfg.conditions.site_config_dir = opts.site_config_dir;
-    }
-    if (!opts.detector_model.empty()) {
-      cfg.conditions.detector_model = opts.detector_model;
-      if (opts.site_config_dir.empty()) {
-        cfg.conditions.site_config_dir.clear();
-      }
-    }
-    if (!opts.conditions_db_dir.empty()) {
-      cfg.conditions.conditions_db_path = opts.conditions_db_dir;
-    }
-    if (!opts.dut_layers.empty()) {
-      cfg.conditions.dut_layers = opts.dut_layers;
-    }
-    if (!opts.disabled_layers.empty()) {
-      cfg.conditions.disabled_layers = opts.disabled_layers;
-    }
-    if (!opts.hot_mask_spec.empty()) {
-      cfg.conditions.hot_mask_spec = opts.hot_mask_spec;
-    }
-    if (opts.hot_strip_occupancy_limit > 0.0) {
-      cfg.conditions.hot_strip_occupancy_limit = opts.hot_strip_occupancy_limit;
-    }
-    if (!opts.clip_box.empty()) {
-      cfg.conditions.clip_box = opts.clip_box;
-    }
-    if (opts.has_mount_rotation_deg) {
-      cfg.conditions.has_mount_rotation_deg = true;
-      cfg.conditions.mount_rotation_deg = opts.mount_rotation_deg;
-    }
+    ApplyBindingOverridesToConfig(cfg, opts);
 
     CompileOptions copts{};
     copts.until_stage = "track_fitter";
@@ -240,8 +258,17 @@ bool CollectAlignmentSamplesForPass(
       error_out = "pipeline compile failed on '" + fpath + "': " + error_out;
       return false;
     }
-    if (!geom_out) {
-      geom_out = pipe->resolved_conditions().geometry;
+    if (!geom_out && pipe->initial_conditions_slice()) {
+      geom_out = pipe->initial_conditions_slice()->GetDerived<v3::PlanarEffectiveGeometry>();
+      receipt_out = pipe->conditions_receipt();
+      if (inferred_detector_model_out != nullptr && inferred_detector_model_out->empty()) {
+        const auto cslot =
+            v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChannelMap::kTypeId);
+        const auto cmap = pipe->initial_conditions_slice()->Get<v3::PlanarChannelMap>(cslot);
+        *inferred_detector_model_out =
+            muon::calibration::detail::InferDetectorModelFromConditions(
+                pipe->config().conditions.binding, geom_out.get(), cmap.get());
+      }
     }
     if (opts.source_factory && !pipe->config().sources.empty()) {
       auto src = opts.source_factory(pipe->config().sources[0], error_out);
@@ -250,7 +277,8 @@ bool CollectAlignmentSamplesForPass(
         return false;
       }
     }
-    auto collector = std::make_shared<AlignSampleCollectorSink>(geom_out, fine_closest_inlier);
+    auto collector =
+        std::make_shared<AlignSampleCollectorSink>(geom_out, opts.dut_layers, fine_closest_inlier);
     const std::string out_id =
         pipe->config().outputs.empty() ? std::string("default") : pipe->config().outputs[0].id;
     if (!pipe->AttachSink(out_id, collector, error_out)) {
@@ -260,6 +288,12 @@ bool CollectAlignmentSamplesForPass(
     if (!pipe->Run(error_out)) {
       error_out = "pipeline execution failed on '" + fpath + "': " + error_out;
       return false;
+    }
+    if (receipt_out.entries.empty()) {
+      receipt_out = pipe->conditions_receipt();
+    }
+    if (!geom_out && pipe->initial_conditions_slice()) {
+      geom_out = pipe->initial_conditions_slice()->GetDerived<v3::PlanarEffectiveGeometry>();
     }
     samples_out.insert(samples_out.end(),
                        std::make_move_iterator(collector->samples.begin()),
@@ -284,14 +318,12 @@ muon::recon::CosmicAlignmentSolution ComposeTwoPassAlignment(
   const auto& p2 = pass2.payload;
 
   p.iterations_run = p1.iterations_run + p2.iterations_run;
-  // Preserve pre-alignment baseline metrics from Pass 1 when valid so Shadow-Canary RMS
-  // improvement is judged against the true unaligned geometry.
   if (p1.tracks_used >= 6U && p1.rms_residual_before_mm > 0.0) {
     p.rms_residual_before_mm = std::max(p1.rms_residual_before_mm, p2.rms_residual_before_mm);
   }
   for (std::size_t i = 0U; i < p.layers.size(); ++i) {
     auto& dst = p.layers[i];
-    const muon::conditions::LayerAlignmentEntry* l1 = nullptr;
+    const muon::recon::CosmicAlignmentLayerDiag* l1 = nullptr;
     for (const auto& cand : p1.layers) {
       if (cand.layer == dst.layer) {
         l1 = &cand;
@@ -299,26 +331,92 @@ muon::recon::CosmicAlignmentSolution ComposeTwoPassAlignment(
       }
     }
     if (l1 == nullptr) continue;
-    // SE(2)+Z composition: p_final = R_z(dphi_2)*(R_z(dphi_1)*p_0 + t_1) + t_2.
     const double c2 = std::cos(dst.dphi_rad);
     const double s2 = std::sin(dst.dphi_rad);
-    const double dx_tot = c2 * l1->dx_mm - s2 * l1->dy_mm + dst.dx_mm;
-    const double dy_tot = s2 * l1->dx_mm + c2 * l1->dy_mm + dst.dy_mm;
-    const double dz_tot = l1->dz_mm + dst.dz_mm;
-    const double dphi_tot = l1->dphi_rad + dst.dphi_rad;
+    dst.dx_mm = c2 * l1->dx_mm - s2 * l1->dy_mm + dst.dx_mm;
+    dst.dy_mm = s2 * l1->dx_mm + c2 * l1->dy_mm + dst.dy_mm;
+    dst.dz_mm = l1->dz_mm + dst.dz_mm;
+    dst.dphi_rad = l1->dphi_rad + dst.dphi_rad;
+    dst.sigma_dx_mm = std::hypot(l1->sigma_dx_mm, dst.sigma_dx_mm);
+    dst.sigma_dy_mm = std::hypot(l1->sigma_dy_mm, dst.sigma_dy_mm);
+    dst.sigma_dphi_rad = std::hypot(l1->sigma_dphi_rad, dst.sigma_dphi_rad);
+    dst.mean_res_x_before_mm = l1->mean_res_x_before_mm;
+    dst.mean_res_y_before_mm = l1->mean_res_y_before_mm;
 
-    dst.dx_mm = dx_tot;
-    dst.dy_mm = dy_tot;
-    dst.dz_mm = dz_tot;
-    dst.dphi_rad = dphi_tot;
-    if (p1.tracks_used >= 6U) {
-      dst.mean_res_x_before_mm = l1->mean_res_x_before_mm;
-      dst.mean_res_y_before_mm = l1->mean_res_y_before_mm;
+    for (auto& ch : composed.alignment.chambers) {
+      if (ch.chamber_id == dst.layer) {
+        ch.dx_mm = dst.dx_mm;
+        ch.dy_mm = dst.dy_mm;
+        ch.dz_mm = dst.dz_mm;
+        ch.dphi_z_rad = dst.dphi_rad;
+        ch.sigma_dx_mm = dst.sigma_dx_mm;
+        ch.sigma_dy_mm = dst.sigma_dy_mm;
+        ch.sigma_dphi_z_rad = dst.sigma_dphi_rad;
+      }
     }
   }
-  p.twist_weak_mode_mrad_per_m = p1.twist_weak_mode_mrad_per_m + p2.twist_weak_mode_mrad_per_m;
   (void)muon::recon::EvaluateAlignmentShadowCanary(composed);
   return composed;
+}
+
+bool BuildAlignmentDocument(const muon::recon::CosmicAlignmentSolution& sol,
+                            const AlignmentCalibrationOptions& opts,
+                            const std::map<std::string, std::string>& upstream_conditions,
+                            std::string_view quality_grade,
+                            const std::vector<std::string>& warnings,
+                            v3::ConditionDocument& doc_out,
+                            std::string& toml_out,
+                            std::string& error_out) {
+  v3::RegisterBuiltinConditionTypes();
+  const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec(v3::PlanarAlignment::kTypeId);
+  if (!codec) {
+    error_out = "missing v3 codec for planar.alignment";
+    return false;
+  }
+
+  v3::ConditionMeta meta{};
+  meta.author = "muon-calibration";
+  meta.created_utc = muon::calibration::detail::FormatUtcRfc3339Z(opts.valid_from_utc_ns);
+  meta.detector_model =
+      opts.detector_model.empty() ? sol.payload.detector_model : opts.detector_model;
+  meta.pedigree = "CALIBRATED";
+  meta.label = opts.trigger_reason.empty() ? std::string("cosmic-align") : opts.trigger_reason;
+  meta.description = "CosmicTrackAligner Schur-complement internal planar alignment";
+
+  if (!codec->Decompile(&sol.alignment, meta, doc_out, error_out)) {
+    return false;
+  }
+
+  const nlohmann::json solver_params{
+      {"max_iterations", opts.max_iterations},
+      {"restrict_to_calib_core", opts.restrict_to_calib_core},
+      {"enable_two_pass_refinement", opts.enable_two_pass_refinement},
+      {"min_tracks_for_qualification", opts.min_tracks_for_qualification},
+  };
+  const nlohmann::json diag{
+      {"tracks_used", sol.payload.tracks_used},
+      {"iterations_run", sol.payload.iterations_run},
+      {"converged", sol.payload.converged},
+      {"condition_number",
+       std::isfinite(sol.payload.condition_number) ? sol.payload.condition_number : 0.0},
+      {"rms_residual_before_mm", sol.payload.rms_residual_before_mm},
+      {"rms_residual_after_mm", sol.payload.rms_residual_after_mm},
+      {"shadow_canary_passed", sol.shadow_canary_passed},
+      {"shadow_canary_reason", sol.payload.shadow_canary_reason},
+  };
+  const std::string rid = opts.run_id.empty()
+                              ? (!opts.input_files.empty()
+                                     ? std::filesystem::path(opts.input_files.front()).stem().string()
+                                     : std::string("align-run"))
+                              : opts.run_id;
+  auto cert = muon::calibration::detail::BuildCalibrationCertificate(
+      opts.input_files, rid, upstream_conditions, "AlignmentCalibrator", solver_params,
+      quality_grade, warnings, diag);
+  doc_out.set_calibration(std::move(cert));
+  if (!codec->Validate(doc_out, error_out)) {
+    return false;
+  }
+  return v3::FormatCondToml(doc_out, toml_out, error_out);
 }
 
 }  // namespace
@@ -326,7 +424,11 @@ muon::recon::CosmicAlignmentSolution ComposeTwoPassAlignment(
 AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOptions& opts) {
   AlignmentCalibrationReport rep{};
   if (opts.input_files.empty()) {
-    rep.error = "RunAlignmentCalibration requires at least one input file";
+    rep.error = "RunAlignmentCalibration requires at least one cosmic input file";
+    return rep;
+  }
+  if (opts.config_path.empty()) {
+    rep.error = "RunAlignmentCalibration requires --config <pipeline.toml>";
     return rep;
   }
 
@@ -337,13 +439,7 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     return rep;
   }
 
-  // Pass 1 (Coarse): Keep base survey transforms active while bypassing any previously overlaid
-  // dynamic detector_alignment IOV so GlobalToLocalMm and WithInternalAlignment stay consistent.
-  // Disable tight post-alignment chi2 cuts (quality_scorer="off") and widen the pre-alignment
-  // road (>= 6.0 mm) so unaligned multi-mm shifted chambers still supply tracks.
   PipelineConfig pass1_cfg = orig_cfg;
-  pass1_cfg.conditions.max_track_rmse_mm =
-      std::max(pass1_cfg.conditions.max_track_rmse_mm, 6.0);
   for (auto& st : pass1_cfg.stages) {
     if (st.type == "PlanarSpacePointBuilder" || st.type == "LayerSpacePointBuilder") {
       st.params.Set("alignment_mode", "base_survey_only");
@@ -362,37 +458,20 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     }
   }
 
-  std::shared_ptr<const muon::conditions::DetectorGeometry> base_geom;
+  std::shared_ptr<const v3::PlanarEffectiveGeometry> eff_geom;
+  std::string inferred_detector_model = opts.detector_model;
+  v3::ConditionsReceipt receipt{};
   muon::recon::CosmicAlignmentOptions aopts1{};
   muon::recon::CosmicAlignmentSolution best_sol{};
 
   if (opts.seed_alignment.has_value()) {
-    // Seeded fine-only mode: resolve base_geom via a lightweight compile, then refine directly
-    // around *opts.seed_alignment in the fine loop below.
     PipelineConfig probe_cfg = orig_cfg;
     if (!probe_cfg.sources.empty()) {
       probe_cfg.sources[0].path = opts.input_files.front();
       const auto ext = std::filesystem::path(opts.input_files.front()).extension().string();
       probe_cfg.sources[0].kind = (ext == ".mcap") ? "mcap" : ((ext == ".edm") ? "edm" : "raw_dat");
     }
-    if (!opts.site_config_dir.empty()) probe_cfg.conditions.site_config_dir = opts.site_config_dir;
-    if (!opts.detector_model.empty()) {
-      probe_cfg.conditions.detector_model = opts.detector_model;
-      if (opts.site_config_dir.empty()) probe_cfg.conditions.site_config_dir.clear();
-    }
-    if (!opts.conditions_db_dir.empty()) {
-      probe_cfg.conditions.conditions_db_path = opts.conditions_db_dir;
-    }
-    if (!opts.dut_layers.empty()) probe_cfg.conditions.dut_layers = opts.dut_layers;
-    if (opts.has_mount_rotation_deg) {
-      probe_cfg.conditions.has_mount_rotation_deg = true;
-      probe_cfg.conditions.mount_rotation_deg = opts.mount_rotation_deg;
-    }
-    for (auto& st : probe_cfg.stages) {
-      if (st.type == "PlanarSpacePointBuilder" || st.type == "LayerSpacePointBuilder") {
-        st.params.Set("alignment_mode", "base_survey_only");
-      }
-    }
+    ApplyBindingOverridesToConfig(probe_cfg, opts);
     CompileOptions copts{};
     copts.until_stage = "track_fitter";
     std::unique_ptr<CompiledPipeline> pipe;
@@ -400,52 +479,76 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       rep.error = "seeded alignment compile failed: " + err;
       return rep;
     }
-    base_geom = pipe->resolved_conditions().geometry;
-    aopts1.layer_count = base_geom ? base_geom->layer_count() : 3U;
+    if (pipe->initial_conditions_slice()) {
+      eff_geom = pipe->initial_conditions_slice()->GetDerived<v3::PlanarEffectiveGeometry>();
+      if (inferred_detector_model.empty()) {
+        const auto cslot =
+            v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChannelMap::kTypeId);
+        const auto cmap = pipe->initial_conditions_slice()->Get<v3::PlanarChannelMap>(cslot);
+        inferred_detector_model = muon::calibration::detail::InferDetectorModelFromConditions(
+            pipe->config().conditions.binding, eff_geom.get(), cmap.get());
+      }
+    }
+    receipt = pipe->conditions_receipt();
+    aopts1.layer_count = (eff_geom && !eff_geom->chambers.empty()) ? eff_geom->chambers.size() : 3U;
     aopts1.max_iterations = opts.max_iterations;
-    aopts1.detector_model = base_geom ? base_geom->detector_model() : opts.detector_model;
+    aopts1.detector_model =
+        inferred_detector_model.empty() ? std::string("shentie") : inferred_detector_model;
     aopts1.trigger_reason = opts.trigger_reason;
-    aopts1.geometry_epoch_id = 0U;
-    aopts1.geometry = base_geom.get();
+    aopts1.eff_geometry = eff_geom.get();
+    aopts1.dut_chambers = opts.dut_layers;
     aopts1.restrict_to_calib_core = opts.restrict_to_calib_core;
 
     best_sol.ok = true;
-    best_sol.payload = *opts.seed_alignment;
-    if (best_sol.payload.tracks_used < 20U) {
-      best_sol.payload.tracks_used = 200U;
+    best_sol.alignment = *opts.seed_alignment;
+    best_sol.payload.tracks_used = 200U;
+    best_sol.payload.layers.resize(aopts1.layer_count);
+    for (std::size_t l = 0U; l < aopts1.layer_count; ++l) {
+      best_sol.payload.layers[l].layer = static_cast<std::int32_t>(l);
+      if (const auto* ch = opts.seed_alignment->FindChamber(static_cast<std::int32_t>(l))) {
+        best_sol.payload.layers[l].dx_mm = ch->dx_mm;
+        best_sol.payload.layers[l].dy_mm = ch->dy_mm;
+        best_sol.payload.layers[l].dz_mm = ch->dz_mm;
+        best_sol.payload.layers[l].dphi_rad = ch->dphi_z_rad;
+      }
     }
   } else {
     std::vector<muon::recon::AlignmentTrackSample> pass1_samples;
-    if (!CollectAlignmentSamplesForPass(pass1_cfg, opts, /*fine_closest_inlier=*/false, base_geom,
-                                        pass1_samples, err, &rep.files_processed,
-                                        &rep.stop_reason)) {
+    if (!CollectAlignmentSamplesForPass(pass1_cfg, opts, /*fine_closest_inlier=*/false, eff_geom,
+                                        receipt, pass1_samples, err, &rep.files_processed,
+                                        &rep.stop_reason, &inferred_detector_model)) {
       rep.error = err;
       return rep;
     }
 
-    aopts1.layer_count = base_geom ? base_geom->layer_count() : 3U;
+    aopts1.layer_count = (eff_geom && !eff_geom->chambers.empty()) ? eff_geom->chambers.size() : 3U;
     aopts1.max_iterations = opts.max_iterations;
-    aopts1.detector_model = base_geom ? base_geom->detector_model() : opts.detector_model;
+    aopts1.detector_model =
+        inferred_detector_model.empty() ? std::string("shentie") : inferred_detector_model;
     aopts1.trigger_reason = opts.trigger_reason;
-    aopts1.geometry_epoch_id = 0U;  // auto-increment on publish
-    aopts1.geometry = base_geom.get();
+    aopts1.eff_geometry = eff_geom.get();
+    aopts1.dut_chambers = opts.dut_layers;
     aopts1.restrict_to_calib_core = opts.restrict_to_calib_core;
 
     best_sol = muon::recon::SolveCosmicLayerAlignment(pass1_samples, aopts1);
   }
 
-  // Pass 2..4 (Fine Refinement for non-DUT tracker alignment): Overlay current alignment onto
-  // base_geom, re-run track finding with symmetric road centered on the coarse-aligned chambers,
-  // and select closest-inlier SpacePoints (matching RansacWeightedTrackFitter &
-  // TrackingStatisticalQc) to eliminate pre-alignment road-clipping and delta-ray charge bias.
+  muon::calibration::detail::PopulateUpstreamFromReceipt(receipt, rep.upstream_conditions);
+  rep.upstream_conditions.erase(std::string(v3::PlanarAlignment::kTypeId));
+
+  AlignmentCalibrationOptions eff_opts = opts;
+  eff_opts.detector_model =
+      inferred_detector_model.empty() ? std::string("shentie") : inferred_detector_model;
+
   if (opts.enable_two_pass_refinement && best_sol.ok && best_sol.payload.tracks_used >= 20U &&
-      base_geom != nullptr && !base_geom->HasDutLayers()) {
+      opts.dut_layers.empty()) {
     const int start_pass = opts.seed_alignment.has_value() ? 1 : 0;
     const int end_pass = opts.seed_alignment.has_value() ? 2 : 3;
     for (int fine_pass = start_pass; fine_pass < end_pass; ++fine_pass) {
-      std::string prev_json;
-      if (!muon::conditions::SerializeDetectorAlignmentJson(best_sol.payload, prev_json, err,
-                                                            opts.contracts_dir)) {
+      v3::ConditionDocument tmp_doc;
+      std::string tmp_toml;
+      if (!BuildAlignmentDocument(best_sol, eff_opts, rep.upstream_conditions, "PASS", {}, tmp_doc,
+                                  tmp_toml, err)) {
         break;
       }
       static std::atomic<std::uint64_t> s_tmp_seq{0U};
@@ -454,45 +557,42 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       TempFileGuard tmp_guard{};
       tmp_guard.path = std::filesystem::temp_directory_path() /
                        ("muon_align_fine_" + std::to_string(now_ns) + "_" +
-                        std::to_string(seq) + ".json");
+                        std::to_string(seq) + ".cond.toml");
       std::ofstream ofs(tmp_guard.path, std::ios::binary | std::ios::trunc);
-      if (!ofs.is_open()) {
-        break;
-      }
-      ofs << prev_json;
+      if (!ofs.is_open()) break;
+      ofs << tmp_toml;
       ofs.close();
 
       PipelineConfig fine_cfg = orig_cfg;
       for (auto& st : fine_cfg.stages) {
         if (st.type == "PlanarSpacePointBuilder" || st.type == "LayerSpacePointBuilder") {
           st.params.Set("alignment_mode", "full_3d");
-          st.params.Set("alignment_json", tmp_guard.path.string());
         } else if (fine_pass == 0 &&
                    (st.type == "RansacWeightedTrackFitter" ||
                     st.type == "Coupled3dRansacTrackFitter" ||
                     st.type == "LinearTrackFitter" ||
                     st.type == "Decoupled2dLinearTrackFitter" ||
                     st.type == "Decoupled2dRansacTrackFitter")) {
-          // Intermediate bridge pass (4.0 mm) before final production-fitter pass (fine_pass == 1).
-          fine_cfg.conditions.max_track_rmse_mm =
-              std::max(fine_cfg.conditions.max_track_rmse_mm, 4.0);
+          fine_cfg.tuning.max_track_rmse_mm = std::max(fine_cfg.tuning.max_track_rmse_mm, 4.0);
           st.params.Set("inlier_threshold_mm", "4.0");
           st.params.Set("max_rmse_mm", "4.0");
         }
       }
+      AlignmentCalibrationOptions fine_opts = opts;
+      fine_opts.cli_overrides.push_back("planar.alignment=" + tmp_guard.path.string());
 
-      auto aligned_geom = std::make_shared<const muon::conditions::DetectorGeometry>(
-          base_geom->WithInternalAlignment(best_sol.payload, /*include_rotation=*/true));
+      std::shared_ptr<const v3::PlanarEffectiveGeometry> aligned_geom;
+      v3::ConditionsReceipt fine_rec{};
       std::vector<muon::recon::AlignmentTrackSample> fine_samples;
       std::string err2;
-      if (!CollectAlignmentSamplesForPass(fine_cfg, opts, /*fine_closest_inlier=*/true,
-                                          aligned_geom, fine_samples, err2) ||
+      if (!CollectAlignmentSamplesForPass(fine_cfg, fine_opts, /*fine_closest_inlier=*/true,
+                                          aligned_geom, fine_rec, fine_samples, err2) ||
           fine_samples.size() < 20U) {
         break;
       }
 
       muon::recon::CosmicAlignmentOptions aopts_fine = aopts1;
-      aopts_fine.geometry = aligned_geom.get();
+      aopts_fine.eff_geometry = aligned_geom.get();
       aopts_fine.max_iterations = std::max<std::size_t>(25U, opts.max_iterations);
       if (opts.seed_alignment.has_value()) {
         aopts_fine.initial_residual_cut_mm = 2.0;
@@ -504,72 +604,87 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       aopts_fine.huber_k_sigma = 1.8;
 
       const auto sol_delta = muon::recon::SolveCosmicLayerAlignment(fine_samples, aopts_fine);
-      if (!sol_delta.ok) {
-        break;
-      }
+      if (!sol_delta.ok) break;
       double max_delta_mm = 0.0;
       for (const auto& le : sol_delta.payload.layers) {
         max_delta_mm = std::max(max_delta_mm, std::hypot(le.dx_mm, le.dy_mm));
       }
       const auto composed = ComposeTwoPassAlignment(best_sol, sol_delta);
-      if (composed.payload.shadow_canary_passed || !best_sol.payload.shadow_canary_passed) {
+      if (composed.shadow_canary_passed || !best_sol.shadow_canary_passed) {
         best_sol = composed;
       }
-      if (max_delta_mm < 0.05) {
-        break;  // Already converged within 50 um; skip second fine pass.
-      }
+      if (max_delta_mm < 0.05) break;
     }
   }
 
   rep.solution = std::move(best_sol);
-  rep.ok = rep.solution.ok;
-  rep.shadow_canary_passed = rep.solution.payload.shadow_canary_passed;
-  rep.geometry_epoch_id = rep.solution.payload.geometry_epoch_id;
+  rep.shadow_canary_passed = rep.solution.shadow_canary_passed;
 
-  if (!muon::conditions::SerializeDetectorAlignmentJson(
-          rep.solution.payload, rep.payload_json, err, opts.contracts_dir)) {
-    rep.error = "failed serializing detector_alignment JSON: " + err;
+  // Stage-2 Input Dataset Qualification Gates:
+  const bool tracks_ok = (rep.solution.payload.tracks_used >= opts.min_tracks_for_qualification);
+  const bool cond_num_ok =
+      std::isfinite(rep.solution.payload.condition_number) &&
+      rep.solution.payload.condition_number > 0.0 &&
+      rep.solution.payload.condition_number <= opts.max_condition_number;
+  if (!tracks_ok) {
+    rep.residual_warnings.push_back("insufficient_calib_core_tracks(" +
+                                    std::to_string(rep.solution.payload.tracks_used) + "<" +
+                                    std::to_string(opts.min_tracks_for_qualification) + ")");
+  }
+  if (!cond_num_ok) {
+    rep.residual_warnings.push_back("condition_number_out_of_range");
+  }
+  if (!rep.shadow_canary_passed && !rep.solution.payload.shadow_canary_reason.empty()) {
+    rep.residual_warnings.push_back(rep.solution.payload.shadow_canary_reason);
+  }
+
+  if (!rep.solution.ok || !tracks_ok || !cond_num_ok) {
+    rep.quality_grade = "FAIL";
+  } else if (rep.shadow_canary_passed) {
+    rep.quality_grade = "PASS";
+  } else {
+    rep.quality_grade = "DEGRADED";
+  }
+  rep.ok = rep.solution.ok && tracks_ok && cond_num_ok;
+  if (!rep.ok && rep.error.empty()) {
+    rep.error = "Stage-2 alignment gate failed: tracks_used=" +
+                std::to_string(rep.solution.payload.tracks_used) + " (min " +
+                std::to_string(opts.min_tracks_for_qualification) +
+                "), condition_number=" + std::to_string(rep.solution.payload.condition_number);
+  }
+
+  if (!rep.ok && rep.solution.alignment.chambers.empty()) {
+    return rep;
+  }
+
+  v3::ConditionDocument doc;
+  if (!BuildAlignmentDocument(rep.solution, eff_opts, rep.upstream_conditions, rep.quality_grade,
+                              rep.residual_warnings, doc, rep.payload_toml, err)) {
+    if (rep.error.empty()) {
+      rep.error = "failed building v3 planar.alignment document: " + err;
+    }
     rep.ok = false;
     return rep;
   }
 
-  if (opts.publish_conditions) {
-    if (opts.conditions_db_dir.empty()) {
-      rep.error = "--publish-conditions requires --conditions-db <dir>";
-      rep.ok = false;
-      return rep;
-    }
-    if (!rep.shadow_canary_passed && !opts.force_publish) {
+  const bool want_write =
+      !opts.out_candidate_file_or_dir.empty() || !opts.out_candidate_overlay_db.empty();
+  if (want_write) {
+    if (!rep.shadow_canary_passed && !opts.force_candidate) {
       rep.error = "shadow canary failed (" + rep.solution.payload.shadow_canary_reason +
-                  "); refusing to publish without --force-publish";
-      return rep;
-    }
-    muon::conditions::SqliteConditionsStore store;
-    if (!store.Open(opts.conditions_db_dir, err)) {
-      rep.error = "failed opening conditions store '" + opts.conditions_db_dir + "': " + err;
+                  "); refusing to write candidate without --force";
       rep.ok = false;
       return rep;
     }
-    const std::int64_t valid_from =
-        (opts.valid_from_utc_ns >= 0)
-            ? opts.valid_from_utc_ns
-            : static_cast<std::int64_t>(
-                  std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      std::chrono::system_clock::now().time_since_epoch())
-                      .count());
-    auto pub_payload = rep.solution.payload;
-    pub_payload.geometry_epoch_id = 0U;  // let PublishDetectorAlignmentIov increment cleanly
-    if (!muon::conditions::PublishDetectorAlignmentIov(
-            store, pub_payload, valid_from, rep.blob_sha256, rep.iov_id, rep.geometry_epoch_id,
-            err, opts.iov_tag)) {
-      rep.error = "failed publishing detector_alignment IOV: " + err;
+    if (!muon::calibration::detail::WriteCandidateDocumentAndOverlay(
+            doc, opts.out_candidate_file_or_dir, opts.out_candidate_overlay_db,
+            opts.valid_from_utc_ns, eff_opts.detector_model, rep.written_file, rep.blob_sha256,
+            err)) {
+      rep.error = "failed writing planar.alignment candidate: " + err;
       rep.ok = false;
       return rep;
     }
-    rep.solution.payload.geometry_epoch_id = rep.geometry_epoch_id;
-    (void)muon::conditions::SerializeDetectorAlignmentJson(
-        rep.solution.payload, rep.payload_json, err, opts.contracts_dir);
-    rep.published = true;
+    rep.candidate_written = true;
   }
 
   return rep;

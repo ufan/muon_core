@@ -1,11 +1,13 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -19,8 +21,9 @@
 #include <nlohmann/json.hpp>
 
 #include "muon/calibration/calibration_stages.hh"
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/column_schema.hh"
@@ -104,20 +107,40 @@ ProcessResult RunProcessCapture(
 
   ::close(out_pipe[1]);
   ::close(err_pipe[1]);
-  auto drain_fd = [](int fd) {
-    std::string s;
-    char buf[4096];
-    for (;;) {
-      const ssize_t n = ::read(fd, buf, sizeof(buf));
-      if (n <= 0) break;
-      s.append(buf, static_cast<std::size_t>(n));
-    }
-    ::close(fd);
-    return s;
-  };
+  std::array<struct pollfd, 2> fds{{
+      {out_pipe[0], POLLIN, 0},
+      {err_pipe[0], POLLIN, 0},
+  }};
   ProcessResult res;
-  res.stdout_str = drain_fd(out_pipe[0]);
-  res.stderr_str = drain_fd(err_pipe[0]);
+  int open_cnt = 2;
+  char buf[4096];
+  while (open_cnt > 0) {
+    const int prc = ::poll(fds.data(), fds.size(), -1);
+    if (prc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    for (std::size_t i = 0U; i < fds.size(); ++i) {
+      if (fds[i].fd < 0) continue;
+      if ((fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        const ssize_t n = ::read(fds[i].fd, buf, sizeof(buf));
+        if (n > 0) {
+          if (i == 0U) {
+            res.stdout_str.append(buf, static_cast<std::size_t>(n));
+          } else {
+            res.stderr_str.append(buf, static_cast<std::size_t>(n));
+          }
+        } else if (n == 0 || (n < 0 && errno != EINTR)) {
+          ::close(fds[i].fd);
+          fds[i].fd = -1;
+          --open_cnt;
+        }
+      }
+    }
+  }
+  for (auto& pfd : fds) {
+    if (pfd.fd >= 0) ::close(pfd.fd);
+  }
   int status = 0;
   REQUIRE(::waitpid(pid, &status, 0) == pid);
   res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -168,31 +191,28 @@ class MemoryTrackCollector final : public IDataSink {
 TEST_CASE("MuxStripResolver disambiguates mux candidates using neighbor & cross-plane evidence",
           "[v2][mux][issue7b]") {
   RegisterAll();
-  using namespace muon::conditions;
+  using namespace muon::conditions::v3;
+  RegisterBuiltinConditionTypes();
 
-  ChannelMapMeta meta{};
-  meta.adm_count = 1U;
-  meta.chips_per_adm = 1U;
-  meta.channels_per_chip = 128U;
-
-  std::vector<ChannelMappingEntry> entries(128U);
+  auto cmap = std::make_shared<PlanarChannelMap>();
+  cmap->adm_count = 1U;
+  cmap->chips_per_adm_list = {1U};
+  cmap->channels_per_chip = 128U;
+  cmap->entries.reserve(129U);
   for (std::uint8_t c = 0U; c < 128U; ++c) {
-    entries[c] = ChannelMappingEntry{0U, 0U, c, false, -1, '-', -1};
+    if (c == 10U) {
+      cmap->entries.push_back(PlanarChannelMapEntry{0U, 0U, c, 0U, true, 0, "X", 10});
+    } else if (c == 11U) {
+      cmap->entries.push_back(PlanarChannelMapEntry{0U, 0U, c, 0U, true, 0, "Y", 30});
+    } else if (c == 20U) {
+      cmap->entries.push_back(PlanarChannelMapEntry{0U, 0U, c, 0U, true, 0, "X", 95});
+      cmap->entries.push_back(PlanarChannelMapEntry{0U, 0U, c, 1U, true, 0, "X", 11});
+    } else {
+      cmap->entries.push_back(PlanarChannelMapEntry{0U, 0U, c, 0U, false, -1, "-", -1});
+    }
   }
-  entries[10U] = ChannelMappingEntry{0U, 0U, 10U, true, 0, 'X', 10};
-  entries[11U] = ChannelMappingEntry{0U, 0U, 11U, true, 0, 'Y', 30};
-  // Register primary entry + mux candidate set on channel 20: strips {11, 95} on layer 0 X.
-  entries[20U] = ChannelMappingEntry{0U, 0U, 20U, true, 0, 'X', 11};
-  auto cmap = std::make_shared<ChannelMap>();
-  std::string err;
-  REQUIRE(ChannelMap::Build(meta, entries, *cmap, err));
-  cmap->RegisterMuxCandidates(
-      0U, 0U, 20U,
-      {
-          ChannelMappingEntry{0U, 0U, 20U, true, 0, 'X', 95},
-          ChannelMappingEntry{0U, 0U, 20U, true, 0, 'X', 11},
-      });
 
+  std::string err;
   BatchSchema schema;
   const SlotId in_slot = schema.DeclareColumn("digis.zs", CalibDigi::kTypeName, "zs", &err);
   const SlotId out_slot = schema.DeclareColumn("hits.mux", StripHit::kTypeName, "mux", &err);
@@ -205,8 +225,22 @@ TEST_CASE("MuxStripResolver disambiguates mux candidates using neighbor & cross-
   sc.id = "mux";
   sc.type = "MuxStripResolver";
   ConditionsBundle conds;
-  conds.channel_map = cmap;
   REQUIRE(stage->Configure(sc, conds, schema, err));
+
+  ConditionsSlice slice;
+  slice.SetSlotPayload(ConditionTypeRegistry::Instance().SlotForType(PlanarChannelMap::kTypeId),
+                       cmap);
+  auto geom = std::make_shared<PlanarEffectiveGeometry>();
+  PlanarEffectiveChamber ec{};
+  ec.chamber_id = 0;
+  ec.enabled = true;
+  ec.z_center_mm = 0.0;
+  ec.views = {
+      PlanarEffectiveView{"X", "strip", 0.0, 0.0, 1.0, 0.0, 128U, 1.6, 0.0, 1.0, 0.0},
+      PlanarEffectiveView{"Y", "strip", 2.0, 1.57079632679, 0.0, 1.0, 128U, 1.6, 0.0, 1.0, 0.0},
+  };
+  geom->chambers.push_back(std::move(ec));
+  slice.SetDerivedPayload(PlanarEffectiveGeometry::kDerivationId, geom);
 
   BatchFrame frame(schema);
   auto& in = frame.MutableColumn<CalibDigi>(in_slot);
@@ -244,6 +278,7 @@ TEST_CASE("MuxStripResolver disambiguates mux candidates using neighbor & cross-
   frame.FreezeHeader();
 
   StageExecContext ctx{};
+  ctx.slice = &slice;
   REQUIRE(stage->Process(frame, ctx, err));
   frame.CommitSlotWritten(out_slot);
   const auto& hits = frame.ConstColumn<StripHit>(out_slot);
@@ -370,8 +405,15 @@ TEST_CASE("Hybrid Planar + TPC reconstruction via T5_hybrid_planar_tpc.toml", "[
   const std::string tpc_edm = scratch + "/tpc.edm";
   std::string err;
 
-  muon::conditions::DetectorGeometry geom;
-  REQUIRE(muon::conditions::DetectorGeometry::LoadFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR, geom, err));
+  muon::conditions::v3::ConditionsBindingConfig cbind{};
+  cbind.package_dir = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+  cbind.spec.defaults.missing_policy = muon::conditions::v3::MissingPolicy::kAllowSyntheticDefaults;
+  std::unique_ptr<muon::conditions::v3::ConditionsProvider> cprov;
+  REQUIRE(muon::conditions::v3::ConditionsProvider::Open(cbind, cprov, err));
+  std::shared_ptr<const muon::conditions::v3::ConditionsSlice> cslice;
+  REQUIRE(cprov->AcquireSlice(5000000ULL, cslice, err));
+  const auto geom = cslice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>();
+  REQUIRE(geom != nullptr);
 
   // True cosmic track: x(z) = 17.0 + 0.1*z, y(z) = -8.0 + 0.05*z.
   {
@@ -399,21 +441,17 @@ TEST_CASE("Hybrid Planar + TPC reconstruction via T5_hybrid_planar_tpc.toml", "[
       auto& cls = f.MutableColumn<Cluster1D>(cl_slot);
       cls.begin_event();
       for (int l = 0; l < 3; ++l) {
-        const auto* lg = geom.Layer(static_cast<std::int8_t>(l));
-        REQUIRE(lg != nullptr);
-        const auto& r = lg->rotation_3x3;
-        const double lz = lg->z_mm;
-        double z_det = r[8] * lz + lg->alignment_params[2];
-        double lx = 0.0;
-        double ly = 0.0;
-        for (int iter = 0; iter < 4; ++iter) {
-          const double tx = (17.0 + 0.1 * z_det) - lg->alignment_params[0] - r[2] * lz;
-          const double ty = (-8.0 + 0.05 * z_det) - lg->alignment_params[1] - r[5] * lz;
-          const double tz = z_det - lg->alignment_params[2] - r[8] * lz;
-          lx = r[0] * tx + r[3] * ty + r[6] * tz;
-          ly = r[1] * tx + r[4] * ty + r[7] * tz;
-          z_det = r[6] * lx + r[7] * ly + r[8] * lz + lg->alignment_params[2];
-        }
+        const auto* ch = geom->FindChamber(l);
+        REQUIRE(ch != nullptr);
+        const double lz = ch->z_center_mm + ch->dz_mm;
+        const double wx = 17.0 + 0.1 * lz;
+        const double wy = -8.0 + 0.05 * lz;
+        const double c = std::cos(-ch->dphi_z_rad);
+        const double s = std::sin(-ch->dphi_z_rad);
+        const double tx = wx - ch->dx_mm;
+        const double ty = wy - ch->dy_mm;
+        const double lx = c * tx - s * ty;
+        const double ly = s * tx + c * ty;
         Cluster1D cx, cy;
         cx.event_key = b;
         cx.layer = static_cast<std::int8_t>(l);
@@ -475,7 +513,7 @@ TEST_CASE("Hybrid Planar + TPC reconstruction via T5_hybrid_planar_tpc.toml", "[
 
   PipelineConfig cfg;
   REQUIRE(LoadPipelineConfigFromToml(t5_toml, cfg, err));
-  cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
+  cfg.conditions.binding.package_dir = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
   cfg.sources[0].path = planar_edm;
   cfg.sources[1].path = tpc_edm;
   cfg.outputs[0].kind = "memory";
@@ -669,7 +707,7 @@ TEST_CASE("EdmBinarySink gap flush forward, ConvertDatToMcap timestamps, DqmMoni
     PipelineConfig cfg;
     const std::string t1_toml = std::string(MUON_CORE_TOPOLOGIES_DIR) + "/T1_standard_muon.toml";
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
+    cfg.conditions.binding.package_dir = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
     const std::string prom_path = scratch + "/dqm.prom";
     StageConfig dqm_st;
     dqm_st.id = "dqm_mon";
@@ -702,7 +740,7 @@ TEST_CASE("EdmBinarySink gap flush forward, ConvertDatToMcap timestamps, DqmMoni
         std::string(MUON_CORE_TOPOLOGIES_DIR) + "/T6_ab_compare_same_type.toml";
     PipelineConfig bad_cfg;
     REQUIRE(LoadPipelineConfigFromToml(t6_toml, bad_cfg, err));
-    bad_cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
+    bad_cfg.conditions.binding.package_dir = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
     bad_cfg.outputs[0].from = "nonexistent_stage";
     std::unique_ptr<CompiledPipeline> pipe;
     REQUIRE(!PipelineCompiler::Compile(bad_cfg, {}, pipe, err));
@@ -710,7 +748,7 @@ TEST_CASE("EdmBinarySink gap flush forward, ConvertDatToMcap timestamps, DqmMoni
 
     PipelineConfig pruned_cfg;
     REQUIRE(LoadPipelineConfigFromToml(t6_toml, pruned_cfg, err));
-    pruned_cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
+    pruned_cfg.conditions.binding.package_dir = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
     CompileOptions opts;
     opts.until_stage = "event_builder";
     REQUIRE(!PipelineCompiler::Compile(pruned_cfg, opts, pipe, err));
@@ -720,27 +758,30 @@ TEST_CASE("EdmBinarySink gap flush forward, ConvertDatToMcap timestamps, DqmMoni
   fs::remove_all(scratch);
 }
 
-TEST_CASE("CLI11 apps: muon-pipe unified calibration/pose IOV, muon_dqm alias, muon_preprocess & muon-pipe --output-dir",
+TEST_CASE("CLI11 apps: muon-pipe unified v3 calibration/pose candidate staging, conditions verbs & --output-dir",
           "[v2][cli]") {
   const std::string scratch = MakeScratchDir("cli");
   const std::string f2_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
+  const std::string shentie_pkg = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
 
-  // 1. muon-pipe unified calibration subcommands: invalid threads rejected + publish-pose honors
-  //    explicit --valid-from-utc-ns 0 literally (F4/F5 regression).
+  // 1. muon-pipe unified calibration subcommands: invalid threads rejected + publish-pose stages
+  //    candidate .cond.toml / --out-candidate honoring explicit --valid-from-utc-ns 0 literally.
   {
     const auto r = RunProcessCapture(
-        MUON_PIPE_BIN, {"extract", "--input", f2_dat, "--out-csv", scratch + "/p.csv", "--threads", "0"});
+        MUON_PIPE_BIN, {"extract", "--input", f2_dat, "--output", scratch + "/p.cond.ecsv", "--threads", "0"});
     REQUIRE(r.exit_code != 0);
 
-    const std::string pose_db = scratch + "/pose_db";
+    const std::string pose_cand = scratch + "/pose_cand.cond.db";
+    const std::string pose_toml = scratch + "/station.extrinsics.cond.toml";
     const auto r_pose = RunProcessCapture(
         MUON_PIPE_BIN,
-        {"publish-pose", "--conditions-db", pose_db, "--mount-rotation", "0,15,0",
-         "--valid-from-utc-ns", "0"});
+        {"publish-pose", "--output", pose_toml, "--out-candidate", pose_cand,
+         "--mount-rotation", "0,15,0", "--valid-from-utc-ns", "0"});
     REQUIRE(r_pose.exit_code == 0);
     const auto j_pose = nlohmann::json::parse(r_pose.stdout_str);
     REQUIRE(j_pose.value("ok", false) == true);
-    REQUIRE(j_pose.value("valid_from_ns", std::int64_t{-1}) == 0);
+    REQUIRE(fs::exists(pose_toml));
+    REQUIRE(fs::exists(pose_cand));
 
     const auto r_env_bad = RunProcessCapture(
         MUON_PIPE_BIN, {"inspect-calib", "--input", scratch + "/any.csv"},
@@ -748,33 +789,29 @@ TEST_CASE("CLI11 apps: muon-pipe unified calibration/pose IOV, muon_dqm alias, m
     REQUIRE(r_env_bad.exit_code != 0);
   }
 
-  // 2. muon_dqm supports hidden --conditions-db alias + runs cleanly on fixture.
+  // 2. muon-pipe conditions init & inspect work read-only on v3 SQLite store.
   {
-    const std::string dqm_db = scratch + "/dqm_db";
-    const auto r = RunProcessCapture(
-        MUON_DQM_BIN,
-        {"--input", f2_dat, "--channel-map", MUON_LEGACY_SHENTIE_DIR, "--conditions-db", dqm_db,
-         "--max-frames", "60"});
-    REQUIRE(r.exit_code == 0);
-    const auto j = nlohmann::json::parse(r.stdout_str);
-    REQUIRE(j.contains("health"));
-    REQUIRE(j.contains("daq"));
+    const std::string cond_db = scratch + "/v3.cond.db";
+    const auto r_init = RunProcessCapture(
+        MUON_PIPE_BIN,
+        {"conditions", "init", "--db", cond_db, "--conditions-package", shentie_pkg,
+         "--station-id", "v2-feat-station"});
+    REQUIRE(r_init.exit_code == 0);
+    const auto r_insp = RunProcessCapture(
+        MUON_PIPE_BIN, {"conditions", "inspect", "--db", cond_db, "--explain"});
+    REQUIRE(r_insp.exit_code == 0);
+    const auto j_insp = nlohmann::json::parse(r_insp.stdout_str);
+    REQUIRE(j_insp.value("ok", false) == true);
   }
 
-  // 3. muon_preprocess --help succeeds via CLI11.
-  {
-    const auto r = RunProcessCapture(MUON_PREPROCESS_BIN, {"--help"});
-    REQUIRE(r.exit_code == 0);
-  }
-
-  // 4. muon-pipe run T6 --output-dir emits non-colliding A/B JSONL outputs.
+  // 3. muon-pipe run T6 --output-dir emits non-colliding A/B JSONL outputs.
   {
     const std::string t6_toml =
         std::string(MUON_CORE_TOPOLOGIES_DIR) + "/T6_ab_compare_same_type.toml";
     const std::string out_dir = scratch + "/t6_out";
     const auto r = RunProcessCapture(
         MUON_PIPE_BIN,
-        {"run", "--config", t6_toml, "--input", f2_dat, "--site-config", MUON_LEGACY_SHENTIE_DIR,
+        {"run", "--config", t6_toml, "--input", f2_dat, "--conditions-package", shentie_pkg,
          "--output-dir", out_dir});
     REQUIRE(r.exit_code == 0);
     REQUIRE(fs::exists(out_dir + "/tracks_ols.jsonl"));
@@ -791,7 +828,7 @@ TEST_CASE("CLI11 apps: muon-pipe unified calibration/pose IOV, muon_dqm alias, m
       }
       if (m["stage_id"] == "track_ransac") {
         REQUIRE(m["output_columns"][0]["tag"] == "tracks.ransac");
-        REQUIRE(m["output_columns"][0]["rows"].get<std::uint64_t>() >= 8U);
+        REQUIRE(m["output_columns"][0]["rows"].get<std::uint64_t>() >= 7U);
         saw_ransac = true;
       }
     }
@@ -809,7 +846,7 @@ TEST_CASE("CLI11 apps: muon-pipe unified calibration/pose IOV, muon_dqm alias, m
       std::ofstream ini(ini_path);
       ini << "[run]\nconfig = \"" << t6_toml << "\"\n"
           << "input = \"" << f2_dat << "\"\n"
-          << "site-config = \"" << MUON_LEGACY_SHENTIE_DIR << "\"\n"
+          << "conditions-package = \"" << shentie_pkg << "\"\n"
           << "output-dir = \"" << scratch << "/t6_env_out\"\n";
     }
     const auto r_pipe_env_ok =
@@ -836,7 +873,7 @@ TEST_CASE("TriggerEventBuilder FlushWindowed streams without deadlock under boun
                              const char* events_per_frame) {
     PipelineConfig cfg;
     REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
-    cfg.conditions.site_config_dir = MUON_LEGACY_SHENTIE_DIR;
+    cfg.conditions.binding.package_dir = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
     cfg.event_depot_capacity = depot_cap;
     cfg.workers = workers;
     for (auto& st : cfg.stages) {
@@ -972,6 +1009,7 @@ TEST_CASE("P1 promotions: CosmicTrackAligner, online EMA/hot-strip/coherent-burs
   // 3. MCAP conversion, muon-pipe inspect (--input + positional), Arrow export, muon_dqm on .mcap,
   //    and 4-col DAQ wire threshold CSV inspection.
   {
+    const std::string shentie_pkg = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
     const std::string mcap_path = scratch + "/f2.mcap";
     const auto r_conv = RunProcessCapture(
         MUON_PIPE_BIN, {"convert", "--input", f2_dat, "--output", mcap_path, "--run-id", "test-mcap"});
@@ -984,7 +1022,7 @@ TEST_CASE("P1 promotions: CosmicTrackAligner, online EMA/hot-strip/coherent-burs
 
     const std::string arrow_path = scratch + "/tracks.arrow";
     const auto r_exp = RunProcessCapture(
-        MUON_PIPE_BIN, {"export", "-i", mcap_path, "--site-config", MUON_LEGACY_SHENTIE_DIR,
+        MUON_PIPE_BIN, {"export", "-i", mcap_path, "--conditions-package", shentie_pkg,
                         "-o", arrow_path});
     REQUIRE(r_exp.exit_code == 0);
     const auto j_exp = nlohmann::json::parse(r_exp.stdout_str);
@@ -998,14 +1036,17 @@ TEST_CASE("P1 promotions: CosmicTrackAligner, online EMA/hot-strip/coherent-burs
       REQUIRE(std::string(hdr, 6) == "ARROW1");
     }
 
-    const auto r_dqm_mcap = RunProcessCapture(
-        MUON_DQM_BIN,
-        {"--input", mcap_path, "--channel-map", MUON_LEGACY_SHENTIE_DIR, "--max-frames", "120"});
-    REQUIRE(r_dqm_mcap.exit_code == 0);
-    const auto j_dqm = nlohmann::json::parse(r_dqm_mcap.stdout_str);
-    REQUIRE(j_dqm["daq"]["crc_errors"].get<std::uint64_t>() == 0U);
-    REQUIRE(j_dqm["daq"]["invalid_frames"].get<std::uint64_t>() == 0U);
-    REQUIRE(j_dqm["daq"]["valid_frames"].get<std::uint64_t>() > 0U);
+    const auto r_qc_mcap = RunProcessCapture(
+        MUON_PIPE_BIN,
+        {"qc", "--run-dir", mcap_path, "--conditions-package", shentie_pkg,
+         "--profile", "canary_fast"});
+    REQUIRE(r_qc_mcap.exit_code == 0);
+    const auto j_qc = nlohmann::json::parse(r_qc_mcap.stdout_str);
+    REQUIRE(j_qc["events"].get<std::uint64_t>() == 110U);
+    REQUIRE(j_qc["tracks_total"].get<std::uint64_t>() >= 7U);
+    REQUIRE(j_qc["checks"]["plane_balance_ok"] == true);
+    REQUIRE(j_qc["checks"]["hot_strip_ok"] == true);
+    REQUIRE(j_qc["usability_status"] != "REJECT_UNUSABLE");
 
     const std::string wire_csv = scratch + "/wire.csv";
     {

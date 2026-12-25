@@ -20,6 +20,7 @@ using namespace muon::edm;
 
 constexpr char kEdmMagic[8] = {'M', 'U', 'O', 'N', 'E', 'D', 'M', '1'};
 constexpr char kFrameMagic[4] = {'M', 'F', 'R', 'M'};
+constexpr char kProvMagic[4] = {'M', 'P', 'R', 'V'};
 constexpr std::uint32_t kEdmFormatVersion = 1U;
 
 template <typename T>
@@ -109,6 +110,8 @@ struct EdmFileSource::Impl {
   std::vector<SlotId> file_to_batch_slot{};
   std::uint64_t batches_read{0};
   bool open{false};
+  mutable bool prov_loaded{false};
+  mutable std::string provenance_json{};
 };
 
 EdmFileSource::EdmFileSource(std::string edm_path)
@@ -194,6 +197,20 @@ bool EdmFileSource::NextBatch(BatchFrame& frame_out,
     }
     error_out = "EdmFileSource read error";
     return false;
+  }
+  if (std::memcmp(fmagic, kProvMagic, 4U) == 0) {
+    std::uint32_t plen = 0U;
+    std::string pjson;
+    std::uint32_t pcrc = 0U;
+    if (ReadPod(impl_->ifs, plen) && plen <= 16U * 1024U * 1024U) {
+      pjson.resize(plen);
+      if ((plen == 0U || impl_->ifs.read(pjson.data(), plen)) && ReadPod(impl_->ifs, pcrc)) {
+        impl_->provenance_json = std::move(pjson);
+        impl_->prov_loaded = true;
+      }
+    }
+    eof_out = true;
+    return true;
   }
   if (std::memcmp(fmagic, kFrameMagic, 4U) != 0) {
     error_out = "EdmFileSource corrupt frame magic";
@@ -298,6 +315,21 @@ std::uint64_t EdmFileSource::TotalBatchesRead() const noexcept {
   return impl_ ? impl_->batches_read : 0U;
 }
 
+std::string EdmFileSource::SourceProvenanceJson() const {
+  if (!impl_) {
+    return {};
+  }
+  if (!impl_->prov_loaded) {
+    EdmInspectSummary info;
+    std::string ignore_err;
+    if (InspectEdmFile(edm_path_, info, ignore_err) && info.has_provenance) {
+      impl_->provenance_json = std::move(info.provenance_json);
+    }
+    impl_->prov_loaded = true;
+  }
+  return impl_->provenance_json;
+}
+
 struct EdmBinarySink::Impl {
   std::ofstream ofs{};
   const BatchSchema* schema{nullptr};
@@ -305,8 +337,15 @@ struct EdmBinarySink::Impl {
   std::uint64_t frames_written{0};
   std::uint64_t next_expected_seq{0};
   std::map<std::uint64_t, std::vector<std::byte>> pending_encoded{};
+  std::string provenance_json{};
   bool open{false};
 };
+
+void EdmBinarySink::SetProvenanceJson(std::string provenance_json) {
+  if (impl_) {
+    impl_->provenance_json = std::move(provenance_json);
+  }
+}
 
 EdmBinarySink::EdmBinarySink(std::string edm_path, std::vector<std::string> filter_columns)
     : edm_path_(std::move(edm_path)),
@@ -467,6 +506,20 @@ bool EdmBinarySink::Close(std::string& error_out) {
       ++impl_->frames_written;
     }
     impl_->pending_encoded.clear();
+    if (!impl_->provenance_json.empty()) {
+      std::vector<std::byte> trailer;
+      trailer.insert(trailer.end(), reinterpret_cast<const std::byte*>(kProvMagic),
+                     reinterpret_cast<const std::byte*>(kProvMagic) + 4U);
+      AppendPod(trailer, static_cast<std::uint32_t>(impl_->provenance_json.size()));
+      trailer.insert(trailer.end(),
+                     reinterpret_cast<const std::byte*>(impl_->provenance_json.data()),
+                     reinterpret_cast<const std::byte*>(impl_->provenance_json.data()) +
+                         impl_->provenance_json.size());
+      const std::uint32_t tcrc = ComputeCrc32Mpeg2(trailer.data(), trailer.size());
+      AppendPod(trailer, tcrc);
+      impl_->ofs.write(reinterpret_cast<const char*>(trailer.data()),
+                       static_cast<std::streamsize>(trailer.size()));
+    }
     impl_->ofs.flush();
     const bool ok = impl_->ofs.good();
     impl_->ofs.close();
@@ -519,6 +572,24 @@ bool InspectEdmFile(const std::string& edm_path,
   while (true) {
     char fmagic[4]{};
     if (!ifs.read(fmagic, 4)) break;
+    if (std::memcmp(fmagic, kProvMagic, 4U) == 0) {
+      std::uint32_t plen = 0U, pcrc = 0U;
+      if (!ReadPod(ifs, plen) || plen > 16U * 1024U * 1024U) break;
+      std::string pjson(plen, '\0');
+      if (plen > 0U && !ifs.read(pjson.data(), plen)) break;
+      if (!ReadPod(ifs, pcrc)) break;
+      std::vector<std::byte> check;
+      check.insert(check.end(), reinterpret_cast<const std::byte*>(kProvMagic),
+                   reinterpret_cast<const std::byte*>(kProvMagic) + 4U);
+      AppendPod(check, plen);
+      check.insert(check.end(), reinterpret_cast<const std::byte*>(pjson.data()),
+                   reinterpret_cast<const std::byte*>(pjson.data()) + plen);
+      if (ComputeCrc32Mpeg2(check.data(), check.size()) == pcrc) {
+        out.has_provenance = true;
+        out.provenance_json = std::move(pjson);
+      }
+      break;
+    }
     if (std::memcmp(fmagic, kFrameMagic, 4U) != 0) break;
     std::uint64_t u64 = 0U;
     std::uint32_t stream_id = 0U, comp_len = 0U, raw_len = 0U, crc = 0U;

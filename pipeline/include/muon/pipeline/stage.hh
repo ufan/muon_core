@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -10,11 +11,7 @@
 #include <vector>
 
 #include "muon/component/types.hh"
-#include "muon/conditions/campaign_config.hh"
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/conditions_store.hh"
-#include "muon/conditions/detector_geometry.hh"
-#include "muon/conditions/layer_tuning_profile.hh"
+#include "muon/conditions/v3/provider.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/column_schema.hh"
 
@@ -98,33 +95,9 @@ struct StageConfig {
   StageParamMap params{};
 };
 
-struct ConditionsBundle {
-  std::string detector_model{"shentie"};
-  std::string site_config_dir{};
-  std::string conditions_db_path{};
-  std::string campaign_json_path{};
-  std::string channel_map_dir{};
-  std::string pedestal_csv_path{};
-  std::string gain_csv_path{};
-  std::string layer_tuning_json_path{};
-  std::string geometry_json_path{};
-  std::string run_id{"offline-run"};
-  std::vector<std::int8_t> dut_layers{};
-  std::vector<std::int8_t> disabled_layers{};
-  // Optional explicit hot-strip mask (CSV file path or inline comma-separated
-  // `layer:axis:strip`, `layer:axis:s0-s1`, or `adm:chip:ch` entries).
-  std::string hot_mask_spec{};
-  // Dynamic hot-strip occupancy quarantine limit (0.0 = disabled by default for
-  // deterministic offline/forensic runs; >0.0 e.g. 0.05 for 24x7 headless operation).
-  double hot_strip_occupancy_limit{0.0};
-  // Optional spatial clipping box override for PlanarSpacePointBuilder
-  // ("readout" | "fiducial" | "calib_core"; empty uses stage default "readout").
-  std::string clip_box{};
-  // Optional physical mounting rotation override [roll_deg, pitch_deg, yaw_deg]
-  // overriding legacy system.json [0,0,0]; station_extrinsics IOV still takes highest precedence.
-  bool has_mount_rotation_deg{false};
-  std::array<double, 3> mount_rotation_deg{{0.0, 0.0, 0.0}};
-
+struct PipelineTuningConfig {
+  std::vector<std::int32_t> dut_chambers{};
+  std::vector<std::int32_t> disabled_chambers{};
   SignalPolarity signal_polarity{SignalPolarity::kNegative};
   double seed_sn{5.0};
   double neighbor_sn{3.0};
@@ -132,17 +105,33 @@ struct ConditionsBundle {
   double min_signal_adc{10.0};
   double event_window_ns{1000.0};
   double max_track_rmse_mm{10.0};
-
-  std::shared_ptr<const muon::conditions::ChannelMap> channel_map{};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geometry{};
-  std::shared_ptr<const muon::conditions::CampaignConfig> campaign{};
-  std::shared_ptr<const muon::conditions::LayerTuningProfilePayload> layer_tuning{};
-  std::shared_ptr<muon::conditions::SqliteConditionsStore> conditions_store{};
-  std::unordered_map<std::string, std::string> extra{};
+  double mcs_momentum_prior_gev{3.0};
+  std::string scorer_mode{"two_tier"};
+  double scorer_threshold{0.5};
+  std::string hot_mask_spec{};
+  double hot_strip_occupancy_limit{0.0};
+  std::string clip_box{};
+  double pre_iov_grace_s{0.0};
+  bool has_override_pose_deg{false};
+  std::array<double, 3> override_pose_deg{{0.0, 0.0, 0.0}};
 };
+
+struct ConditionsBundle {
+  muon::conditions::v3::ConditionsBindingConfig binding{};
+  PipelineTuningConfig tuning{};
+  std::string run_id{"offline-run"};
+  std::shared_ptr<const muon::conditions::v3::ConditionsSlice> initial_slice{};
+};
+
+[[nodiscard]] inline std::shared_ptr<const muon::conditions::v3::ConditionsSlice>
+BatchFrameConditionsSlice(const muon::edm::BatchFrame& frame) noexcept {
+  return std::static_pointer_cast<const muon::conditions::v3::ConditionsSlice>(
+      frame.conditions_slice_opaque());
+}
 
 struct StageExecContext {
   const ConditionsBundle* conditions{nullptr};
+  const muon::conditions::v3::ConditionsSlice* slice{nullptr};
   const muon::edm::BatchSchema* schema{nullptr};
   muon::edm::FrameDepot* event_depot{nullptr};
   muon::edm::FrameDepot* join_depot{nullptr};
@@ -163,14 +152,11 @@ class IStage {
 
   [[nodiscard]] virtual StageDescriptor Describe() const = 0;
 
-  // Resolves column slots into member SlotId fields and loads required conditions.
+  // Resolves column slots into member SlotId fields and binds runtime stage configuration.
   [[nodiscard]] virtual bool Configure(const StageConfig& cfg,
                                        const ConditionsBundle& conds,
                                        const muon::edm::BatchSchema& schema,
                                        std::string& error_out) = 0;
-
-  // Optional live conditions refresh hook invoked by CompiledPipeline::ReloadConditions().
-  virtual void OnConditionsReloaded(const ConditionsBundle& conds) { (void)conds; }
 
   // Executed for kParallelTransform stages (single input -> single output frame, 0 string lookups).
   [[nodiscard]] virtual bool Process(muon::edm::BatchFrame& frame,

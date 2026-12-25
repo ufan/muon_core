@@ -9,6 +9,8 @@
 #include "muon/edm/planar_edm.hh"
 #include "muon/pipeline/node_metrics.hh"
 #include "muon/pipeline/stage_registry.hh"
+#include "muon/recon/track_fit_math.hh"
+#include "v3_recon_helpers.hh"
 
 namespace muon::recon {
 
@@ -30,7 +32,7 @@ StageDescriptor ClusterCentroidFitter::Describe() const {
 }
 
 bool ClusterCentroidFitter::Configure(const StageConfig& cfg,
-                                      const ConditionsBundle& conds,
+                                      const ConditionsBundle& /*conds*/,
                                       const BatchSchema& schema,
                                       std::string& error_out) {
   const auto desc = Describe();
@@ -40,33 +42,25 @@ bool ClusterCentroidFitter::Configure(const StageConfig& cfg,
   if (in_slot_ == kInvalidSlotId || out_slot_ == kInvalidSlotId) {
     return false;
   }
-  geom_ = conds.geometry;
   weighting_ = cfg.params.GetString("weighting", "log");
   if (weighting_ != "log" && weighting_ != "linear" && weighting_ != "core_window") {
     error_out = "ClusterCentroidFitter invalid weighting '" + weighting_ +
                 "' (expected log|linear|core_window)";
     return false;
   }
+  has_explicit_log_w0_ = cfg.params.Has("log_w0");
   log_w0_ = std::max(0.5, cfg.params.GetDouble("log_w0", 4.5));
   core_half_width_ = static_cast<int>(
       std::max<std::int64_t>(1, cfg.params.GetInt("core_half_width", 2)));
-  layer_log_w0_.fill(log_w0_);
-  layer_sigma_scale_.fill(1.0);
-  if (conds.layer_tuning) {
-    for (const auto& te : conds.layer_tuning->layers) {
-      if (te.layer >= 0 && static_cast<std::size_t>(te.layer) < layer_log_w0_.size()) {
-        layer_log_w0_[static_cast<std::size_t>(te.layer)] = std::max(0.5, te.log_w0);
-        layer_sigma_scale_[static_cast<std::size_t>(te.layer)] =
-            std::clamp(te.pos_sigma_scale, 0.2, 5.0);
-      }
-    }
-  }
   return true;
 }
 
 bool ClusterCentroidFitter::Process(BatchFrame& frame,
                                     StageExecContext& ctx,
                                     std::string& /*error_out*/) {
+  const auto* slice = detail::ResolveSlicePtr(frame, ctx);
+  const auto eff_geom = detail::ResolveEffectiveGeometry(slice);
+
   const auto& in = frame.ConstColumn<Cluster1D>(in_slot_);
   auto& out = frame.MutableColumn<Cluster1D>(out_slot_);
   out.clear_keep_capacity();
@@ -161,9 +155,10 @@ bool ClusterCentroidFitter::Process(BatchFrame& frame,
             if (k + 1U == c.hit_count) frac *= last_frac;
             const double q = frac * raw_hit_q(ridx);
             if (q <= 0.0) continue;
+            const auto* ch_ptr = eff_geom ? eff_geom->FindChamber(c.layer) : nullptr;
             const double eff_w0 =
-                (c.layer >= 0 && static_cast<std::size_t>(c.layer) < layer_log_w0_.size())
-                    ? layer_log_w0_[static_cast<std::size_t>(c.layer)]
+                (!has_explicit_log_w0_ && ch_ptr != nullptr && ch_ptr->log_w0 >= 0.5)
+                    ? ch_ptr->log_w0
                     : log_w0_;
             const double w = std::max(0.0, eff_w0 + std::log(q / q_tot));
             if (w > 0.0) {
@@ -204,31 +199,23 @@ bool ClusterCentroidFitter::Process(BatchFrame& frame,
     }
 
     double pitch_mm = 1.6;
-    if (geom_) {
-      c.pos_local_mm = static_cast<float>(
-          geom_->StripToLocalMm(c.layer, c.axis, static_cast<double>(c.centroid_strip)));
-      if (const auto* pg = geom_->Plane(c.layer, c.axis)) {
-        pitch_mm = std::max(0.05, pg->width_mm);
-      }
-    } else {
-      c.pos_local_mm = c.centroid_strip;
-    }
-
-    // Dimensionless pitch-normalized Micromegas single-plane resolution model:
-    //   sigma_u(N_s, S/N, rho) = p_l * sqrt(alpha(N_s, rho)^2 + (beta(N_s) / S/N_eff)^2)
-    // where rho = sigma_diff_mm / p_l (sigma_diff ~ 0.42 mm in 5 mm Ar/CO2 drift gap).
-    // At p_l = 1.6 mm (rho = 0.2625), reproduces calibrated open-sky cosmic LOO widths
-    // (0.65, 0.58, 0.49, 0.74, 1.06 mm -> studentized pull MAD ~ 1.00); blends smoothly to
-    // fine-pitch multi-strip charge sharing for 0.4 / 0.8 / 1.0 mm layers.
     double drift_gap_mm = 5.0;
     double sigma_scale = 1.0;
-    if (geom_) {
-      if (const auto* lg = geom_->Layer(c.layer)) {
-        drift_gap_mm = std::max(1.0, lg->drift_gap_mm);
+    const auto* ch = eff_geom ? eff_geom->FindChamber(c.layer) : nullptr;
+    if (ch != nullptr) {
+      c.pos_local_mm = static_cast<float>(
+          ChamberStripToLocalMm(*ch, c.axis, static_cast<double>(c.centroid_strip)));
+      const char vbuf[2]{
+          static_cast<char>(std::toupper(static_cast<unsigned char>(c.axis))), '\0'};
+      if (const auto* vw = ch->FindView(std::string_view(vbuf, 1U))) {
+        pitch_mm = std::max(0.05, vw->pitch_mm);
       }
-    }
-    if (c.layer >= 0 && static_cast<std::size_t>(c.layer) < layer_sigma_scale_.size()) {
-      sigma_scale = layer_sigma_scale_[static_cast<std::size_t>(c.layer)];
+      if (ch->drift_gap_mm > 0.0) {
+        drift_gap_mm = std::max(1.0, ch->drift_gap_mm);
+      }
+      sigma_scale = std::clamp(ch->pos_sigma_scale, 0.2, 5.0);
+    } else {
+      c.pos_local_mm = c.centroid_strip;
     }
     const double sigma_diff_mm = 0.42 * std::sqrt(drift_gap_mm / 5.0);
     const double rho = sigma_diff_mm / pitch_mm;

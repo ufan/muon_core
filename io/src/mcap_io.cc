@@ -3,8 +3,13 @@
 #define MCAP_IMPLEMENTATION
 #include <mcap/mcap.hpp>
 
+#include <zstd.h>
+
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -12,9 +17,12 @@
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
+#include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "muon/conditions/v3/store.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
@@ -28,6 +36,9 @@ namespace {
 using namespace muon::edm;
 using namespace muon::preprocess;
 
+constexpr const char* kMcapConditionsAttachmentName = "muon.conditions_bundle";
+constexpr const char* kMcapProvenanceAttachmentName = "muon.provenance.v1";
+
 bool IsRawFramesTopic(std::string_view topic, std::string_view schema_name) noexcept {
   return topic == "/daq/raw_frames" || topic == "/raw_frames" || topic == "raw_frames" ||
          schema_name == "muon.daq.raw_bytes.v1" || schema_name == "muon.fx3.raw_frame";
@@ -35,6 +46,62 @@ bool IsRawFramesTopic(std::string_view topic, std::string_view schema_name) noex
 
 bool IsControlStatusTopic(std::string_view topic) noexcept {
   return topic == "/daq/control_status" || topic == "/control_status";
+}
+
+bool IsClockCorrTopic(std::string_view topic, std::string_view schema_name) noexcept {
+  return topic == "/daq/clock_corr" || topic == "/clock_corr" || topic == "clock_corr" ||
+         schema_name == "muon.daq.clock_corr.v1";
+}
+
+struct McapClockAnchor {
+  std::int64_t dev_ns{0};
+  std::int64_t utc_ns{0};
+  std::int64_t offset_ns{0};
+  bool has_utc_pair{false};
+  double slope{1.0};
+};
+
+std::uint64_t ApplyClockAnchors(std::uint64_t raw_ts_ns,
+                                const std::vector<McapClockAnchor>& anchors) noexcept {
+  if (anchors.empty()) {
+    return raw_ts_ns;
+  }
+  const McapClockAnchor* best = &anchors.front();
+  const auto r_signed = static_cast<std::int64_t>(raw_ts_ns);
+  for (const auto& a : anchors) {
+    if (a.dev_ns <= r_signed) {
+      best = &a;
+    } else {
+      break;
+    }
+  }
+  if (best->has_utc_pair) {
+    const double dt = static_cast<double>(r_signed - best->dev_ns) * best->slope;
+    const std::int64_t res = best->utc_ns + static_cast<std::int64_t>(std::llround(dt));
+    return (res > 0) ? static_cast<std::uint64_t>(res) : 0U;
+  }
+  const std::int64_t res = r_signed + best->offset_ns;
+  return (res > 0) ? static_cast<std::uint64_t>(res) : 0U;
+}
+
+bool ReadAttachmentByName(mcap::McapReader& reader,
+                          std::string_view name,
+                          std::string& bytes_out) {
+  bytes_out.clear();
+  if (reader.dataSource() == nullptr) {
+    return false;
+  }
+  const auto range = reader.attachmentIndexes().equal_range(std::string(name));
+  for (auto it = range.first; it != range.second; ++it) {
+    mcap::Record rec;
+    mcap::Attachment att;
+    if (mcap::McapReader::ReadRecord(*reader.dataSource(), it->second.offset, &rec).ok() &&
+        mcap::McapReader::ParseAttachment(rec, &att).ok()) {
+      bytes_out.assign(reinterpret_cast<const char*>(att.data), att.dataSize);
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -165,6 +232,27 @@ struct McapFileSource::Impl {
   std::deque<FramedRawChunk> batches{};
   std::uint64_t batches_emitted{0};
   bool open{false};
+  mutable bool meta_loaded{false};
+  mutable std::optional<std::string> cond_bundle_zstd{};
+  mutable std::string provenance_json{};
+
+  void EnsureMetaLoaded(const std::string& path) const {
+    if (meta_loaded) {
+      return;
+    }
+    meta_loaded = true;
+    std::string bundle;
+    std::string ignore_err;
+    if (ExtractMcapConditionsBundleZstd(path, bundle, ignore_err) && !bundle.empty()) {
+      cond_bundle_zstd = std::move(bundle);
+    }
+    mcap::McapReader reader;
+    if (reader.open(path).ok()) {
+      (void)reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
+      (void)ReadAttachmentByName(reader, kMcapProvenanceAttachmentName, provenance_json);
+      reader.close();
+    }
+  }
 };
 
 McapFileSource::McapFileSource(std::string mcap_path,
@@ -212,23 +300,84 @@ bool McapFileSource::Open(const BatchSchema& schema, std::string& error_out) {
   framer->SetMaxFramesPerBatch(frames_per_batch_);
   framer->SetBaseTimestampUtcNs(base_utc);
 
+  std::vector<McapClockAnchor> clock_anchors;
+  struct PendingRawMsg {
+    std::uint64_t log_time_ns{0};
+    std::vector<std::byte> bytes{};
+  };
+  std::vector<PendingRawMsg> raw_msgs;
+
   auto view = reader.readMessages([](const mcap::Status&) {});
   for (const auto& msg_view : view) {
     const auto& ch = *msg_view.channel;
     const std::string_view sch_name =
         msg_view.schema ? std::string_view(msg_view.schema->name) : std::string_view{};
-    if (IsRawFramesTopic(ch.topic, sch_name)) {
-      if (base_utc == 0U && msg_view.message.logTime > 1000000000000000000ULL) {
-        base_utc = msg_view.message.logTime;
-        framer->SetBaseTimestampUtcNs(base_utc);
-      }
-      std::vector<FramedRawChunk> chunks;
-      framer->IngestBytes(msg_view.message.data, msg_view.message.dataSize,
-                          msg_view.message.logTime, chunks);
-      for (auto& ck : chunks) {
-        if (!ck.is_control_status) {
-          impl_->batches.push_back(std::move(ck));
+    if (IsClockCorrTopic(ch.topic, sch_name)) {
+      try {
+        const std::string payload(reinterpret_cast<const char*>(msg_view.message.data),
+                                  msg_view.message.dataSize);
+        const auto j = nlohmann::json::parse(payload);
+        McapClockAnchor a{};
+        if (j.contains("slope")) a.slope = j["slope"].get<double>();
+        if (j.contains("utc_ns")) {
+          a.utc_ns = j["utc_ns"].get<std::int64_t>();
+          a.has_utc_pair = true;
+          if (j.contains("device_ns")) {
+            a.dev_ns = j["device_ns"].get<std::int64_t>();
+          } else if (j.contains("mono_ns")) {
+            a.dev_ns = j["mono_ns"].get<std::int64_t>();
+          } else if (j.contains("unwrapped_ticks")) {
+            a.dev_ns = j["unwrapped_ticks"].get<std::int64_t>() * 8LL;
+          } else {
+            a.dev_ns = static_cast<std::int64_t>(msg_view.message.logTime);
+          }
+          clock_anchors.push_back(a);
+        } else if (j.contains("offset_ns")) {
+          a.offset_ns = j["offset_ns"].get<std::int64_t>();
+          a.dev_ns = static_cast<std::int64_t>(msg_view.message.logTime);
+          clock_anchors.push_back(a);
         }
+      } catch (...) {
+      }
+      continue;
+    }
+    if (IsRawFramesTopic(ch.topic, sch_name)) {
+      PendingRawMsg pm;
+      pm.log_time_ns = msg_view.message.logTime;
+      pm.bytes.assign(msg_view.message.data,
+                      msg_view.message.data + msg_view.message.dataSize);
+      raw_msgs.push_back(std::move(pm));
+    }
+  }
+  reader.close();
+
+  if (!clock_anchors.empty()) {
+    std::sort(clock_anchors.begin(), clock_anchors.end(),
+              [](const McapClockAnchor& a, const McapClockAnchor& b) noexcept {
+                return a.dev_ns < b.dev_ns;
+              });
+    // When explicit clock anchors exist, map device/mono timestamps cleanly using anchors.
+    base_utc = 0U;
+    framer->SetBaseTimestampUtcNs(0U);
+  }
+
+  for (const auto& pm : raw_msgs) {
+    if (clock_anchors.empty() && base_utc == 0U && pm.log_time_ns > 1000000000000000000ULL) {
+      base_utc = pm.log_time_ns;
+      framer->SetBaseTimestampUtcNs(base_utc);
+    }
+    const std::uint64_t obs_ts =
+        clock_anchors.empty() ? pm.log_time_ns : ApplyClockAnchors(pm.log_time_ns, clock_anchors);
+    std::vector<FramedRawChunk> chunks;
+    framer->IngestBytes(pm.bytes.data(), pm.bytes.size(), obs_ts, chunks);
+    for (auto& ck : chunks) {
+      if (!ck.is_control_status) {
+        if (!clock_anchors.empty()) {
+          ck.timestamp_ns = (ck.host_mono_ns > 0U)
+                                ? ck.host_mono_ns
+                                : ApplyClockAnchors(ck.timestamp_ns, clock_anchors);
+        }
+        impl_->batches.push_back(std::move(ck));
       }
     }
   }
@@ -237,11 +386,15 @@ bool McapFileSource::Open(const BatchSchema& schema, std::string& error_out) {
     framer->Finish(tail);
     for (auto& ck : tail) {
       if (!ck.is_control_status) {
+        if (!clock_anchors.empty()) {
+          ck.timestamp_ns = (ck.host_mono_ns > 0U)
+                                ? ck.host_mono_ns
+                                : ApplyClockAnchors(ck.timestamp_ns, clock_anchors);
+        }
         impl_->batches.push_back(std::move(ck));
       }
     }
   }
-  reader.close();
 
   impl_->batches_emitted = 0U;
   impl_->open = true;
@@ -304,6 +457,22 @@ std::uint64_t McapFileSource::TotalBatchesRead() const noexcept {
   return impl_ ? impl_->batches_emitted : 0U;
 }
 
+std::optional<std::string> McapFileSource::EmbeddedConditionsBundleZstd() const {
+  if (!impl_) {
+    return std::nullopt;
+  }
+  impl_->EnsureMetaLoaded(mcap_path_);
+  return impl_->cond_bundle_zstd;
+}
+
+std::string McapFileSource::SourceProvenanceJson() const {
+  if (!impl_) {
+    return {};
+  }
+  impl_->EnsureMetaLoaded(mcap_path_);
+  return impl_->provenance_json;
+}
+
 struct McapFileSink::Impl {
   struct EdmColTopic {
     ColumnSpec spec{};
@@ -317,8 +486,15 @@ struct McapFileSink::Impl {
   mcap::ChannelId summary_channel_id{0};
   std::vector<EdmColTopic> edm_channels{};
   std::uint32_t seq{0};
+  std::string provenance_json{};
   bool open{false};
 };
+
+void McapFileSink::SetProvenanceJson(std::string provenance_json) {
+  if (impl_) {
+    impl_->provenance_json = std::move(provenance_json);
+  }
+}
 
 McapFileSink::McapFileSink(std::string mcap_path,
                            std::string run_id,
@@ -463,8 +639,28 @@ bool McapFileSink::Consume(const BatchFrame& frame, std::string& error_out) {
   return true;
 }
 
-bool McapFileSink::Close(std::string& /*error_out*/) {
+bool McapFileSink::Close(std::string& error_out) {
   if (impl_ && impl_->open) {
+    if (!impl_->provenance_json.empty()) {
+      mcap::Attachment att;
+      att.name = kMcapProvenanceAttachmentName;
+      att.mediaType = "application/json";
+      const auto now_ns = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count());
+      att.logTime = now_ns;
+      att.createTime = now_ns;
+      att.data = reinterpret_cast<const std::byte*>(impl_->provenance_json.data());
+      att.dataSize = impl_->provenance_json.size();
+      const auto ast = impl_->writer.write(att);
+      if (!ast.ok()) {
+        error_out = "McapFileSink failed writing provenance attachment: " + ast.message;
+        impl_->writer.close();
+        impl_->open = false;
+        return false;
+      }
+    }
     impl_->writer.close();
     impl_->open = false;
   }
@@ -602,6 +798,14 @@ bool InspectMcapFile(const std::string& mcap_path,
       }
     }
   }
+  {
+    std::string bundle;
+    if (ReadAttachmentByName(reader, kMcapConditionsAttachmentName, bundle)) {
+      out.has_conditions_bundle = true;
+      out.conditions_bundle_bytes = bundle.size();
+    }
+    (void)ReadAttachmentByName(reader, kMcapProvenanceAttachmentName, out.provenance_json);
+  }
 
   std::set<std::string> topic_set;
   auto framer = RawStreamFramerRegistry::Instance().Create("fx3_raw");
@@ -616,6 +820,9 @@ bool InspectMcapFile(const std::string& mcap_path,
     topic_set.insert(mv.channel->topic);
     const std::string_view sch_name =
         mv.schema ? std::string_view(mv.schema->name) : std::string_view{};
+    if (IsClockCorrTopic(mv.channel->topic, sch_name)) {
+      ++out.clock_corr_messages;
+    }
     if (IsRawFramesTopic(mv.channel->topic, sch_name)) {
       ++out.raw_frame_messages;
       out.raw_bytes_total += mv.message.dataSize;
@@ -632,6 +839,209 @@ bool InspectMcapFile(const std::string& mcap_path,
   }
   reader.close();
   out.topics.assign(topic_set.begin(), topic_set.end());
+  return true;
+}
+
+bool ExtractMcapConditionsBundleZstd(const std::string& mcap_path,
+                                     std::string& zstd_bytes_out,
+                                     std::string& error_out) {
+  error_out.clear();
+  zstd_bytes_out.clear();
+  mcap::McapReader reader;
+  const auto st = reader.open(mcap_path);
+  if (st.ok()) {
+    (void)reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
+    if (ReadAttachmentByName(reader, kMcapConditionsAttachmentName, zstd_bytes_out)) {
+      reader.close();
+      return !zstd_bytes_out.empty();
+    }
+    reader.close();
+  }
+  std::error_code ec;
+  const std::filesystem::path sib =
+      std::filesystem::path(mcap_path).parent_path() / "conditions.cond.db.zst";
+  if (std::filesystem::is_regular_file(sib, ec)) {
+    std::ifstream ifs(sib, std::ios::binary);
+    if (ifs.is_open()) {
+      zstd_bytes_out.assign((std::istreambuf_iterator<char>(ifs)),
+                            std::istreambuf_iterator<char>());
+      if (!zstd_bytes_out.empty()) {
+        return true;
+      }
+    }
+  }
+  error_out = "No embedded '" + std::string(kMcapConditionsAttachmentName) +
+              "' attachment or sibling conditions.cond.db.zst found for '" + mcap_path + "'";
+  return false;
+}
+
+bool PackStandaloneMcap(const std::string& in_mcap_path,
+                        const std::string& cond_db_or_zst_path,
+                        const std::string& out_mcap_path,
+                        std::string& error_out) {
+  error_out.clear();
+  std::ifstream bifs(cond_db_or_zst_path, std::ios::binary);
+  if (!bifs.is_open()) {
+    error_out = "PackStandaloneMcap: failed to open bundle '" + cond_db_or_zst_path + "'";
+    return false;
+  }
+  std::string raw_or_zst((std::istreambuf_iterator<char>(bifs)), std::istreambuf_iterator<char>());
+  if (raw_or_zst.empty()) {
+    error_out = "PackStandaloneMcap: bundle file is empty: " + cond_db_or_zst_path;
+    return false;
+  }
+
+  std::string zstd_bytes;
+  const bool is_zstd =
+      raw_or_zst.size() >= 4U &&
+      static_cast<unsigned char>(raw_or_zst[0]) == 0x28U &&
+      static_cast<unsigned char>(raw_or_zst[1]) == 0xB5U &&
+      static_cast<unsigned char>(raw_or_zst[2]) == 0x2FU &&
+      static_cast<unsigned char>(raw_or_zst[3]) == 0xFDU;
+  const bool is_sqlite =
+      raw_or_zst.size() >= 16U &&
+      std::memcmp(raw_or_zst.data(), "SQLite format 3\0", 16U) == 0;
+  if (is_zstd) {
+    zstd_bytes = std::move(raw_or_zst);
+  } else if (is_sqlite) {
+    std::unique_ptr<muon::conditions::v3::SqliteConditionsStoreV3> store;
+    if (!muon::conditions::v3::SqliteConditionsStoreV3::OpenReadOnly(
+            cond_db_or_zst_path, store, error_out)) {
+      error_out = "PackStandaloneMcap failed opening SQLite conditions DB '" +
+                  cond_db_or_zst_path + "': " + error_out;
+      return false;
+    }
+    std::vector<std::uint8_t> exported_zst;
+    if (!store->ExportZstdBundle(exported_zst, error_out)) {
+      error_out = "PackStandaloneMcap failed exporting SQLite conditions DB '" +
+                  cond_db_or_zst_path + "': " + error_out;
+      return false;
+    }
+    zstd_bytes.assign(reinterpret_cast<const char*>(exported_zst.data()), exported_zst.size());
+  } else {
+    error_out = "PackStandaloneMcap: bundle '" + cond_db_or_zst_path +
+                "' is neither Zstd-compressed nor a SQLite3 database";
+    return false;
+  }
+
+  mcap::McapReader reader;
+  const auto rst = reader.open(in_mcap_path);
+  if (!rst.ok()) {
+    error_out = "PackStandaloneMcap: failed to open '" + in_mcap_path + "': " + rst.message;
+    return false;
+  }
+  (void)reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
+
+  const std::string profile =
+      reader.header().has_value() && !reader.header()->profile.empty() ? reader.header()->profile
+                                                                       : "mcap.v1";
+  const std::filesystem::path out_p(out_mcap_path);
+  std::error_code ec;
+  if (!out_p.parent_path().empty()) {
+    std::filesystem::create_directories(out_p.parent_path(), ec);
+  }
+  const std::string tmp_path = out_mcap_path + ".tmp." + std::to_string(::getpid());
+
+  mcap::McapWriterOptions opts(profile);
+  opts.compression = mcap::Compression::Zstd;
+  opts.chunkSize = 262144U;
+  mcap::McapWriter writer;
+  const auto wst = writer.open(tmp_path, opts);
+  if (!wst.ok()) {
+    reader.close();
+    error_out = "PackStandaloneMcap: failed to open output '" + tmp_path + "': " + wst.message;
+    return false;
+  }
+
+  std::unordered_map<mcap::SchemaId, mcap::SchemaId> schema_remap;
+  for (const auto& [sid, sptr] : reader.schemas()) {
+    if (!sptr) continue;
+    mcap::Schema sc = *sptr;
+    sc.id = 0;
+    writer.addSchema(sc);
+    schema_remap[sid] = sc.id;
+  }
+
+  std::unordered_map<mcap::ChannelId, mcap::ChannelId> chan_remap;
+  for (const auto& [cid, cptr] : reader.channels()) {
+    if (!cptr) continue;
+    mcap::Channel ch = *cptr;
+    ch.id = 0;
+    const auto sit = schema_remap.find(cptr->schemaId);
+    if (sit != schema_remap.end()) {
+      ch.schemaId = sit->second;
+    }
+    writer.addChannel(ch);
+    chan_remap[cid] = ch.id;
+  }
+
+  auto view = reader.readMessages([](const mcap::Status&) {});
+  for (const auto& mv : view) {
+    mcap::Message msg = mv.message;
+    const auto cit = chan_remap.find(mv.channel->id);
+    if (cit != chan_remap.end()) {
+      msg.channelId = cit->second;
+    }
+    const auto mst = writer.write(msg);
+    if (!mst.ok()) {
+      writer.close();
+      std::filesystem::remove(tmp_path, ec);
+      reader.close();
+      error_out = "PackStandaloneMcap message write error: " + mst.message;
+      return false;
+    }
+  }
+
+  if (reader.dataSource() != nullptr) {
+    for (const auto& [mname, midx] : reader.metadataIndexes()) {
+      mcap::Record rec;
+      mcap::Metadata md;
+      if (mcap::McapReader::ReadRecord(*reader.dataSource(), midx.offset, &rec).ok() &&
+          mcap::McapReader::ParseMetadata(rec, &md).ok()) {
+        (void)writer.write(md);
+      }
+    }
+    for (const auto& [aname, aidx] : reader.attachmentIndexes()) {
+      if (aname == kMcapConditionsAttachmentName) {
+        continue;
+      }
+      mcap::Record rec;
+      mcap::Attachment att;
+      if (mcap::McapReader::ReadRecord(*reader.dataSource(), aidx.offset, &rec).ok() &&
+          mcap::McapReader::ParseAttachment(rec, &att).ok()) {
+        (void)writer.write(att);
+      }
+    }
+  }
+
+  mcap::Attachment cond_att;
+  cond_att.name = kMcapConditionsAttachmentName;
+  cond_att.mediaType = "application/zstd";
+  const auto now_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  cond_att.logTime = now_ns;
+  cond_att.createTime = now_ns;
+  cond_att.data = reinterpret_cast<const std::byte*>(zstd_bytes.data());
+  cond_att.dataSize = zstd_bytes.size();
+  const auto ast = writer.write(cond_att);
+  if (!ast.ok()) {
+    writer.close();
+    std::filesystem::remove(tmp_path, ec);
+    reader.close();
+    error_out = "PackStandaloneMcap attachment write failed: " + ast.message;
+    return false;
+  }
+
+  writer.close();
+  reader.close();
+  std::filesystem::rename(tmp_path, out_mcap_path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp_path, ec);
+    error_out = "PackStandaloneMcap failed renaming output: " + ec.message();
+    return false;
+  }
   return true;
 }
 

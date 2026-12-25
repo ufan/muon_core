@@ -12,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/pipeline/stage.hh"
 
@@ -59,7 +59,7 @@ struct TrackQualityDecision {
     const muon::edm::Track& track,
     const muon::edm::SpacePoint* const* pts,
     std::size_t n_pts,
-    const muon::conditions::DetectorGeometry* geom) noexcept;
+    const muon::conditions::v3::PlanarEffectiveGeometry* geom) noexcept;
 
 // Computes calibrated upper chi2 threshold for `ndf` degrees of freedom at tail probability `p_min`
 // (p_min = 1e-3 for full-plane tracks, 1e-2 for single-missing-plane rescue tracks).
@@ -155,7 +155,7 @@ class TrackWorkingPointEvaluator {
       const muon::edm::Track& track,
       const muon::edm::SpacePoint* const* pts,
       std::size_t n_pts,
-      const muon::conditions::DetectorGeometry* geom,
+      const muon::conditions::v3::PlanarEffectiveGeometry* geom,
       const EventOccupancyContext& ev_occ) const noexcept;
 
   [[nodiscard]] bool UpdateAndCheckRegimeGuard(std::uint64_t batch_mva_full,

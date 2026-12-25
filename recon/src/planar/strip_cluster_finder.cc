@@ -5,19 +5,21 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <unordered_map>
 
-#include "muon/conditions/cached_iov_resolver.hh"
-#include "muon/conditions/tabular_csv.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/ids.hh"
 #include "muon/edm/planar_edm.hh"
 #include "muon/pipeline/stage_registry.hh"
+#include "v3_recon_helpers.hh"
 
 namespace muon::recon {
 namespace {
@@ -35,75 +37,90 @@ std::string NormalizeColName(std::string_view sv) {
 
 bool IsBadPedQuality(std::string_view q_raw) {
   const std::string q = NormalizeColName(q_raw);
-  return !q.empty() && q != "good" && q != "ok";
+  // Empty, calibrated ("good", "ok"), and uncalibrated fallback statuses
+  // ("nominal", "uncalibrated", "fallback", "synthetic") are active, non-masked strips.
+  if (q.empty() || q == "good" || q == "ok" || q == "nominal" ||
+      q == "uncalibrated" || q == "fallback" || q == "synthetic") {
+    return false;
+  }
+  return true;
 }
 
-void CollectMaskedStripsFromPedDoc(const muon::conditions::TabularCsvDocument& doc,
-                                   const muon::conditions::ChannelMap& cmap,
-                                   std::unordered_set<std::uint32_t>& masked_out) {
-  if (doc.headers.empty()) return;
-  std::unordered_map<std::string, std::size_t> cols;
-  for (std::size_t i = 0U; i < doc.headers.size(); ++i) {
-    cols[NormalizeColName(doc.headers[i])] = i;
+void BuildMaskedStripsForSlice(
+    const muon::conditions::v3::PlanarChannelMap* cmap,
+    const muon::conditions::v3::PlanarEffectiveGeometry* eff_geom,
+    const muon::conditions::v3::PlanarPedestal* ped,
+    const muon::conditions::v3::PlanarTriggerThreshold* thr,
+    const std::unordered_set<std::uint32_t>& static_masked,
+    std::unordered_set<std::uint32_t>& masked_out) {
+  masked_out = static_masked;
+  if (cmap == nullptr) {
+    return;
   }
-  constexpr std::size_t kNpos = std::numeric_limits<std::size_t>::max();
-  auto find_c = [&](std::initializer_list<const char*> names) -> std::size_t {
-    for (const char* n : names) {
-      const auto it = cols.find(n);
-      if (it != cols.end()) return it->second;
-    }
-    return kNpos;
-  };
-  const std::size_t idx_eid = find_c({"elec_id", "elec_id32"});
-  const std::size_t idx_adm = find_c({"adm", "board"});
-  const std::size_t idx_chip = find_c({"chip", "group"});
-  const std::size_t idx_ch = find_c({"ch", "channel"});
-  const std::size_t idx_sigma = find_c({"fit_sigma", "sigma", "pedestal_sigma"});
-  const std::size_t idx_quality = find_c({"quality", "quality_flag"});
-  const std::size_t idx_masked = find_c({"masked", "mask"});
 
-  for (const auto& row : doc.rows) {
-    std::uint32_t eid = 0U;
-    if (idx_eid != kNpos && idx_eid < row.size()) {
-      std::int64_t v = -1;
-      if (!muon::conditions::ParseInt64Classic(row[idx_eid], v) || v < 0) continue;
-      eid = static_cast<std::uint32_t>(v);
-    } else if (idx_adm != kNpos && idx_chip != kNpos && idx_ch != kNpos &&
-               idx_adm < row.size() && idx_chip < row.size() && idx_ch < row.size()) {
-      std::int64_t adm = 0, chip = 0, ch = 0;
-      if (!muon::conditions::ParseInt64Classic(row[idx_adm], adm) ||
-          !muon::conditions::ParseInt64Classic(row[idx_chip], chip) ||
-          !muon::conditions::ParseInt64Classic(row[idx_ch], ch) ||
-          adm < 0 || adm > 255 || chip < 0 || chip > 255 || ch < 0 || ch > 1023) {
-        continue;
-      }
-      eid = muon::edm::MakeElecId32(static_cast<std::uint8_t>(adm),
-                                    static_cast<std::uint8_t>(chip),
-                                    static_cast<std::uint16_t>(ch));
-    } else {
-      continue;
-    }
+  std::map<std::pair<std::int32_t, char>, std::vector<std::int32_t>> connected_strips;
+  std::unordered_map<std::uint32_t, std::pair<std::int32_t, std::pair<char, std::int32_t>>> eid_map;
+  eid_map.reserve(cmap->entries.size());
 
-    bool bad = false;
-    if (idx_sigma != kNpos && idx_sigma < row.size()) {
-      double sig = 1.0;
-      if (muon::conditions::ParseDoubleClassic(row[idx_sigma], sig) && sig <= 0.0) {
-        bad = true;
+  for (const auto& e : cmap->entries) {
+    const std::uint32_t eid = muon::edm::MakeFx3ElecId(e.adm, e.chip, e.ch);
+    const char axis = (!e.view.empty())
+                          ? static_cast<char>(std::toupper(static_cast<unsigned char>(e.view[0])))
+                          : 'X';
+    if (e.connected && e.chamber >= 0 && e.channel_idx >= 0) {
+      connected_strips[{static_cast<std::int32_t>(e.chamber), axis}].push_back(e.channel_idx);
+      if (e.mux_idx == 0U || eid_map.count(eid) == 0U) {
+        eid_map[eid] = {static_cast<std::int32_t>(e.chamber), {axis, e.channel_idx}};
       }
     }
-    if (idx_quality != kNpos && idx_quality < row.size() && IsBadPedQuality(row[idx_quality])) {
-      bad = true;
-    }
-    if (idx_masked != kNpos && idx_masked < row.size()) {
-      const std::string m = NormalizeColName(row[idx_masked]);
-      if (m == "1" || m == "true" || m == "yes") {
-        bad = true;
+  }
+
+  for (const auto& [pa, strips] : connected_strips) {
+    std::uint32_t n_strips = 256U;
+    if (eff_geom != nullptr) {
+      if (const auto* ch = eff_geom->FindChamber(pa.first)) {
+        const char vbuf[2]{pa.second, '\0'};
+        if (const auto* vw = ch->FindView(std::string_view(vbuf, 1U))) {
+          if (vw->n_channels > 0U) {
+            n_strips = vw->n_channels;
+          }
+        }
       }
     }
-    if (bad) {
-      if (const auto* entry = cmap.LookupByElecId(eid);
-          entry != nullptr && entry->connected && entry->layer >= 0 && entry->strip >= 0) {
-        masked_out.insert(muon::edm::MakeDetId32(entry->layer, entry->axis, entry->strip));
+    std::vector<std::uint8_t> present(n_strips, 0U);
+    for (const std::int32_t s : strips) {
+      if (s >= 0 && static_cast<std::uint32_t>(s) < n_strips) {
+        present[static_cast<std::size_t>(s)] = 1U;
+      }
+    }
+    for (std::uint32_t s = 0U; s < n_strips; ++s) {
+      if (present[s] == 0U) {
+        masked_out.insert(
+            muon::edm::MakeDetId32(pa.first, pa.second, static_cast<std::int32_t>(s)));
+      }
+    }
+  }
+
+  if (ped != nullptr) {
+    for (const auto& pe : ped->entries) {
+      const bool bad = IsBadPedQuality(pe.status) || pe.sigma_adc <= 0.0;
+      if (!bad) continue;
+      const std::uint32_t eid = muon::edm::MakeFx3ElecId(pe.adm, pe.chip, pe.ch);
+      const auto it = eid_map.find(eid);
+      if (it != eid_map.end()) {
+        masked_out.insert(muon::edm::MakeDetId32(it->second.first, it->second.second.first,
+                                                 it->second.second.second));
+      }
+    }
+  }
+  if (thr != nullptr) {
+    for (const auto& te : thr->entries) {
+      if (!te.masked) continue;
+      const std::uint32_t eid = muon::edm::MakeFx3ElecId(te.adm, te.chip, te.ch);
+      const auto it = eid_map.find(eid);
+      if (it != eid_map.end()) {
+        masked_out.insert(muon::edm::MakeDetId32(it->second.first, it->second.second.first,
+                                                 it->second.second.second));
       }
     }
   }
@@ -166,7 +183,7 @@ StageDescriptor StripClusterFinder::Describe() const {
 }
 
 bool StripClusterFinder::Configure(const StageConfig& cfg,
-                                   const ConditionsBundle& conds,
+                                   const ConditionsBundle& /*conds*/,
                                    const BatchSchema& schema,
                                    std::string& error_out) {
   const auto desc = Describe();
@@ -175,6 +192,12 @@ bool StripClusterFinder::Configure(const StageConfig& cfg,
   if (hits_slot_ == kInvalidSlotId || out_slot_ == kInvalidSlotId) {
     return false;
   }
+
+  auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+  cmap_slot_ = reg.SlotForType(muon::conditions::v3::PlanarChannelMap::kTypeId);
+  ped_slot_ = reg.SlotForType(muon::conditions::v3::PlanarPedestal::kTypeId);
+  thr_slot_ = reg.SlotForType(muon::conditions::v3::PlanarTriggerThreshold::kTypeId);
+
   max_gap_ = static_cast<int>(std::max<std::int64_t>(0, cfg.params.GetInt("max_gap", 1)));
   gap_policy_ = cfg.params.GetString("gap_policy", "masked_only");
   if (gap_policy_ != "masked_only" && gap_policy_ != "always" && gap_policy_ != "never") {
@@ -190,66 +213,29 @@ bool StripClusterFinder::Configure(const StageConfig& cfg,
   share_valley_strip_ = cfg.params.GetBool("share_valley_strip", true);
   valley_ratio_ = cfg.params.GetDouble("valley_ratio", 0.5);
 
-  masked_strips_.clear();
-  if (conds.channel_map) {
-    // Any unmapped strip index inside [0, n_strips) on a configured plane is physically dead.
-    const auto planes = conds.channel_map->Planes();
-    for (const auto& [layer, axis] : planes) {
-      std::uint32_t n_strips = 256U;
-      if (conds.geometry) {
-        if (const auto* pg = conds.geometry->Plane(layer, axis)) {
-          n_strips = pg->n_strips;
-        }
-      }
-      std::vector<std::uint8_t> present(n_strips, 0U);
-      for (const auto& m : conds.channel_map->PlaneChannels(layer, axis)) {
-        if (m.connected && m.strip >= 0 && static_cast<std::uint32_t>(m.strip) < n_strips) {
-          present[static_cast<std::size_t>(m.strip)] = 1U;
-        }
-      }
-      for (std::uint32_t s = 0U; s < n_strips; ++s) {
-        if (present[s] == 0U) {
-          masked_strips_.insert(MakeDetId32(layer, axis, static_cast<std::int32_t>(s)));
-        }
-      }
-    }
-
-    const std::string ped_csv = cfg.params.GetString("pedestal_csv", conds.pedestal_csv_path);
-    if (!ped_csv.empty()) {
-      std::ifstream ifs(ped_csv);
-      if (ifs.is_open()) {
-        std::ostringstream oss;
-        oss << ifs.rdbuf();
-        muon::conditions::TabularCsvDocument doc;
-        std::string perr;
-        if (muon::conditions::ParseTabularCsv(oss.str(), {}, doc, perr, true)) {
-          CollectMaskedStripsFromPedDoc(doc, *conds.channel_map, masked_strips_);
-        }
-      }
-    } else if (conds.conditions_store && conds.conditions_store->IsOpen()) {
-      std::optional<muon::conditions::IovRecord> iov;
-      std::string iov_err;
-      if (conds.conditions_store->ResolveIovAt(
-              "pedestal", "default", muon::conditions::kLatestCausalQueryNs, iov, iov_err) &&
-          iov.has_value()) {
-        muon::conditions::BlobRecord blob;
-        muon::conditions::TabularCsvDocument doc;
-        if (conds.conditions_store->GetBlob(iov->blob_sha256, blob, iov_err) &&
-            muon::conditions::DecodeCanonicalCsvPayload(blob.bytes, blob.payload_format, {}, doc,
-                                                        iov_err)) {
-          CollectMaskedStripsFromPedDoc(doc, *conds.channel_map, masked_strips_);
-        }
-      }
-    }
-  }
+  static_masked_strips_.clear();
   const std::string dead_spec = cfg.params.GetString("dead_strips");
   if (!dead_spec.empty()) {
-    ParseExplicitDeadStripsSpec(dead_spec, masked_strips_);
+    ParseExplicitDeadStripsSpec(dead_spec, static_masked_strips_);
+  }
+  {
+    std::lock_guard<std::mutex> lk(cache_mu_);
+    last_cmap_ = nullptr;
+    last_geom_ = nullptr;
+    last_ped_ = nullptr;
+    last_thr_ = nullptr;
+    last_cmap_owner_.reset();
+    last_geom_owner_.reset();
+    last_ped_owner_.reset();
+    last_thr_owner_.reset();
+    cached_masked_strips_ =
+        std::make_shared<std::unordered_set<std::uint32_t>>(static_masked_strips_);
   }
   return true;
 }
 
-bool StripClusterFinder::CanBridgeGap(std::int8_t layer,
+bool StripClusterFinder::CanBridgeGap(const std::unordered_set<std::uint32_t>& masked,
+                                      std::int8_t layer,
                                       char axis,
                                       std::int16_t prev_strip,
                                       std::int16_t next_strip) const noexcept {
@@ -264,11 +250,11 @@ bool StripClusterFinder::CanBridgeGap(std::int8_t layer,
     return true;
   }
   // gap_policy_ == "masked_only": bridge ONLY if every missing interior strip is known dead/masked.
-  if (masked_strips_.empty()) {
+  if (masked.empty()) {
     return false;
   }
   for (int s = static_cast<int>(prev_strip) + 1; s < static_cast<int>(next_strip); ++s) {
-    if (masked_strips_.count(MakeDetId32(layer, axis, s)) == 0U) {
+    if (masked.count(MakeDetId32(layer, axis, s)) == 0U) {
       return false;
     }
   }
@@ -276,7 +262,7 @@ bool StripClusterFinder::CanBridgeGap(std::int8_t layer,
 }
 
 bool StripClusterFinder::Process(BatchFrame& frame,
-                                 StageExecContext& /*ctx*/,
+                                 StageExecContext& ctx,
                                  std::string& /*error_out*/) {
   const auto& hits = frame.ConstColumn<StripHit>(hits_slot_);
   auto& out = frame.MutableColumn<Cluster1D>(out_slot_);
@@ -285,6 +271,39 @@ bool StripClusterFinder::Process(BatchFrame& frame,
   if (hits.empty()) {
     return true;
   }
+
+  std::shared_ptr<const std::unordered_set<std::uint32_t>> active_masked;
+  const auto* slice = detail::ResolveSlicePtr(frame, ctx);
+  if (slice != nullptr) {
+    const auto cmap = slice->Get<muon::conditions::v3::PlanarChannelMap>(cmap_slot_);
+    const auto geom = detail::ResolveEffectiveGeometry(slice);
+    const auto ped = slice->Get<muon::conditions::v3::PlanarPedestal>(ped_slot_);
+    const auto thr = slice->Get<muon::conditions::v3::PlanarTriggerThreshold>(thr_slot_);
+    std::lock_guard<std::mutex> lk(cache_mu_);
+    if (last_cmap_ != cmap.get() || last_geom_ != geom.get() || last_ped_ != ped.get() ||
+        last_thr_ != thr.get() || last_cmap_owner_.lock() != cmap ||
+        last_geom_owner_.lock() != geom || last_ped_owner_.lock() != ped ||
+        last_thr_owner_.lock() != thr || !cached_masked_strips_) {
+      auto built = std::make_shared<std::unordered_set<std::uint32_t>>();
+      BuildMaskedStripsForSlice(cmap.get(), geom.get(), ped.get(), thr.get(),
+                                static_masked_strips_, *built);
+      last_cmap_ = cmap.get();
+      last_geom_ = geom.get();
+      last_ped_ = ped.get();
+      last_thr_ = thr.get();
+      last_cmap_owner_ = cmap;
+      last_geom_owner_ = geom;
+      last_ped_owner_ = ped;
+      last_thr_owner_ = thr;
+      cached_masked_strips_ = std::move(built);
+    }
+    active_masked = cached_masked_strips_;
+  } else {
+    std::lock_guard<std::mutex> lk(cache_mu_);
+    active_masked = cached_masked_strips_;
+  }
+  const std::unordered_set<std::uint32_t>& masked_ref =
+      active_masked ? *active_masked : static_masked_strips_;
 
   auto& scratch = tls_scratch_.local();
   auto& order = scratch.order;
@@ -418,7 +437,7 @@ bool StripClusterFinder::Process(BatchFrame& frame,
            order[end].event_key == order[pos].event_key &&
            order[end].layer == order[pos].layer &&
            order[end].axis == order[pos].axis) {
-      if (CanBridgeGap(order[pos].layer, order[pos].axis, prev_strip, order[end].strip)) {
+      if (CanBridgeGap(masked_ref, order[pos].layer, order[pos].axis, prev_strip, order[end].strip)) {
         prev_strip = order[end].strip;
         ++end;
       } else {

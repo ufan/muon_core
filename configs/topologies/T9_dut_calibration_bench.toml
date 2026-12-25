@@ -11,15 +11,20 @@ event_depot_capacity = 16
 max_inflight = 8
 metrics = "basic"
 
-[conditions]
-detector_model = "mixed"
-site_config_dir = "legacy/config/150test/fullsys"
-dut_layers = [3]
+[pipeline.tuning]
+dut_chambers = [3]
 signal_polarity = "negative"
 seed_sn = 3.0
 neighbor_sn = 2.0
 min_signal_adc = 20.0
 max_track_rmse_mm = 3.0
+
+[conditions.sources.base]
+package = "150fullsys"
+
+[conditions.defaults]
+source = "base"
+set = "LIVE_ONLINE"
 
 [[sources]]
 id = "primary"

@@ -15,6 +15,7 @@
 #include "muon/pipeline/node_metrics.hh"
 #include "muon/pipeline/stage_registry.hh"
 #include "muon/recon/track_fit_math.hh"
+#include "v3_recon_helpers.hh"
 
 namespace muon::recon {
 
@@ -44,26 +45,30 @@ bool RansacWeightedTrackFitter::Configure(const StageConfig& cfg,
   sp_slot_ = ResolveConfiguredSlot(cfg, desc, "spacepoints", schema, true, error_out);
   tracks_slot_ = ResolveConfiguredSlot(cfg, desc, "tracks", schema, true, error_out);
   std::int64_t default_min_layers = 3;
-  if (conds.geometry && conds.geometry->TrackerLayerCount() >= 2U) {
-    default_min_layers = static_cast<std::int64_t>(conds.geometry->TrackerLayerCount());
+  dut_chambers_.clear();
+  for (std::int32_t c : conds.tuning.dut_chambers) dut_chambers_.insert(c);
+  disabled_chambers_.clear();
+  for (std::int32_t c : conds.tuning.disabled_chambers) disabled_chambers_.insert(c);
+  has_explicit_min_layers_ = cfg.params.Has("min_layers");
+  has_explicit_fiducial_ = cfg.params.Has("fiducial_half_width_mm");
+
+  const auto init_geom = detail::ResolveEffectiveGeometry(conds.initial_slice.get());
+  if (init_geom) {
+    const std::size_t trk =
+        detail::CountTrackerChambers(init_geom.get(), dut_chambers_, disabled_chambers_);
+    if (trk >= 2U) {
+      default_min_layers = static_cast<std::int64_t>(trk);
+    }
   }
   min_layers_ = static_cast<std::size_t>(
       std::max<std::int64_t>(2, cfg.params.GetInt("min_layers", default_min_layers)));
   max_iterations_ = static_cast<std::size_t>(
       std::max<std::int64_t>(16, cfg.params.GetInt("max_iterations", 256)));
   inlier_threshold_mm_ = cfg.params.GetDouble("inlier_threshold_mm", 5.0);
-  max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.max_track_rmse_mm);
-  double default_fid = 215.0;
-  if (conds.geometry && conds.geometry->layer_count() > 0U) {
-    double max_dim = 0.0;
-    for (const auto& lg : conds.geometry->layers()) {
-      max_dim = std::max({max_dim, lg.size_x_mm, lg.size_y_mm});
-    }
-    if (max_dim > 0.0) {
-      default_fid = 0.5 * max_dim + 15.0;
-    }
-  }
-  geom_ = conds.geometry;
+  max_rmse_mm_ = cfg.params.GetDouble("max_rmse_mm", conds.tuning.max_track_rmse_mm);
+  mcs_momentum_prior_gev_ =
+      cfg.params.GetDouble("mcs_momentum_prior_gev", conds.tuning.mcs_momentum_prior_gev);
+  const double default_fid = detail::MaxChamberHalfApertureMm(init_geom.get());
   fiducial_half_width_mm_ = cfg.params.GetDouble("fiducial_half_width_mm", default_fid);
   allow_single_missing_plane_ = cfg.params.GetBool("allow_single_missing_plane", true);
   exclude_dut_layers_ = cfg.params.GetBool("exclude_dut_layers", true);
@@ -88,14 +93,32 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
           ? &frame.ConstColumn<EventHeader>(events_slot_)
           : nullptr;
 
+  const auto* slice = detail::ResolveSlicePtr(frame, ctx);
+  const auto eff_geom_shared = detail::ResolveEffectiveGeometry(slice);
+  const auto* eff_geom = eff_geom_shared.get();
+
+  std::size_t eff_min_layers = min_layers_;
+  if (!has_explicit_min_layers_ && eff_geom != nullptr) {
+    const std::size_t trk =
+        detail::CountTrackerChambers(eff_geom, dut_chambers_, disabled_chambers_);
+    if (trk >= 2U) {
+      eff_min_layers = trk;
+    }
+  }
+  const double eff_fid =
+      (!has_explicit_fiducial_ && eff_geom != nullptr)
+          ? detail::MaxChamberHalfApertureMm(eff_geom)
+          : fiducial_half_width_mm_;
+
   TrackFitOptions fit_opts{};
-  fit_opts.min_layers_x = min_layers_;
-  fit_opts.min_layers_y = min_layers_;
+  fit_opts.min_layers_x = eff_min_layers;
+  fit_opts.min_layers_y = eff_min_layers;
   fit_opts.allow_single_missing_plane = allow_single_missing_plane_;
   fit_opts.max_rmse_mm = max_rmse_mm_;
-  fit_opts.fiducial_half_width_mm = fiducial_half_width_mm_;
+  fit_opts.fiducial_half_width_mm = eff_fid;
   fit_opts.frame_id = kTrackFrameDetector;
-  fit_opts.geometry = geom_.get();
+  fit_opts.geometry = eff_geom;
+  fit_opts.mcs_momentum_prior_gev = mcs_momentum_prior_gev_;
 
   auto& sc = tls_scratch_.local();
   auto& pre_pts = sc.pre_pts;
@@ -131,25 +154,23 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
 
   const std::size_t n_ev = sp_tbl.EventCount();
   for (std::size_t ev_i = 0U; ev_i < n_ev; ++ev_i) {
-    const auto slice = sp_tbl.event_slice(ev_i);
-    if (slice.size < 2U) {
+    const auto sp_slice = sp_tbl.event_slice(ev_i);
+    if (sp_slice.size < 2U) {
       continue;
     }
 
     pre_pts.clear();
     anchors.clear();
-    pre_pts.reserve(slice.size);
-    anchors.reserve(slice.size);
+    pre_pts.reserve(sp_slice.size);
+    anchors.reserve(sp_slice.size);
     bool all_fast_planar = true;
 
-    const bool filter_dut = exclude_dut_layers_ && geom_ && geom_->HasDutLayers();
-    const bool filter_disabled = geom_ && geom_->HasDisabledLayers();
     std::uint32_t ev_max_plane_mult = 1U;
     std::size_t ev_n_2d_anchors = 0U;
-    for (const auto& sp : slice) {
+    for (const auto& sp : sp_slice) {
       if (sp.subdet_kind == static_cast<std::uint8_t>(SubdetKind::kPlanarStrip) &&
-          ((filter_dut && geom_->IsDutLayer(sp.layer)) ||
-           (filter_disabled && geom_->IsDisabledLayer(sp.layer)))) {
+          detail::IsChamberDisabledOrDut(sp.layer, eff_geom, dut_chambers_, disabled_chambers_,
+                                         exclude_dut_layers_)) {
         continue;
       }
       ev_max_plane_mult =
@@ -247,7 +268,7 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
     // Prioritize longest Z lever arm, then highest combined anchor charge, so high-multiplicity
     // events never drop genuine cosmic muon pairs when truncated to max_iterations_.
     if (pairs.size() > max_iterations_) {
-      std::mt19937_64 rng(seed_ ^ slice[0].event_key);
+      std::mt19937_64 rng(seed_ ^ sp_slice[0].event_key);
       std::shuffle(pairs.begin(), pairs.end(), rng);
     }
     std::stable_sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) noexcept {
@@ -265,7 +286,7 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
     }
 
     EventOccupancyContext ev_occ{};
-    ev_occ.min_layers = min_layers_;
+    ev_occ.min_layers = eff_min_layers;
     ev_occ.max_plane_mult = ev_max_plane_mult;
     ev_occ.n_2d_anchors = ev_n_2d_anchors;
 
@@ -411,11 +432,11 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
       // Gate 1: exact layer requirement & dominance pruning before 2-pass 4x4 WLS.
       const std::size_t cand_nx = popcnt64(cand_x_mask);
       const std::size_t cand_ny = popcnt64(cand_y_mask);
-      const bool full_ok = (cand_nx >= min_layers_ && cand_ny >= min_layers_);
+      const bool full_ok = (cand_nx >= eff_min_layers && cand_ny >= eff_min_layers);
       const bool miss_ok =
-          allow_single_missing_plane_ && min_layers_ >= 3U &&
-          ((cand_nx >= min_layers_ && cand_ny + 1U >= min_layers_) ||
-           (cand_ny >= min_layers_ && cand_nx + 1U >= min_layers_));
+          allow_single_missing_plane_ && eff_min_layers >= 3U &&
+          ((cand_nx >= eff_min_layers && cand_ny + 1U >= eff_min_layers) ||
+           (cand_ny >= eff_min_layers && cand_nx + 1U >= eff_min_layers));
       if (!full_ok && !miss_ok) {
         return;
       }
@@ -456,7 +477,7 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
         return;
       }
       const auto wdec = wp_eval_.EvaluateCandidate(
-          refit, consensus.data(), consensus.size(), geom_.get(), ev_occ);
+          refit, consensus.data(), consensus.size(), eff_geom, ev_occ);
       if (wdec.passes_tier2) {
         ev_has_mva_any = true;
         if (IsTrackFullPlane(wdec.base_quality_flags)) {
@@ -529,6 +550,7 @@ bool RansacWeightedTrackFitter::Process(BatchFrame& frame,
     if (!wp_eval_.FinalizeTrack(st.track, st.dec, regime_guard_ok)) {
       continue;
     }
+    st.track.exposure_epoch_idx = frame.exposure_epoch_idx();
     tracks_out.push_back(st.track);
     if (ctx.metrics != nullptr && ctx.metrics->mode() == MetricsMode::kPhysicsHist) {
       ctx.metrics->ObservePhysics("track_theta_deg", st.track.theta_deg, 0.0, 90.0, 45U);

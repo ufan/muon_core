@@ -8,6 +8,7 @@
 #include "muon/edm/flat_table.hh"
 #include "muon/pipeline/node_metrics.hh"
 #include "muon/pipeline/stage_registry.hh"
+#include "v3_recon_helpers.hh"
 
 namespace muon::recon {
 
@@ -46,12 +47,21 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
     tick_ns_ = 8.0;
   }
   max_retired_keys_ = std::max<std::size_t>(4096U, window_triggers_ * 8U);
-  geom_ = conds.geometry;
-  expected_layers_ = conds.geometry
-                         ? ((conds.geometry->HasDutLayers() || conds.geometry->HasDisabledLayers())
-                                ? conds.geometry->TrackerLayerCount()
-                                : conds.geometry->layer_count())
-                         : 3U;
+  dut_chambers_.clear();
+  for (std::int32_t c : conds.tuning.dut_chambers) dut_chambers_.insert(c);
+  disabled_chambers_.clear();
+  for (std::int32_t c : conds.tuning.disabled_chambers) disabled_chambers_.insert(c);
+  has_explicit_expected_layers_ = cfg.params.Has("expected_layers");
+  expected_layers_ = 3U;
+  if (has_explicit_expected_layers_) {
+    expected_layers_ = static_cast<std::size_t>(
+        std::max<std::int64_t>(0, cfg.params.GetInt("expected_layers", 3)));
+  } else if (const auto g = detail::ResolveEffectiveGeometry(conds.initial_slice.get())) {
+    const std::size_t trk = detail::CountTrackerChambers(g.get(), dut_chambers_, disabled_chambers_);
+    if (trk > 0U) {
+      expected_layers_ = trk;
+    }
+  }
   burst_plane_cluster_threshold_ = static_cast<std::size_t>(
       std::max<std::int64_t>(0, cfg.params.GetInt("burst_plane_cluster_threshold", 20)));
   burst_plane_strip_threshold_ = static_cast<std::size_t>(
@@ -128,6 +138,9 @@ bool TriggerEventBuilder::ProcessWindowed(const FrameLease& in_lease,
                            std::llround(static_cast<double>(c.unwrapped_ticks) * tick_ns_))
                      : 0U;
       oe.first_seen_wall_ns = is_utc_online ? wall_ns : 0U;
+      oe.batch_timestamp_ns = wall_ns;
+      oe.exposure_epoch_idx = in_lease->exposure_epoch_idx();
+      oe.slice_opaque = in_lease->conditions_slice_opaque();
       it = open_events_.emplace(c.event_key, std::move(oe)).first;
       open_order_.push_back(c.event_key);
     }
@@ -214,9 +227,21 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
   for (auto& oe : newly_ready) {
     buffered_events_.push_back(std::move(oe));
   }
-  while (buffered_events_.size() >= events_per_frame_ ||
-         (flush_partial && !buffered_events_.empty())) {
-    const std::size_t take = std::min(events_per_frame_, buffered_events_.size());
+  while (!buffered_events_.empty()) {
+    const std::uint32_t front_epoch = buffered_events_.front().exposure_epoch_idx;
+    std::size_t same_epoch_count = 0U;
+    while (same_epoch_count < buffered_events_.size() &&
+           same_epoch_count < events_per_frame_ &&
+           buffered_events_[same_epoch_count].exposure_epoch_idx == front_epoch) {
+      ++same_epoch_count;
+    }
+    const bool epoch_boundary_reached =
+        same_epoch_count < buffered_events_.size() &&
+        buffered_events_[same_epoch_count].exposure_epoch_idx != front_epoch;
+    if (!flush_partial && same_epoch_count < events_per_frame_ && !epoch_boundary_reached) {
+      break;
+    }
+    const std::size_t take = same_epoch_count;
     FrameLease out_lease = ctx.event_depot->AcquireOrGrow();
     if (!out_lease.valid()) {
       error_out = "TriggerEventBuilder failed to acquire EventDepot FrameLease";
@@ -232,8 +257,15 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
     out_lease->set_batch_id(idx);
     out_lease->set_seq_no(idx);
     out_lease->set_event_key(buffered_events_.front().event_key);
-    out_lease->set_timestamp_ns(
-        last_input_timestamp_ns_ > 0U ? last_input_timestamp_ns_ : buffered_events_.front().t0_ns);
+    out_lease->set_exposure_epoch_idx(front_epoch);
+    if (buffered_events_.front().slice_opaque) {
+      out_lease->SetConditionsSliceOpaque(buffered_events_.front().slice_opaque);
+    }
+    const std::uint64_t ts = buffered_events_.front().batch_timestamp_ns > 0U
+                                 ? buffered_events_.front().batch_timestamp_ns
+                                 : (last_input_timestamp_ns_ > 0U ? last_input_timestamp_ns_
+                                                                  : buffered_events_.front().t0_ns);
+    out_lease->set_timestamp_ns(ts);
     out_lease->set_run_id(ctx.run_id);
 
     std::size_t batch_burst_events = 0U;
@@ -297,7 +329,14 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
         status |= kEventStatusPartialWindow;
       }
 
-      const bool has_non_tracker = geom_ && (geom_->HasDutLayers() || geom_->HasDisabledLayers());
+      const auto eff_geom = detail::ResolveEffectiveGeometry(ctx.slice);
+      if (!has_explicit_expected_layers_ && eff_geom) {
+        const std::size_t trk =
+            detail::CountTrackerChambers(eff_geom.get(), dut_chambers_, disabled_chambers_);
+        if (trk > 0U) {
+          expected_layers_ = trk;
+        }
+      }
       const std::size_t eff_cl_thr =
           has_ped_fallback ? (burst_plane_cluster_threshold_ * 2U) : burst_plane_cluster_threshold_;
       const std::size_t eff_st_thr =
@@ -305,9 +344,8 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
       std::size_t saturated_planes = 0U;
       std::size_t tracker_clusters = 0U;
       for (std::size_t l = 0U; l < 16U; ++l) {
-        if (has_non_tracker &&
-            (geom_->IsDutLayer(static_cast<std::int8_t>(l)) ||
-             geom_->IsDisabledLayer(static_cast<std::int8_t>(l)))) {
+        if (detail::IsChamberDisabledOrDut(static_cast<std::int32_t>(l), eff_geom.get(),
+                                           dut_chambers_, disabled_chambers_, true)) {
           continue;
         }
         tracker_clusters += plane_clusters[l][0] + plane_clusters[l][1];

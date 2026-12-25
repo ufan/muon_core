@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "muon/pipeline/data_endpoint.hh"
@@ -34,6 +35,11 @@ class RawDatFileSource final : public muon::pipeline::IDataSource {
                                std::string& error_out) override;
   void Close() noexcept override;
   [[nodiscard]] std::uint64_t TotalBatchesRead() const noexcept override;
+  [[nodiscard]] std::string SourcePath() const override { return file_path_; }
+
+  void SetTimeManifestPath(std::string manifest_path);
+  void SetTzOffsetHours(double tz_offset_hours) noexcept;
+  void SetBaseTimestampUtcNsOverride(std::optional<std::uint64_t> base_utc_ns) noexcept;
 
   [[nodiscard]] std::uint64_t total_fx3_frames_read() const noexcept;
   [[nodiscard]] std::uint64_t total_status_frames_skipped() const noexcept;
@@ -44,6 +50,9 @@ class RawDatFileSource final : public muon::pipeline::IDataSource {
   std::size_t frames_per_batch_;
   std::string run_id_;
   std::string column_tag_;
+  std::string time_manifest_path_{};
+  double tz_offset_hours_{0.0};
+  std::optional<std::uint64_t> base_utc_override_ns_{};
   std::unique_ptr<Impl> impl_;
 };
 

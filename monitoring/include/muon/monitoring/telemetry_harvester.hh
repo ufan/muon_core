@@ -10,9 +10,9 @@
 #include <thread>
 #include <vector>
 
-#include "muon/conditions/conditions_store.hh"
 #include "muon/monitoring/dqm_analyzer.hh"
 #include "muon/monitoring/dqm_server.hh"
+#include "muon/monitoring/dqm_store.hh"
 #include "muon/monitoring/monotonic_event_signal.hh"
 
 namespace muon::monitoring {
@@ -42,7 +42,7 @@ struct SqliteDqmSinkConfig {
 // Persists batched 10 s DQM metrics, DQM alerts, and intrinsic burst intervals into IDqmStore (`dqm.db`).
 class SqliteDqmSink final : public ITelemetrySink {
  public:
-  SqliteDqmSink(muon::conditions::IDqmStore* store, SqliteDqmSinkConfig config = {});
+  SqliteDqmSink(IDqmStore* store, SqliteDqmSinkConfig config = {});
   ~SqliteDqmSink() override;
 
   void OnDqmSnapshot(const DqmStatusSnapshot& status,
@@ -60,12 +60,12 @@ class SqliteDqmSink final : public ITelemetrySink {
  private:
   void FlushMetricsLocked();
 
-  muon::conditions::IDqmStore* store_{nullptr};
+  IDqmStore* store_{nullptr};
   SqliteDqmSinkConfig config_{};
   mutable std::mutex mu_;
   std::uint64_t snapshot_ticks_{0};
   std::int64_t last_metric_ts_ns_{0};
-  std::vector<muon::conditions::DqmMetric10sRecord> pending_metrics_{};
+  std::vector<DqmMetric10sRecord> pending_metrics_{};
   std::atomic<std::uint64_t> metrics_written_{0};
   std::atomic<std::uint64_t> alerts_written_{0};
   std::atomic<std::uint64_t> regime_intervals_written_{0};

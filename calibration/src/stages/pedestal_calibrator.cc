@@ -6,6 +6,8 @@
 
 #include "muon/calibration/baseline_extractor.hh"
 #include "muon/calibration/pedestal_fitter.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
@@ -56,8 +58,13 @@ bool PedestalCalibrator::Configure(const StageConfig& cfg,
   out_slot_ = ResolveConfiguredSlot(cfg, desc, "summary", schema, true, error_out);
   output_csv_path_ = cfg.params.GetString("output_csv");
   snapshot_id_ = cfg.params.GetString("snapshot_id", "calib-run");
-  device_id_ = cfg.params.GetString("device_id", conds.detector_model);
-  cmap_ = conds.channel_map;
+  device_id_ = cfg.params.GetString("device_id", conds.run_id);
+  cmap_.reset();
+  if (conds.initial_slice) {
+    const auto slot = muon::conditions::v3::ConditionTypeRegistry::Instance().SlotForType(
+        muon::conditions::v3::PlanarChannelMap::kTypeId);
+    cmap_ = conds.initial_slice->Get<muon::conditions::v3::PlanarChannelMap>(slot);
+  }
   samples_.clear();
   total_frames_ = 0U;
   total_digis_ = 0U;
@@ -65,8 +72,21 @@ bool PedestalCalibrator::Configure(const StageConfig& cfg,
 }
 
 bool PedestalCalibrator::Accumulate(const BatchFrame& frame,
-                                      StageExecContext& /*ctx*/,
+                                      StageExecContext& ctx,
                                       std::string& /*error_out*/) {
+  if (!cmap_) {
+    const muon::conditions::v3::ConditionsSlice* slice = nullptr;
+    if (const auto& op = frame.conditions_slice_opaque()) {
+      slice = static_cast<const muon::conditions::v3::ConditionsSlice*>(op.get());
+    } else if (ctx.slice != nullptr) {
+      slice = ctx.slice;
+    }
+    if (slice != nullptr) {
+      const auto slot = muon::conditions::v3::ConditionTypeRegistry::Instance().SlotForType(
+          muon::conditions::v3::PlanarChannelMap::kTypeId);
+      cmap_ = slice->Get<muon::conditions::v3::PlanarChannelMap>(slot);
+    }
+  }
   if (!frame.SlotWritten(digis_slot_)) {
     return true;
   }
@@ -127,7 +147,7 @@ bool PedestalCalibrator::FinalizeRun(FrameLease& out_lease,
     auto res = fitter.FitChannel(ef.board, ef.group, static_cast<std::uint8_t>(ef.channel),
                                  samples_.at(eid));
     if (cmap_) {
-      const auto* entry = cmap_->LookupByElecId(eid);
+      const auto* entry = cmap_->Lookup(ef.board, ef.group, static_cast<std::uint8_t>(ef.channel));
       if (entry == nullptr || !entry->connected) {
         res.quality_flag = ChannelQualityFlag::kUnconnected;
       }

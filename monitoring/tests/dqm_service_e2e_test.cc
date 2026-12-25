@@ -14,10 +14,11 @@
 #include <thread>
 #include <vector>
 
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/conditions_store.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/provider.hh"
 #include "muon/monitoring/dqm_analyzer.hh"
 #include "muon/monitoring/dqm_server.hh"
+#include "muon/monitoring/dqm_store.hh"
 #include "muon/monitoring/telemetry_harvester.hh"
 #include "muon/preprocess/preprocess_runner.hh"
 #include "muon/preprocess/raw_chunk_source.hh"
@@ -105,7 +106,7 @@ class MockDqmServer final : public muon::monitoring::IDqmServer {
 }  // namespace
 
 int main() {
-  using namespace muon::conditions;
+  namespace v3 = muon::conditions::v3;
   using namespace muon::monitoring;
   using namespace muon::preprocess;
 
@@ -117,18 +118,25 @@ int main() {
   const auto raw_bytes = ReadFileBytes(f2_path);
   EXPECT(!raw_bytes.empty());
 
-  ChannelMap cmap;
+  v3::RegisterBuiltinConditionTypes();
   std::string err;
-  EXPECT_MSG(LoadChannelMapFromLegacySiteDir(MUON_LEGACY_SHENTIE_DIR, cmap, err), err);
+  v3::ConditionsBindingConfig bind{};
+  bind.package_dir = MUON_CORE_SHENTIE_CONDITIONS_DIR;
+  std::unique_ptr<v3::ConditionsProvider> provider;
+  EXPECT_MSG(v3::ConditionsProvider::Open(bind, provider, err), err);
+  std::shared_ptr<const v3::ConditionsSlice> slice;
+  EXPECT_MSG(provider->AcquireSlice(0, slice, err), err);
+  const auto cmap = slice->Get<v3::PlanarChannelMap>(
+      provider->ResolveSlot(v3::PlanarChannelMap::kTypeId));
+  EXPECT(cmap != nullptr);
 
   DqmAnalyzerConfig cfg_a{};
   cfg_a.instance_id = "dqm-e2e-chunk";
   cfg_a.mode = "offline";
   cfg_a.channel_map = cmap;
-  cfg_a.campaign = MakeDefaultLab3SigmaConfig();
-  cfg_a.campaign.microphonics.coherent_strip_threshold = 48;
-  cfg_a.campaign.microphonics.excavating_burst_rate_hz = 5.0;
-  cfg_a.campaign.microphonics.excavating_enter_seconds = 2;
+  cfg_a.microphonics.coherent_strip_threshold = 48;
+  cfg_a.microphonics.excavating_burst_rate_hz = 5.0;
+  cfg_a.microphonics.excavating_enter_seconds = 2;
   DqmAnalyzer analyzer_a(cfg_a);
 
   DqmAnalyzerConfig cfg_b = cfg_a;

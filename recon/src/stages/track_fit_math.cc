@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <string_view>
 
 #include "muon/edm/ids.hh"
 
@@ -53,15 +55,13 @@ void LayerBroadeningTerms(const SpacePoint& p,
   double c_drift = opts.drift_broadening_mm_per_slope;
   double s_mcs = opts.mcs_sigma_mm;
   if (opts.geometry != nullptr) {
-    if (const auto* lg = opts.geometry->Layer(p.layer)) {
-      if (lg->drift_broadening_mm_per_slope > 0.0) {
-        c_drift = lg->drift_broadening_mm_per_slope;
-      } else if (lg->drift_gap_mm > 0.0) {
-        c_drift = 0.116 * lg->drift_gap_mm;
+    if (const auto* ch = opts.geometry->FindChamber(p.layer)) {
+      if (ch->drift_broadening_mm_per_slope > 0.0) {
+        c_drift = ch->drift_broadening_mm_per_slope;
+      } else if (ch->drift_gap_mm > 0.0) {
+        c_drift = 0.116 * ch->drift_gap_mm;
       }
-      if (lg->mcs_sigma_mm >= 0.0) {
-        s_mcs = lg->mcs_sigma_mm;
-      }
+      s_mcs = EffectiveMcsSigmaMm(*ch, opts.mcs_sigma_mm, opts.mcs_momentum_prior_gev);
     }
   }
   drift_var_per_k2_out = (enable_drift && opts.include_drift_angle_broadening && is_planar)
@@ -85,10 +85,16 @@ bool CheckMissingPlaneFiducial(const SpacePoint* const* pts,
       const double px = x0 + kx * p->z_mm;
       const double py = y0 + ky * p->z_mm;
       if (!std::isfinite(px) || !std::isfinite(py)) return false;
-      double lx = px;
-      double ly = py;
-      opts.geometry->GlobalToLocalMm(p->layer, px, py, lx, ly);
-      if (!opts.geometry->WithinFiducialHitRange(p->layer, lx, ly)) {
+      if (const auto* ch = opts.geometry->FindChamber(p->layer)) {
+        double lx = px;
+        double ly = py;
+        ChamberGlobalToLocalMm(*ch, px, py, lx, ly);
+        if (!ch->apertures.fiducial.Contains(lx, ly)) {
+          return false;
+        }
+      } else if (opts.fiducial_half_width_mm > 0.0 &&
+                 (std::fabs(px) > opts.fiducial_half_width_mm ||
+                  std::fabs(py) > opts.fiducial_half_width_mm)) {
         return false;
       }
     }
@@ -876,6 +882,28 @@ void RotateCovarianceEulerDeg(const std::array<double, 3>& rot_deg,
   }
   double R[3][3]{};
   BuildRotationMatrix3x3(rot_deg, R);
+  const double r_flat[9] = {
+      R[0][0], R[0][1], R[0][2],
+      R[1][0], R[1][1], R[1][2],
+      R[2][0], R[2][1], R[2][2],
+  };
+  RotateCovarianceMatrix(r_flat, sp);
+}
+
+void ApplyMatrixAndTranslation(const double r[9],
+                               const std::array<double, 3>& origin_mm,
+                               double& x,
+                               double& y,
+                               double& z) noexcept {
+  const double nx = r[0] * x + r[1] * y + r[2] * z + origin_mm[0];
+  const double ny = r[3] * x + r[4] * y + r[5] * z + origin_mm[1];
+  const double nz = r[6] * x + r[7] * y + r[8] * z + origin_mm[2];
+  x = nx;
+  y = ny;
+  z = nz;
+}
+
+void RotateCovarianceMatrix(const double r[9], SpacePoint& sp) noexcept {
   const double S[3][3] = {
       {sp.cov_xx, sp.cov_xy, sp.cov_xz},
       {sp.cov_xy, sp.cov_yy, sp.cov_yz},
@@ -886,14 +914,14 @@ void RotateCovarianceEulerDeg(const std::array<double, 3>& rot_deg,
   for (int i = 0; i < 3; ++i) {
     for (int j = 0; j < 3; ++j) {
       for (int k = 0; k < 3; ++k) {
-        T[i][j] += R[i][k] * S[k][j];
+        T[i][j] += r[i * 3 + k] * S[k][j];
       }
     }
   }
   for (int i = 0; i < 3; ++i) {
     for (int j = 0; j < 3; ++j) {
       for (int k = 0; k < 3; ++k) {
-        Out[i][j] += T[i][k] * R[j][k];
+        Out[i][j] += T[i][k] * r[j * 3 + k];
       }
     }
   }
@@ -905,11 +933,11 @@ void RotateCovarianceEulerDeg(const std::array<double, 3>& rot_deg,
   sp.cov_zz = static_cast<float>(Out[2][2]);
 }
 
-void TransformTrackToWorldFrame(const std::array<double, 3>& rot_deg,
-                                const std::array<double, 3>& origin_mm,
-                                Track& tr,
-                                std::uint8_t target_frame_id) noexcept {
-  // Reconstruct normalized 3D unit direction vector preserving existing sign of dir_z.
+void TransformTrackWithMatrixImpl(const double R[3][3],
+                                  const std::array<double, 3>& origin_mm,
+                                  Track& tr,
+                                  std::uint8_t target_frame_id,
+                                  bool non_identity_rot) noexcept {
   double dx = static_cast<double>(tr.dir_x);
   double dy = static_cast<double>(tr.dir_y);
   double dz = static_cast<double>(tr.dir_z);
@@ -925,11 +953,17 @@ void TransformTrackToWorldFrame(const std::array<double, 3>& rot_deg,
     dz /= existing_norm;
   }
 
+  const double r_flat[9] = {
+      R[0][0], R[0][1], R[0][2],
+      R[1][0], R[1][1], R[1][2],
+      R[2][0], R[2][1], R[2][2],
+  };
   double ax = tr.x0_mm;
   double ay = tr.y0_mm;
   double az = tr.ref_z_mm;
-  ApplyEulerRotationAndTranslation(rot_deg, origin_mm, ax, ay, az);
-  RotateDirectionEulerDeg(rot_deg, dx, dy, dz);
+  ApplyMatrixAndTranslation(r_flat, origin_mm, ax, ay, az);
+  const std::array<double, 3> zero{0.0, 0.0, 0.0};
+  ApplyMatrixAndTranslation(r_flat, zero, dx, dy, dz);
 
   const double dnorm = std::sqrt(dx * dx + dy * dy + dz * dz);
   if (dnorm > 1e-12) {
@@ -941,53 +975,41 @@ void TransformTrackToWorldFrame(const std::array<double, 3>& rot_deg,
   tr.dir_y = static_cast<float>(dy);
   tr.dir_z = static_cast<float>(dz);
 
-  // Full 4*pi spherical zenith [0, 180] deg (0 = +Z zenith, 90 = horizontal, >90 = downward)
-  // and azimuth [-180, +180] deg. Identical to atan(hypot(kx, ky)) whenever dz > 0.
   tr.theta_deg = std::acos(std::clamp(dz, -1.0, 1.0)) * (180.0 / kPi);
   tr.phi_deg = std::atan2(dy, dx) * (180.0 / kPi);
 
-  // Propagate slopes & 4x4 covariance when track is not strictly horizontal (|dz| > 1e-4).
   if (std::fabs(dz) > 1e-4) {
     const double new_kx = dx / dz;
     const double new_ky = dy / dz;
-    // Project anchor to ref_z = 0 when displacement stays bounded; keep rotated az for grazing rays.
     const bool project_to_z0 = (std::fabs(az / dz) < 1.0e5);
     const double new_ref_z = project_to_z0 ? 0.0 : az;
     const double new_x0 = project_to_z0 ? (ax - new_kx * az) : ax;
     const double new_y0 = project_to_z0 ? (ay - new_ky * az) : ay;
 
-    if (rot_deg[0] != 0.0 || rot_deg[1] != 0.0 || rot_deg[2] != 0.0 || new_ref_z != tr.ref_z_mm) {
-      double R[3][3]{};
-      BuildRotationMatrix3x3(rot_deg, R);
+    if (non_identity_rot || new_ref_z != tr.ref_z_mm) {
       const double u_x = R[0][0] * tr.kx + R[0][1] * tr.ky + R[0][2];
       const double u_y = R[1][0] * tr.kx + R[1][1] * tr.ky + R[1][2];
       const double u_z = R[2][0] * tr.kx + R[2][1] * tr.ky + R[2][2];
       if (std::fabs(u_z) > 1e-4) {
         const double inv_uz = 1.0 / u_z;
         const double inv_uz2 = inv_uz * inv_uz;
-        // d(new_kx)/d(kx, ky) and d(new_ky)/d(kx, ky)
         const double dkx_dkx = (R[0][0] * u_z - u_x * R[2][0]) * inv_uz2;
         const double dkx_dky = (R[0][1] * u_z - u_x * R[2][1]) * inv_uz2;
         const double dky_dkx = (R[1][0] * u_z - u_y * R[2][0]) * inv_uz2;
         const double dky_dky = (R[1][1] * u_z - u_y * R[2][1]) * inv_uz2;
 
-        // d(ax, ay, az)/d(x0, y0)
         const double z_shift = project_to_z0 ? az : 0.0;
         double J[4][4]{};
-        // Row 0: new_x0 = ax - (project ? new_kx * az : 0)
         J[0][0] = R[0][0] - (project_to_z0 ? new_kx * R[2][0] : 0.0);
         J[0][1] = -z_shift * dkx_dkx;
         J[0][2] = R[0][1] - (project_to_z0 ? new_kx * R[2][1] : 0.0);
         J[0][3] = -z_shift * dkx_dky;
-        // Row 1: new_kx
         J[1][1] = dkx_dkx;
         J[1][3] = dkx_dky;
-        // Row 2: new_y0 = ay - (project ? new_ky * az : 0)
         J[2][0] = R[1][0] - (project_to_z0 ? new_ky * R[2][0] : 0.0);
         J[2][1] = -z_shift * dky_dkx;
         J[2][2] = R[1][1] - (project_to_z0 ? new_ky * R[2][1] : 0.0);
         J[2][3] = -z_shift * dky_dky;
-        // Row 3: new_ky
         J[3][1] = dky_dkx;
         J[3][3] = dky_dky;
 
@@ -1032,8 +1054,6 @@ void TransformTrackToWorldFrame(const std::array<double, 3>& rot_deg,
     tr.y0_mm = new_y0;
     tr.ref_z_mm = new_ref_z;
   } else {
-    // Horizontal viewing ray (dz ~ 0): preserve exact rotated anchor point & unit direction vector
-    // while clamping finite diagnostic slope fields without NaN/Inf blowup (HIGH-04).
     tr.x0_mm = ax;
     tr.y0_mm = ay;
     tr.ref_z_mm = az;
@@ -1042,6 +1062,129 @@ void TransformTrackToWorldFrame(const std::array<double, 3>& rot_deg,
     tr.ky = dy / signed_eps;
   }
   tr.frame_id = target_frame_id;
+}
+
+void TransformTrackMatrixToWorldFrame(const double r[9],
+                                      const std::array<double, 3>& origin_mm,
+                                      Track& tr,
+                                      std::uint8_t target_frame_id) noexcept {
+  const double R[3][3] = {
+      {r[0], r[1], r[2]},
+      {r[3], r[4], r[5]},
+      {r[6], r[7], r[8]},
+  };
+  const bool non_id =
+      (std::fabs(r[0] - 1.0) > 1e-12 || std::fabs(r[4] - 1.0) > 1e-12 ||
+       std::fabs(r[8] - 1.0) > 1e-12 || std::fabs(r[1]) > 1e-12 || std::fabs(r[2]) > 1e-12 ||
+       std::fabs(r[3]) > 1e-12 || std::fabs(r[5]) > 1e-12 || std::fabs(r[6]) > 1e-12 ||
+       std::fabs(r[7]) > 1e-12);
+  TransformTrackWithMatrixImpl(R, origin_mm, tr, target_frame_id, non_id);
+}
+
+void TransformTrackToWorldFrame(const std::array<double, 3>& rot_deg,
+                                const std::array<double, 3>& origin_mm,
+                                Track& tr,
+                                std::uint8_t target_frame_id) noexcept {
+  double R[3][3]{};
+  BuildRotationMatrix3x3(rot_deg, R);
+  const bool non_id = (rot_deg[0] != 0.0 || rot_deg[1] != 0.0 || rot_deg[2] != 0.0);
+  TransformTrackWithMatrixImpl(R, origin_mm, tr, target_frame_id, non_id);
+}
+
+void ChamberRotation3x3(const muon::conditions::v3::PlanarEffectiveChamber& ch,
+                         std::array<double, 9>& r_out) noexcept {
+  if (ch.dtheta_x_rad == 0.0 && ch.dtheta_y_rad == 0.0 && ch.dphi_z_rad == 0.0) {
+    r_out = {{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0}};
+    return;
+  }
+  if (ch.dtheta_x_rad == 0.0 && ch.dtheta_y_rad == 0.0) {
+    const double c = std::cos(ch.dphi_z_rad);
+    const double s = std::sin(ch.dphi_z_rad);
+    r_out = {{c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0}};
+    return;
+  }
+  // Compose R = R_z(dphi_z) * R_y(dtheta_y) * R_x(dtheta_x).
+  const double cx = std::cos(ch.dtheta_x_rad), sx = std::sin(ch.dtheta_x_rad);
+  const double cy = std::cos(ch.dtheta_y_rad), sy = std::sin(ch.dtheta_y_rad);
+  const double cz = std::cos(ch.dphi_z_rad), sz = std::sin(ch.dphi_z_rad);
+  r_out = {{
+      cz * cy,
+      cz * sy * sx - sz * cx,
+      cz * sy * cx + sz * sx,
+      sz * cy,
+      sz * sy * sx + cz * cx,
+      sz * sy * cx - cz * sx,
+      -sy,
+      cy * sx,
+      cy * cx,
+  }};
+}
+
+void ChamberGlobalToLocalMm(const muon::conditions::v3::PlanarEffectiveChamber& ch,
+                            double det_x_mm,
+                            double det_y_mm,
+                            double& local_x_mm,
+                            double& local_y_mm) noexcept {
+  std::array<double, 9> r{};
+  ChamberRotation3x3(ch, r);
+  const double dx = det_x_mm - ch.dx_mm - r[2] * ch.z_center_mm;
+  const double dy = det_y_mm - ch.dy_mm - r[5] * ch.z_center_mm;
+  const double det2 = r[0] * r[4] - r[1] * r[3];
+  if (std::fabs(det2) > 1e-12) {
+    local_x_mm = (r[4] * dx - r[1] * dy) / det2;
+    local_y_mm = (-r[3] * dx + r[0] * dy) / det2;
+  } else {
+    local_x_mm = r[0] * dx + r[3] * dy;
+    local_y_mm = r[1] * dx + r[4] * dy;
+  }
+}
+
+double ChamberPlaneMeasurementAngleRad(const muon::conditions::v3::PlanarEffectiveChamber& ch,
+                                       char axis) noexcept {
+  std::array<double, 9> r{};
+  ChamberRotation3x3(ch, r);
+  const bool is_y = (axis == 'Y' || axis == 'y');
+  if (is_y) {
+    const double nx = -r[3];
+    const double ny = r[0];
+    return (nx == 0.0 && ny == 0.0) ? (0.5 * kPi) : std::atan2(ny, nx);
+  }
+  const double nx = r[4];
+  const double ny = -r[1];
+  return (nx == 0.0 && ny == 0.0) ? 0.0 : std::atan2(ny, nx);
+}
+
+double ChamberStripToLocalMm(const muon::conditions::v3::PlanarEffectiveChamber& ch,
+                             char axis,
+                             double strip) noexcept {
+  const char up = static_cast<char>(std::toupper(static_cast<unsigned char>(axis)));
+  const char vbuf[2]{up, '\0'};
+  const auto* vw = ch.FindView(std::string_view(vbuf, 1U));
+  if (vw == nullptr) {
+    return strip;
+  }
+  const double u = vw->StripToLocalCoordMm(strip);
+  // Undo chamber alignment dphi_z_rad to obtain nominal chamber-local orientation (cos 0/180 or sin 90/270).
+  const double nom_angle_rad = vw->angle_rad - ch.dphi_z_rad;
+  if (up == 'Y') {
+    return u * std::sin(nom_angle_rad);
+  }
+  return u * std::cos(nom_angle_rad);
+}
+
+double EffectiveMcsSigmaMm(const muon::conditions::v3::PlanarEffectiveChamber& ch,
+                           double default_mcs_sigma_mm,
+                           double mcs_momentum_prior_gev) noexcept {
+  const auto* vx = ch.FindView("X");
+  double base_mcs = default_mcs_sigma_mm;
+  if (vx != nullptr && std::fabs(vx->pitch_mm - 0.4) < 0.05 && vx->n_channels == 384U &&
+      std::fabs(default_mcs_sigma_mm - 0.15) < 1e-6) {
+    base_mcs = 0.05;
+  }
+  if (ch.x_over_x0.has_value() && *ch.x_over_x0 > 0.0 && mcs_momentum_prior_gev > 0.0) {
+    return base_mcs * (3.0 / mcs_momentum_prior_gev) * std::sqrt(*ch.x_over_x0 / 0.01);
+  }
+  return base_mcs;
 }
 
 }  // namespace muon::recon

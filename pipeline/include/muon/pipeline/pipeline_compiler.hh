@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -10,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "muon/conditions/v3/exposure.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/column_schema.hh"
 #include "muon/pipeline/data_endpoint.hh"
@@ -53,6 +55,7 @@ struct PipelineConfig {
   MetricsMode metrics{MetricsMode::kBasic};
   std::vector<std::string> plugins{};
 
+  PipelineTuningConfig tuning{};
   ConditionsBundle conditions{};
   std::vector<SourceSpec> sources{};
   std::vector<StageConfig> stages{};
@@ -68,8 +71,11 @@ struct CompileOptions {
   std::optional<std::uint32_t> override_workers{};
   std::optional<MetricsMode> override_metrics{};
   std::optional<ConditionsBundle> override_conditions{};
+  std::optional<PipelineTuningConfig> override_tuning{};
+  std::optional<muon::conditions::v3::ConditionsBindingConfig> override_conditions_binding{};
   std::shared_ptr<IDataSource> resume_source{};  // Explicit source used when `from_stage` is set
   std::unordered_map<std::string, std::shared_ptr<IDataSource>> preattached_sources{};
+  bool allow_provenance_mismatch{false};
 };
 
 struct DepotStatsSnapshot {
@@ -95,6 +101,33 @@ struct DepotStatsSnapshot {
                                                     PipelineConfig& out,
                                                     std::string& error_out);
 
+struct ReprojectedExportEpoch {
+  std::uint32_t upstream_epoch_idx{0U};
+  std::int64_t min_ts_ns{0};
+  std::int64_t max_ts_ns{0};
+  std::shared_ptr<const muon::conditions::v3::ConditionsSlice> slice{};
+};
+
+void MergeConditionsReceipt(muon::conditions::v3::ConditionsReceipt& dst,
+                            const muon::conditions::v3::ConditionsReceipt& src);
+
+// Merges `next_provenance_json` (`muon.provenance.v1`) into `accum_provenance_json` across
+// multi-file exports (combining `L0_acquisition.segment_files`, merging `L1_preprocess` /
+// `L2_recon` receipts while retaining all non-duplicate `payload_sha256s`, and appending/
+// renumbering `exposure_epochs` `0..M-1`). Returns `exposure_epochs.size()` of `next`.
+std::size_t MergePipelineProvenanceV1Json(std::string& accum_provenance_json,
+                                          std::string_view next_provenance_json);
+
+[[nodiscard]] std::string BuildReprojectedEdmProvenanceV1Json(
+    std::string_view upstream_provenance_json,
+    const std::string& input_edm_path,
+    const std::shared_ptr<const muon::conditions::v3::ConditionsSlice>& first_slice,
+    const std::vector<ReprojectedExportEpoch>& export_epochs,
+    bool has_pre_iov_clamp,
+    bool use_cli_rot_override,
+    const std::array<double, 3>& cli_rot_deg,
+    bool preserve_upstream_conditions = false);
+
 class CompiledPipeline {
  public:
   CompiledPipeline();
@@ -108,6 +141,14 @@ class CompiledPipeline {
   [[nodiscard]] const std::vector<std::string>& execution_order() const noexcept;
   [[nodiscard]] const std::vector<std::string>& active_output_stages() const noexcept;
   [[nodiscard]] const ConditionsBundle& resolved_conditions() const noexcept;
+  [[nodiscard]] const muon::conditions::v3::ConditionsProvider* conditions_provider() const noexcept;
+  [[nodiscard]] muon::conditions::v3::ConditionsProvider* conditions_provider() noexcept;
+  [[nodiscard]] const muon::conditions::v3::ConditionsReceipt& conditions_receipt() const noexcept;
+  [[nodiscard]] std::shared_ptr<const muon::conditions::v3::ConditionsSlice>
+  initial_conditions_slice() const noexcept;
+  [[nodiscard]] const std::string& provenance_json() const noexcept;
+  [[nodiscard]] const std::vector<muon::conditions::v3::ExposureEpochSummary>& exposure_epochs()
+      const noexcept;
 
   [[nodiscard]] bool AttachSource(std::string_view source_id,
                                   std::shared_ptr<IDataSource> source,
@@ -125,10 +166,6 @@ class CompiledPipeline {
   [[nodiscard]] bool DisableTap(std::string_view stage_id);
 
   void SetTelemetrySink(ITelemetrySink* sink);
-
-  // Lazily opens conditions.db read-only if absent at startup, refreshes layer_tuning_profile,
-  // and notifies all stages to invalidate cached IOV windows immediately.
-  [[nodiscard]] bool ReloadConditions(std::string& error_out);
 
   // Executes the oneTBB flow::graph inside configured task_arena with deterministic EOF flush.
   [[nodiscard]] bool Run(std::string& error_out);

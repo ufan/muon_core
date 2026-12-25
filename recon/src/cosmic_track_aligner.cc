@@ -1,4 +1,5 @@
 #include "muon/recon/cosmic_track_aligner.hh"
+#include "muon/recon/track_fit_math.hh"
 
 #include <Eigen/Dense>
 
@@ -193,6 +194,10 @@ bool EvaluateAlignmentShadowCanary(CosmicAlignmentSolution& sol,
 
   p.shadow_canary_passed = pass;
   p.shadow_canary_reason = pass ? "QUALIFIED_PASS" : reason.str();
+  sol.converged = p.converged;
+  sol.shadow_canary_passed = pass;
+  sol.pinned_translation_layers = p.pinned_translation_layers;
+  sol.pinned_rotation_layers = p.pinned_rotation_layers;
   return pass;
 }
 
@@ -222,15 +227,16 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
     return sol;
   }
 
-  const bool dut_mode = (opts.geometry != nullptr && opts.geometry->HasDutLayers());
+  const bool has_v3_geom = (opts.eff_geometry != nullptr);
   std::vector<bool> is_dut(n_layers, false);
-  if (dut_mode) {
-    for (std::size_t l = 0U; l < n_layers; ++l) {
-      is_dut[l] = opts.geometry->IsDutLayer(static_cast<std::int8_t>(l));
+  for (std::int32_t dch : opts.dut_chambers) {
+    if (dch >= 0 && static_cast<std::size_t>(dch) < n_layers) {
+      is_dut[static_cast<std::size_t>(dch)] = true;
     }
   }
+  const bool dut_mode = std::any_of(is_dut.begin(), is_dut.end(), [](bool b) { return b; });
 
-  // Filter samples to each tracker layer's undistorted calib_core_box_mm (and DUT fiducial_box_mm)
+  // Filter samples to each tracker layer's undistorted calib_core box (and DUT fiducial box)
   // when geometry is provided, avoiding drift-frame E-field inward pull at chamber edges.
   std::vector<const AlignmentTrackSample*> active_samples;
   active_samples.reserve(samples.size());
@@ -238,16 +244,19 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
   std::vector<std::size_t> z_cnt_init(n_layers, 0U);
   for (const auto& s : samples) {
     bool in_core = true;
-    if (opts.geometry != nullptr && opts.restrict_to_calib_core) {
+    if (opts.restrict_to_calib_core && has_v3_geom) {
       for (std::size_t k = 0U; k < s.layers.size(); ++k) {
         const int l = s.layers[k];
         if (l < 0 || static_cast<std::size_t>(l) >= n_layers) continue;
         double lx = s.x_mm[k];
         double ly = s.y_mm[k];
-        opts.geometry->GlobalToLocalMm(static_cast<std::int8_t>(l), s.x_mm[k], s.y_mm[k], lx, ly);
-        const bool ok_box = is_dut[static_cast<std::size_t>(l)]
-                                ? opts.geometry->WithinFiducialHitRange(static_cast<std::int8_t>(l), lx, ly)
-                                : opts.geometry->WithinCalibCoreBox(static_cast<std::int8_t>(l), lx, ly);
+        bool ok_box = true;
+        if (const auto* ch = opts.eff_geometry->FindChamber(l)) {
+          ChamberGlobalToLocalMm(*ch, s.x_mm[k], s.y_mm[k], lx, ly);
+          ok_box = is_dut[static_cast<std::size_t>(l)]
+                       ? ch->apertures.fiducial.Contains(lx, ly)
+                       : ch->apertures.calib_core.Contains(lx, ly);
+        }
         if (!ok_box) {
           in_core = false;
           break;
@@ -276,8 +285,8 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
   for (std::size_t l = 0U; l < n_layers; ++l) {
     if (z_cnt_init[l] > 0U) {
       layer_z_est[l] = z_sum_init[l] / static_cast<double>(z_cnt_init[l]);
-    } else if (opts.geometry != nullptr && opts.geometry->Layer(static_cast<std::int8_t>(l))) {
-      layer_z_est[l] = opts.geometry->Layer(static_cast<std::int8_t>(l))->z_mm;
+    } else if (has_v3_geom && opts.eff_geometry->FindChamber(static_cast<std::int32_t>(l))) {
+      layer_z_est[l] = opts.eff_geometry->FindChamber(static_cast<std::int32_t>(l))->z_center_mm;
     } else {
       have_all_z = false;
     }
@@ -720,6 +729,7 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
     }
   }
 
+  sol.alignment.chambers.resize(n_layers);
   for (std::size_t l = 0U; l < n_layers; ++l) {
     pay.layers[l].dx_mm = dx[l];
     pay.layers[l].dy_mm = dy[l];
@@ -727,6 +737,16 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
     pay.layers[l].dphi_rad = dphi[l];
     pay.layers[l].mean_res_x_after_mm = mean_rx_after[l];
     pay.layers[l].mean_res_y_after_mm = mean_ry_after[l];
+
+    auto& vc = sol.alignment.chambers[l];
+    vc.chamber_id = static_cast<std::int32_t>(l);
+    vc.dx_mm = dx[l];
+    vc.dy_mm = dy[l];
+    vc.dz_mm = dz[l];
+    vc.dphi_z_rad = dphi[l];
+    vc.sigma_dx_mm = pay.layers[l].sigma_dx_mm;
+    vc.sigma_dy_mm = pay.layers[l].sigma_dy_mm;
+    vc.sigma_dphi_z_rad = pay.layers[l].sigma_dphi_rad;
   }
 
   if (!dut_mode && layer_z_cnt[pin_a] > 0U && layer_z_cnt[pin_b] > 0U) {
@@ -739,6 +759,9 @@ CosmicAlignmentSolution SolveCosmicLayerAlignment(
   }
 
   sol.ok = (pay.tracks_used >= 6U);
+  sol.converged = pay.converged;
+  sol.pinned_translation_layers = pay.pinned_translation_layers;
+  sol.pinned_rotation_layers = pay.pinned_rotation_layers;
   (void)EvaluateAlignmentShadowCanary(sol, canary_cfg);
   return sol;
 }

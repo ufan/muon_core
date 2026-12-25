@@ -8,14 +8,19 @@ event_depot_capacity = 16
 max_inflight = 8
 metrics = "basic"
 
-[conditions]
-detector_model = "nankeda"
-site_config_dir = "legacy/config/nankeda"
+[pipeline.tuning]
 signal_polarity = "negative"
 seed_sn = 3.0
 neighbor_sn = 2.0
 min_signal_adc = 20.0
 max_track_rmse_mm = 3.0
+
+[conditions.sources.base]
+package = "nankeda"
+
+[conditions.defaults]
+source = "base"
+set = "LIVE_ONLINE"
 
 [[sources]]
 id = "primary"

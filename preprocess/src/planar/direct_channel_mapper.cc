@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <sstream>
 
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/ids.hh"
 #include "muon/pipeline/stage_registry.hh"
@@ -11,28 +12,27 @@ namespace muon::preprocess {
 
 using namespace muon::edm;
 using namespace muon::pipeline;
+using namespace muon::conditions::v3;
 
 StripHit MakeMappedStripHit(const CalibDigi& digi,
-                            const muon::conditions::ChannelMappingEntry& entry,
-                            const muon::conditions::DetectorGeometry* geom,
+                            const detail::MappedChannelEntry& entry,
+                            const PlanarEffectiveGeometry* eff_geom,
                             bool is_mux_resolved) {
   StripHit h;
   h.event_key = digi.event_key;
   h.unwrapped_ticks = digi.unwrapped_ticks;
   h.trigger_id = digi.trigger_id;
-  h.det_id32 = MakeDetId32(entry.layer, entry.axis, entry.strip, SubdetKind::kPlanarStrip);
+  h.det_id32 = MakeDetId32(static_cast<int>(entry.chamber_id), entry.axis, entry.strip,
+                           SubdetKind::kPlanarStrip);
   h.elec_id32 =
       (digi.elec_id32 != 0U) ? digi.elec_id32 : MakeFx3ElecId(digi.adm, digi.chip, digi.ch);
   h.charge_fc = digi.charge_fc;
   h.signal_adc = digi.signal_adc;
   h.sn_ratio = digi.sn_ratio;
-  h.strip_pos_mm =
-      (geom != nullptr)
-          ? static_cast<float>(geom->StripToLocalMm(entry.layer, entry.axis,
-                                                    static_cast<double>(entry.strip)))
-          : static_cast<float>(entry.strip);
-  h.strip = entry.strip;
-  h.layer = entry.layer;
+  h.strip_pos_mm = static_cast<float>(
+      detail::StripToLocalPosMm(eff_geom, entry.chamber_id, entry.axis, entry.strip));
+  h.strip = static_cast<std::int16_t>(entry.strip);
+  h.layer = static_cast<std::int8_t>(entry.chamber_id);
   h.axis = entry.axis;
   h.adm = digi.adm;
   h.chip = digi.chip;
@@ -63,7 +63,7 @@ StageDescriptor DirectChannelMapper::Describe() const {
       "DirectChannelMapper",
       NodeKind::kParallelTransform,
       StageConcurrency::kParallel,
-      "Maps CalibDigi (elec_id) -> StripHit using ChannelMap & DetectorGeometry",
+      "Maps CalibDigi (elec_id) -> StripHit using v3 PlanarChannelMap & PlanarEffectiveGeometry",
       {
           {"digis", "digis.zs", CalibDigi::kTypeName, true, false},
           {"hits", "hits.strip", StripHit::kTypeName, true, true},
@@ -72,7 +72,7 @@ StageDescriptor DirectChannelMapper::Describe() const {
 }
 
 bool DirectChannelMapper::Configure(const StageConfig& cfg,
-                                    const ConditionsBundle& conds,
+                                    const ConditionsBundle& /*conds*/,
                                     const BatchSchema& schema,
                                     std::string& error_out) {
   const auto desc = Describe();
@@ -81,19 +81,26 @@ bool DirectChannelMapper::Configure(const StageConfig& cfg,
   if (in_slot_ == kInvalidSlotId || out_slot_ == kInvalidSlotId) {
     return false;
   }
-  cmap_ = conds.channel_map;
-  if (!cmap_) {
-    error_out = "DirectChannelMapper requires ConditionsBundle::channel_map";
-    return false;
-  }
-  geom_ = conds.geometry;
+  cmap_slot_ = ConditionTypeRegistry::Instance().SlotForType(PlanarChannelMap::kTypeId);
   chip_filter_ = ParseChipFilterCsv(cfg.params.GetString("adm_chips"));
   return true;
 }
 
 bool DirectChannelMapper::Process(BatchFrame& frame,
-                                  StageExecContext& /*ctx*/,
-                                  std::string& /*error_out*/) {
+                                  StageExecContext& ctx,
+                                  std::string& error_out) {
+  const auto* slice = detail::ResolveSlicePtr(frame, ctx);
+  if (slice == nullptr) {
+    error_out = "DirectChannelMapper missing ConditionsSlice (kFailFastProduction)";
+    return false;
+  }
+  const auto cmap = cmap_cache_.Get(slice->Get<PlanarChannelMap>(cmap_slot_));
+  if (!cmap) {
+    error_out = "DirectChannelMapper missing PlanarChannelMap in ConditionsSlice";
+    return false;
+  }
+  const auto eff_geom = slice->GetDerived<PlanarEffectiveGeometry>();
+
   const auto& in = frame.ConstColumn<CalibDigi>(in_slot_);
   auto& out = frame.MutableColumn<StripHit>(out_slot_);
   out.clear_keep_capacity();
@@ -105,11 +112,11 @@ bool DirectChannelMapper::Process(BatchFrame& frame,
     }
     const std::uint32_t eid =
         (d.elec_id32 != 0U) ? d.elec_id32 : MakeFx3ElecId(d.adm, d.chip, d.ch);
-    const auto* entry = cmap_->LookupByElecId(eid);
-    if (entry == nullptr || !entry->connected || entry->layer < 0 || entry->strip < 0) {
+    const auto* entry = cmap->LookupByElecId(eid);
+    if (entry == nullptr || !entry->connected || entry->chamber_id < 0 || entry->strip < 0) {
       continue;
     }
-    out.push_back(MakeMappedStripHit(d, *entry, geom_.get(), false));
+    out.push_back(MakeMappedStripHit(d, *entry, eff_geom.get(), false));
   }
   return true;
 }

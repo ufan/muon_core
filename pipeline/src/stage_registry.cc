@@ -6,6 +6,9 @@
 #include <mutex>
 #include <string>
 
+#include "muon/conditions/v3/exposure.hh"
+#include "muon/conditions/v3/registry.hh"
+
 namespace muon::pipeline {
 
 bool StageParamMap::Has(std::string_view key) const {
@@ -225,10 +228,38 @@ bool StageRegistry::LoadPlugin(const std::string& so_path, std::string& error_ou
         reg_fn(this);
       },
       diag);
-  if (!ok) {
-    error_out = diag.message;
+  if (ok) {
+    return true;
   }
-  return ok;
+  if (diag.code == "PLUGIN_KIND_MISMATCH") {
+    std::string cond_err;
+    if (muon::conditions::v3::ConditionTypeRegistry::Instance().LoadPlugin(so_path, cond_err)) {
+      return true;
+    }
+    muon::component::Diagnostic acc_diag{};
+    using RegisterAccFn = void (*)(muon::conditions::v3::AcceptanceModelRegistry*);
+    if (muon::conditions::v3::AcceptanceModelRegistry::Instance().ComponentRegistry().LoadPlugin(
+            so_path,
+            "MuonRegisterAcceptanceModels",
+            /*allow_legacy_without_info=*/false,
+            [](void* sym) {
+              auto fn = reinterpret_cast<RegisterAccFn>(sym);
+              fn(&muon::conditions::v3::AcceptanceModelRegistry::Instance());
+            },
+            acc_diag)) {
+      return true;
+    }
+    if (!cond_err.empty() && acc_diag.code == "PLUGIN_KIND_MISMATCH") {
+      error_out = cond_err;
+      return false;
+    }
+    if (!acc_diag.message.empty() && acc_diag.code != "PLUGIN_KIND_MISMATCH") {
+      error_out = acc_diag.message;
+      return false;
+    }
+  }
+  error_out = diag.message;
+  return false;
 }
 
 }  // namespace muon::pipeline

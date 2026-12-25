@@ -1,12 +1,16 @@
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/provider.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
@@ -21,6 +25,30 @@ using namespace muon::edm;
 using namespace muon::pipeline;
 
 constexpr double kPi = 3.14159265358979323846;
+
+double ChamberStripToLocalMm(const muon::conditions::v3::PlanarEffectiveChamber& ch,
+                             char axis,
+                             double strip) noexcept {
+  const char view_buf[2] = {(axis == 'Y') ? 'Y' : 'X', '\0'};
+  const auto* v = ch.FindView(view_buf);
+  if (v == nullptr) return (strip + 0.5) * 1.6 - 204.8;
+  const double coord = v->StripToLocalCoordMm(strip);
+  return coord * ((axis == 'Y') ? v->sin_alpha : v->cos_alpha);
+}
+
+const muon::conditions::v3::PlanarEffectiveGeometry* ResolveEffGeom(
+    const BatchFrame& frame,
+    const StageExecContext& ctx) noexcept {
+  const muon::conditions::v3::ConditionsSlice* slice = nullptr;
+  if (const auto& op = frame.conditions_slice_opaque()) {
+    slice = static_cast<const muon::conditions::v3::ConditionsSlice*>(op.get());
+  } else if (ctx.slice != nullptr) {
+    slice = ctx.slice;
+  } else if (ctx.conditions != nullptr && ctx.conditions->initial_slice) {
+    slice = ctx.conditions->initial_slice.get();
+  }
+  return slice ? slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>().get() : nullptr;
+}
 
 double ComputeContinuousSigmaMm(double pitch_mm, std::uint16_t strip_count, float max_sn) noexcept {
   const double p = std::max(0.05, pitch_mm);
@@ -66,13 +94,12 @@ class MathiesonPeakClusterFinder final : public IStage {
   }
 
   bool Configure(const StageConfig& cfg,
-                 const ConditionsBundle& conds,
+                 const ConditionsBundle& /*conds*/,
                  const BatchSchema& schema,
                  std::string& error_out) override {
     const auto desc = Describe();
     hits_slot_ = ResolveConfiguredSlot(cfg, desc, "hits", schema, true, error_out);
     out_slot_ = ResolveConfiguredSlot(cfg, desc, "clusters", schema, true, error_out);
-    geom_ = conds.geometry;
     max_gap_ = static_cast<int>(std::max<std::int64_t>(0, cfg.params.GetInt("max_gap", 0)));
     require_seed_ = cfg.params.GetBool("require_seed", true);
     min_cluster_charge_ = static_cast<float>(cfg.params.GetDouble("min_cluster_charge_fc", 0.0));
@@ -87,8 +114,9 @@ class MathiesonPeakClusterFinder final : public IStage {
   }
 
   bool Process(BatchFrame& frame,
-               StageExecContext& /*ctx*/,
+               StageExecContext& ctx,
                std::string& /*error_out*/) override {
+    const auto* eff_geom = ResolveEffGeom(frame, ctx);
     const auto& hits = frame.ConstColumn<StripHit>(hits_slot_);
     auto& out = frame.MutableColumn<Cluster1D>(out_slot_);
     out.clear_keep_capacity();
@@ -146,12 +174,15 @@ class MathiesonPeakClusterFinder final : public IStage {
     auto mathieson_strip_prob = [&](std::int8_t layer, char axis, double s_center, double mu) noexcept -> double {
       double pitch_mm = 1.6;
       double gap_mm = 5.0;
-      if (geom_) {
-        if (const auto* pg = geom_->Plane(layer, axis)) {
-          if (pg->width_mm > 0.05) pitch_mm = pg->width_mm;
-        }
-        if (const auto* lg = geom_->Layer(layer)) {
-          if (lg->drift_gap_mm > 0.5) gap_mm = lg->drift_gap_mm;
+      if (eff_geom != nullptr) {
+        if (const auto* ch = eff_geom->FindChamber(layer)) {
+          const char vbuf[2]{
+              static_cast<char>(std::toupper(static_cast<unsigned char>(axis))), '\0'};
+          if (const auto* vw = ch->FindView(std::string_view(vbuf, 1U));
+              vw != nullptr && vw->pitch_mm > 0.05) {
+            pitch_mm = vw->pitch_mm;
+          }
+          if (ch->drift_gap_mm > 0.5) gap_mm = ch->drift_gap_mm;
         }
       }
       const double k2 = std::clamp(
@@ -373,7 +404,6 @@ class MathiesonPeakClusterFinder final : public IStage {
   int em_iterations_{8};
   double mathieson_k2_{0.88};
   double valley_ratio_{0.65};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
 };
 
 // 2. BelauEtaCentroidFitter (Belau et al., NIM 214 (1983) 253):
@@ -395,59 +425,40 @@ class BelauEtaCentroidFitter final : public IStage {
     };
   }
 
+  static std::array<double, 101> MakeEtaLut(double sigma_s) {
+    std::array<double, 101> lut{};
+    const double inv_sqrt2_sig = 1.0 / (std::sqrt(2.0) * std::clamp(sigma_s, 0.08, 1.5));
+    for (std::size_t i = 0U; i <= 100U; ++i) {
+      const double u = static_cast<double>(i) * 0.01;
+      const double ql =
+          0.5 * (std::erf((0.5 - u) * inv_sqrt2_sig) - std::erf((-0.5 - u) * inv_sqrt2_sig));
+      const double qr =
+          0.5 * (std::erf((1.5 - u) * inv_sqrt2_sig) - std::erf((0.5 - u) * inv_sqrt2_sig));
+      lut[i] = (ql + qr > 1e-12) ? (qr / (ql + qr)) : u;
+    }
+    return lut;
+  }
+
   bool Configure(const StageConfig& cfg,
-                 const ConditionsBundle& conds,
+                 const ConditionsBundle& /*conds*/,
                  const BatchSchema& schema,
                  std::string& error_out) override {
     const auto desc = Describe();
     hits_slot_ = ResolveConfiguredSlot(cfg, desc, "hits", schema, false, error_out);
     in_slot_ = ResolveConfiguredSlot(cfg, desc, "clusters_in", schema, true, error_out);
     out_slot_ = ResolveConfiguredSlot(cfg, desc, "clusters", schema, true, error_out);
-    geom_ = conds.geometry;
     diffusion_sigma_mm_ =
         std::clamp(cfg.params.GetDouble("diffusion_sigma_mm", 0.42), 0.08, 2.0);
     diffusion_sigma_strips_ =
         std::clamp(cfg.params.GetDouble("diffusion_sigma_strips", 0.28), 0.08, 1.5);
     has_explicit_sigma_strips_ = cfg.params.Has("diffusion_sigma_strips");
-    layer_sigma_scales_.fill(1.0);
-    if (conds.layer_tuning) {
-      for (const auto& lt : conds.layer_tuning->layers) {
-        if (lt.layer >= 0 && static_cast<std::size_t>(lt.layer) < layer_sigma_scales_.size() &&
-            lt.pos_sigma_scale > 0.0) {
-          layer_sigma_scales_[static_cast<std::size_t>(lt.layer)] = lt.pos_sigma_scale;
-        }
-      }
-    }
-    auto make_eta_lut = [](double sigma_s) -> std::array<double, 101> {
-      std::array<double, 101> lut{};
-      const double inv_sqrt2_sig = 1.0 / (std::sqrt(2.0) * std::clamp(sigma_s, 0.08, 1.5));
-      for (std::size_t i = 0U; i <= 100U; ++i) {
-        const double u = static_cast<double>(i) * 0.01;
-        const double ql =
-            0.5 * (std::erf((0.5 - u) * inv_sqrt2_sig) - std::erf((-0.5 - u) * inv_sqrt2_sig));
-        const double qr =
-            0.5 * (std::erf((1.5 - u) * inv_sqrt2_sig) - std::erf((0.5 - u) * inv_sqrt2_sig));
-        lut[i] = (ql + qr > 1e-12) ? (qr / (ql + qr)) : u;
-      }
-      return lut;
-    };
-    default_lut_ = make_eta_lut(diffusion_sigma_strips_);
-    layer_x_luts_.fill(default_lut_);
-    layer_y_luts_.fill(default_lut_);
-    layer_lut_valid_.fill(false);
-    if (!has_explicit_sigma_strips_ && geom_) {
-      for (const auto& lg : geom_->layers()) {
-        if (lg.layer >= 0 && static_cast<std::size_t>(lg.layer) < 16U) {
-          const std::size_t idx = static_cast<std::size_t>(lg.layer);
-          const double gap_scale =
-              (lg.drift_gap_mm > 0.5) ? std::sqrt(lg.drift_gap_mm / 5.0) : 1.0;
-          const double px = (lg.x_plane.width_mm > 0.05) ? lg.x_plane.width_mm : 1.6;
-          const double py = (lg.y_plane.width_mm > 0.05) ? lg.y_plane.width_mm : px;
-          layer_x_luts_[idx] = make_eta_lut((diffusion_sigma_mm_ * gap_scale) / px);
-          layer_y_luts_[idx] = make_eta_lut((diffusion_sigma_mm_ * gap_scale) / py);
-          layer_lut_valid_[idx] = true;
-        }
-      }
+    default_lut_ = MakeEtaLut(diffusion_sigma_strips_);
+    {
+      std::lock_guard<std::mutex> lk(lut_mu_);
+      cached_geom_ = nullptr;
+      layer_x_luts_.fill(default_lut_);
+      layer_y_luts_.fill(default_lut_);
+      layer_lut_valid_.fill(false);
     }
     return in_slot_ != kInvalidSlotId && out_slot_ != kInvalidSlotId;
   }
@@ -455,6 +466,37 @@ class BelauEtaCentroidFitter final : public IStage {
   bool Process(BatchFrame& frame,
                StageExecContext& ctx,
                std::string& /*error_out*/) override {
+    const auto* eff_geom = ResolveEffGeom(frame, ctx);
+    std::array<std::array<double, 101>, 16> local_x_luts{};
+    std::array<std::array<double, 101>, 16> local_y_luts{};
+    std::array<bool, 16> local_lut_valid{};
+    {
+      std::lock_guard<std::mutex> lk(lut_mu_);
+      if (!has_explicit_sigma_strips_ && eff_geom != nullptr && eff_geom != cached_geom_) {
+        cached_geom_ = eff_geom;
+        layer_x_luts_.fill(default_lut_);
+        layer_y_luts_.fill(default_lut_);
+        layer_lut_valid_.fill(false);
+        for (const auto& ch : eff_geom->chambers) {
+          if (ch.chamber_id >= 0 && static_cast<std::size_t>(ch.chamber_id) < 16U) {
+            const std::size_t idx = static_cast<std::size_t>(ch.chamber_id);
+            const double gap_scale =
+                (ch.drift_gap_mm > 0.5) ? std::sqrt(ch.drift_gap_mm / 5.0) : 1.0;
+            const auto* vx = ch.FindView("X");
+            const auto* vy = ch.FindView("Y");
+            const double px = (vx != nullptr && vx->pitch_mm > 0.05) ? vx->pitch_mm : 1.6;
+            const double py = (vy != nullptr && vy->pitch_mm > 0.05) ? vy->pitch_mm : px;
+            layer_x_luts_[idx] = MakeEtaLut((diffusion_sigma_mm_ * gap_scale) / px);
+            layer_y_luts_[idx] = MakeEtaLut((diffusion_sigma_mm_ * gap_scale) / py);
+            layer_lut_valid_[idx] = true;
+          }
+        }
+      }
+      local_x_luts = layer_x_luts_;
+      local_y_luts = layer_y_luts_;
+      local_lut_valid = layer_lut_valid_;
+    }
+
     const auto& in = frame.ConstColumn<Cluster1D>(in_slot_);
     auto& out = frame.MutableColumn<Cluster1D>(out_slot_);
     out.clear_keep_capacity();
@@ -470,10 +512,10 @@ class BelauEtaCentroidFitter final : public IStage {
     auto invert_eta = [&](std::int8_t layer, char axis, double eta) noexcept -> double {
       const bool valid =
           (layer >= 0 && static_cast<std::size_t>(layer) < 16U &&
-           layer_lut_valid_[static_cast<std::size_t>(layer)]);
+           local_lut_valid[static_cast<std::size_t>(layer)]);
       const auto& eta_lut =
-          valid ? ((axis == 'Y' || axis == 'y') ? layer_y_luts_[static_cast<std::size_t>(layer)]
-                                                : layer_x_luts_[static_cast<std::size_t>(layer)])
+          valid ? ((axis == 'Y' || axis == 'y') ? local_y_luts[static_cast<std::size_t>(layer)]
+                                                : local_x_luts[static_cast<std::size_t>(layer)])
                 : default_lut_;
       if (eta <= eta_lut.front()) return 0.0;
       if (eta >= eta_lut.back()) return 1.0;
@@ -528,19 +570,23 @@ class BelauEtaCentroidFitter final : public IStage {
       }
 
       double pitch_mm = 1.6;
-      if (geom_) {
-        c.pos_local_mm = static_cast<float>(
-            geom_->StripToLocalMm(c.layer, c.axis, static_cast<double>(c.centroid_strip)));
-        if (const auto* pg = geom_->Plane(c.layer, c.axis)) {
-          pitch_mm = std::max(0.05, pg->width_mm);
+      double sig_scale = 1.0;
+      if (eff_geom != nullptr) {
+        if (const auto* ch = eff_geom->FindChamber(c.layer)) {
+          c.pos_local_mm = static_cast<float>(
+              ChamberStripToLocalMm(*ch, c.axis, static_cast<double>(c.centroid_strip)));
+          const char vbuf[2]{
+              static_cast<char>(std::toupper(static_cast<unsigned char>(c.axis))), '\0'};
+          if (const auto* vw = ch->FindView(std::string_view(vbuf, 1U))) {
+            pitch_mm = std::max(0.05, vw->pitch_mm);
+          }
+          if (ch->pos_sigma_scale > 0.0) sig_scale = ch->pos_sigma_scale;
+        } else {
+          c.pos_local_mm = c.centroid_strip;
         }
       } else {
         c.pos_local_mm = c.centroid_strip;
       }
-      const double sig_scale =
-          (c.layer >= 0 && static_cast<std::size_t>(c.layer) < layer_sigma_scales_.size())
-              ? layer_sigma_scales_[static_cast<std::size_t>(c.layer)]
-              : 1.0;
       c.pos_sigma_mm = static_cast<float>(
           sig_scale * ComputeContinuousSigmaMm(pitch_mm, c.strip_count, c.max_sn));
       out.push_back(c);
@@ -556,12 +602,12 @@ class BelauEtaCentroidFitter final : public IStage {
   SlotId hits_slot_{kInvalidSlotId};
   SlotId in_slot_{kInvalidSlotId};
   SlotId out_slot_{kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
   double diffusion_sigma_mm_{0.42};
   double diffusion_sigma_strips_{0.28};
   bool has_explicit_sigma_strips_{false};
-  std::array<double, 16> layer_sigma_scales_{};
   std::array<double, 101> default_lut_{};
+  mutable std::mutex lut_mu_{};
+  const muon::conditions::v3::PlanarEffectiveGeometry* cached_geom_{nullptr};
   std::array<std::array<double, 101>, 16> layer_x_luts_{};
   std::array<std::array<double, 101>, 16> layer_y_luts_{};
   std::array<bool, 16> layer_lut_valid_{};
@@ -587,29 +633,20 @@ class GaussianParabolaCentroidFitter final : public IStage {
   }
 
   bool Configure(const StageConfig& cfg,
-                 const ConditionsBundle& conds,
+                 const ConditionsBundle& /*conds*/,
                  const BatchSchema& schema,
                  std::string& error_out) override {
     const auto desc = Describe();
     hits_slot_ = ResolveConfiguredSlot(cfg, desc, "hits", schema, false, error_out);
     in_slot_ = ResolveConfiguredSlot(cfg, desc, "clusters_in", schema, true, error_out);
     out_slot_ = ResolveConfiguredSlot(cfg, desc, "clusters", schema, true, error_out);
-    geom_ = conds.geometry;
-    layer_sigma_scales_.fill(1.0);
-    if (conds.layer_tuning) {
-      for (const auto& lt : conds.layer_tuning->layers) {
-        if (lt.layer >= 0 && static_cast<std::size_t>(lt.layer) < layer_sigma_scales_.size() &&
-            lt.pos_sigma_scale > 0.0) {
-          layer_sigma_scales_[static_cast<std::size_t>(lt.layer)] = lt.pos_sigma_scale;
-        }
-      }
-    }
     return in_slot_ != kInvalidSlotId && out_slot_ != kInvalidSlotId;
   }
 
   bool Process(BatchFrame& frame,
-               StageExecContext& /*ctx*/,
+               StageExecContext& ctx,
                std::string& /*error_out*/) override {
+    const auto* eff_geom = ResolveEffGeom(frame, ctx);
     const auto& in = frame.ConstColumn<Cluster1D>(in_slot_);
     auto& out = frame.MutableColumn<Cluster1D>(out_slot_);
     out.clear_keep_capacity();
@@ -669,19 +706,23 @@ class GaussianParabolaCentroidFitter final : public IStage {
       }
 
       double pitch_mm = 1.6;
-      if (geom_) {
-        c.pos_local_mm = static_cast<float>(
-            geom_->StripToLocalMm(c.layer, c.axis, static_cast<double>(c.centroid_strip)));
-        if (const auto* pg = geom_->Plane(c.layer, c.axis)) {
-          pitch_mm = std::max(0.05, pg->width_mm);
+      double sig_scale = 1.0;
+      if (eff_geom != nullptr) {
+        if (const auto* ch = eff_geom->FindChamber(c.layer)) {
+          c.pos_local_mm = static_cast<float>(
+              ChamberStripToLocalMm(*ch, c.axis, static_cast<double>(c.centroid_strip)));
+          const char vbuf[2]{
+              static_cast<char>(std::toupper(static_cast<unsigned char>(c.axis))), '\0'};
+          if (const auto* vw = ch->FindView(std::string_view(vbuf, 1U))) {
+            pitch_mm = std::max(0.05, vw->pitch_mm);
+          }
+          if (ch->pos_sigma_scale > 0.0) sig_scale = ch->pos_sigma_scale;
+        } else {
+          c.pos_local_mm = c.centroid_strip;
         }
       } else {
         c.pos_local_mm = c.centroid_strip;
       }
-      const double sig_scale =
-          (c.layer >= 0 && static_cast<std::size_t>(c.layer) < layer_sigma_scales_.size())
-              ? layer_sigma_scales_[static_cast<std::size_t>(c.layer)]
-              : 1.0;
       c.pos_sigma_mm = static_cast<float>(
           sig_scale * ComputeContinuousSigmaMm(pitch_mm, c.strip_count, c.max_sn));
       out.push_back(c);
@@ -693,8 +734,6 @@ class GaussianParabolaCentroidFitter final : public IStage {
   SlotId hits_slot_{kInvalidSlotId};
   SlotId in_slot_{kInvalidSlotId};
   SlotId out_slot_{kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
-  std::array<double, 16> layer_sigma_scales_{};
 };
 
 void RegisterPlugin(StageRegistry& registry) {

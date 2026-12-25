@@ -73,6 +73,18 @@ class BatchFrame {
     run_id_ = std::move(run_id);
   }
 
+  [[nodiscard]] const std::shared_ptr<const void>& conditions_slice_opaque() const noexcept {
+    return conditions_slice_opaque_;
+  }
+  void SetConditionsSliceOpaque(std::shared_ptr<const void> slice) noexcept {
+    conditions_slice_opaque_ = std::move(slice);
+  }
+
+  [[nodiscard]] std::uint32_t exposure_epoch_idx() const noexcept {
+    return exposure_epoch_idx_;
+  }
+  void set_exposure_epoch_idx(std::uint32_t idx) noexcept { exposure_epoch_idx_ = idx; }
+
   void FreezeHeader() noexcept { header_frozen_.store(true, std::memory_order_release); }
   [[nodiscard]] bool header_frozen() const noexcept {
     return header_frozen_.load(std::memory_order_acquire);
@@ -166,6 +178,8 @@ class BatchFrame {
 
   std::atomic<std::uint32_t> refcount_{0};
   std::weak_ptr<DepotControl> depot_ctrl_{};
+  std::shared_ptr<const void> conditions_slice_opaque_{};
+  std::uint32_t exposure_epoch_idx_{0};
 };
 
 // Atomic intrusive refcounted handle keeping both BatchFrame* and its owning DepotControl alive.

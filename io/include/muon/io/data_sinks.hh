@@ -1,10 +1,12 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "muon/edm/canonical_tracks.hh"
 #include "muon/pipeline/data_endpoint.hh"
 #include "muon/pipeline/node_metrics.hh"
 
@@ -24,6 +26,7 @@ class JsonlSummarySink final : public muon::pipeline::IDataSink {
                           std::string& error_out) override;
   [[nodiscard]] bool Consume(const muon::edm::BatchFrame& frame,
                              std::string& error_out) override;
+  void SetProvenanceJson(std::string provenance_json) override;
   [[nodiscard]] bool Close(std::string& error_out) override;
 
   [[nodiscard]] std::uint64_t frames_written() const noexcept;
@@ -68,6 +71,36 @@ class CsvMetricsSink final : public muon::pipeline::ITelemetrySink {
     const std::string& csv_path,
     const std::vector<muon::pipeline::StageMetricsSnapshot>& snaps,
     std::string& error_out);
+
+struct ArrowExportTrackRow {
+  muon::edm::Track track{};
+  std::uint32_t file_index{0};
+  std::string source_file{};
+  std::uint64_t utc_timestamp_ns{0};
+  std::string timestamp_quality{"monotonic_only"};
+};
+
+struct ArrowIpcInspectSummary {
+  std::string file_path{};
+  std::uint64_t byte_size{0};
+  std::uint64_t row_count{0};
+  std::vector<std::string> column_names{};
+  std::string coordinate_frame{};
+  std::string pose_source{};
+  std::string provenance_json{};
+};
+
+[[nodiscard]] bool WriteTracksArrowIpcFile(const std::string& out_path,
+                                           const std::vector<ArrowExportTrackRow>& rows,
+                                           const std::string& coordinate_frame,
+                                           const std::string& pose_source,
+                                           const std::array<double, 3>& mount_rotation_deg,
+                                           const std::string& provenance_json,
+                                           std::string& error_out);
+
+[[nodiscard]] bool InspectArrowIpcFile(const std::string& arrow_path,
+                                       ArrowIpcInspectSummary& out,
+                                       std::string& error_out);
 
 #ifdef MUON_WITH_ROOT
 [[nodiscard]] std::shared_ptr<muon::pipeline::IDataSink> CreateRootTreeSink(

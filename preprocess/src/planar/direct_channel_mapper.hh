@@ -1,27 +1,26 @@
 #pragma once
 
-#include <memory>
+#include <string>
 #include <unordered_set>
 
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/types.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
 #include "muon/pipeline/stage.hh"
+#include "v3_slice_lookup.hh"
 
 namespace muon::preprocess {
 
-// Shared helper building a StripHit from a CalibDigi and a ChannelMappingEntry
-// with valid generalized DetID32 (`MakeDetId32(entry.layer, entry.axis, entry.strip)`).
 [[nodiscard]] muon::edm::StripHit MakeMappedStripHit(
     const muon::edm::CalibDigi& digi,
-    const muon::conditions::ChannelMappingEntry& entry,
-    const muon::conditions::DetectorGeometry* geom,
+    const detail::MappedChannelEntry& entry,
+    const muon::conditions::v3::PlanarEffectiveGeometry* eff_geom,
     bool is_mux_resolved);
 
 [[nodiscard]] std::unordered_set<int> ParseChipFilterCsv(const std::string& csv);
 
-// Direct 1-to-1 channel mapper from CalibDigi -> StripHit via ChannelMap & DetectorGeometry.
+// Direct 1-to-1 channel mapper from CalibDigi -> StripHit via v3 ConditionsSlice.
 class DirectChannelMapper final : public muon::pipeline::IStage {
  public:
   [[nodiscard]] muon::pipeline::StageDescriptor Describe() const override;
@@ -38,8 +37,8 @@ class DirectChannelMapper final : public muon::pipeline::IStage {
  private:
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId out_slot_{muon::edm::kInvalidSlotId};
-  std::shared_ptr<const muon::conditions::ChannelMap> cmap_{};
-  std::shared_ptr<const muon::conditions::DetectorGeometry> geom_{};
+  muon::conditions::v3::CondSlotId cmap_slot_{muon::conditions::v3::kInvalidCondSlotId};
+  detail::EpochChannelMapHolder cmap_cache_{};
   std::unordered_set<int> chip_filter_{};
 };
 

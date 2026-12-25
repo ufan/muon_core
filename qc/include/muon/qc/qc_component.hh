@@ -6,6 +6,8 @@
 #include <string_view>
 #include <vector>
 
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/provider.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/pipeline/stage.hh"
 #include "muon/qc/qc_types.hh"
@@ -14,7 +16,9 @@ namespace muon::qc {
 
 struct QcEvalContext {
   const QcProfile* profile{nullptr};
-  const muon::conditions::DetectorGeometry* geometry{nullptr};
+  const muon::conditions::v3::PlanarEffectiveGeometry* eff_geometry{nullptr};
+  const muon::conditions::v3::ConditionsSlice* slice{nullptr};
+  const muon::pipeline::PipelineTuningConfig* tuning{nullptr};
   std::uint64_t total_events{0U};
   std::uint64_t total_clusters{0U};
   std::uint64_t total_tracks{0U};

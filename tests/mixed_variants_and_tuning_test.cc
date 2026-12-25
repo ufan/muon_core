@@ -8,10 +8,8 @@
 #include <vector>
 
 #include "muon/calibration/auto_recalibrator.hh"
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/conditions_store.hh"
-#include "muon/conditions/detector_geometry.hh"
-#include "muon/conditions/layer_tuning_profile.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/planar_edm.hh"
 #include "muon/pipeline/stage_registry.hh"
@@ -20,37 +18,73 @@
 #include "muon/recon/track_quality_scorer.hh"
 
 using Catch::Approx;
-using namespace muon::conditions;
+namespace v3 = muon::conditions::v3;
 using namespace muon::edm;
 using namespace muon::recon;
 
-TEST_CASE("Mixed detector variants (0.4x384, 0.8x512 8-chip, 1.0x384, 1.6x256, TPC)", "[variants]") {
-  const std::string geom_json = R"({
-    "schema_version": 1,
-    "detector_model": "mixed_bench_5layer",
-    "layers": [
-      {"layer": 0, "variant_id": "mm_0p4_384", "subdet_kind": "planar_strip", "z_mm": -70.0,  "size_x_mm": 153.6, "size_y_mm": 153.6, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4, "n_strips_x": 384, "n_strips_y": 384, "ref_mesh_hv_v": 820.0, "mpv_charge_fc": 32.0},
-      {"layer": 1, "variant_id": "mm_0p8_512", "subdet_kind": "planar_strip", "z_mm": 0.0,    "size_x_mm": 409.6, "size_y_mm": 409.6, "pitch_x_mm": 0.8, "pitch_y_mm": 0.8, "n_strips_x": 512, "n_strips_y": 512, "ref_mesh_hv_v": 850.0, "mpv_charge_fc": 40.0},
-      {"layer": 2, "variant_id": "mm_1p0_384", "subdet_kind": "planar_strip", "z_mm": 70.0,   "size_x_mm": 384.0, "size_y_mm": 384.0, "pitch_x_mm": 1.0, "pitch_y_mm": 1.0, "n_strips_x": 384, "n_strips_y": 384, "ref_mesh_hv_v": 860.0, "mpv_charge_fc": 42.0},
-      {"layer": 3, "variant_id": "mm_1p6_256", "subdet_kind": "planar_strip", "z_mm": -174.3, "size_x_mm": 409.6, "size_y_mm": 409.6, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6, "n_strips_x": 256, "n_strips_y": 256, "ref_mesh_hv_v": 880.0, "mpv_charge_fc": 45.0},
-      {"layer": 4, "variant_id": "tpc_minimal","subdet_kind": "tpc_pad",      "z_mm": 210.0,  "size_x_mm": 300.0, "size_y_mm": 300.0, "pitch_x_mm": 2.0, "pitch_y_mm": 2.0, "n_strips_x": 150, "n_strips_y": 150, "drift_gap_mm": 100.0}
-    ]
-  })";
-  DetectorGeometry geom;
-  std::string err;
-  REQUIRE(DetectorGeometry::LoadFromJson(geom_json, geom, err));
-  REQUIRE(geom.layer_count() == 5U);
-  REQUIRE(geom.layers()[0].has_zones);
-  REQUIRE(geom.layers()[1].n_strips_x == 512U);
-  REQUIRE(geom.layers()[3].z_mm == Approx(-174.3));
-  REQUIRE(geom.layers()[4].subdet_kind == 1U);
+namespace {
 
-  // 3-zone nesting: calib_core_box_mm <= fiducial_box_mm <= readout_box_mm
-  for (const auto& lg : geom.layers()) {
-    REQUIRE(lg.calib_core_box_mm.min_x_mm >= lg.fiducial_box_mm.min_x_mm);
-    REQUIRE(lg.calib_core_box_mm.max_x_mm <= lg.fiducial_box_mm.max_x_mm);
-    REQUIRE(lg.fiducial_box_mm.min_x_mm >= lg.readout_box_mm.min_x_mm);
-    REQUIRE(lg.fiducial_box_mm.max_x_mm <= lg.readout_box_mm.max_x_mm);
+v3::PlanarEffectiveChamber MakeSimpleChamber(std::int32_t id,
+                                             double z_mm,
+                                             double pitch_mm,
+                                             std::uint32_t n_channels,
+                                             double drift_gap_mm = 5.0) {
+  v3::PlanarEffectiveChamber ch{};
+  ch.chamber_id = id;
+  ch.enabled = true;
+  ch.z_center_mm = z_mm;
+  ch.drift_gap_mm = drift_gap_mm;
+  ch.drift_broadening_mm_per_slope = 0.58;
+  const double half = 0.5 * static_cast<double>(n_channels) * pitch_mm;
+  const double fid = std::max(5.0, half - 4.0);
+  const double cal = std::max(5.0, half - 16.0);
+  ch.apertures.readout = {-half, half, -half, half};
+  ch.apertures.fiducial = {-fid, fid, -fid, fid};
+  ch.apertures.calib_core = {-cal, cal, -cal, cal};
+
+  v3::PlanarEffectiveView vx{};
+  vx.view_id = "X";
+  vx.kind = "strip";
+  vx.z_mm = z_mm;
+  vx.angle_rad = 0.0;
+  vx.cos_alpha = 1.0;
+  vx.sin_alpha = 0.0;
+  vx.n_channels = n_channels;
+  vx.pitch_mm = pitch_mm;
+  vx.offset_mm = -half;
+  vx.eff = 1.0;
+
+  v3::PlanarEffectiveView vy = vx;
+  vy.view_id = "Y";
+  vy.angle_rad = 0.5 * 3.14159265358979323846;
+  vy.cos_alpha = 0.0;
+  vy.sin_alpha = 1.0;
+  ch.views = {vx, vy};
+  return ch;
+}
+
+}  // namespace
+
+TEST_CASE("Mixed detector variants (0.4x384, 0.8x512 8-chip, 1.0x384, 1.6x256, TPC)", "[variants]") {
+  v3::PlanarEffectiveGeometry geom;
+  geom.chambers = {
+      MakeSimpleChamber(0, -70.0, 0.4, 384U),
+      MakeSimpleChamber(1, 0.0, 0.8, 512U),
+      MakeSimpleChamber(2, 70.0, 1.0, 384U),
+      MakeSimpleChamber(3, -174.3, 1.6, 256U),
+      MakeSimpleChamber(4, 210.0, 2.0, 150U, 100.0),
+  };
+  REQUIRE(geom.chambers.size() == 5U);
+  REQUIRE(geom.chambers[1].FindView("X")->n_channels == 512U);
+  REQUIRE(geom.chambers[3].z_center_mm == Approx(-174.3));
+  REQUIRE(geom.chambers[4].drift_gap_mm == Approx(100.0));
+
+  // 3-zone nesting: calib_core <= fiducial <= readout
+  for (const auto& ch : geom.chambers) {
+    REQUIRE(ch.apertures.calib_core.min_x_mm >= ch.apertures.fiducial.min_x_mm);
+    REQUIRE(ch.apertures.calib_core.max_x_mm <= ch.apertures.fiducial.max_x_mm);
+    REQUIRE(ch.apertures.fiducial.min_x_mm >= ch.apertures.readout.min_x_mm);
+    REQUIRE(ch.apertures.fiducial.max_x_mm <= ch.apertures.readout.max_x_mm);
   }
 
   // Hybrid planar + TPC track fitting: planar layer 0 and TPC layer 0 must not collide.
@@ -90,62 +124,51 @@ TEST_CASE("Mixed detector variants (0.4x384, 0.8x512 8-chip, 1.0x384, 1.6x256, T
   REQUIRE(tr.n_layers_y == 3U);
 }
 
-TEST_CASE("Mixed 6-chip and 8-chip ADM ChannelMap IsPhysicalChannel", "[variants][channel_map]") {
-  ChannelMapMeta meta{};
-  meta.detector_model = "mixed_6_8_adm";
-  meta.adm_count = 3U;
-  meta.chips_per_adm = 8U;
-  meta.chips_per_adm_list = {6U, 8U, 6U};
-  meta.channels_per_chip = 128U;
-  ChannelMap cmap;
-  std::string err;
-  std::vector<ChannelMappingEntry> entries;
+TEST_CASE("Mixed 6-chip and 8-chip ADM PlanarChannelMap ChipsOnAdm and Lookup", "[variants][channel_map]") {
+  v3::PlanarChannelMap cmap{};
+  cmap.adm_count = 3U;
+  cmap.chips_per_adm_list = {6U, 8U, 6U};
+  cmap.channels_per_chip = 128U;
   for (std::uint8_t adm = 0U; adm < 3U; ++adm) {
-    for (std::uint8_t chip = 0U; chip < 8U; ++chip) {
+    for (std::uint8_t chip = 0U; chip < cmap.ChipsOnAdm(adm); ++chip) {
       for (std::uint8_t ch = 0U; ch < 128U; ++ch) {
-        ChannelMappingEntry e{};
+        v3::PlanarChannelMapEntry e{};
         e.adm = adm;
         e.chip = chip;
         e.ch = ch;
         if (adm == 1U && chip == 7U && ch == 10U) {
           e.connected = true;
-          e.layer = 0;
-          e.axis = 'X';
-          e.strip = 500;
+          e.chamber = 0;
+          e.view = "X";
+          e.channel_idx = 500;
         } else {
           e.connected = false;
-          e.layer = -1;
-          e.axis = '-';
-          e.strip = -1;
+          e.chamber = -1;
+          e.view = "";
+          e.channel_idx = -1;
         }
-        entries.push_back(e);
+        cmap.entries.push_back(std::move(e));
       }
     }
   }
-  REQUIRE(ChannelMap::Build(meta, std::move(entries), cmap, err));
   REQUIRE(cmap.ChipsOnAdm(0U) == 6U);
   REQUIRE(cmap.ChipsOnAdm(1U) == 8U);
   REQUIRE(cmap.ChipsOnAdm(2U) == 6U);
-  REQUIRE(cmap.IsPhysicalChannel(0U, 5U, 127U));
-  REQUIRE_FALSE(cmap.IsPhysicalChannel(0U, 6U, 0U));
-  REQUIRE(cmap.IsPhysicalChannel(1U, 7U, 127U));
-  REQUIRE_FALSE(cmap.IsPhysicalChannel(1U, 8U, 0U));
+  const auto* e_hit = cmap.Lookup(1U, 7U, 10U);
+  REQUIRE(e_hit != nullptr);
+  REQUIRE(e_hit->connected);
+  REQUIRE(e_hit->channel_idx == 500);
+  REQUIRE(cmap.Lookup(0U, 6U, 0U) == nullptr);
 }
 
 TEST_CASE("CosmicTrackAligner pins physical Z-extremum on non-monotonic Z stack", "[aligner][variants]") {
-  const std::string geom_json = R"({
-    "schema_version": 1,
-    "detector_model": "non_monotonic_z_150",
-    "layers": [
-      {"layer": 0, "variant_id": "mm_0p4_384", "z_mm": -70.0,  "size_x_mm": 153.6, "size_y_mm": 153.6, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4, "n_strips_x": 384, "n_strips_y": 384},
-      {"layer": 1, "variant_id": "mm_0p4_384", "z_mm": 0.0,    "size_x_mm": 153.6, "size_y_mm": 153.6, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4, "n_strips_x": 384, "n_strips_y": 384},
-      {"layer": 2, "variant_id": "mm_0p4_384", "z_mm": 70.0,   "size_x_mm": 153.6, "size_y_mm": 153.6, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4, "n_strips_x": 384, "n_strips_y": 384},
-      {"layer": 3, "variant_id": "mm_1p6_256", "z_mm": -174.3, "size_x_mm": 409.6, "size_y_mm": 409.6, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6, "n_strips_x": 256, "n_strips_y": 256}
-    ]
-  })";
-  DetectorGeometry geom;
-  std::string err;
-  REQUIRE(DetectorGeometry::LoadFromJson(geom_json, geom, err));
+  v3::PlanarEffectiveGeometry geom;
+  geom.chambers = {
+      MakeSimpleChamber(0, -70.0, 0.4, 384U),
+      MakeSimpleChamber(1, 0.0, 0.4, 384U),
+      MakeSimpleChamber(2, 70.0, 0.4, 384U),
+      MakeSimpleChamber(3, -174.3, 1.6, 256U),
+  };
 
   // True shift on interior layer 1: dx = +1.2 mm, dy = -0.8 mm; physical Z-extrema are L2 (+70) and L3 (-174.3).
   std::vector<AlignmentTrackSample> samples;
@@ -161,7 +184,7 @@ TEST_CASE("CosmicTrackAligner pins physical Z-extremum on non-monotonic Z stack"
     const double ky = u_slope(rng);
     AlignmentTrackSample s{};
     for (std::size_t l = 0U; l < 4U; ++l) {
-      const double z = geom.layers()[l].z_mm;
+      const double z = geom.chambers[l].z_center_mm;
       double mx = x0 + kx * z + noise(rng);
       double my = y0 + ky * z + noise(rng);
       if (l == 1U) {
@@ -181,16 +204,16 @@ TEST_CASE("CosmicTrackAligner pins physical Z-extremum on non-monotonic Z stack"
   CosmicAlignmentOptions opts{};
   opts.layer_count = 4U;
   opts.max_iterations = 8U;
-  opts.geometry = &geom;
+  opts.eff_geometry = &geom;
   const auto res = SolveCosmicLayerAlignment(samples, opts);
   REQUIRE(res.ok);
-  REQUIRE(res.payload.layers.size() == 4U);
+  REQUIRE(res.alignment.chambers.size() == 4U);
   // Physical Z-extrema L2 (+70) and L3 (-174.3) remain pinned at ~0.
-  REQUIRE(std::fabs(res.payload.layers[2].dx_mm) < 1e-6);
-  REQUIRE(std::fabs(res.payload.layers[3].dx_mm) < 1e-6);
+  REQUIRE(std::fabs(res.alignment.chambers[2].dx_mm) < 1e-6);
+  REQUIRE(std::fabs(res.alignment.chambers[3].dx_mm) < 1e-6);
   // Interior layer 1 shift is recovered cleanly.
-  REQUIRE(res.payload.layers[1].dx_mm == Approx(-1.2).margin(0.15));
-  REQUIRE(res.payload.layers[1].dy_mm == Approx(0.8).margin(0.15));
+  REQUIRE(res.alignment.chambers[1].dx_mm == Approx(-1.2).margin(0.15));
+  REQUIRE(res.alignment.chambers[1].dy_mm == Approx(0.8).margin(0.15));
 }
 
 TEST_CASE("Two-Tier Track Quality Scorers: Tier-1 analytic_baseline + Tier-2 MVA plugin", "[scorer][mva]") {
@@ -245,66 +268,47 @@ TEST_CASE("Two-Tier Track Quality Scorers: Tier-1 analytic_baseline + Tier-2 MVA
           mlp->Evaluate(fake, mlp->DefaultThreshold()).score);
 }
 
-TEST_CASE("LayerTuningProfile JSON + IOV publish + ApplyLayerTuningToGeometry", "[tuning]") {
-  LayerTuningProfilePayload prof{};
-  prof.profile_id = "test_mixed_tuning";
-  prof.scorer_mode = "gbdt_phys";
-  LayerTuningEntry e0{};
-  e0.layer = 0;
-  e0.variant_id = "mm_0p4_384";
-  e0.seed_sn = 4.5;
-  e0.neighbor_sn = 2.5;
-  e0.pos_sigma_scale = 1.08;
-  e0.mpv_charge_fc = 34.0;
+TEST_CASE("PlanarChamberResponse v3 encode/decode + PlanarEffectiveGeometry derivation", "[tuning]") {
+  v3::RegisterBuiltinConditionTypes();
+  auto& reg = v3::ConditionTypeRegistry::Instance();
+  const auto codec = reg.FindCodec(v3::PlanarChamberResponse::kTypeId);
+  REQUIRE(codec != nullptr);
+
+  v3::PlanarChamberResponse resp{};
+  resp.gas_gain_model.ref_temp_c = 22.0;
+  resp.gas_gain_model.ref_abs_pressure_kpa = 101.0;
+  resp.gas_gain_model.gas_mixture = "Ar:CO2(93:7)";
+  v3::PlanarChamberResponseEntry e0{};
+  e0.chamber_id = 0;
+  e0.enabled = true;
   e0.ref_mesh_hv_v = 830.0;
-  prof.layers.push_back(e0);
+  e0.pos_sigma_scale = 1.08;
+  e0.views = {{"X", 0.96, 0.01}, {"Y", 0.95, 0.01}};
+  resp.chambers.push_back(e0);
 
-  std::string json;
+  v3::ConditionMeta meta{};
+  meta.detector_model = "mixed";
+  meta.pedigree = "TEST";
+  v3::ConditionDocument doc{};
   std::string err;
-  REQUIRE(SerializeLayerTuningProfileJson(prof, json, err));
-  LayerTuningProfilePayload parsed{};
-  REQUIRE(ParseLayerTuningProfileJson(json, parsed, err));
-  REQUIRE(parsed.profile_id == "test_mixed_tuning");
-  REQUIRE(parsed.scorer_mode == "gbdt_phys");
-  REQUIRE(parsed.layers.size() == 1U);
-  REQUIRE(parsed.layers[0].pos_sigma_scale == Approx(1.08));
-
-  const auto tmp_dir = std::filesystem::temp_directory_path() / "muon_tuning_iov_test";
-  std::filesystem::remove_all(tmp_dir);
-  SqliteConditionsStore store;
-  REQUIRE(store.Open((tmp_dir / "conditions.db").string(), err));
-  std::int64_t iov_id = 0;
-  std::uint64_t epoch_id = 0;
-  std::string sha;
-  REQUIRE(PublishLayerTuningProfileIov(store, prof, 1000, sha, iov_id, epoch_id, err));
-  REQUIRE(iov_id > 0);
-  REQUIRE(epoch_id >= 1U);
-  std::filesystem::remove_all(tmp_dir);
+  REQUIRE(codec->Decompile(&resp, meta, doc, err));
+  v3::CompiledPayloadPtr decoded_raw;
+  REQUIRE(codec->Compile(doc, decoded_raw, err));
+  const auto decoded = std::static_pointer_cast<const v3::PlanarChamberResponse>(decoded_raw);
+  REQUIRE(decoded != nullptr);
+  REQUIRE(decoded->chambers.size() == 1U);
+  REQUIRE(decoded->chambers[0].pos_sigma_scale == Approx(1.08));
 }
 
 TEST_CASE("Reference-telescope + DUT 4-DOF pose alignment (pins trackers, solves DUT dx/dy/dz/dphi)",
           "[dut][align]") {
-  const std::string fullsys_json = R"json({
-    "schema_version": 1,
-    "detector_model": "mixed",
-    "layers": [
-      {"layer": 0, "role": "tracker", "variant_id": "0.4x384", "z_mm": -70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
-      {"layer": 1, "role": "tracker", "variant_id": "0.4x384", "z_mm":   0.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
-      {"layer": 2, "role": "tracker", "variant_id": "0.4x384", "z_mm":  70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
-      {"layer": 3, "role": "dut",     "variant_id": "1.6x256", "z_mm": -174.3, "n_strips_x": 256, "n_strips_y": 256, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6}
-    ]
-  })json";
-  DetectorGeometry geom;
-  std::string err;
-  REQUIRE(DetectorGeometry::LoadFromJson(fullsys_json, geom, err));
-  REQUIRE(geom.HasDutLayers());
-  REQUIRE(geom.IsDutLayer(3));
-  REQUIRE(geom.TrackerLayerCount() == 3U);
-
-  Box2dMm illum{};
-  REQUIRE(geom.ComputeTrackerIlluminatedBox(3, illum));
-  REQUIRE(illum.min_x_mm >= geom.Layer(3)->fiducial_box_mm.min_x_mm);
-  REQUIRE(illum.max_x_mm <= geom.Layer(3)->fiducial_box_mm.max_x_mm);
+  v3::PlanarEffectiveGeometry geom;
+  geom.chambers = {
+      MakeSimpleChamber(0, -70.0, 0.4, 384U),
+      MakeSimpleChamber(1, 0.0, 0.4, 384U),
+      MakeSimpleChamber(2, 70.0, 0.4, 384U),
+      MakeSimpleChamber(3, -174.3, 1.6, 256U),
+  };
 
   // Inject known DUT pose shift: dx=+3.2 mm, dy=-4.1 mm, dz=+14.0 mm, dphi=+0.009 rad.
   const double true_dx = 3.2;
@@ -346,24 +350,24 @@ TEST_CASE("Reference-telescope + DUT 4-DOF pose alignment (pins trackers, solves
   muon::recon::CosmicAlignmentOptions aopts{};
   aopts.layer_count = 4U;
   aopts.max_iterations = 15U;
-  aopts.detector_model = "mixed";
-  aopts.geometry = &geom;
+  aopts.dut_chambers = {3};
+  aopts.eff_geometry = &geom;
   const auto sol = muon::recon::SolveCosmicLayerAlignment(samples, aopts);
   REQUIRE(sol.ok);
-  REQUIRE(sol.payload.converged);
-  REQUIRE(sol.payload.shadow_canary_passed);
-  REQUIRE(sol.payload.pinned_translation_layers.size() == 3U);
-  REQUIRE(sol.payload.pinned_rotation_layers.size() == 3U);
+  REQUIRE(sol.converged);
+  REQUIRE(sol.shadow_canary_passed);
+  REQUIRE(sol.pinned_translation_layers.size() == 3U);
+  REQUIRE(sol.pinned_rotation_layers.size() == 3U);
   for (int l = 0; l < 3; ++l) {
-    REQUIRE(sol.payload.layers[static_cast<std::size_t>(l)].dx_mm == Approx(0.0).margin(1e-9));
-    REQUIRE(sol.payload.layers[static_cast<std::size_t>(l)].dy_mm == Approx(0.0).margin(1e-9));
-    REQUIRE(sol.payload.layers[static_cast<std::size_t>(l)].dphi_rad == Approx(0.0).margin(1e-9));
+    REQUIRE(sol.alignment.chambers[static_cast<std::size_t>(l)].dx_mm == Approx(0.0).margin(1e-9));
+    REQUIRE(sol.alignment.chambers[static_cast<std::size_t>(l)].dy_mm == Approx(0.0).margin(1e-9));
+    REQUIRE(sol.alignment.chambers[static_cast<std::size_t>(l)].dphi_z_rad == Approx(0.0).margin(1e-9));
   }
-  const auto& dut_sol = sol.payload.layers[3];
+  const auto& dut_sol = sol.alignment.chambers[3];
   REQUIRE(dut_sol.dx_mm == Approx(true_dx).margin(0.05));
   REQUIRE(dut_sol.dy_mm == Approx(true_dy).margin(0.05));
   REQUIRE(dut_sol.dz_mm == Approx(true_dz).margin(0.20));
-  REQUIRE(dut_sol.dphi_rad == Approx(true_dphi).margin(0.0005));
+  REQUIRE(dut_sol.dphi_z_rad == Approx(true_dphi).margin(0.0005));
 }
 
 TEST_CASE("CosmicTrackAligner core-median polish rejects asymmetric delta-ray tail bias",
@@ -411,12 +415,12 @@ TEST_CASE("CosmicTrackAligner core-median polish rejects asymmetric delta-ray ta
   aopts.max_iterations = 15U;
   const auto sol = muon::recon::SolveCosmicLayerAlignment(samples, aopts);
   REQUIRE(sol.ok);
-  REQUIRE(sol.payload.converged);
-  REQUIRE(sol.payload.shadow_canary_passed);
+  REQUIRE(sol.converged);
+  REQUIRE(sol.shadow_canary_passed);
   // Despite 22% +1.6 mm asymmetric tail (which shifts arithmetic mean by ~+0.35 mm),
   // core-median polish suppresses >80% of the tail shift (analytic contaminated-normal median ~0.06 mm).
-  REQUIRE(sol.payload.layers[1].dx_mm == Approx(true_dx1).margin(0.09));
-  REQUIRE(sol.payload.layers[1].dy_mm == Approx(true_dy1).margin(0.09));
+  REQUIRE(sol.alignment.chambers[1].dx_mm == Approx(true_dx1).margin(0.09));
+  REQUIRE(sol.alignment.chambers[1].dy_mm == Approx(true_dy1).margin(0.09));
 }
 
 TEST_CASE("AutoRecalibrator input validation & JSON report contract", "[autorecal]") {
@@ -450,7 +454,12 @@ TEST_CASE("Three-policy Tier-2 working-point selector, bitmasks, and occupancy/r
   std::string err;
   REQUIRE(muon::pipeline::StageRegistry::Instance().LoadPlugin(MUON_MVA_RECON_PLUGIN_PATH, err));
 
-  DetectorGeometry geom = DetectorGeometry::MakeDefaultShentie();
+  v3::PlanarEffectiveGeometry geom;
+  geom.chambers = {
+      MakeSimpleChamber(0, 0.0, 1.6, 256U),
+      MakeSimpleChamber(1, 150.0, 1.6, 256U),
+      MakeSimpleChamber(2, 300.0, 1.6, 256U),
+  };
 
   // Helper building a 5-of-6 single-missing-plane candidate (2 full 2D anchors + 1 1D X rescue).
   auto make_rescue_candidate = [](float q1_fc, float sn1, std::uint16_t ns1,

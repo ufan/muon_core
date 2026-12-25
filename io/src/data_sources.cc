@@ -1,17 +1,21 @@
 #include "muon/io/data_sources.hh"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <muon/wire/fx3/common.hh>
 #include <muon/wire/fx3/stream_demuxer.hh>
+#include <nlohmann/json.hpp>
 #include <sstream>
 #include <vector>
 
-#include "muon/conditions/tabular_csv.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
 #include "muon/io/edm_io.hh"
@@ -23,6 +27,149 @@ namespace muon::io {
 namespace {
 
 using namespace muon::edm;
+
+std::string TrimSv(std::string_view sv) {
+  std::size_t b = 0U;
+  while (b < sv.size() && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+  std::size_t e = sv.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1U]))) --e;
+  return std::string(sv.substr(b, e - b));
+}
+
+bool ParseInt64Local(std::string_view sv, std::int64_t& out) noexcept {
+  const std::string s = TrimSv(sv);
+  if (s.empty()) return false;
+  char* endp = nullptr;
+  const long long v = std::strtoll(s.c_str(), &endp, 10);
+  if (endp == s.c_str() || *endp != '\0') return false;
+  out = static_cast<std::int64_t>(v);
+  return true;
+}
+
+bool ParseDoubleLocal(std::string_view sv, double& out) noexcept {
+  const std::string s = TrimSv(sv);
+  if (s.empty()) return false;
+  char* endp = nullptr;
+  const double v = std::strtod(s.c_str(), &endp);
+  if (endp == s.c_str() || *endp != '\0') return false;
+  out = v;
+  return true;
+}
+
+bool ParseRfc3339UtcNsLocal(std::string_view sv, std::uint64_t& utc_ns_out) noexcept {
+  const std::string s = TrimSv(sv);
+  if (s.size() < 20U || s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != ' ') ||
+      s[13] != ':' || s[16] != ':') {
+    return false;
+  }
+  std::tm tm_v{};
+  std::int64_t yr = 0, mo = 0, dy = 0, hh = 0, mm = 0, ss = 0;
+  if (!ParseInt64Local(std::string_view(s).substr(0, 4), yr) ||
+      !ParseInt64Local(std::string_view(s).substr(5, 2), mo) ||
+      !ParseInt64Local(std::string_view(s).substr(8, 2), dy) ||
+      !ParseInt64Local(std::string_view(s).substr(11, 2), hh) ||
+      !ParseInt64Local(std::string_view(s).substr(14, 2), mm) ||
+      !ParseInt64Local(std::string_view(s).substr(17, 2), ss)) {
+    return false;
+  }
+  tm_v.tm_year = static_cast<int>(yr - 1900);
+  tm_v.tm_mon = static_cast<int>(mo - 1);
+  tm_v.tm_mday = static_cast<int>(dy);
+  tm_v.tm_hour = static_cast<int>(hh);
+  tm_v.tm_min = static_cast<int>(mm);
+  tm_v.tm_sec = static_cast<int>(ss);
+  const std::time_t epoch_s = ::timegm(&tm_v);
+  if (epoch_s < 0) return false;
+  utc_ns_out = static_cast<std::uint64_t>(epoch_s) * 1'000'000'000ULL;
+  return true;
+}
+
+bool LookupTimeManifestUtcNs(const std::string& manifest_path,
+                              const std::string& file_path,
+                              const std::string& run_id,
+                              std::uint64_t& utc_ns_out,
+                              std::string& error_out) {
+  std::ifstream ifs(manifest_path, std::ios::binary);
+  if (!ifs.is_open()) {
+    error_out = "RawDatFileSource: failed to open --time-manifest '" + manifest_path + "'";
+    return false;
+  }
+  std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  const std::string fname = std::filesystem::path(file_path).filename().string();
+  const std::string trimmed = TrimSv(content);
+  if (!trimmed.empty() && trimmed.front() == '{') {
+    try {
+      const auto j = nlohmann::json::parse(trimmed);
+      auto extract_ts = [&](const nlohmann::json& obj) -> std::uint64_t {
+        if (obj.contains("start_utc_ns")) return obj["start_utc_ns"].get<std::uint64_t>();
+        if (obj.contains("base_utc_ns")) return obj["base_utc_ns"].get<std::uint64_t>();
+        if (obj.contains("utc_ns")) return obj["utc_ns"].get<std::uint64_t>();
+        if (obj.contains("start_utc") && obj["start_utc"].is_string()) {
+          std::uint64_t ns = 0U;
+          if (ParseRfc3339UtcNsLocal(obj["start_utc"].get<std::string>(), ns)) return ns;
+        }
+        return 0U;
+      };
+      if (j.contains("runs") && j["runs"].is_object()) {
+        for (const auto& [k, v] : j["runs"].items()) {
+          if (k == fname || (!run_id.empty() && k == run_id) || k == file_path) {
+            const auto ns = extract_ts(v);
+            if (ns > 0U) {
+              utc_ns_out = ns;
+              return true;
+            }
+          }
+        }
+      }
+      const auto top_ns = extract_ts(j);
+      if (top_ns > 0U) {
+        utc_ns_out = top_ns;
+        return true;
+      }
+    } catch (const std::exception& ex) {
+      error_out = std::string("Invalid JSON in --time-manifest: ") + ex.what();
+      return false;
+    }
+  }
+  std::istringstream iss(content);
+  std::string line;
+  std::uint64_t first_fallback_ns = 0U;
+  while (std::getline(iss, line)) {
+    const std::size_t hash = line.find('#');
+    if (hash != std::string::npos) line.resize(hash);
+    const std::string t = TrimSv(line);
+    if (t.empty()) continue;
+    std::vector<std::string> cols;
+    std::stringstream ss(t);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) cols.push_back(TrimSv(tok));
+    if (cols.size() >= 2U) {
+      std::uint64_t ts = 0U;
+      std::int64_t i_ts = 0;
+      if (ParseInt64Local(cols[1], i_ts) && i_ts > 0) {
+        ts = static_cast<std::uint64_t>(i_ts);
+      } else {
+        (void)ParseRfc3339UtcNsLocal(cols[1], ts);
+      }
+      if (ts > 0U) {
+        if (cols[0] == fname || cols[0] == file_path || (!run_id.empty() && cols[0] == run_id)) {
+          utc_ns_out = ts;
+          return true;
+        }
+        if (first_fallback_ns == 0U && (cols[0] == "*" || cols[0] == "default")) {
+          first_fallback_ns = ts;
+        }
+      }
+    }
+  }
+  if (first_fallback_ns > 0U) {
+    utc_ns_out = first_fallback_ns;
+    return true;
+  }
+  error_out = "RawDatFileSource: --time-manifest '" + manifest_path +
+              "' did not match run/file '" + fname + "'";
+  return false;
+}
 
 }  // namespace
 
@@ -50,6 +197,19 @@ RawDatFileSource::RawDatFileSource(std::string file_path,
 
 RawDatFileSource::~RawDatFileSource() { Close(); }
 
+void RawDatFileSource::SetTimeManifestPath(std::string manifest_path) {
+  time_manifest_path_ = std::move(manifest_path);
+}
+
+void RawDatFileSource::SetTzOffsetHours(double tz_offset_hours) noexcept {
+  tz_offset_hours_ = tz_offset_hours;
+}
+
+void RawDatFileSource::SetBaseTimestampUtcNsOverride(
+    std::optional<std::uint64_t> base_utc_ns) noexcept {
+  base_utc_override_ns_ = base_utc_ns;
+}
+
 bool RawDatFileSource::DeclareOutputColumns(BatchSchema& schema,
                                             std::string_view owner_name,
                                             std::string& error_out) const {
@@ -76,7 +236,24 @@ bool RawDatFileSource::Open(const BatchSchema& schema, std::string& error_out) {
   }
   impl_->framer->Reset();
   impl_->framer->SetMaxFramesPerBatch(frames_per_batch_);
-  impl_->framer->SetBaseTimestampUtcNs(ParseRunStartUtcNsFromPath(file_path_));
+  std::uint64_t base_utc_ns = 0U;
+  if (base_utc_override_ns_.has_value()) {
+    base_utc_ns = *base_utc_override_ns_;
+  } else if (!time_manifest_path_.empty()) {
+    if (!LookupTimeManifestUtcNs(time_manifest_path_, file_path_, run_id_, base_utc_ns,
+                                  error_out)) {
+      return false;
+    }
+  } else {
+    base_utc_ns = ParseRunStartUtcNsFromPath(file_path_);
+    if (base_utc_ns > 0U && tz_offset_hours_ != 0.0) {
+      const std::int64_t delta_ns =
+          static_cast<std::int64_t>(std::llround(tz_offset_hours_ * 3600.0)) * 1'000'000'000LL;
+      const std::int64_t adj = static_cast<std::int64_t>(base_utc_ns) - delta_ns;
+      base_utc_ns = (adj > 0) ? static_cast<std::uint64_t>(adj) : 0U;
+    }
+  }
+  impl_->framer->SetBaseTimestampUtcNs(base_utc_ns);
   impl_->queue.clear();
   impl_->batches_emitted = 0U;
   impl_->fx3_frames_read = 0U;
@@ -102,13 +279,11 @@ bool RawDatFileSource::NextBatch(BatchFrame& frame_out,
     impl_->ifs.read(reinterpret_cast<char*>(io_buf.data()),
                     static_cast<std::streamsize>(io_buf.size()));
     const auto got = static_cast<std::size_t>(impl_->ifs.gcount());
-    const auto now_ns = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
     std::vector<FramedRawChunk> produced;
     if (got > 0U) {
-      impl_->framer->IngestBytes(io_buf.data(), got, now_ns, produced);
+      // Pass deterministic obs_ns=0 for offline .dat unwrapping so 32-bit wrap unwrapping
+      // and timestamps are 100% reproducible across replays (COND-011 / S2-W5).
+      impl_->framer->IngestBytes(io_buf.data(), got, 0U, produced);
     }
     if (got < io_buf.size() || impl_->ifs.eof()) {
       impl_->framer->Finish(produced);
@@ -213,36 +388,46 @@ bool AuxCsvSource::Open(const BatchSchema& schema, std::string& error_out) {
     error_out = "AuxCsvSource: failed to open '" + csv_path_ + "'";
     return false;
   }
-  std::ostringstream oss;
-  oss << ifs.rdbuf();
-  muon::conditions::TabularCsvDocument doc;
-  if (!muon::conditions::ParseTabularCsv(oss.str(), {}, doc, error_out, true)) {
-    return false;
-  }
-
   impl_->rows.clear();
-  for (const auto& r : doc.rows) {
+  std::string line;
+  bool header_skipped = false;
+  while (std::getline(ifs, line)) {
+    const std::size_t hash = line.find('#');
+    if (hash != std::string::npos) line.resize(hash);
+    const std::string t = TrimSv(line);
+    if (t.empty()) continue;
+    std::vector<std::string> r;
+    std::stringstream ss(t);
+    std::string cell;
+    while (std::getline(ss, cell, ',')) r.push_back(TrimSv(cell));
+    if (!header_skipped) {
+      header_skipped = true;
+      std::int64_t test_k = 0;
+      if (!r.empty() && !ParseInt64Local(r[0], test_k)) {
+        continue;
+      }
+    }
     if (r.size() < 11U) {
       continue;
     }
     AuxSensorSample s;
     std::int64_t k = 0, ts = 0, sid = 0;
-    if (!muon::conditions::ParseInt64Classic(r[0], k) ||
-        !muon::conditions::ParseInt64Classic(r[1], ts) ||
-        !muon::conditions::ParseInt64Classic(r[2], sid)) {
+    if (!ParseInt64Local(r[0], k) ||
+        !ParseInt64Local(r[1], ts) ||
+        !ParseInt64Local(r[2], sid)) {
       continue;
     }
     s.sync_key = static_cast<std::uint64_t>(k);
     s.timestamp_ns = static_cast<std::uint64_t>(ts);
     s.sensor_id = static_cast<std::uint32_t>(sid);
-    (void)muon::conditions::ParseDoubleClassic(r[3], s.pos_x_mm);
-    (void)muon::conditions::ParseDoubleClassic(r[4], s.pos_y_mm);
-    (void)muon::conditions::ParseDoubleClassic(r[5], s.pos_z_mm);
-    (void)muon::conditions::ParseDoubleClassic(r[6], s.pitch_deg);
-    (void)muon::conditions::ParseDoubleClassic(r[7], s.roll_deg);
-    (void)muon::conditions::ParseDoubleClassic(r[8], s.yaw_deg);
-    (void)muon::conditions::ParseDoubleClassic(r[9], s.temp_c);
-    (void)muon::conditions::ParseDoubleClassic(r[10], s.pressure_kpa);
+    (void)ParseDoubleLocal(r[3], s.pos_x_mm);
+    (void)ParseDoubleLocal(r[4], s.pos_y_mm);
+    (void)ParseDoubleLocal(r[5], s.pos_z_mm);
+    (void)ParseDoubleLocal(r[6], s.pitch_deg);
+    (void)ParseDoubleLocal(r[7], s.roll_deg);
+    (void)ParseDoubleLocal(r[8], s.yaw_deg);
+    (void)ParseDoubleLocal(r[9], s.temp_c);
+    (void)ParseDoubleLocal(r[10], s.pressure_kpa);
     impl_->rows.push_back(s);
   }
   if (impl_->rows.empty()) {

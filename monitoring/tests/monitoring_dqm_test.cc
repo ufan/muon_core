@@ -6,7 +6,6 @@
 #include <thread>
 #include <vector>
 
-#include "muon/conditions/campaign_config.hh"
 #include "muon/monitoring/dqm_analyzer.hh"
 #include "muon/monitoring/metrics_registry.hh"
 #include "muon/preprocess/decoded_board_frame.hh"
@@ -162,9 +161,8 @@ void TestLocalizedCosmicMuonsQuiet() {
   DqmAnalyzerConfig cfg{};
   cfg.instance_id = "dqm-cosmic";
   cfg.mode = "replay";
-  cfg.campaign = muon::conditions::MakeDefaultLab3SigmaConfig();
-  cfg.campaign.rate_bands.abs_min_hz = 1.0;
-  cfg.campaign.rate_bands.abs_max_hz = 100.0;
+  cfg.rate_bands.abs_min_hz = 1.0;
+  cfg.rate_bands.abs_max_hz = 100.0;
   cfg.hot_strip_hold_seconds = 10;
 
   DqmAnalyzer analyzer(cfg);
@@ -200,8 +198,7 @@ void TestSingleStuckHotStrip() {
   DqmAnalyzerConfig cfg{};
   cfg.instance_id = "dqm-hotstrip";
   cfg.mode = "replay";
-  cfg.campaign = muon::conditions::MakeDefaultLab3SigmaConfig();
-  cfg.campaign.microphonics.coherent_strip_threshold = 48;
+  cfg.microphonics.coherent_strip_threshold = 48;
   cfg.hot_strip_occupancy_frac = 0.50;
   cfg.hot_strip_hold_seconds = 10;
 
@@ -242,12 +239,11 @@ void TestOneSecondTransientSparkIgnored() {
   DqmAnalyzerConfig cfg{};
   cfg.instance_id = "dqm-spark";
   cfg.mode = "replay";
-  cfg.campaign = muon::conditions::MakeDefaultFieldTbm4SigmaConfig();
-  cfg.campaign.microphonics.coherent_strip_threshold = 48;
-  cfg.campaign.microphonics.excavating_burst_rate_hz = 5.0;
-  cfg.campaign.microphonics.excavating_enter_seconds = 10;
-  cfg.campaign.rate_bands.abs_min_hz = 1.0;
-  cfg.campaign.rate_bands.abs_max_hz = 50.0;
+  cfg.microphonics.coherent_strip_threshold = 48;
+  cfg.microphonics.excavating_burst_rate_hz = 5.0;
+  cfg.microphonics.excavating_enter_seconds = 10;
+  cfg.rate_bands.abs_min_hz = 1.0;
+  cfg.rate_bands.abs_max_hz = 50.0;
   cfg.rate_anomaly_hold_seconds = 5;
 
   DqmAnalyzer analyzer(cfg);
@@ -293,11 +289,10 @@ void TestTbmMicrophonicsRegimeAndHysteresis() {
   DqmAnalyzerConfig cfg{};
   cfg.instance_id = "dqm-tbm";
   cfg.mode = "replay";
-  cfg.campaign = muon::conditions::MakeDefaultFieldTbm4SigmaConfig();
-  cfg.campaign.microphonics.coherent_strip_threshold = 48;
-  cfg.campaign.microphonics.excavating_burst_rate_hz = 5.0;
-  cfg.campaign.microphonics.excavating_enter_seconds = 5;
-  cfg.campaign.microphonics.quiet_exit_seconds = 10;
+  cfg.microphonics.coherent_strip_threshold = 48;
+  cfg.microphonics.excavating_burst_rate_hz = 5.0;
+  cfg.microphonics.excavating_enter_seconds = 5;
+  cfg.microphonics.quiet_exit_seconds = 10;
   cfg.hot_strip_hold_seconds = 4;
 
   DqmAnalyzer analyzer(cfg);
@@ -376,10 +371,9 @@ void TestSeuMismatchChipDriftAndRateAnomaly() {
   DqmAnalyzerConfig cfg{};
   cfg.instance_id = "dqm-seu-drift";
   cfg.mode = "replay";
-  cfg.campaign = muon::conditions::MakeDefaultLab3SigmaConfig();
-  cfg.campaign.rate_bands.abs_min_hz = 2.0;
-  cfg.campaign.rate_bands.abs_max_hz = 20.0;
-  cfg.campaign.rate_bands.relative_warn_ratio = 2.5;
+  cfg.rate_bands.abs_min_hz = 2.0;
+  cfg.rate_bands.abs_max_hz = 20.0;
+  cfg.rate_bands.relative_warn_ratio = 2.5;
   cfg.rate_anomaly_hold_seconds = 3;
   cfg.chip_baseline_samples = 5;
   cfg.temp_drift_threshold_raw = 400.0;

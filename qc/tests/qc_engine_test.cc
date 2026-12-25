@@ -8,7 +8,9 @@
 
 #include <nlohmann/json.hpp>
 
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
@@ -19,6 +21,7 @@ namespace {
 
 using namespace muon::edm;
 using namespace muon::qc;
+namespace v3 = muon::conditions::v3;
 
 int g_failures = 0;
 
@@ -39,43 +42,118 @@ BatchSchema MakeTestSchema() {
   return schema;
 }
 
-std::shared_ptr<muon::conditions::DetectorGeometry> MakeUniform3LayerGeom() {
-  auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
-  const std::string json = R"({
-    "schema_version": 1,
-    "detector_model": "test_3x400",
-    "layers": [
-      {"layer": 0, "variant_id": "mm_1p6_256", "z_mm": 0.0, "size_x_mm": 409.6, "size_y_mm": 409.6, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6, "n_strips_x": 256, "n_strips_y": 256},
-      {"layer": 1, "variant_id": "mm_1p6_256", "z_mm": 150.0, "size_x_mm": 409.6, "size_y_mm": 409.6, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6, "n_strips_x": 256, "n_strips_y": 256},
-      {"layer": 2, "variant_id": "mm_1p6_256", "z_mm": 300.0, "size_x_mm": 409.6, "size_y_mm": 409.6, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6, "n_strips_x": 256, "n_strips_y": 256}
-    ]
-  })";
-  std::string err;
-  Expect(muon::conditions::DetectorGeometry::LoadFromJson(json, *geom, err),
-         "load 3-layer geom: " + err);
-  return geom;
+struct ChamberSpec {
+  std::int32_t id{0};
+  double z_mm{0.0};
+  double pitch_mm{1.6};
+  std::uint32_t n_strips{256U};
+  bool enabled{true};
+};
+
+std::shared_ptr<v3::PlanarEffectiveGeometry> MakeEffGeom(
+    const std::vector<ChamberSpec>& specs) {
+  auto g = std::make_shared<v3::PlanarEffectiveGeometry>();
+  for (const auto& s : specs) {
+    v3::PlanarEffectiveChamber ch{};
+    ch.chamber_id = s.id;
+    ch.enabled = s.enabled;
+    ch.z_center_mm = s.z_mm;
+    ch.drift_gap_mm = 5.0;
+    ch.drift_broadening_mm_per_slope = 0.58;
+    const double size_mm = static_cast<double>(s.n_strips) * s.pitch_mm;
+    const double half = 0.5 * size_mm;
+    const double fid = std::max(5.0, half - 4.0);
+    const double cal = std::max(5.0, half - 16.0);
+    ch.apertures.readout = {-half, half, -half, half};
+    ch.apertures.fiducial = {-fid, fid, -fid, fid};
+    ch.apertures.calib_core = {-cal, cal, -cal, cal};
+
+    v3::PlanarEffectiveView vx{};
+    vx.view_id = "X";
+    vx.kind = "strip";
+    vx.z_mm = s.z_mm;
+    vx.angle_rad = 0.0;
+    vx.cos_alpha = 1.0;
+    vx.sin_alpha = 0.0;
+    vx.n_channels = s.n_strips;
+    vx.pitch_mm = s.pitch_mm;
+    vx.offset_mm = -half;
+    vx.eff = 1.0;
+
+    v3::PlanarEffectiveView vy = vx;
+    vy.view_id = "Y";
+    vy.angle_rad = 0.5 * 3.14159265358979323846;
+    vy.cos_alpha = 0.0;
+    vy.sin_alpha = 1.0;
+
+    ch.views = {vx, vy};
+    g->chambers.push_back(std::move(ch));
+  }
+  return g;
 }
 
-std::shared_ptr<muon::conditions::DetectorGeometry> MakeMixed4LayerGeom() {
-  auto geom = std::make_shared<muon::conditions::DetectorGeometry>();
-  const std::string json = R"({
-    "schema_version": 1,
-    "detector_model": "mixed_150_400",
-    "layers": [
-      {"layer": 0, "variant_id": "mm_0p4_384", "z_mm": -70.0, "size_x_mm": 153.6, "size_y_mm": 153.6, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4, "n_strips_x": 384, "n_strips_y": 384},
-      {"layer": 1, "variant_id": "mm_0p4_384", "z_mm": 0.0,   "size_x_mm": 153.6, "size_y_mm": 153.6, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4, "n_strips_x": 384, "n_strips_y": 384},
-      {"layer": 2, "variant_id": "mm_0p4_384", "z_mm": 70.0,  "size_x_mm": 153.6, "size_y_mm": 153.6, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4, "n_strips_x": 384, "n_strips_y": 384},
-      {"layer": 3, "variant_id": "mm_1p6_256", "z_mm": -174.3,"size_x_mm": 409.6, "size_y_mm": 409.6, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6, "n_strips_x": 256, "n_strips_y": 256}
-    ]
-  })";
-  std::string err;
-  Expect(muon::conditions::DetectorGeometry::LoadFromJson(json, *geom, err),
-         "load mixed 4-layer geom: " + err);
-  return geom;
+v3::Transform3d MakeEulerTransform(double roll_deg, double pitch_deg, double yaw_deg) {
+  constexpr double kD2R = 3.14159265358979323846 / 180.0;
+  const double rx = roll_deg * kD2R;
+  const double ry = pitch_deg * kD2R;
+  const double rz = yaw_deg * kD2R;
+  const double cx = std::cos(rx), sx = std::sin(rx);
+  const double cy = std::cos(ry), sy = std::sin(ry);
+  const double cz = std::cos(rz), sz = std::sin(rz);
+  v3::Transform3d t{};
+  t.matrix_4x4 = {{
+      cy * cz, sx * sy * cz - cx * sz, cx * sy * cz + sx * sz, 0.0,
+      cy * sz, sx * sy * sz + cx * cz, cx * sy * sz - sx * cz, 0.0,
+      -sy,     sx * cy,                cx * cy,                0.0,
+      0.0,     0.0,                    0.0,                    1.0,
+  }};
+  return t;
+}
+
+std::shared_ptr<v3::ConditionsSlice> MakeSlice(
+    std::shared_ptr<v3::PlanarEffectiveGeometry> geom,
+    std::array<double, 3> rot_deg = {0.0, 0.0, 0.0},
+    bool has_extrinsics = false,
+    std::shared_ptr<v3::PlanarPedestal> ped = nullptr,
+    std::string digest = "test_slice_v1") {
+  v3::RegisterBuiltinConditionTypes();
+  auto slice = std::make_shared<v3::ConditionsSlice>();
+  slice->slice_digest_sha256 = std::move(digest);
+  slice->SetDerivedPayload(v3::PlanarEffectiveGeometry::kDerivationId, std::move(geom));
+
+  auto chain = std::make_shared<v3::StationFrameChain>();
+  chain->has_extrinsics = has_extrinsics;
+  chain->T_site_from_det = MakeEulerTransform(rot_deg[0], rot_deg[1], rot_deg[2]);
+  chain->T_level_from_det = chain->T_site_from_det;
+  slice->SetDerivedPayload(v3::StationFrameChain::kDerivationId, std::move(chain));
+
+  if (ped) {
+    const auto slot =
+        v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarPedestal::kTypeId);
+    slice->SetSlotPayload(slot, std::move(ped));
+  }
+  return slice;
+}
+
+std::shared_ptr<v3::PlanarEffectiveGeometry> MakeUniform3LayerGeom() {
+  return MakeEffGeom({
+      {0, 0.0, 1.6, 256U, true},
+      {1, 150.0, 1.6, 256U, true},
+      {2, 300.0, 1.6, 256U, true},
+  });
+}
+
+std::shared_ptr<v3::PlanarEffectiveGeometry> MakeMixed4LayerGeom() {
+  return MakeEffGeom({
+      {0, -70.0, 0.4, 384U, true},
+      {1, 0.0, 0.4, 384U, true},
+      {2, 70.0, 0.4, 384U, true},
+      {3, -174.3, 1.6, 256U, true},
+  });
 }
 
 std::unique_ptr<BatchFrame> MakeSyntheticFrame(const BatchSchema& schema,
-                                               const muon::conditions::DetectorGeometry& geom,
+                                               const v3::PlanarEffectiveGeometry& geom,
                                                std::size_t n_events,
                                                int hv_off_layer,
                                                int shifted_layer,
@@ -91,7 +169,7 @@ std::unique_ptr<BatchFrame> MakeSyntheticFrame(const BatchSchema& schema,
   std::uniform_real_distribution<double> u_pos(-50.0, 50.0);
   std::uniform_real_distribution<double> u_slope(-0.25, 0.25);
 
-  const std::size_t nl = geom.layer_count();
+  const std::size_t nl = geom.chambers.size();
   for (std::size_t i = 0U; i < n_events; ++i) {
     const std::uint64_t ev_key = 1000ULL + i;
     EventHeader eh{};
@@ -107,17 +185,20 @@ std::unique_ptr<BatchFrame> MakeSyntheticFrame(const BatchSchema& schema,
     std::size_t fired_layers = 0U;
     for (std::size_t l = 0U; l < nl; ++l) {
       if (static_cast<int>(l) == hv_off_layer) continue;
-      const auto& lg = geom.layers()[l];
-      const double tx = x0 + kx * lg.z_mm + g_noise(rng) +
+      const auto& ch = geom.chambers[l];
+      const double z = ch.z_center_mm + ch.dz_mm;
+      const double px = ch.FindView("X") ? ch.FindView("X")->pitch_mm : 1.6;
+      const double py = ch.FindView("Y") ? ch.FindView("Y")->pitch_mm : 1.6;
+      const double tx = x0 + kx * z + g_noise(rng) +
                         (static_cast<int>(l) == shifted_layer ? shift_x_mm : 0.0);
-      const double ty = y0 + ky * lg.z_mm + g_noise(rng);
+      const double ty = y0 + ky * z + g_noise(rng);
 
       Cluster1D cx{};
       cx.event_key = ev_key;
       cx.layer = static_cast<std::int8_t>(l);
       cx.axis = 'X';
       cx.pos_local_mm = static_cast<float>(tx);
-      cx.centroid_strip = static_cast<float>(128.0 + tx / std::max(0.1, lg.x_plane.width_mm));
+      cx.centroid_strip = static_cast<float>(128.0 + tx / std::max(0.1, px));
       cx.hit_count = 3U;
       cx.total_charge_fc = 120.0f;
       cls.push_back(cx);
@@ -127,7 +208,7 @@ std::unique_ptr<BatchFrame> MakeSyntheticFrame(const BatchSchema& schema,
       cy.layer = static_cast<std::int8_t>(l);
       cy.axis = 'Y';
       cy.pos_local_mm = static_cast<float>(ty);
-      cy.centroid_strip = static_cast<float>(128.0 + ty / std::max(0.1, lg.y_plane.width_mm));
+      cy.centroid_strip = static_cast<float>(128.0 + ty / std::max(0.1, py));
       cy.hit_count = 3U;
       cy.total_charge_fc = 115.0f;
       cls.push_back(cy);
@@ -138,7 +219,7 @@ std::unique_ptr<BatchFrame> MakeSyntheticFrame(const BatchSchema& schema,
       sp.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
       sp.x_mm = tx;
       sp.y_mm = ty;
-      sp.z_mm = lg.z_mm;
+      sp.z_mm = z;
       sp.cov_xx = 0.25f;
       sp.cov_yy = 0.25f;
       sp.charge_fc = 235.0f;
@@ -198,7 +279,7 @@ int main() {
   const auto schema = MakeTestSchema();
   const auto geom3 = MakeUniform3LayerGeom();
   muon::pipeline::ConditionsBundle conds{};
-  conds.geometry = geom3;
+  conds.initial_slice = MakeSlice(geom3);
 
   // Case 1: Healthy run -> SCIENCE_READY + 21 legacy JSON keys + histograms.
   {
@@ -286,7 +367,7 @@ int main() {
   {
     const auto geom4 = MakeMixed4LayerGeom();
     muon::pipeline::ConditionsBundle conds4{};
-    conds4.geometry = geom4;
+    conds4.initial_slice = MakeSlice(geom4);
     QcProfile prof{};
     std::string err;
     Expect(LoadQcProfile("mixed_testbench", prof, err, MUON_QC_CONFIGS_DIR), err);
@@ -406,31 +487,17 @@ int main() {
   }
 
   // Case 8: Reference-Telescope + DUT Calibration (150fullsys: 3x 0.4x384 tracker + 1x 1.6x256 DUT)
-  // Verifies: (a) DutCalibrationQc sideband-subtracted 2D/1D efficiency, deconvolved intrinsic
-  // spatial resolution sigma_dut = sqrt(max(0, sigma_res^2 - H C_tele H^T)), Landau MPV;
-  // (b) DUT HV-off negative control (0.000 DUT eff, tracker plane balance still PASS);
-  // (c) 90-deg vertical pose zenith folding in AngularExposureQc.
   {
-    const std::string fullsys_json = R"json({
-      "schema_version": 1,
-      "detector_model": "mixed",
-      "layers": [
-        {"layer": 0, "role": "tracker", "variant_id": "0.4x384", "z_mm": -70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
-        {"layer": 1, "role": "tracker", "variant_id": "0.4x384", "z_mm":   0.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
-        {"layer": 2, "role": "tracker", "variant_id": "0.4x384", "z_mm":  70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
-        {"layer": 3, "role": "dut",     "variant_id": "1.6x256", "z_mm": -174.3, "n_strips_x": 256, "n_strips_y": 256, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6}
-      ]
-    })json";
-    auto fullsys_geom = std::make_shared<muon::conditions::DetectorGeometry>();
+    auto fullsys_geom = MakeEffGeom({
+        {0, -70.0, 0.4, 384U, true},
+        {1, 0.0, 0.4, 384U, true},
+        {2, 70.0, 0.4, 384U, true},
+        {3, -174.3, 1.6, 256U, true},
+    });
     std::string err;
-    Expect(muon::conditions::DetectorGeometry::LoadFromJson(fullsys_json, *fullsys_geom, err),
-           "fullsys JSON load failed: " + err);
-    Expect(fullsys_geom->HasDutLayers() && fullsys_geom->IsDutLayer(3) &&
-               fullsys_geom->TrackerLayerCount() == 3U,
-           "fullsys geometry role helpers mismatch");
-
     muon::pipeline::ConditionsBundle fullsys_conds{};
-    fullsys_conds.geometry = fullsys_geom;
+    fullsys_conds.tuning.dut_chambers = {3};
+    fullsys_conds.initial_slice = MakeSlice(fullsys_geom);
     QcProfile dut_prof{};
     Expect(LoadQcProfile("dut_calibration_bench", dut_prof, err, MUON_QC_CONFIGS_DIR), err);
 
@@ -459,7 +526,7 @@ int main() {
         const double ky = u_k(rng);
         // Tracker layers 0..2
         for (int l = 0; l < 3; ++l) {
-          const double z = fullsys_geom->layers()[static_cast<std::size_t>(l)].z_mm;
+          const double z = fullsys_geom->chambers[static_cast<std::size_t>(l)].z_center_mm;
           const double mx = x0 + kx * z + g_tele(rng);
           const double my = y0 + ky * z + g_tele(rng);
           Cluster1D cx{};
@@ -603,28 +670,17 @@ int main() {
   }
 
   // 7. Physics audit regressions:
-  //    (a) StripHealthQc excludes DUT layers (hot strip on DUT L3 must not fail tracker QC);
-  //    (b) CalibrationHealthQc observes EventDepot clusters (kCalibFlagPedFallback -> INFO when
-  //        unconfigured, FAIL -> RECALIBRATION_NEEDED on partial fallback);
-  //    (c) AngularExposureQc integrates tilted site_rotation_deg (90-deg vertical pose);
-  //    (d) TagAndProbeEfficiencyQc dead L1 is NOT masked by low tags on L0/L2, and
-  //        ClassifyUsability never promotes INCONCLUSIVE_LOW_STATS to SCIENCE_READY.
   {
-    const std::string fullsys_json = R"json({
-      "schema_version": 1,
-      "detector_model": "mixed",
-      "layers": [
-        {"layer": 0, "role": "tracker", "variant_id": "0.4x384", "z_mm": -70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
-        {"layer": 1, "role": "tracker", "variant_id": "0.4x384", "z_mm":   0.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
-        {"layer": 2, "role": "tracker", "variant_id": "0.4x384", "z_mm":  70.0, "n_strips_x": 384, "n_strips_y": 384, "pitch_x_mm": 0.4, "pitch_y_mm": 0.4},
-        {"layer": 3, "role": "dut",     "variant_id": "1.6x256", "z_mm": -174.3, "n_strips_x": 256, "n_strips_y": 256, "pitch_x_mm": 1.6, "pitch_y_mm": 1.6}
-      ]
-    })json";
-    auto g = std::make_shared<muon::conditions::DetectorGeometry>();
+    auto g = MakeEffGeom({
+        {0, -70.0, 0.4, 384U, true},
+        {1, 0.0, 0.4, 384U, true},
+        {2, 70.0, 0.4, 384U, true},
+        {3, -174.3, 1.6, 256U, true},
+    });
     std::string err;
-    Expect(muon::conditions::DetectorGeometry::LoadFromJson(fullsys_json, *g, err), err);
     muon::pipeline::ConditionsBundle cb{};
-    cb.geometry = g;
+    cb.tuning.dut_chambers = {3};
+    cb.initial_slice = MakeSlice(g);
 
     QcProfile p{};
     p.enabled_components = {"strip_health_qc", "calibration_health_qc"};
@@ -684,11 +740,9 @@ int main() {
            "Partial pedestal fallback must produce RECALIBRATION_NEEDED");
 
     // (c) AngularExposureQc with 90-deg vertical rotation matches vertical tracks around 75..88 deg.
-    auto g_vert = std::make_shared<muon::conditions::DetectorGeometry>(
-        muon::conditions::DetectorGeometry::MakeDefaultShentie());
-    g_vert->set_site_rotation_deg({0.0, 90.0, 0.0});
+    auto g_vert = MakeUniform3LayerGeom();
     muon::pipeline::ConditionsBundle cb_v{};
-    cb_v.geometry = g_vert;
+    cb_v.initial_slice = MakeSlice(g_vert, {0.0, 90.0, 0.0}, true);
     QcProfile pv{};
     pv.enabled_components = {"angular_exposure_qc"};
     pv.min_events_qc = 50;
@@ -728,8 +782,7 @@ int main() {
     pt.min_tracks_qc = 10;
     pt.min_tags_efficiency = 30;
     muon::pipeline::ConditionsBundle cb_s{};
-    cb_s.geometry = std::make_shared<muon::conditions::DetectorGeometry>(
-        muon::conditions::DetectorGeometry::MakeDefaultShentie());
+    cb_s.initial_slice = MakeSlice(geom3);
     QcEngine eng_t;
     Expect(eng_t.Configure(pt, cb_s, schema, err), err);
     BatchFrame bft(schema);
@@ -749,7 +802,7 @@ int main() {
         sp.layer = static_cast<std::int8_t>(l);
         sp.x_mm = 0.0;
         sp.y_mm = 0.0;
-        sp.z_mm = cb_s.geometry->layers()[static_cast<std::size_t>(l)].z_mm;
+        sp.z_mm = geom3->chambers[static_cast<std::size_t>(l)].z_center_mm;
         sp.x_charge_fc = 45.0f;
         sp.y_charge_fc = 45.0f;
         sp_t.push_back(sp);
@@ -760,7 +813,7 @@ int main() {
         sp.layer = 1;
         sp.x_mm = 0.0;
         sp.y_mm = 0.0;
-        sp.z_mm = cb_s.geometry->layers()[1].z_mm;
+        sp.z_mm = geom3->chambers[1].z_center_mm;
         sp.x_charge_fc = 45.0f;
         sp.y_charge_fc = 45.0f;
         sp_t.push_back(sp);
@@ -790,10 +843,12 @@ int main() {
       BatchFrame bfa(schema);
       auto& ev_a = bfa.MutableColumn<EventHeader>(schema.FindSlot("events"));
       auto& tr_a = bfa.MutableColumn<Track>(schema.FindSlot("tracks"));
-      const double wx = cb_s.geometry->layers()[0].size_x_mm;
-      const double wy = cb_s.geometry->layers()[0].size_y_mm;
+      const double wx = geom3->chambers[0].apertures.readout.max_x_mm -
+                        geom3->chambers[0].apertures.readout.min_x_mm;
+      const double wy = geom3->chambers[0].apertures.readout.max_y_mm -
+                        geom3->chambers[0].apertures.readout.min_y_mm;
       const double h =
-          std::fabs(cb_s.geometry->layers().back().z_mm - cb_s.geometry->layers().front().z_mm);
+          std::fabs(geom3->chambers.back().z_center_mm - geom3->chambers.front().z_center_mm);
       constexpr double kPiL = 3.14159265358979323846;
       std::uint64_t ek = 1;
       for (int t = 0; t < 30; ++t) {
@@ -834,18 +889,11 @@ int main() {
                  std::to_string(rep_a.angular_tvd_vs_cos2));
     }
 
-    // (f) CalibrationHealthQc with an open SqliteConditionsStore that has NO pedestal IOV
-    //     (alignment-only DB) must emit kInfo, not kFail, on 100% fallback clusters.
+    // (f) CalibrationHealthQc without PlanarPedestal in ConditionsSlice
+    //     must emit kInfo, not kFail, on 100% fallback clusters.
     {
-      const auto tmp_db =
-          std::filesystem::temp_directory_path() / "muon_qc_align_only_db_test";
-      std::error_code ec;
-      std::filesystem::remove_all(tmp_db, ec);
-      auto store = std::make_shared<muon::conditions::SqliteConditionsStore>();
-      Expect(store->Open(tmp_db.string(), err), "open align-only store: " + err);
       muon::pipeline::ConditionsBundle cb_ao{};
-      cb_ao.geometry = cb_s.geometry;
-      cb_ao.conditions_store = store;
+      cb_ao.initial_slice = MakeSlice(geom3);
       QcProfile pc{};
       pc.enabled_components = {"calibration_health_qc"};
       QcEngine eng_c;
@@ -870,29 +918,28 @@ int main() {
         }
       }
       Expect(saw_info,
-             "Alignment-only conditions_store (no pedestal IOV) must report kInfo, not kFail");
-      store->Close();
-      std::filesystem::remove_all(tmp_db, ec);
+             "No PlanarPedestal payload in slice must report kInfo, not kFail");
     }
 
     // (g) Tilt-aware AngularExposureQc exact cos^2(theta_world) acceptance at 0, 35, and 90 deg
-    //     must yield TVD < 0.05 on synthetic rotated rays (folding theta_world > 90 deg).
     {
       constexpr double kPiL = 3.14159265358979323846;
-      const double wx = cb_s.geometry->layers()[0].size_x_mm;
-      const double wy = cb_s.geometry->layers()[0].size_y_mm;
+      const double wx = geom3->chambers[0].apertures.readout.max_x_mm -
+                        geom3->chambers[0].apertures.readout.min_x_mm;
+      const double wy = geom3->chambers[0].apertures.readout.max_y_mm -
+                        geom3->chambers[0].apertures.readout.min_y_mm;
       const double h =
-          std::fabs(cb_s.geometry->layers().back().z_mm - cb_s.geometry->layers().front().z_mm);
+          std::fabs(geom3->chambers.back().z_center_mm - geom3->chambers.front().z_center_mm);
 
       auto run_tilted_tvd = [&](double pitch_deg,
-                                const std::shared_ptr<muon::conditions::SqliteConditionsStore>& st,
-                                const std::array<double, 3>& geom_rot_deg) -> double {
-        auto g_t = std::make_shared<muon::conditions::DetectorGeometry>(
-            muon::conditions::DetectorGeometry::MakeDefaultShentie());
-        g_t->set_site_rotation_deg(geom_rot_deg);
+                                const std::array<double, 3>& chain_rot_deg,
+                                bool has_extrinsics,
+                                bool use_override_pose,
+                                const std::array<double, 3>& override_rot_deg) -> double {
         muon::pipeline::ConditionsBundle cb_t{};
-        cb_t.geometry = g_t;
-        cb_t.conditions_store = st;
+        cb_t.tuning.has_override_pose_deg = use_override_pose;
+        cb_t.tuning.override_pose_deg = override_rot_deg;
+        cb_t.initial_slice = MakeSlice(geom3, chain_rot_deg, has_extrinsics);
         QcProfile pt_a{};
         pt_a.enabled_components = {"angular_exposure_qc"};
         pt_a.min_tracks_qc = 50;
@@ -963,35 +1010,16 @@ int main() {
       };
 
       for (double tilt : {0.0, 35.0, 90.0}) {
-        const double tvd = run_tilted_tvd(tilt, nullptr, {0.0, tilt, 0.0});
+        const double tvd = run_tilted_tvd(tilt, {0.0, tilt, 0.0}, false, false, {0.0, 0.0, 0.0});
         Expect(tvd < 0.05, "Tilted AngularExposureQc at " + std::to_string(tilt) +
                                " deg must yield TVD < 0.05, got " + std::to_string(tvd));
       }
 
-      // (h) station_extrinsics IOV in conditions.db MUST override geom site_rotation_deg=[0,0,0].
-      const auto tmp_pose_db =
-          std::filesystem::temp_directory_path() / "muon_qc_pose_iov_precedence_test";
-      std::error_code ec;
-      std::filesystem::remove_all(tmp_pose_db, ec);
-      auto pstore = std::make_shared<muon::conditions::SqliteConditionsStore>();
-      Expect(pstore->Open(tmp_pose_db.string(), err), "open pose store: " + err);
-      std::string sha;
-      const std::string pose_json =
-          R"json({"schema_version":1,"source":"test_imu","site_pose_6dof":{"x_m":0,"y_m":0,"z_m":0,"roll_deg":0.0,"pitch_deg":35.0,"yaw_deg":0.0}})json";
-      Expect(pstore->PutBlob("station_extrinsics", pose_json, "{}", sha, err, "json", 0), err);
-      muon::conditions::IovRecord piov{};
-      piov.subsystem = "station_extrinsics";
-      piov.tag = "default";
-      piov.valid_from_ns = 0;
-      piov.blob_sha256 = sha;
-      std::int64_t piov_id = 0;
-      Expect(pstore->PublishIov(piov, piov_id, err), err);
-      const double tvd_iov = run_tilted_tvd(35.0, pstore, {0.0, 0.0, 0.0});
+      // (h) StationFrameChain extrinsics (35 deg) overrides override_pose_deg=[0,0,0].
+      const double tvd_iov = run_tilted_tvd(35.0, {0.0, 35.0, 0.0}, true, true, {0.0, 0.0, 0.0});
       Expect(tvd_iov < 0.05,
-             "station_extrinsics IOV (35 deg) must override system.json [0,0,0], got TVD=" +
+             "StationFrameChain extrinsics (35 deg) must override override_pose_deg [0,0,0], got TVD=" +
                  std::to_string(tvd_iov));
-      pstore->Close();
-      std::filesystem::remove_all(tmp_pose_db, ec);
 
       // (i) ClassifyUsability monotonicity: INCONCLUSIVE_LOW_STATS + WARN must stay
       // INCONCLUSIVE_LOW_STATS (overall_pass == false), never promote to DEGRADED_USABLE.
@@ -1105,17 +1133,15 @@ int main() {
     }
   }
 
-  // 8. F1/F3 regression: StripHealthQc forensic hot_strips list & LayerRole::kDisabled exclusion.
+  // 8. F1/F3 regression: StripHealthQc forensic hot_strips list & disabled chamber exclusion.
   {
     std::string err;
-    auto base_geom = std::make_shared<muon::conditions::DetectorGeometry>(
-        muon::conditions::DetectorGeometry::MakeDefaultShentie());
-    auto dis_geom = std::make_shared<muon::conditions::DetectorGeometry>(
-        base_geom->WithLayerRoles({}, {0}));
-    Expect(dis_geom->HasDisabledLayers() && dis_geom->IsDisabledLayer(0) &&
-               !dis_geom->IsDutLayer(0) && !dis_geom->IsTrackerLayer(0) &&
-               dis_geom->TrackerLayerCount() == 2U,
-           "WithLayerRoles({}, {0}) must mark layer 0 disabled and leave 2 tracker layers");
+    auto base_geom = MakeUniform3LayerGeom();
+    auto dis_geom = MakeEffGeom({
+        {0, 0.0, 1.6, 256U, false},
+        {1, 150.0, 1.6, 256U, true},
+        {2, 300.0, 1.6, 256U, true},
+    });
 
     BatchSchema s;
     const auto ev_slot = s.DeclareColumn("events", EventHeader::kTypeName);
@@ -1147,7 +1173,7 @@ int main() {
 
     // With Layer 0 active: hot_strips must report (0, 'X', 0) at 50% occupancy.
     muon::pipeline::ConditionsBundle cb_all{};
-    cb_all.geometry = base_geom;
+    cb_all.initial_slice = MakeSlice(base_geom);
     QcEngine eng_all;
     Expect(eng_all.Configure(p, cb_all, s, err), err);
     eng_all.Observe(bf);
@@ -1162,7 +1188,7 @@ int main() {
 
     // With Layer 0 disabled: StripHealthQc must ignore Layer 0 hot strips.
     muon::pipeline::ConditionsBundle cb_dis{};
-    cb_dis.geometry = dis_geom;
+    cb_dis.initial_slice = MakeSlice(dis_geom);
     QcEngine eng_dis;
     Expect(eng_dis.Configure(p, cb_dis, s, err), err);
     eng_dis.Observe(bf);
@@ -1170,6 +1196,748 @@ int main() {
     Expect(rep_dis.hot_strip_ok && rep_dis.hot_strips.empty() &&
                rep_dis.top_strip_occupancy == 0.0,
            "Disabled Layer 0 must be ignored by StripHealthQc");
+  }
+
+  // 9. ExposureEpochSummary segmentation & PlanarAcceptanceModel evaluation.
+  {
+    std::string err;
+    auto g1 = MakeUniform3LayerGeom();
+    g1->chambers[0].views[0].eff = 0.95;
+    auto s1 = MakeSlice(g1, {0.0, 0.0, 0.0}, false, nullptr, "epoch_digest_A");
+
+    auto g2 = MakeUniform3LayerGeom();
+    g2->chambers[0].views[0].eff = 0.85;
+    auto s2 = MakeSlice(g2, {0.0, 15.0, 0.0}, true, nullptr, "epoch_digest_B");
+
+    QcProfile pe{};
+    pe.enabled_components = {"readout_integrity_qc"};
+    QcEngine eng_ep;
+    Expect(eng_ep.Configure(pe, s1, {}, schema, err), err);
+
+    BatchFrame f1(schema);
+    f1.set_timestamp_ns(10'000'000'000ULL);
+    f1.SetConditionsSliceOpaque(s1);
+    eng_ep.Observe(f1);
+
+    BatchFrame f2(schema);
+    f2.set_timestamp_ns(20'000'000'000ULL);
+    f2.SetConditionsSliceOpaque(s1);
+    eng_ep.Observe(f2);
+
+    BatchFrame f3(schema);
+    f3.set_timestamp_ns(30'000'000'000ULL);
+    f3.SetConditionsSliceOpaque(s2);
+    eng_ep.Observe(f3);
+
+    // Same slice s2 after > 60s gap starts epoch 3.
+    BatchFrame f4(schema);
+    f4.set_timestamp_ns(120'000'000'000ULL);
+    f4.SetConditionsSliceOpaque(s2);
+    eng_ep.Observe(f4);
+
+    const auto epochs = eng_ep.BuildExposureEpochs();
+    Expect(epochs.size() == 3U,
+           "expected 3 exposure epochs (digest switch + >60s gap), got " +
+               std::to_string(epochs.size()));
+    if (epochs.size() == 3U) {
+      Expect(epochs[0].slice_digest_sha256 == "epoch_digest_A" &&
+                 std::fabs(epochs[0].valid_live_seconds - 10.0) < 1e-6 &&
+                 std::fabs(epochs[0].acceptance_state.EffectiveEfficiency(0, "X") - 0.95) < 1e-6,
+             "epoch 0 mismatch");
+      Expect(epochs[1].slice_digest_sha256 == "epoch_digest_B" &&
+                 std::fabs(epochs[1].acceptance_state.EffectiveEfficiency(0, "X") - 0.85) < 1e-6,
+             "epoch 1 mismatch");
+      Expect(epochs[2].valid_from_utc_ns == 120'000'000'000LL,
+             "epoch 2 timestamp mismatch");
+    }
+  }
+
+  // 10. S4 Round 11 P2: AngularExposureQc::UpdateChainFromSlice refreshes eff_geom_
+  // across mid-run epoch transitions and when initial_slice == nullptr at Configure().
+  {
+    std::string err;
+    auto geom_tall = MakeEffGeom({
+        {0, 0.0, 1.6, 64U, true},
+        {1, 250.0, 1.6, 64U, true},
+        {2, 500.0, 1.6, 64U, true},
+    });
+    auto geom_flat = MakeEffGeom({
+        {0, 0.0, 1.6, 512U, true},
+        {1, 25.0, 1.6, 512U, true},
+        {2, 50.0, 1.6, 512U, true},
+    });
+    auto s_tall = MakeSlice(geom_tall, {0.0, 0.0, 0.0}, false, nullptr, "r11_tall");
+    auto s_flat = MakeSlice(geom_flat, {0.0, 0.0, 0.0}, false, nullptr, "r11_flat");
+
+    auto fr = MakeSyntheticFrame(schema, *geom_flat, 250U, -1, -1, 0.0);
+    fr->set_timestamp_ns(50'000'000'000ULL);
+    fr->SetConditionsSliceOpaque(s_flat);
+
+    QcProfile pa{};
+    pa.enabled_components = {"angular_exposure_qc"};
+    pa.enable_angular_tvd_check = true;
+    pa.min_tracks_qc = 10U;
+
+    // Reference direct run configured with s_flat.
+    QcEngine eng_direct;
+    muon::pipeline::ConditionsBundle cb_direct{};
+    cb_direct.initial_slice = s_flat;
+    Expect(eng_direct.Configure(pa, cb_direct, schema, err), err);
+    eng_direct.Observe(*fr);
+    const auto rep_direct = eng_direct.BuildReport();
+
+    // (a) Mid-run epoch switch from s_tall -> s_flat before tracks arrive.
+    QcEngine eng_mid;
+    muon::pipeline::ConditionsBundle cb_tall{};
+    cb_tall.initial_slice = s_tall;
+    Expect(eng_mid.Configure(pa, cb_tall, schema, err), err);
+    eng_mid.Observe(*fr);
+    const auto rep_mid = eng_mid.BuildReport();
+    Expect(std::fabs(rep_mid.angular_tvd_vs_cos2 - rep_direct.angular_tvd_vs_cos2) < 1e-12,
+           "AngularExposureQc mid-run epoch eff_geom_ mismatch: mid=" +
+               std::to_string(rep_mid.angular_tvd_vs_cos2) +
+               " vs direct=" + std::to_string(rep_direct.angular_tvd_vs_cos2));
+
+    // (b) initial_slice == nullptr at Configure(), s_flat provided via frame slice.
+    QcEngine eng_null;
+    muon::pipeline::ConditionsBundle cb_null{};
+    Expect(eng_null.Configure(pa, cb_null, schema, err), err);
+    eng_null.Observe(*fr);
+    const auto rep_null = eng_null.BuildReport();
+    Expect(std::fabs(rep_null.angular_tvd_vs_cos2 - rep_direct.angular_tvd_vs_cos2) < 1e-12,
+           "AngularExposureQc null initial_slice eff_geom_ mismatch: null=" +
+               std::to_string(rep_null.angular_tvd_vs_cos2) +
+               " vs direct=" + std::to_string(rep_direct.angular_tvd_vs_cos2));
+  }
+
+  // 11. Round 12 P1-2: QcEngine::Observe refreshes eff_geom_ across epoch transitions
+  {
+    std::string err;
+    auto geom_ep1 = MakeEffGeom({
+        {0, 0.0, 1.6, 256U, true},
+        {1, 148.5, 1.6, 256U, true},
+        {2, 297.0, 1.6, 256U, true},
+    });
+    auto geom_ep2 = MakeEffGeom({
+        {0, 0.0, 1.6, 256U, true},
+        {1, 297.0, 1.6, 256U, true},
+        {2, 594.0, 1.6, 256U, true},
+    });
+    auto s_ep1 = MakeSlice(geom_ep1, {0.0, 0.0, 0.0}, false, nullptr, "r12_ep1");
+    auto s_ep2 = MakeSlice(geom_ep2, {0.0, 0.0, 0.0}, false, nullptr, "r12_ep2");
+
+    auto f1 = MakeSyntheticFrame(schema, *geom_ep1, 20U, -1, -1, 0.0);
+    f1->set_timestamp_ns(10'000'000'000ULL);
+    f1->SetConditionsSliceOpaque(s_ep1);
+
+    auto f2 = MakeSyntheticFrame(schema, *geom_ep2, 20U, -1, -1, 0.0);
+    f2->set_timestamp_ns(20'000'000'000ULL);
+    f2->SetConditionsSliceOpaque(s_ep2);
+
+    QcProfile p{};
+    p.enabled_components = {"readout_integrity_qc"};
+    QcEngine eng;
+    muon::pipeline::ConditionsBundle cb{};
+    cb.initial_slice = s_ep1;
+    Expect(eng.Configure(p, cb, schema, err), err);
+    eng.Observe(*f1);
+    eng.Observe(*f2);
+
+    const auto epochs = eng.BuildExposureEpochs();
+    Expect(epochs.size() == 2U, "expected 2 exposure epochs in R12 P1-2");
+    const auto rep = eng.BuildReport();
+    Expect(std::fabs(rep.detector_lever_arm_z_mm - 594.0) < 1e-6,
+           "QcEngine::BuildReport().detector_lever_arm_z_mm must refresh from 297.0 to 594.0, got " +
+               std::to_string(rep.detector_lever_arm_z_mm));
+  }
+
+  // 12. Round 13 P1-2: QcEngine::BuildReport() & builtin components handle
+  //     initial_slice == nullptr and mid-run slice transitions (adc_clip_charge_fc,
+  //     detector_pitch_tilt_deg, lever_arm_z_mm, and PlanarChannelMap/DUT setup).
+  {
+    std::string err;
+    const auto cmap_slot =
+        v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChannelMap::kTypeId);
+
+    auto make_cmap = [&](double fc_per_lsb) {
+      auto cm = std::make_shared<v3::PlanarChannelMap>();
+      cm->adm_count = 1U;
+      cm->chips_per_adm_list = {1U};
+      cm->adc_fc_per_lsb = {fc_per_lsb};
+      return cm;
+    };
+
+    auto geom_ep1 = MakeEffGeom({
+        {0, 0.0, 1.6, 256U, true},
+        {1, 148.5, 1.6, 256U, true},
+        {2, 297.0, 1.6, 256U, true},
+    });
+    auto geom_ep2 = MakeEffGeom({
+        {0, 0.0, 1.6, 256U, true},
+        {1, 297.0, 1.6, 256U, true},
+        {2, 594.0, 1.6, 256U, true},
+    });
+
+    auto s_ep1 = MakeSlice(geom_ep1, {0.0, 15.0, 0.0}, true, nullptr, "r13_ep1");
+    s_ep1->SetSlotPayload(cmap_slot, make_cmap(0.05));
+
+    auto s_ep2 = MakeSlice(geom_ep2, {0.0, 35.0, 0.0}, true, nullptr, "r13_ep2");
+    s_ep2->SetSlotPayload(cmap_slot, make_cmap(0.10));
+
+    auto f1 = MakeSyntheticFrame(schema, *geom_ep1, 20U, -1, -1, 0.0);
+    f1->set_timestamp_ns(10'000'000'000ULL);
+    f1->SetConditionsSliceOpaque(s_ep1);
+
+    auto f2 = MakeSyntheticFrame(schema, *geom_ep2, 20U, -1, -1, 0.0);
+    f2->set_timestamp_ns(20'000'000'000ULL);
+    f2->SetConditionsSliceOpaque(s_ep2);
+
+    QcProfile p{};
+    p.enabled_components = {"readout_integrity_qc", "calibration_health_qc", "plane_cluster_qc",
+                            "tracking_statistical_qc", "alignment_residual_qc"};
+
+    // (a) initial_slice == nullptr at Configure(), s_ep1 arrives on frame 1
+    QcEngine eng_null;
+    muon::pipeline::ConditionsBundle cb_null{};
+    Expect(eng_null.Configure(p, cb_null, schema, err), err);
+    eng_null.Observe(*f1);
+    const auto rep_null = eng_null.BuildReport();
+    Expect(std::fabs(rep_null.detector_lever_arm_z_mm - 297.0) < 1e-6,
+           "R13 null initial_slice lever_arm mismatch: " +
+               std::to_string(rep_null.detector_lever_arm_z_mm));
+    Expect(std::fabs(rep_null.adc_clip_charge_fc - (16384.0 * 0.05)) < 1e-4,
+           "R13 null initial_slice adc_clip_charge_fc mismatch: " +
+               std::to_string(rep_null.adc_clip_charge_fc));
+    Expect(std::fabs(rep_null.detector_pitch_tilt_deg - 15.0) < 1e-4,
+           "R13 null initial_slice detector_pitch_tilt_deg mismatch: " +
+               std::to_string(rep_null.detector_pitch_tilt_deg));
+
+    // (b) mid-run epoch transition s_ep1 -> s_ep2 updates latest_slice_ in BuildReport()
+    QcEngine eng_mid;
+    muon::pipeline::ConditionsBundle cb_ep1{};
+    cb_ep1.initial_slice = s_ep1;
+    Expect(eng_mid.Configure(p, cb_ep1, schema, err), err);
+    eng_mid.Observe(*f1);
+    eng_mid.Observe(*f2);
+    const auto rep_mid = eng_mid.BuildReport();
+    Expect(std::fabs(rep_mid.detector_lever_arm_z_mm - 594.0) < 1e-6,
+           "R13 mid-run lever_arm mismatch: " +
+               std::to_string(rep_mid.detector_lever_arm_z_mm));
+    Expect(std::fabs(rep_mid.adc_clip_charge_fc - (16384.0 * 0.10)) < 1e-4,
+           "R13 mid-run adc_clip_charge_fc mismatch: " +
+               std::to_string(rep_mid.adc_clip_charge_fc));
+    Expect(std::fabs(rep_mid.detector_pitch_tilt_deg - 35.0) < 1e-4,
+           "R13 mid-run detector_pitch_tilt_deg mismatch: " +
+               std::to_string(rep_mid.detector_pitch_tilt_deg));
+  }
+
+  // 13. Round 14 P1-1 & P2-1:
+  //     (a) DutCalibrationQc refreshes eff_geom_ across epoch transitions (0 DUTs -> DUT enabled,
+  //         and mid-run DUT strip count / geometry update).
+  //     (b) AngularExposureQc::UpdateChainFromSlice clears stale site_mat_ when extrinsics are
+  //         lost mid-run and has_override_pose_deg_ == true.
+  {
+    std::string err;
+
+    // (a) DutCalibrationQc mid-run transition: epoch 1 has 0 DUTs (3 tracker layers),
+    //     epoch 2 enables DUT layer 3 (256 strips), epoch 3 updates DUT layer 3 to 384 strips.
+    auto g_no_dut = MakeEffGeom({
+        {0, -70.0, 0.4, 384U, true},
+        {1, 0.0, 0.4, 384U, true},
+        {2, 70.0, 0.4, 384U, true},
+    });
+    auto g_dut256 = MakeEffGeom({
+        {0, -70.0, 0.4, 384U, true},
+        {1, 0.0, 0.4, 384U, true},
+        {2, 70.0, 0.4, 384U, true},
+        {3, -174.3, 1.6, 256U, true},
+    });
+    auto g_dut384 = MakeEffGeom({
+        {0, -70.0, 0.4, 384U, true},
+        {1, 0.0, 0.4, 384U, true},
+        {2, 70.0, 0.4, 384U, true},
+        {3, -174.3, 1.6, 384U, true},
+    });
+    auto s_no_dut = MakeSlice(g_no_dut, {0.0, 0.0, 0.0}, false, nullptr, "r14_no_dut");
+    auto s_dut256 = MakeSlice(g_dut256, {0.0, 0.0, 0.0}, false, nullptr, "r14_dut256");
+    auto s_dut384 = MakeSlice(g_dut384, {0.0, 0.0, 0.0}, false, nullptr, "r14_dut384");
+
+    auto make_r14_dut_frame = [&](const std::shared_ptr<v3::ConditionsSlice>& sl,
+                                  std::uint64_t ts_ns,
+                                  std::size_t n_ev) {
+      auto frame = std::make_unique<BatchFrame>(schema);
+      frame->set_timestamp_ns(ts_ns);
+      frame->SetConditionsSliceOpaque(sl);
+      auto& evs = frame->MutableColumn<EventHeader>(schema.FindSlot("events"));
+      auto& cls = frame->MutableColumn<Cluster1D>(schema.FindSlot("clusters"));
+      auto& sps = frame->MutableColumn<SpacePoint>(schema.FindSlot("spacepoints"));
+      auto& trs = frame->MutableColumn<Track>(schema.FindSlot("tracks"));
+      for (std::size_t i = 0U; i < n_ev; ++i) {
+        EventHeader eh{};
+        eh.event_key = 5000U + i;
+        eh.t0_ns = ts_ns + i * 1000000ULL;
+        evs.push_back(eh);
+        for (int l = 0; l < 4; ++l) {
+          const double z = (l == 3) ? -174.3 : ((l - 1) * 70.0);
+          Cluster1D cx{};
+          cx.event_key = eh.event_key;
+          cx.layer = static_cast<std::int8_t>(l);
+          cx.axis = 'X';
+          cx.pos_local_mm = 0.0f;
+          cx.strip_count = 2U;
+          cx.hit_count = 2U;
+          cx.total_charge_fc = 55.0f;
+          cls.push_back(cx);
+          Cluster1D cy = cx;
+          cy.axis = 'Y';
+          cls.push_back(cy);
+
+          SpacePoint sp{};
+          sp.event_key = eh.event_key;
+          sp.layer = static_cast<std::int8_t>(l);
+          sp.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
+          sp.x_mm = 0.0;
+          sp.y_mm = 0.0;
+          sp.z_mm = z;
+          sp.cov_xx = 0.04f;
+          sp.cov_yy = 0.04f;
+          sp.x_charge_fc = 55.0f;
+          sp.y_charge_fc = 55.0f;
+          sps.push_back(sp);
+        }
+        Track tr{};
+        tr.event_key = eh.event_key;
+        tr.frame_id = kTrackFrameDetector;
+        tr.n_layers_x = 3U;
+        tr.n_layers_y = 3U;
+        tr.ndf = 2U;
+        tr.chi2 = 1.0;
+        trs.push_back(tr);
+      }
+      frame->MarkSlotWritten(schema.FindSlot("events"));
+      frame->MarkSlotWritten(schema.FindSlot("clusters"));
+      frame->MarkSlotWritten(schema.FindSlot("spacepoints"));
+      frame->MarkSlotWritten(schema.FindSlot("tracks"));
+      return frame;
+    };
+
+    muon::pipeline::ConditionsBundle cb_dut{};
+    cb_dut.tuning.dut_chambers = {3};
+    cb_dut.initial_slice = s_no_dut;
+    QcProfile pdut{};
+    pdut.enabled_components = {"dut_calibration_qc"};
+    QcEngine eng_dut;
+    Expect(eng_dut.Configure(pdut, cb_dut, schema, err), err);
+    eng_dut.Observe(*make_r14_dut_frame(s_dut256, 10'000'000'000ULL, 20U));
+    const auto rep_dut256 = eng_dut.BuildReport();
+    Expect(rep_dut256.dut_calibrations.size() == 1U &&
+               rep_dut256.dut_calibrations[0].layer == 3 &&
+               rep_dut256.dut_calibrations[0].fiducial_tracks == 20U &&
+               rep_dut256.dut_calibrations[0].variant_id == "dut_256ch",
+           "R14 P1-1: DutCalibrationQc must enable DUT on epoch 2 (expected layer 3 dut_256ch)");
+
+    eng_dut.Observe(*make_r14_dut_frame(s_dut384, 20'000'000'000ULL, 10U));
+    const auto rep_dut384 = eng_dut.BuildReport();
+    Expect(rep_dut384.dut_calibrations.size() == 1U &&
+               rep_dut384.dut_calibrations[0].fiducial_tracks == 30U &&
+               rep_dut384.dut_calibrations[0].variant_id == "dut_384ch",
+           "R14 P1-1: DutCalibrationQc must update DUT variant_id to dut_384ch while preserving stats");
+
+    // (b) AngularExposureQc: has_override_pose_deg_ = true ({0, 30, 0}),
+    //     epoch 1 has extrinsics (0 deg identity -> site_mat_ = I),
+    //     epoch 2 loses extrinsics (has_extrinsics = false) -> must clear site_mat_ and use override!
+    auto g_ang = MakeUniform3LayerGeom();
+    auto s_ext = MakeSlice(g_ang, {0.0, 0.0, 0.0}, true, nullptr, "r14_ext_on");
+    auto s_noext = MakeSlice(g_ang, {0.0, 0.0, 0.0}, false, nullptr, "r14_ext_off");
+
+    auto f_ang = MakeSyntheticFrame(schema, *g_ang, 250U, -1, -1, 0.0);
+    f_ang->set_timestamp_ns(30'000'000'000ULL);
+    f_ang->SetConditionsSliceOpaque(s_noext);
+
+    QcProfile pang{};
+    pang.enabled_components = {"angular_exposure_qc"};
+    pang.enable_angular_tvd_check = true;
+    pang.min_tracks_qc = 10U;
+
+    muon::pipeline::ConditionsBundle cb_direct{};
+    cb_direct.tuning.has_override_pose_deg = true;
+    cb_direct.tuning.override_pose_deg = {{0.0, 30.0, 0.0}};
+    cb_direct.initial_slice = s_noext;
+    QcEngine eng_dir;
+    Expect(eng_dir.Configure(pang, cb_direct, schema, err), err);
+    eng_dir.Observe(*f_ang);
+    const auto rep_dir = eng_dir.BuildReport();
+
+    muon::pipeline::ConditionsBundle cb_lose_ext = cb_direct;
+    cb_lose_ext.initial_slice = s_ext;
+    QcEngine eng_lose;
+    Expect(eng_lose.Configure(pang, cb_lose_ext, schema, err), err);
+    eng_lose.Observe(*f_ang);
+    const auto rep_lose = eng_lose.BuildReport();
+    Expect(std::fabs(rep_lose.angular_tvd_vs_cos2 - rep_dir.angular_tvd_vs_cos2) < 1e-12,
+           "R14 P2-1: AngularExposureQc must drop stale site_mat_ when extrinsics lost mid-run: lose=" +
+               std::to_string(rep_lose.angular_tvd_vs_cos2) +
+               " vs direct=" + std::to_string(rep_dir.angular_tvd_vs_cos2));
+  }
+
+  // 14. Round 15 P1-1 & P1-2:
+  //     (a) PlanarAcceptanceModel::EvaluateRayAcceptance & AngularExposureQc skip disabled chambers
+  //         rather than zeroing acceptance across the whole detector.
+  //     (b) DutCalibrationQc stops accumulating a DUT disabled mid-run and resets 2D spatial grids
+  //         when illum_box changes.
+  {
+    std::string err;
+
+    // (a) Disabled DUT chamber must NOT zero acceptance or mask a 75-deg spike in AngularExposureQc
+    auto geom_dis = MakeEffGeom({
+        {0, 0.0, 1.6, 256U, true},
+        {1, 150.0, 1.6, 256U, true},
+        {2, 300.0, 1.6, 256U, true},
+        {3, -174.3, 1.6, 256U, false},
+    });
+    auto s_dis = MakeSlice(geom_dis, {0.0, 0.0, 0.0}, false, nullptr, "r15_dis_dut");
+    {
+      v3::PlanarAcceptanceModel acc_model;
+      v3::AcceptanceSnapshot snap;
+      Expect(acc_model.ComputeAcceptance(*s_dis, snap, err), err);
+      const double ray_acc = acc_model.EvaluateRayAcceptance(snap, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+      Expect(ray_acc > 0.0,
+             "R15 P1-1: PlanarAcceptanceModel must skip disabled chamber instead of returning 0.0");
+    }
+    {
+      auto f_spike = std::make_unique<BatchFrame>(schema);
+      f_spike->set_timestamp_ns(40'000'000'000ULL);
+      f_spike->SetConditionsSliceOpaque(s_dis);
+      auto& evs = f_spike->MutableColumn<EventHeader>(schema.FindSlot("events"));
+      auto& trs = f_spike->MutableColumn<Track>(schema.FindSlot("tracks"));
+      for (std::size_t i = 0U; i < 250U; ++i) {
+        EventHeader eh{};
+        eh.event_key = 9000ULL + i;
+        eh.t0_ns = 40'000'000'000ULL + i * 1000ULL;
+        evs.push_back(eh);
+        Track tr{};
+        tr.event_key = eh.event_key;
+        tr.frame_id = kTrackFrameDetector;
+        tr.x0_mm = 0.0;
+        tr.y0_mm = 0.0;
+        tr.kx = 3.7320508;  // tan(75 deg)
+        tr.ky = 0.0;
+        tr.n_layers_x = 3U;
+        tr.n_layers_y = 3U;
+        tr.ndf = 2U;
+        tr.chi2 = 1.0;
+        trs.push_back(tr);
+      }
+      f_spike->MarkSlotWritten(schema.FindSlot("events"));
+      f_spike->MarkSlotWritten(schema.FindSlot("tracks"));
+
+      QcProfile pang{};
+      pang.enabled_components = {"angular_exposure_qc"};
+      pang.enable_angular_tvd_check = true;
+      pang.min_tracks_qc = 10U;
+      QcEngine eng_spike;
+      muon::pipeline::ConditionsBundle cb_spike{};
+      cb_spike.initial_slice = s_dis;
+      Expect(eng_spike.Configure(pang, cb_spike, schema, err), err);
+      eng_spike.Observe(*f_spike);
+      const auto rep_spike = eng_spike.BuildReport();
+      Expect(rep_spike.angular_tvd_vs_cos2 > 0.5 && !rep_spike.overall_pass,
+             "R15 P1-1: AngularExposureQc must detect 75-deg spike when a spare/DUT chamber is disabled, tvd=" +
+                 std::to_string(rep_spike.angular_tvd_vs_cos2));
+    }
+
+    // Helper for point-targeted DutCalibrationQc frames
+    auto make_point_dut_frame = [&](const std::shared_ptr<v3::ConditionsSlice>& sl,
+                                    std::uint64_t ts_ns,
+                                    std::size_t n_ev,
+                                    double px_mm,
+                                    double py_mm,
+                                    bool include_dut_hits) {
+      auto frame = std::make_unique<BatchFrame>(schema);
+      frame->set_timestamp_ns(ts_ns);
+      frame->SetConditionsSliceOpaque(sl);
+      auto& evs = frame->MutableColumn<EventHeader>(schema.FindSlot("events"));
+      auto& cls = frame->MutableColumn<Cluster1D>(schema.FindSlot("clusters"));
+      auto& sps = frame->MutableColumn<SpacePoint>(schema.FindSlot("spacepoints"));
+      auto& trs = frame->MutableColumn<Track>(schema.FindSlot("tracks"));
+      for (std::size_t i = 0U; i < n_ev; ++i) {
+        EventHeader eh{};
+        eh.event_key = ts_ns + i;
+        eh.t0_ns = ts_ns + i * 1000ULL;
+        evs.push_back(eh);
+        const int max_l = include_dut_hits ? 4 : 3;
+        for (int l = 0; l < max_l; ++l) {
+          const double z = (l == 3) ? -174.3 : ((l - 1) * 70.0);
+          Cluster1D cx{};
+          cx.event_key = eh.event_key;
+          cx.layer = static_cast<std::int8_t>(l);
+          cx.axis = 'X';
+          cx.pos_local_mm = static_cast<float>(px_mm);
+          cx.strip_count = 2U;
+          cx.hit_count = 2U;
+          cx.total_charge_fc = 55.0f;
+          cls.push_back(cx);
+          Cluster1D cy = cx;
+          cy.axis = 'Y';
+          cy.pos_local_mm = static_cast<float>(py_mm);
+          cls.push_back(cy);
+
+          SpacePoint sp{};
+          sp.event_key = eh.event_key;
+          sp.layer = static_cast<std::int8_t>(l);
+          sp.subdet_kind = static_cast<std::uint8_t>(SubdetKind::kPlanarStrip);
+          sp.x_mm = px_mm;
+          sp.y_mm = py_mm;
+          sp.z_mm = z;
+          sp.cov_xx = 0.04f;
+          sp.cov_yy = 0.04f;
+          sp.x_charge_fc = 55.0f;
+          sp.y_charge_fc = 55.0f;
+          sps.push_back(sp);
+        }
+        Track tr{};
+        tr.event_key = eh.event_key;
+        tr.frame_id = kTrackFrameDetector;
+        tr.x0_mm = px_mm;
+        tr.y0_mm = py_mm;
+        tr.kx = 0.0;
+        tr.ky = 0.0;
+        tr.n_layers_x = 3U;
+        tr.n_layers_y = 3U;
+        tr.ndf = 2U;
+        tr.chi2 = 1.0;
+        trs.push_back(tr);
+      }
+      frame->MarkSlotWritten(schema.FindSlot("events"));
+      frame->MarkSlotWritten(schema.FindSlot("clusters"));
+      frame->MarkSlotWritten(schema.FindSlot("spacepoints"));
+      frame->MarkSlotWritten(schema.FindSlot("tracks"));
+      return frame;
+    };
+
+    // (b) DutCalibrationQc stops accumulating a DUT disabled mid-run
+    {
+      auto g_on = MakeEffGeom({
+          {0, -70.0, 0.4, 384U, true},
+          {1, 0.0, 0.4, 384U, true},
+          {2, 70.0, 0.4, 384U, true},
+          {3, -174.3, 1.6, 256U, true},
+      });
+      auto g_off = MakeEffGeom({
+          {0, -70.0, 0.4, 384U, true},
+          {1, 0.0, 0.4, 384U, true},
+          {2, 70.0, 0.4, 384U, true},
+          {3, -174.3, 1.6, 256U, false},
+      });
+      auto s_on = MakeSlice(g_on, {0.0, 0.0, 0.0}, false, nullptr, "r15_dut_on");
+      auto s_off = MakeSlice(g_off, {0.0, 0.0, 0.0}, false, nullptr, "r15_dut_off");
+
+      muon::pipeline::ConditionsBundle cb_dis{};
+      cb_dis.tuning.dut_chambers = {3};
+      cb_dis.initial_slice = s_on;
+      QcProfile pdut{};
+      pdut.enabled_components = {"dut_calibration_qc"};
+      QcEngine eng_dis;
+      Expect(eng_dis.Configure(pdut, cb_dis, schema, err), err);
+      eng_dis.Observe(*make_point_dut_frame(s_on, 50'000'000'000ULL, 20U, 0.0, 0.0, true));
+      eng_dis.Observe(*make_point_dut_frame(s_off, 60'000'000'000ULL, 20U, 0.0, 0.0, false));
+      const auto rep_dis = eng_dis.BuildReport();
+      Expect(rep_dis.dut_calibrations.size() == 1U &&
+                 rep_dis.dut_calibrations[0].fiducial_tracks == 20U &&
+                 rep_dis.dut_calibrations[0].eff_2d >= 0.99,
+             "R15 P1-2a: disabled mid-run DUT must stop accumulating fiducial_tracks (expected 20, eff 1.0), got fid=" +
+                 std::to_string(rep_dis.dut_calibrations.empty() ? 0U : rep_dis.dut_calibrations[0].fiducial_tracks) +
+                 " eff=" + std::to_string(rep_dis.dut_calibrations.empty() ? 0.0 : rep_dis.dut_calibrations[0].eff_2d));
+    }
+
+    // (c) DutCalibrationQc resets 2D spatial grids when illum_box changes mid-run
+    {
+      auto g_wide = MakeEffGeom({
+          {0, -70.0, 1.6, 256U, true},
+          {1, 0.0, 1.6, 256U, true},
+          {2, 70.0, 1.6, 256U, true},
+          {3, -174.3, 1.6, 256U, true},
+      });
+      auto g_narrow = MakeEffGeom({
+          {0, -70.0, 0.4, 256U, true},
+          {1, 0.0, 0.4, 256U, true},
+          {2, 70.0, 0.4, 256U, true},
+          {3, -174.3, 1.6, 256U, true},
+      });
+      auto s_wide = MakeSlice(g_wide, {0.0, 0.0, 0.0}, false, nullptr, "r15_wide");
+      auto s_narrow = MakeSlice(g_narrow, {0.0, 0.0, 0.0}, false, nullptr, "r15_narrow");
+
+      muon::pipeline::ConditionsBundle cb_box{};
+      cb_box.tuning.dut_chambers = {3};
+      cb_box.initial_slice = s_wide;
+      QcProfile pdut{};
+      pdut.enabled_components = {"dut_calibration_qc"};
+      QcEngine eng_box;
+      Expect(eng_box.Configure(pdut, cb_box, schema, err), err);
+      // Cell (7,7) in [-200.8, 200.8]: 15 unmatched tracks
+      eng_box.Observe(*make_point_dut_frame(s_wide, 70'000'000'000ULL, 15U, 180.0, 180.0, false));
+      // Epoch 2 resizes illum_box to [-47.2, 47.2]; cell (7,7) receives 15 matched tracks
+      eng_box.Observe(*make_point_dut_frame(s_narrow, 80'000'000'000ULL, 15U, 44.0, 44.0, true));
+      const auto rep_box = eng_box.BuildReport();
+      Expect(rep_box.dut_calibrations.size() == 1U &&
+                 std::fabs(rep_box.dut_calibrations[0].uniformity_2d_min_cell_eff - 1.0) < 1e-9,
+             "R15 P1-2b: resized illum_box must reset spatial grids (expected min_cell_eff=1.0), got " +
+                 std::to_string(rep_box.dut_calibrations.empty() ? 0.0 : rep_box.dut_calibrations[0].uniformity_2d_min_cell_eff));
+    }
+  }
+
+  // 15. Round 16 P1-1: AngularExposureQc MUST NOT silently pass (tvd=0, kPass) when expected
+  //     acceptance collapses to zero due to view_efficiency == 0.0, active_channels == 0, or
+  //     hv_state == tripped (gain_scale == 0.0).
+  {
+    std::string err;
+    v3::RegisterBuiltinConditionTypes();
+    const auto& reg = v3::ConditionTypeRegistry::Instance();
+
+    auto make_4ch_cmap = [&](std::uint32_t n_strips) {
+      auto cmap = std::make_shared<v3::PlanarChannelMap>();
+      cmap->adm_count = 4U;
+      cmap->chips_per_adm_list = {2U, 2U, 2U, 2U};
+      cmap->adc_fc_per_lsb = {0.05, 0.05, 0.05, 0.05};
+      for (std::int32_t ch = 0; ch < 4; ++ch) {
+        for (int v = 0; v < 2; ++v) {
+          const char* vname = (v == 0) ? "X" : "Y";
+          for (std::uint32_t s = 0U; s < n_strips; ++s) {
+            v3::PlanarChannelMapEntry e{};
+            e.adm = static_cast<std::uint8_t>(ch);
+            e.chip = static_cast<std::uint8_t>(v);
+            e.ch = static_cast<std::uint8_t>(s);
+            e.connected = true;
+            e.chamber = ch;
+            e.view = vname;
+            e.channel_idx = static_cast<std::int16_t>(s);
+            cmap->entries.push_back(e);
+          }
+        }
+      }
+      return cmap;
+    };
+
+    auto make_ped = [&](std::int32_t dead_ch, int dead_view_idx, bool dead_all, std::uint32_t n_strips) {
+      auto ped = std::make_shared<v3::PlanarPedestal>();
+      for (std::int32_t ch = 0; ch < 4; ++ch) {
+        for (int v = 0; v < 2; ++v) {
+          for (std::uint32_t s = 0U; s < n_strips; ++s) {
+            v3::PlanarPedestalEntry pe{};
+            pe.adm = static_cast<std::uint8_t>(ch);
+            pe.chip = static_cast<std::uint8_t>(v);
+            pe.ch = static_cast<std::uint8_t>(s);
+            pe.mean_adc = 16384.0;
+            pe.sigma_adc = 3.0;
+            const bool is_dead =
+                (ch == dead_ch && v == dead_view_idx && (dead_all || s == 0U));
+            pe.status = is_dead ? "dead" : "ok";
+            ped->entries.push_back(std::move(pe));
+          }
+        }
+      }
+      return ped;
+    };
+
+    constexpr std::uint32_t kNStrips = 128U;
+    auto base_geom = MakeEffGeom({
+        {0, 0.0, 1.6, kNStrips, true},
+        {1, 150.0, 1.6, kNStrips, true},
+        {2, 300.0, 1.6, kNStrips, true},
+        {3, 450.0, 1.6, kNStrips, true},
+    });
+    auto fr = MakeSyntheticFrame(schema, *base_geom, 200U, -1, -1, 0.0);
+    fr->set_timestamp_ns(90'000'000'000ULL);
+
+    auto run_ang_case = [&](const std::string& label,
+                            const std::shared_ptr<v3::ConditionsSlice>& sl,
+                            double reject_tvd = 0.30) {
+      fr->SetConditionsSliceOpaque(sl);
+      QcProfile pang{};
+      pang.enabled_components = {"angular_exposure_qc"};
+      pang.enable_angular_tvd_check = true;
+      pang.min_tracks_qc = 10U;
+      pang.reject_angular_tvd_vs_cos2 = reject_tvd;
+      QcEngine eng;
+      muon::pipeline::ConditionsBundle cb{};
+      cb.initial_slice = sl;
+      Expect(eng.Configure(pang, cb, schema, err), label + " configure: " + err);
+      eng.Observe(*fr);
+      const auto rep = eng.BuildReport();
+      Expect(std::fabs(rep.angular_tvd_vs_cos2 - 1.0) < 1e-12 &&
+                 !rep.angular_tvd_ok && !rep.overall_pass,
+             label + ": expected tvd==1.0, !angular_tvd_ok, !overall_pass, got tvd=" +
+                 std::to_string(rep.angular_tvd_vs_cos2) +
+                 " tvd_ok=" + std::to_string(rep.angular_tvd_ok) +
+                 " pass=" + std::to_string(rep.overall_pass));
+      bool saw_fail = false;
+      for (const auto& f : rep.findings) {
+        if (f.check_id == "angular_tvd_vs_cos2" && f.severity == QcSeverity::kFail) {
+          saw_fail = true;
+        }
+      }
+      Expect(saw_fail, label + ": expected angular_tvd_vs_cos2 QcSeverity::kFail");
+    };
+
+    // Case 1a: ch3 X view_efficiency == 0.0 alongside a masked strip on ch0 X
+    {
+      auto g_zero_eff = MakeEffGeom({
+          {0, 0.0, 1.6, kNStrips, true},
+          {1, 150.0, 1.6, kNStrips, true},
+          {2, 300.0, 1.6, kNStrips, true},
+          {3, 450.0, 1.6, kNStrips, true},
+      });
+      g_zero_eff->chambers[3].views[0].eff = 0.0;
+      auto sl = MakeSlice(g_zero_eff, {0.0, 0.0, 0.0}, false,
+                          make_ped(0, 0, false, kNStrips), "r16_zero_eff_masked");
+      sl->SetSlotPayload(reg.SlotForType(v3::PlanarChannelMap::kTypeId), make_4ch_cmap(kNStrips));
+      run_ang_case("R16 P1-1 Case 1a (ch3 X eff=0 + ch0 strip0 dead)", sl);
+    }
+
+    // Case 1b: ch3 X view_efficiency == 0.0 with ch0 unmasked (and reject_tvd == 1.0)
+    {
+      auto g_zero_eff = MakeEffGeom({
+          {0, 0.0, 1.6, kNStrips, true},
+          {1, 150.0, 1.6, kNStrips, true},
+          {2, 300.0, 1.6, kNStrips, true},
+          {3, 450.0, 1.6, kNStrips, true},
+      });
+      g_zero_eff->chambers[3].views[0].eff = 0.0;
+      auto sl = MakeSlice(g_zero_eff, {0.0, 0.0, 0.0}, false, nullptr, "r16_zero_eff_unmasked");
+      run_ang_case("R16 P1-1 Case 1b (ch3 X eff=0 unmasked, reject=1.0)", sl, 1.0);
+    }
+
+    // Case 2: ch3 X active_channels == 0 (all strips masked)
+    {
+      auto sl = MakeSlice(base_geom, {0.0, 0.0, 0.0}, false,
+                          make_ped(3, 0, true, kNStrips), "r16_all_masked");
+      sl->SetSlotPayload(reg.SlotForType(v3::PlanarChannelMap::kTypeId), make_4ch_cmap(kNStrips));
+      run_ang_case("R16 P1-1 Case 2 (ch3 X all strips masked)", sl);
+    }
+
+    // Case 3: all chambers have zero gain scale (hv_state == tripped)
+    {
+      const auto gain_deriv = reg.FindDerivation(v3::PlanarGasGainTable::kDerivationId);
+      Expect(gain_deriv != nullptr, "missing planar.gas_gain_table derivation");
+      v3::GasOperatingState gas{};
+      gas.box_temp_c = 22.0;
+      gas.ambient_baro_kpa = 101.3;
+      gas.hv_state = "tripped";
+      gas.chamber_mesh_hv_v = {0.0, 0.0, 0.0, 0.0};
+      v3::PlanarChamberResponse resp{};
+      for (std::int32_t ch = 0; ch < 4; ++ch) {
+        v3::PlanarChamberResponseEntry re{};
+        re.chamber_id = ch;
+        re.enabled = true;
+        re.ref_mesh_hv_v = 530.0;
+        resp.chambers.push_back(re);
+      }
+      v3::CompiledPayloadPtr gain_ptr;
+      Expect(gain_deriv->Derive({&gas, &resp}, gain_ptr, err), "gain derive: " + err);
+      auto sl = MakeSlice(base_geom, {0.0, 0.0, 0.0}, false, nullptr, "r16_hv_tripped");
+      sl->SetDerivedPayload(v3::PlanarGasGainTable::kDerivationId, std::move(gain_ptr));
+      run_ang_case("R16 P1-1 Case 3 (hv_state == tripped, all gain_scale=0)", sl);
+    }
   }
 
   if (g_failures > 0) {

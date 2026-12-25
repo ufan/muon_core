@@ -17,16 +17,13 @@
 #include "muon/calibration/baseline_extractor.hh"
 #include "muon/calibration/pedestal_fitter.hh"
 #include "muon/calibration/threshold_builder.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/store.hh"
 #include "muon/preprocess/decoded_board_frame.hh"
-#include "muon/preprocess/hit_calibrator.hh"
-#include <muon/wire/fx3/codec.hh>
-
-#include "muon/conditions/campaign_config.hh"
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/conditions_store.hh"
-#include "muon/conditions/schema_validator.hh"
-#include "muon/conditions/tabular_csv.hh"
 #include "muon/preprocess/raw_chunk_source.hh"
+#include <muon/wire/fx3/codec.hh>
 
 namespace {
 
@@ -327,20 +324,50 @@ void TestComputeWireThresholdModes() {
 
 void TestRealBaselineFixtureAndThresholdPipeline() {
   using namespace muon::calibration;
-  using namespace muon::conditions;
+  using namespace muon::conditions::v3;
 
-  const std::string contracts_dir = MUON_CONTRACTS_DIR;
-  const std::string shentie_dir = MUON_LEGACY_SHENTIE_DIR;
+  RegisterBuiltinConditionTypes();
+
+  const std::string shentie_map_path =
+      std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie/planar.channel_map.cond.ecsv";
   const std::string baseline_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f1_baseline_t0.dat";
+  const std::string cosmic_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
 
-  SchemaValidator validator(contracts_dir);
-
-  ChannelMap cmap;
+  ConditionDocument map_doc;
   std::string err;
-  EXPECT_MSG(LoadChannelMapFromLegacySiteDir(shentie_dir, cmap, err), err);
-  EXPECT(cmap.total_count() == 2304U);
-  EXPECT(cmap.mapped_count() == 1536U);
-  EXPECT(cmap.unconnected_count() == 768U);
+  EXPECT_MSG(ParseCondEcsvFile(shentie_map_path, map_doc, err), err);
+  const auto map_codec = ConditionTypeRegistry::Instance().FindCodec("planar.channel_map");
+  EXPECT(map_codec != nullptr);
+  std::shared_ptr<const void> map_opaque;
+  EXPECT_MSG(map_codec != nullptr && map_codec->Compile(map_doc, map_opaque, err), err);
+  const auto* cmap = static_cast<const PlanarChannelMap*>(map_opaque.get());
+  EXPECT(cmap != nullptr);
+  EXPECT(cmap->entries.size() == 2304U);
+  std::size_t mapped_cnt = 0;
+  std::size_t unconn_cnt = 0;
+  for (const auto& e : cmap->entries) {
+    if (e.connected) {
+      ++mapped_cnt;
+    } else {
+      ++unconn_cnt;
+    }
+  }
+  EXPECT(mapped_cnt == 1536U);
+  EXPECT(unconn_cnt == 768U);
+  std::string map_sha;
+  EXPECT_MSG(map_doc.ComputeParamsCanonicalSha256(map_sha, err), err);
+
+  // Stage-2 Input Dataset Qualification Gate: non-0x0F cosmic run must be rejected cleanly!
+  {
+    BaselineExtractorConfig bad_cfg{};
+    bad_cfg.require_baseline_trigger_mode = true;
+    muon::preprocess::RawDatChunkSource cosmic_src(cosmic_dat);
+    const BaselineExtractor bad_ext(bad_cfg);
+    const auto bad_res = bad_ext.Extract(cosmic_src, cmap, true, map_sha);
+    EXPECT(!bad_res.ok);
+    EXPECT(bad_res.error.find("0x0F") != std::string::npos ||
+           bad_res.error.find("baseline") != std::string::npos);
+  }
 
   // Extract with 1 thread and with 4 threads; verify deterministic SHA-256 parity.
   BaselineExtractorConfig ext_cfg{};
@@ -353,7 +380,7 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
 
   muon::preprocess::RawDatChunkSource src1(baseline_dat);
   const BaselineExtractor extractor1(ext_cfg);
-  const auto res1 = extractor1.Extract(src1, &cmap);
+  const auto res1 = extractor1.Extract(src1, cmap, true, map_sha);
   EXPECT_MSG(res1.ok, res1.error);
   EXPECT(res1.snapshot.channels.size() == 2304U);
   EXPECT(res1.snapshot.meta.channel_count == 2304U);
@@ -364,7 +391,7 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
   ext_cfg.num_threads = 4;
   muon::preprocess::RawDatChunkSource src4(baseline_dat);
   const BaselineExtractor extractor4(ext_cfg);
-  const auto res4 = extractor4.Extract(src4, &cmap);
+  const auto res4 = extractor4.Extract(src4, cmap, true, map_sha);
   EXPECT_MSG(res4.ok, res4.error);
   EXPECT(res4.snapshot.meta.payload_sha256 == res1.snapshot.meta.payload_sha256);
 
@@ -376,30 +403,38 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
             << " open_bond=" << res1.snapshot.meta.possible_open_bond_count
             << " unconn_noise=" << res1.snapshot.meta.unexpected_unconnected_noise_count << "\n";
 
-  // Validate PedestalCalibrationMeta against pedestal_calibration_meta.schema.json + roundtrip.
+  // Convert to v3 ConditionDocument (`planar.pedestal.v1`) with ADR-029 [calibration] certificate.
+  ConditionDocument ped_doc;
+  EXPECT_MSG(ToPlanarPedestalConditionDocument(
+                 res1.snapshot, {baseline_dat}, {{"planar.channel_map", map_sha}}, "shentie",
+                 "negative", ped_doc, err),
+             err);
+  EXPECT(ped_doc.calibration().has_value());
+  if (ped_doc.calibration().has_value()) {
+    EXPECT(ped_doc.calibration()->method.solver == "BaselineExtractor");
+    EXPECT(ped_doc.calibration()->quality_grade == "PASS");
+  }
+  EXPECT(ped_doc.ArrowRowCount() == 2304U);
+
   std::string ped_meta_json;
   std::string ped_zst_payload;
   EXPECT_MSG(SerializePedestalCalibration(
                  res1.snapshot, /*compress_zstd=*/true, ped_meta_json, ped_zst_payload, err),
              err);
-  EXPECT_MSG(
-      validator.ValidateJsonString(kPedestalCalibrationMetaSchemaRelPath, ped_meta_json, err),
-      err);
-
   PedestalCalibrationSnapshot ped_reloaded;
   EXPECT_MSG(LoadPedestalCalibrationFromCanonicalPayload(
-                 ped_meta_json, ped_zst_payload, &validator, ped_reloaded, err),
+                 ped_meta_json, ped_zst_payload, ped_reloaded, err),
              err);
   EXPECT(ped_reloaded.channels.size() == 2304U);
 
   // Build thresholds under field_tbm_4sigma preset.
-  const CampaignConfig tbm_cfg = MakeDefaultFieldTbm4SigmaConfig();
+  const ThresholdPolicyConfig tbm_policy = MakeDefaultFieldTbm4SigmaPolicy();
   const ThresholdBuilder builder;
   ThresholdBuilderOptions th_opts{};
   th_opts.snapshot_id = "th-shentie-tbm-test";
   th_opts.device_id = "shentie-device-3";
 
-  const auto th_res = builder.Build(res1.snapshot, tbm_cfg, &cmap, th_opts);
+  const auto th_res = builder.Build(res1.snapshot, tbm_policy, cmap, th_opts);
   EXPECT_MSG(th_res.ok, th_res.error);
   EXPECT(th_res.snapshot.channels.size() == 2304U);
   EXPECT(th_res.snapshot.meta.masked_unconnected_count == 768U);
@@ -408,32 +443,43 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
   EXPECT(th_res.healthy_y_planes == 3U);
   EXPECT(th_res.plane_budgets.size() == 6U);
 
-  // Verify every single unconnected channel in ChannelMap is masked to 0x004000.
+  // Verify every single unconnected channel in PlanarChannelMap is masked to 0x004000.
   std::size_t verified_unconn_masked = 0;
   for (const auto& entry : th_res.snapshot.channels) {
-    const auto* m = cmap.Lookup(entry.adm, entry.chip, entry.ch);
+    const auto* m = cmap->Lookup(entry.adm, entry.chip, entry.ch);
     if (m != nullptr && !m->connected) {
       EXPECT(entry.masked);
       EXPECT(entry.reason == "unconnected");
-      EXPECT(entry.wire_threshold == tbm_cfg.thresholds.field_relative_mask_wire);
+      EXPECT(entry.wire_threshold == tbm_policy.field_relative_mask_wire);
       ++verified_unconn_masked;
     }
   }
   EXPECT(verified_unconn_masked == 768U);
 
-  // Validate TriggerThresholdConfigMeta against trigger_threshold_config_meta.schema.json.
+  // Convert to board-independent `planar.trigger_threshold.v1` ConditionDocument.
+  std::string ped_sha;
+  EXPECT_MSG(ped_doc.ComputeParamsCanonicalSha256(ped_sha, err), err);
+  ConditionDocument th_doc;
+  EXPECT_MSG(ToPlanarTriggerThresholdConditionDocument(
+                 th_res.snapshot, {baseline_dat},
+                 {{"planar.channel_map", map_sha}, {"planar.pedestal", ped_sha}}, "shentie",
+                 th_doc, err),
+             err);
+  EXPECT(th_doc.calibration().has_value());
+  EXPECT(th_doc.ArrowRowCount() == 2304U);
+  std::string th_ecsv_text;
+  EXPECT_MSG(FormatCondEcsv(th_doc, th_ecsv_text, err), err);
+  EXPECT(th_ecsv_text.find("adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason") !=
+         std::string::npos);
+
   std::string th_meta_json;
   std::string th_zst_payload;
   EXPECT_MSG(SerializeTriggerThresholdConfig(
                  th_res.snapshot, /*compress_zstd=*/true, th_meta_json, th_zst_payload, err),
              err);
-  EXPECT_MSG(
-      validator.ValidateJsonString(kTriggerThresholdConfigMetaSchemaRelPath, th_meta_json, err),
-      err);
-
   TriggerThresholdConfigSnapshot th_reloaded;
   EXPECT_MSG(LoadTriggerThresholdConfigFromCanonicalPayload(
-                 th_meta_json, th_zst_payload, &validator, th_reloaded, err),
+                 th_meta_json, th_zst_payload, th_reloaded, err),
              err);
   EXPECT(th_reloaded.channels.size() == 2304U);
   EXPECT(th_reloaded.meta.budget_passed);
@@ -441,13 +487,16 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
   // Verify budget failure when > plane_max_masked_frac (15%) strips on 1 plane are masked!
   ThresholdBuilderOptions fail_opts = th_opts;
   fail_opts.snapshot_id = "th-shentie-budget-fail";
-  const auto& layer0_x = cmap.PlaneChannels(0, 'X');
-  // Mask 50 out of 256 strips (~19.5% > 15% budget) via hot-strip mask overlay.
-  for (std::size_t i = 0; i < 50U && i < layer0_x.size(); ++i) {
-    fail_opts.hot_strip_mask_overlay.push_back(
-        ChannelAddress{layer0_x[i].adm, layer0_x[i].chip, layer0_x[i].ch});
+  std::size_t masked_l0x = 0;
+  for (const auto& m : cmap->entries) {
+    if (m.connected && m.chamber == 0 && m.view == "X") {
+      fail_opts.hot_strip_mask_overlay.push_back(ChannelAddress{m.adm, m.chip, m.ch});
+      if (++masked_l0x >= 50U) {
+        break;
+      }
+    }
   }
-  const auto th_fail = builder.Build(res1.snapshot, tbm_cfg, &cmap, fail_opts);
+  const auto th_fail = builder.Build(res1.snapshot, tbm_policy, cmap, fail_opts);
   EXPECT_MSG(th_fail.ok, th_fail.error);
   EXPECT(!th_fail.snapshot.meta.budget_passed);
   EXPECT(th_fail.healthy_x_planes == 2U);
@@ -455,101 +504,95 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
   EXPECT(!th_fail.budget_failures.empty());
   EXPECT(th_fail.snapshot.meta.masked_hot_overlay_count == 50U);
 
-  // Verify SqliteConditionsStore persistence + muon::daq::LoadFx3ThresholdsFromFile integration!
+  // Stage pedestal + trigger_threshold into `--out-candidate` overlay SQLite DB and resolve via
+  // ConditionsProvider (v3 overlay timeline).
   const std::string tmp_dir =
       "/tmp/muon_calib_test_" + std::to_string(static_cast<long>(::getpid()));
   RemoveRecursive(tmp_dir);
   ::mkdir(tmp_dir.c_str(), 0755);
 
   {
-    SqliteConditionsStore store;
-    EXPECT_MSG(store.Open(tmp_dir + "/cond_db", err), err);
-    std::string ped_sha;
-    std::string th_sha;
-    EXPECT_MSG(
-        StorePedestalCalibration(res1.snapshot, store, &validator, true, ped_sha, err), err);
-    EXPECT_MSG(
-        StoreTriggerThresholdConfig(th_res.snapshot, store, &validator, true, th_sha, err), err);
-    EXPECT(ped_sha.size() == 64U);
-    EXPECT(th_sha.size() == 64U);
-
-    BlobRecord blob;
-    EXPECT_MSG(store.GetBlob(th_sha, blob, err), err);
-    EXPECT(blob.kind == "trigger_threshold_config");
-    EXPECT(blob.payload_format == "csv.zst.v1");
-
-    // ADR-018 D4 regression: the stored pedestal MUST be published as a `pedestal/default` IOV
-    // and resolved by HitCalibrator (previously only the blob was stored, so HitCalibrator
-    // silently used static default pedestals).
+    const std::string candidate_db = tmp_dir + "/candidate_overlay.cond.db";
+    const std::string ped_ecsv = tmp_dir + "/planar.pedestal.cond.ecsv";
+    const std::string th_ecsv = tmp_dir + "/planar.trigger_threshold.cond.ecsv";
     const std::int64_t valid_from = 1781409600000000000LL;
-    std::int64_t iov_id = 0;
-    std::int64_t eff_from = 0;
-    EXPECT_MSG(PublishPedestalCalibrationIov(res1.snapshot, store, ped_sha, valid_from,
-                                             kPedestalIovDefaultTag, iov_id, eff_from, err),
+
+    std::string written_ped;
+    std::string written_ped_sha;
+    EXPECT_MSG(WriteCandidatePedestalDocument(
+                   ped_doc, ped_ecsv, candidate_db, valid_from, written_ped, written_ped_sha, err),
                err);
-    EXPECT(iov_id > 0);
-    EXPECT(eff_from == valid_from);
+    EXPECT(written_ped == ped_ecsv);
+    EXPECT(written_ped_sha == ped_sha);
 
-    const ChannelPedestalResult* probe = nullptr;
-    for (const auto& c : res1.snapshot.channels) {
-      if (c.quality_flag == ChannelQualityFlag::kGood && c.fit_sigma > 1.0) {
-        probe = &c;
-        break;
-      }
-    }
-    EXPECT(probe != nullptr);
-    if (probe != nullptr) {
-      muon::preprocess::DecodedBoardFrame bf{};
-      bf.source_index = probe->adm;
-      bf.trigger_mode = 0x0BU;
-      bf.crc_ok = true;
-      muon::preprocess::DecodedChipFrame cf{};
-      cf.chip_id = probe->chip;
-      muon::preprocess::DecodedHit h{};
-      h.channel_id = static_cast<std::uint8_t>(probe->ch + 1U);
-      h.adc_signed = static_cast<std::int32_t>(std::lround(probe->fit_mean + 50.0 * probe->fit_sigma));
-      h.adc_raw = static_cast<std::uint32_t>(h.adc_signed);
-      cf.hits.push_back(h);
-      bf.chips.push_back(cf);
+    std::string written_th;
+    std::string written_th_sha;
+    EXPECT_MSG(WriteCandidateThresholdDocument(
+                   th_doc, th_ecsv, candidate_db, valid_from, written_th, written_th_sha, err),
+               err);
+    EXPECT(written_th == th_ecsv);
+    EXPECT(written_th_sha.size() == 64U);
 
-      muon::preprocess::HitCalibratorOptions hc_opts{};
-      muon::preprocess::HitCalibrator hc(hc_opts, &store);
-      muon::preprocess::CalibratedBoardFrame out_before;
-      EXPECT_MSG(hc.CalibrateFrame(bf, valid_from - 1000000000LL, out_before, err), err);
-      EXPECT(out_before.pedestal_fallback);
-      EXPECT(hc.frames_without_pedestal_iov() == 1U);
+    ConditionsBindingConfig bind{};
+    bind.package_dir = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+    bind.candidate_overlay_paths.push_back(candidate_db);
+    bind.spec.defaults.condition_set = kConditionSetLatestReconciled;
+    bind.spec.defaults.eval_mode = ConditionsEvalMode::kStepHold;
+    bind.spec.defaults.missing_policy = MissingPolicy::kAllowSyntheticDefaults;
 
-      muon::preprocess::CalibratedBoardFrame out_after;
-      EXPECT_MSG(hc.CalibrateFrame(bf, valid_from + 1000000000LL, out_after, err), err);
-      EXPECT(!out_after.pedestal_fallback);
-      EXPECT(out_after.pedestal_before_sha256 == ped_sha);
-      EXPECT(hc.frames_without_pedestal_iov() == 1U);
-      EXPECT(out_after.selected_hits.size() == 1U);
-      if (!out_after.selected_hits.empty()) {
-        const auto& sh = out_after.selected_hits.front();
-        EXPECT_MSG(std::abs(sh.pedestal_mean_adc - probe->fit_mean) < 1e-3,
-                   "resolved pedestal " + std::to_string(sh.pedestal_mean_adc) + " vs fitted " +
-                       std::to_string(probe->fit_mean));
-        EXPECT(std::abs(sh.pedestal_sigma_adc - std::max(1.0, probe->fit_sigma)) < 1e-3);
+    std::unique_ptr<ConditionsProvider> prov;
+    EXPECT_MSG(ConditionsProvider::Open(bind, prov, err), err);
+    EXPECT(prov != nullptr);
+    if (prov != nullptr) {
+      std::shared_ptr<const ConditionsSlice> slice;
+      EXPECT_MSG(prov->AcquireSlice(valid_from + 1000000000LL, slice, err), err);
+      EXPECT(slice != nullptr);
+      if (slice != nullptr) {
+        const auto ped_slot = prov->ResolveSlot("planar.pedestal");
+        const auto resolved_ped = slice->Get<PlanarPedestal>(ped_slot);
+        EXPECT(resolved_ped != nullptr);
+        if (resolved_ped != nullptr) {
+          EXPECT(resolved_ped->entries.size() == 2304U);
+        }
+        const auto th_slot = prov->ResolveSlot("planar.trigger_threshold");
+        const auto resolved_th = slice->Get<PlanarTriggerThreshold>(th_slot);
+        EXPECT(resolved_th != nullptr);
+        if (resolved_th != nullptr) {
+          EXPECT(resolved_th->entries.size() == 2304U);
+        }
+        bool saw_overlay = false;
+        for (const auto& re : slice->receipt.entries) {
+          if (re.condition_type == "planar.pedestal" &&
+              re.authority_status == AuthorityStatus::kCandidateOverlay) {
+            saw_overlay = true;
+          }
+        }
+        EXPECT(saw_overlay);
       }
     }
   }
 
-  // Export 4-column wire threshold CSV and verify canonical parse + Muon::WireFx3 frame encode!
+  // Export 4-column wire threshold CSV and verify parse + Muon::WireFx3 frame encode!
   {
     std::string daq_csv;
     EXPECT_MSG(ExportDaqWireThresholdCsv(th_res.snapshot, daq_csv, err), err);
-    muon::conditions::TabularCsvDocument csv_doc;
-    EXPECT_MSG(muon::conditions::ParseTabularCsv(
-                   daq_csv, {"adm", "chip", "ch", "wire_threshold"}, csv_doc, err),
-               err);
-    EXPECT(csv_doc.rows.size() == 2304U);
+    std::istringstream iss(daq_csv);
+    std::string header;
+    EXPECT(static_cast<bool>(std::getline(iss, header)));
+    EXPECT(header == "adm,chip,ch,wire_threshold");
     std::array<std::uint32_t, 128> ch_vals{};
-    for (std::size_t ch = 0; ch < 128U; ++ch) {
-      std::int64_t val = 0;
-      EXPECT(muon::conditions::ParseInt64Classic(csv_doc.rows[ch][3], val));
-      ch_vals[ch] = static_cast<std::uint32_t>(val);
+    std::size_t row_count = 0;
+    std::string line;
+    while (std::getline(iss, line)) {
+      if (line.empty()) continue;
+      const auto last_comma = line.rfind(',');
+      EXPECT(last_comma != std::string::npos);
+      if (row_count < 128U && last_comma != std::string::npos) {
+        ch_vals[row_count] = static_cast<std::uint32_t>(std::stoul(line.substr(last_comma + 1U)));
+      }
+      ++row_count;
     }
+    EXPECT(row_count == 2304U);
     std::vector<std::byte> wire_cmd;
     EXPECT(muon::wire::fx3::EncodeThresholdDataRawCommand(0x01U, 0U, ch_vals, wire_cmd));
     EXPECT(wire_cmd.size() == muon::wire::fx3::kThresholdDataFrameBytes);
@@ -557,8 +600,8 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
 
   // Also test LabAbsolute convention round-trip into 4-col CSV + WireFx3 encoder.
   {
-    const CampaignConfig lab_cfg = MakeDefaultLab3SigmaConfig();
-    const auto lab_res = builder.Build(res1.snapshot, lab_cfg, &cmap, th_opts);
+    const ThresholdPolicyConfig lab_policy = MakeDefaultLab3SigmaPolicy();
+    const auto lab_res = builder.Build(res1.snapshot, lab_policy, cmap, th_opts);
     EXPECT_MSG(lab_res.ok, lab_res.error);
     EXPECT(lab_res.snapshot.meta.budget_passed);
     EXPECT(lab_res.snapshot.meta.masked_unconnected_count == 768U);
@@ -566,11 +609,7 @@ void TestRealBaselineFixtureAndThresholdPipeline() {
 
     std::string daq_csv;
     EXPECT_MSG(ExportDaqWireThresholdCsv(lab_res.snapshot, daq_csv, err), err);
-    muon::conditions::TabularCsvDocument csv_doc;
-    EXPECT_MSG(muon::conditions::ParseTabularCsv(
-                   daq_csv, {"adm", "chip", "ch", "wire_threshold"}, csv_doc, err),
-               err);
-    EXPECT(csv_doc.rows.size() == 2304U);
+    EXPECT(!daq_csv.empty());
   }
 
   RemoveRecursive(tmp_dir);

@@ -4,13 +4,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
-#include "muon/conditions/detector_alignment.hh"
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/provider.hh"
 #include "muon/pipeline/data_endpoint.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/recon/cosmic_track_aligner.hh"
@@ -20,29 +22,37 @@ namespace muon::calib {
 struct AlignmentCalibrationOptions {
   std::vector<std::string> input_files{};
   std::string config_path{};
-  std::string site_config_dir{};
+  std::string run_id{};
   std::string detector_model{};
-  std::string conditions_db_dir{};
-  std::string contracts_dir{};
-  std::vector<std::int8_t> dut_layers{};
-  std::vector<std::int8_t> disabled_layers{};
+  // Read-only v3 conditions binding inputs (--db always opened SQLITE_OPEN_READONLY).
+  std::string conditions_db_path{};
+  std::string conditions_package_dir{};
+  std::vector<std::string> candidate_overlays{};
+  std::vector<std::string> cli_overrides{};
+  std::optional<muon::conditions::v3::ConditionsBindingConfig> conditions_binding{};
+
+  std::vector<std::int32_t> dut_layers{};
+  std::vector<std::int32_t> disabled_layers{};
   std::string hot_mask_spec{};
   double hot_strip_occupancy_limit{0.0};
   std::string clip_box{};
   bool has_mount_rotation_deg{false};
   std::array<double, 3> mount_rotation_deg{{0.0, 0.0, 0.0}};
   std::string trigger_reason{"manual_calibration"};
-  std::string iov_tag{muon::conditions::kDetectorAlignmentDefaultTag};
-  std::int64_t valid_from_utc_ns{-1};  // <0 defaults to now(); >=0 (including 0) honored literally
+  std::int64_t valid_from_utc_ns{-1};
   std::size_t max_iterations{10U};
-  std::size_t target_tracks{0U};  // 0 = process all input_files; >0 = stop early once reached
-  bool publish_conditions{false};
-  bool force_publish{false};
+  std::size_t target_tracks{0U};
+
+  // Stage-2 qualification gates & candidate outputs (never mutates live --db):
+  std::size_t min_tracks_for_qualification{50U};
+  double max_condition_number{1.0e6};
+  std::string out_candidate_file_or_dir{};
+  std::string out_candidate_overlay_db{};
+  bool force_candidate{false};
   bool restrict_to_calib_core{true};
   bool enable_two_pass_refinement{true};
-  // Optional coarse alignment seed (e.g. from a companion nominal-gain epoch reference run)
-  // to skip unaligned Pass-1 search and perform fine closest-inlier refinement directly.
-  std::optional<muon::conditions::DetectorAlignmentPayload> seed_alignment{};
+
+  std::optional<muon::conditions::v3::PlanarAlignment> seed_alignment{};
   std::function<std::shared_ptr<muon::pipeline::IDataSource>(
       const muon::pipeline::SourceSpec&, std::string&)>
       source_factory{};
@@ -51,21 +61,24 @@ struct AlignmentCalibrationOptions {
 struct AlignmentCalibrationReport {
   bool ok{false};
   bool shadow_canary_passed{false};
-  bool published{false};
-  std::uint64_t geometry_epoch_id{1U};
-  std::int64_t iov_id{0};
+  bool candidate_written{false};
+  std::string written_file{};
   std::string blob_sha256{};
+  std::string quality_grade{"FAIL"};
+  std::vector<std::string> residual_warnings{};
+  std::map<std::string, std::string> upstream_conditions{};
   std::size_t files_processed{0U};
   std::string stop_reason{"all_files_processed"};
   std::string error{};
   muon::recon::CosmicAlignmentSolution solution{};
-  std::string payload_json{};
+  std::string payload_toml{};
 };
 
-// Shared calibration-scoped cosmic alignment driver used by both `muon_calib align` and
-// `muon-pipe align --publish-conditions`. Collects clean core-restricted full-plane tracks,
-// runs generalized N-layer Z-extremum-pinned SolveCosmicLayerAlignment + Shadow-Canary Gate,
-// and optionally publishes a validated `detector_alignment` IOV into `conditions.db`.
+// Shared calibration-scoped cosmic alignment driver:
+// opens --db strictly SQLITE_OPEN_READONLY, enforces Stage-2 dataset qualification gates
+// (`min_tracks_for_qualification` inside `calib_core` + `condition_number` observability +
+// Shadow-Canary gate), builds a schema-validated `planar.alignment` ConditionDocument with
+// ADR-029 `[calibration]` certificate, and optionally emits `.cond.toml` / `--out-candidate`.
 [[nodiscard]] AlignmentCalibrationReport RunAlignmentCalibration(
     const AlignmentCalibrationOptions& opts);
 

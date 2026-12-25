@@ -4,38 +4,42 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
-#include <nlohmann/json.hpp>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "muon/conditions/campaign_config.hh"
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/conditions_store.hh"
-#include "muon/conditions/tabular_csv.hh"
-#include "muon/conditions/detector_alignment.hh"
-#include "muon/conditions/layer_tuning_profile.hh"
-#include "muon/conditions/schema_validator.hh"
+#include <nlohmann/json.hpp>
+
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/registry.hh"
+#include "muon/conditions/v3/store.hh"
+#include "muon/conditions/v3/types.hh"
+#include "muon/edm/sha256.hh"
 #include "muon/io/mcap_io.hh"
 #include "muon/preprocess/raw_chunk_source.hh"
 
 namespace muon::cli {
 namespace {
 
+namespace v3 = muon::conditions::v3;
+
 bool IsDirectory(const std::string& path) {
   std::error_code ec;
   return std::filesystem::is_directory(path, ec);
-}
-
-bool PathExists(const std::string& path) {
-  std::error_code ec;
-  return std::filesystem::exists(path, ec);
 }
 
 bool EndsWith(std::string_view str, std::string_view suffix) {
@@ -67,10 +71,6 @@ bool ReadFileToString(const std::string& path, std::string& out, std::string& er
   }
   std::ostringstream oss;
   oss << ifs.rdbuf();
-  if (!ifs.good() && !ifs.eof()) {
-    error_out = "failed reading file: " + path;
-    return false;
-  }
   out = oss.str();
   return true;
 }
@@ -96,73 +96,19 @@ bool WriteStringToFile(const std::string& path,
   return true;
 }
 
-bool LoadChannelMapAuto(const std::string& path,
-                        const muon::conditions::SchemaValidator* validator,
-                        muon::conditions::ChannelMap& out,
-                        std::string& error_out) {
-  if (IsDirectory(path)) {
-    const std::string meta_path = path + "/meta.json";
-    if (PathExists(meta_path)) {
-      return muon::conditions::ChannelMap::LoadFromDirectory(path, validator, out, error_out);
-    }
-    return muon::conditions::LoadChannelMapFromLegacySiteDir(path, out, error_out);
-  }
-
-  std::string csv_text;
-  if (!ReadFileToString(path, csv_text, error_out)) {
-    return false;
-  }
-  muon::conditions::TabularCsvDocument doc;
-  const std::vector<std::string> headers = {"adm", "chip", "ch", "connected",
-                                            "layer", "axis", "strip"};
-  if (!muon::conditions::ParseTabularCsv(csv_text, headers, doc, error_out, true)) {
-    return false;
-  }
-  if (doc.rows.empty()) {
-    error_out = "channel map CSV has no rows";
-    return false;
-  }
-
-  std::vector<muon::conditions::ChannelMappingEntry> entries;
-  entries.reserve(doc.rows.size());
-  std::uint32_t max_adm = 0;
-  std::uint32_t max_chip = 0;
-  for (std::size_t r = 0; r < doc.rows.size(); ++r) {
-    const auto& row = doc.rows[r];
-    std::int64_t adm = 0, chip = 0, ch = 0, conn = 0, layer = 0, strip = 0;
-    if (!muon::conditions::ParseInt64Classic(row[0], adm) ||
-        !muon::conditions::ParseInt64Classic(row[1], chip) ||
-        !muon::conditions::ParseInt64Classic(row[2], ch) ||
-        !muon::conditions::ParseInt64Classic(row[3], conn) ||
-        !muon::conditions::ParseInt64Classic(row[4], layer) ||
-        !muon::conditions::ParseInt64Classic(row[6], strip) || row[5].size() != 1U ||
-        adm < 0 || adm > 7 || chip < 0 || chip > 23 || ch < 0 || ch > 127 ||
-        (conn != 0 && conn != 1)) {
-      error_out = "invalid channel_map CSV row " + std::to_string(r + 2);
-      return false;
-    }
-    muon::conditions::ChannelMappingEntry e{};
-    e.adm = static_cast<std::uint8_t>(adm);
-    e.chip = static_cast<std::uint8_t>(chip);
-    e.ch = static_cast<std::uint8_t>(ch);
-    e.connected = (conn == 1);
-    e.layer = static_cast<std::int8_t>(layer);
-    e.axis = row[5][0];
-    e.strip = static_cast<std::int16_t>(strip);
-    max_adm = std::max<std::uint32_t>(max_adm, e.adm + 1U);
-    max_chip = std::max<std::uint32_t>(max_chip, e.chip + 1U);
-    entries.push_back(e);
-  }
-  muon::conditions::ChannelMapMeta meta{};
-  meta.map_id = "csv-channel-map";
-  meta.adm_count = max_adm;
-  meta.chips_per_adm = max_chip;
-  meta.channels_per_chip = 128U;
-  return muon::conditions::ChannelMap::Build(std::move(meta), std::move(entries), out, error_out);
+bool ParseInt64Simple(std::string_view sv, std::int64_t& out) noexcept {
+  std::string s(sv);
+  char* endp = nullptr;
+  const long long v = std::strtoll(s.c_str(), &endp, 10);
+  if (endp == s.c_str()) return false;
+  while (*endp != '\0' && std::isspace(static_cast<unsigned char>(*endp)) != 0) ++endp;
+  if (*endp != '\0') return false;
+  out = static_cast<std::int64_t>(v);
+  return true;
 }
 
 bool ParseHotMaskArg(std::string_view arg,
-                     std::vector<muon::conditions::ChannelAddress>& out,
+                     std::vector<muon::calibration::ChannelAddress>& out,
                      std::string& error_out) {
   std::size_t pos = 0;
   while (pos < arg.size()) {
@@ -178,14 +124,14 @@ bool ParseHotMaskArg(std::string_view arg,
         return false;
       }
       std::int64_t adm = 0, chip = 0, ch = 0;
-      if (!muon::conditions::ParseInt64Classic(token.substr(0, c1), adm) ||
-          !muon::conditions::ParseInt64Classic(token.substr(c1 + 1U, c2 - c1 - 1U), chip) ||
-          !muon::conditions::ParseInt64Classic(token.substr(c2 + 1U), ch) || adm < 0 || adm > 7 ||
+      if (!ParseInt64Simple(token.substr(0, c1), adm) ||
+          !ParseInt64Simple(token.substr(c1 + 1U, c2 - c1 - 1U), chip) ||
+          !ParseInt64Simple(token.substr(c2 + 1U), ch) || adm < 0 || adm > 7 ||
           chip < 0 || chip > 23 || ch < 0 || ch > 127) {
         error_out = "out-of-range --hot-mask entry '" + std::string(token) + "'";
         return false;
       }
-      out.push_back(muon::conditions::ChannelAddress{
+      out.push_back(muon::calibration::ChannelAddress{
           static_cast<std::uint8_t>(adm),
           static_cast<std::uint8_t>(chip),
           static_cast<std::uint8_t>(ch),
@@ -195,18 +141,6 @@ bool ParseHotMaskArg(std::string_view arg,
     pos = comma + 1U;
   }
   return true;
-}
-
-std::string ResolveContractsDir(const std::string& cli_contracts_dir) {
-  if (!cli_contracts_dir.empty()) {
-    return cli_contracts_dir;
-  }
-#ifdef MUON_DEFAULT_CONTRACTS_DIR
-  if (IsDirectory(MUON_DEFAULT_CONTRACTS_DIR)) {
-    return MUON_DEFAULT_CONTRACTS_DIR;
-  }
-#endif
-  return {};
 }
 
 void PrintErrorJson(std::string_view subcommand, std::string_view error) {
@@ -220,20 +154,30 @@ void PrintErrorJson(std::string_view subcommand, std::string_view error) {
 
 bool ParseVec3Csv(const std::string& csv, std::array<double, 3>& out, std::string& perr) {
   std::vector<double> vals;
-  std::stringstream ss(csv);
-  std::string tok;
-  while (std::getline(ss, tok, ',')) {
-    try {
-      std::size_t idx = 0;
-      const double v = std::stod(tok, &idx);
-      if (idx != tok.size()) {
+  if (!csv.empty()) {
+    std::size_t pos = 0U;
+    while (true) {
+      const std::size_t comma = csv.find(',', pos);
+      const std::string tok =
+          (comma == std::string::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+      if (tok.empty()) {
+        perr = "empty numeric token in '" + csv + "'";
+        return false;
+      }
+      try {
+        std::size_t idx = 0;
+        const double v = std::stod(tok, &idx);
+        if (idx != tok.size() || !std::isfinite(v)) {
+          perr = "invalid numeric token '" + tok + "'";
+          return false;
+        }
+        vals.push_back(v);
+      } catch (...) {
         perr = "invalid numeric token '" + tok + "'";
         return false;
       }
-      vals.push_back(v);
-    } catch (...) {
-      perr = "invalid numeric token '" + tok + "'";
-      return false;
+      if (comma == std::string::npos) break;
+      pos = comma + 1U;
     }
   }
   if (vals.size() != 3U) {
@@ -242,6 +186,198 @@ bool ParseVec3Csv(const std::string& csv, std::array<double, 3>& out, std::strin
   }
   out = {vals[0], vals[1], vals[2]};
   return true;
+}
+
+std::string FormatUtcRfc3339Z(std::int64_t utc_ns) {
+  const std::time_t sec =
+      (utc_ns > 0)
+          ? static_cast<std::time_t>(utc_ns / 1000000000LL)
+          : std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm utc_tm{};
+  ::gmtime_r(&sec, &utc_tm);
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                utc_tm.tm_year + 1900, utc_tm.tm_mon + 1, utc_tm.tm_mday,
+                utc_tm.tm_hour, utc_tm.tm_min, utc_tm.tm_sec);
+  return std::string(buf);
+}
+
+std::string ResolveDefaultConditionsPackageDir(const std::string& model) {
+#ifdef MUON_DEFAULT_CONDITIONS_DIR
+  const std::filesystem::path p = std::filesystem::path(MUON_DEFAULT_CONDITIONS_DIR) /
+                                  (model.empty() ? std::string("shentie") : model);
+  if (IsDirectory(p.string())) return p.string();
+#endif
+  return {};
+}
+
+bool LoadV3ChannelMapAndLogic(
+    const std::string& channel_map_path,
+    const std::string& db_path,
+    const std::string& package_dir,
+    const std::vector<std::string>& overlays,
+    const std::vector<std::string>& overrides,
+    const std::string& bind_file,
+    const std::string& condition_set,
+    const std::string& detector_model,
+    std::int64_t at_utc_ns,
+    std::shared_ptr<const v3::PlanarChannelMap>& map_out,
+    std::shared_ptr<const v3::PlanarTriggerLogic>& logic_out,
+    std::map<std::string, std::string>& upstream_out,
+    std::string& error_out) {
+  v3::RegisterBuiltinConditionTypes();
+  map_out.reset();
+  logic_out.reset();
+
+  if (!channel_map_path.empty() && !IsDirectory(channel_map_path)) {
+    v3::ConditionDocument doc;
+    if (!v3::ParseCondEcsvFile(channel_map_path, doc, error_out)) {
+      return false;
+    }
+    const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec("planar.channel_map");
+    if (!codec) {
+      error_out = "missing codec for planar.channel_map";
+      return false;
+    }
+    v3::CompiledPayloadPtr compiled;
+    if (!codec->Compile(doc, compiled, error_out)) {
+      return false;
+    }
+    std::string sha;
+    (void)doc.ComputeParamsCanonicalSha256(sha, error_out);
+    if (sha.size() == 64U) upstream_out["planar.channel_map"] = sha;
+    map_out = std::static_pointer_cast<const v3::PlanarChannelMap>(compiled);
+    return true;
+  }
+
+  v3::ConditionsBindingConfig cfg{};
+  if (!bind_file.empty()) {
+    if (!v3::ParseConditionsBindingTomlFile(bind_file, cfg, error_out)) {
+      return false;
+    }
+  }
+  if (!db_path.empty()) cfg.db_path = db_path;
+  if (!package_dir.empty()) {
+    cfg.package_dir = package_dir;
+  } else if (!channel_map_path.empty() && IsDirectory(channel_map_path)) {
+    cfg.package_dir = channel_map_path;
+  } else if (!cfg.db_path.has_value() && !cfg.package_dir.has_value()) {
+    const std::string def_pkg = ResolveDefaultConditionsPackageDir(detector_model);
+    if (!def_pkg.empty()) cfg.package_dir = def_pkg;
+  }
+  if (!overlays.empty()) cfg.candidate_overlay_paths = overlays;
+  if (!overrides.empty()) cfg.cli_overrides = overrides;
+  if (!condition_set.empty()) cfg.spec.defaults.condition_set = condition_set;
+  cfg.spec.defaults.missing_policy = v3::MissingPolicy::kAllowSyntheticDefaults;
+
+  if (!cfg.db_path.has_value() && !cfg.package_dir.has_value() && cfg.spec.sources.empty()) {
+    return true;
+  }
+
+  std::unique_ptr<v3::ConditionsProvider> prov;
+  if (!v3::ConditionsProvider::Open(cfg, prov, error_out)) {
+    return false;
+  }
+  const std::int64_t q_ns =
+      (at_utc_ns >= 0)
+          ? at_utc_ns
+          : static_cast<std::int64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
+  std::shared_ptr<const v3::ConditionsSlice> slice;
+  if (!prov->AcquireSlice(q_ns, slice, error_out)) {
+    return false;
+  }
+  const auto cmap_slot = prov->ResolveSlot(v3::PlanarChannelMap::kTypeId);
+  if (cmap_slot != v3::kInvalidCondSlotId) {
+    map_out = slice->Get<v3::PlanarChannelMap>(cmap_slot);
+  }
+  const auto logic_slot = prov->ResolveSlot(v3::PlanarTriggerLogic::kTypeId);
+  if (logic_slot != v3::kInvalidCondSlotId) {
+    logic_out = slice->Get<v3::PlanarTriggerLogic>(logic_slot);
+  }
+  for (const auto& re : slice->receipt.entries) {
+    if (!re.payload_sha256s.empty() && re.payload_sha256s.front().size() == 64U) {
+      upstream_out[re.condition_type] = re.payload_sha256s.front();
+    }
+  }
+  return true;
+}
+
+std::string InferCliDetectorModel(const std::string& explicit_model,
+                                  const std::string& conditions_db_path,
+                                  const std::string& conditions_package_dir,
+                                  const v3::PlanarChannelMap* cmap,
+                                  const v3::PlanarGeometry* geom = nullptr) {
+  if (!explicit_model.empty()) {
+    return explicit_model;
+  }
+  if (!conditions_package_dir.empty()) {
+    std::filesystem::path pkg_p = std::filesystem::path(conditions_package_dir).lexically_normal();
+    if (pkg_p.filename().empty() || pkg_p.filename() == ".") {
+      pkg_p = pkg_p.parent_path();
+    }
+    std::error_code ec;
+    const auto manifest_p = pkg_p / "condition_package.toml";
+    if (std::filesystem::is_regular_file(manifest_p, ec)) {
+      std::string manifest_text, perr;
+      if (ReadFileToString(manifest_p.string(), manifest_text, perr)) {
+        const auto pos = manifest_text.find("detector_model");
+        if (pos != std::string::npos) {
+          const auto eq = manifest_text.find('=', pos);
+          const auto q1 = (eq != std::string::npos) ? manifest_text.find('"', eq) : std::string::npos;
+          const auto q2 = (q1 != std::string::npos) ? manifest_text.find('"', q1 + 1U) : std::string::npos;
+          if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1U) {
+            return manifest_text.substr(q1 + 1U, q2 - q1 - 1U);
+          }
+        }
+      }
+    }
+    const std::string bn = pkg_p.filename().string();
+    if (!bn.empty() && bn != "." && bn != "..") {
+      return bn;
+    }
+  }
+  std::string db_station_fallback;
+  if (!conditions_db_path.empty()) {
+    std::unique_ptr<v3::SqliteConditionsStoreV3> ro;
+    std::string e;
+    if (v3::SqliteConditionsStoreV3::OpenReadOnly(conditions_db_path, ro, e) && ro) {
+      v3::StationMetaRecord sm{};
+      if (ro->ReadStationMeta(sm, e)) {
+        if (!sm.detector_serial.empty()) {
+          return sm.detector_serial;
+        }
+        db_station_fallback = sm.station_id;
+      }
+    }
+  }
+  if (cmap != nullptr && !cmap->entries.empty()) {
+    std::size_t connected_count = 0U;
+    std::set<std::int16_t> connected_chambers;
+    for (const auto& e : cmap->entries) {
+      if (e.connected && e.channel_idx >= 0) {
+        ++connected_count;
+        if (e.chamber >= 0) {
+          connected_chambers.insert(e.chamber);
+        }
+      }
+    }
+    const std::size_t n_ch =
+        (geom != nullptr && !geom->chambers.empty()) ? geom->chambers.size()
+                                                     : connected_chambers.size();
+    if (n_ch >= 4U) {
+      return (connected_count >= 2944U) ? "nankeda" : "150fullsys";
+    }
+    if (n_ch == 3U) {
+      return (connected_count >= 2048U) ? "150only" : "shentie";
+    }
+  }
+  if (!db_station_fallback.empty()) {
+    return db_station_fallback;
+  }
+  return "shentie";
 }
 
 }  // namespace
@@ -259,26 +395,22 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
     PrintErrorJson("extract", "invalid --hv: " + opt.hv_str);
     return kCalibExitUsage;
   }
-  if (opt.input_path.empty() || opt.out_csv.empty()) {
-    PrintErrorJson("extract", "--input and --output/-o/--out-csv are required");
+  const std::string primary_out = !opt.out_file.empty() ? opt.out_file : opt.out_csv;
+  if (opt.input_path.empty() || primary_out.empty()) {
+    PrintErrorJson("extract", "--input and --output/-o are required");
     return kCalibExitUsage;
   }
 
-  std::unique_ptr<muon::conditions::SchemaValidator> validator;
-  const std::string resolved_contracts = ResolveContractsDir(opt.contracts_dir);
-  if (!resolved_contracts.empty()) {
-    validator = std::make_unique<muon::conditions::SchemaValidator>(resolved_contracts);
-  }
-
-  muon::conditions::ChannelMap cmap;
-  const muon::conditions::ChannelMap* cmap_ptr = nullptr;
-  if (!opt.channel_map_path.empty()) {
-    std::string err;
-    if (!LoadChannelMapAuto(opt.channel_map_path, validator.get(), cmap, err)) {
-      PrintErrorJson("extract", err);
-      return kCalibExitFail;
-    }
-    cmap_ptr = &cmap;
+  std::string err;
+  std::shared_ptr<const v3::PlanarChannelMap> cmap;
+  std::shared_ptr<const v3::PlanarTriggerLogic> tlogic;
+  std::map<std::string, std::string> upstream;
+  if (!LoadV3ChannelMapAndLogic(
+          opt.channel_map_path, opt.conditions_db_path, opt.conditions_package_dir,
+          opt.candidate_overlays, opt.cli_overrides, opt.bind_file, opt.condition_set,
+          opt.detector_model, opt.valid_from_utc_ns, cmap, tlogic, upstream, err)) {
+    PrintErrorJson("extract", err);
+    return kCalibExitFail;
   }
 
   std::unique_ptr<muon::preprocess::IRawChunkSource> source;
@@ -289,70 +421,62 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
   }
 
   const muon::calibration::BaselineExtractor extractor(cfg);
-  const auto res = extractor.Extract(*source, cmap_ptr);
+  const std::string map_sha =
+      upstream.count(v3::PlanarChannelMap::kTypeId) ? upstream[v3::PlanarChannelMap::kTypeId] : "";
+  const auto res = extractor.Extract(*source, cmap.get(), true, map_sha);
   if (!res.ok) {
     PrintErrorJson("extract", res.error);
     return kCalibExitFail;
   }
-  if (res.snapshot.meta.frames_per_adm_min == 0U) {
-    PrintErrorJson(
-        "extract",
-        "decoded 0 complete frames across active ADMs (frames_per_adm_min=0; check input format)");
-    return kCalibExitFail;
-  }
 
-  std::string meta_json;
-  std::string csv_payload;
-  std::string err;
-  if (!muon::calibration::SerializePedestalCalibration(
-          res.snapshot, /*compress_zstd=*/false, meta_json, csv_payload, err)) {
+  upstream.erase(v3::PlanarPedestal::kTypeId);
+  const std::string eff_detector_model = InferCliDetectorModel(
+      opt.detector_model, opt.conditions_db_path,
+      !opt.conditions_package_dir.empty()
+          ? opt.conditions_package_dir
+          : (IsDirectory(opt.channel_map_path) ? opt.channel_map_path : std::string{}),
+      cmap.get());
+
+  v3::ConditionDocument ped_doc;
+  if (!muon::calibration::ToPlanarPedestalConditionDocument(
+          res.snapshot, {opt.input_path}, upstream, eff_detector_model, opt.polarity, ped_doc,
+          err)) {
     PrintErrorJson("extract", err);
     return kCalibExitFail;
   }
 
-  if (validator != nullptr) {
-    if (!validator->ValidateJsonString(
-            muon::calibration::kPedestalCalibrationMetaSchemaRelPath, meta_json, err)) {
-      PrintErrorJson("extract", "schema validation failed: " + err);
+  std::string written_file;
+  std::string written_sha;
+  if (!muon::calibration::WriteCandidatePedestalDocument(
+          ped_doc, primary_out, opt.out_candidate_db, opt.valid_from_utc_ns, written_file,
+          written_sha, err)) {
+    PrintErrorJson("extract", err);
+    return kCalibExitFail;
+  }
+
+  if (!opt.out_csv.empty() && opt.out_csv != primary_out) {
+    std::string meta_json, csv_payload;
+    if (!muon::calibration::SerializePedestalCalibration(
+            res.snapshot, false, meta_json, csv_payload, err) ||
+        !WriteStringToFile(opt.out_csv, csv_payload, err)) {
+      PrintErrorJson("extract", err);
       return kCalibExitFail;
     }
-  }
-
-  if (!WriteStringToFile(opt.out_csv, csv_payload, err)) {
-    PrintErrorJson("extract", err);
-    return kCalibExitFail;
-  }
-  if (!opt.out_meta.empty()) {
-    if (!WriteStringToFile(opt.out_meta, meta_json, err)) {
+    if (!opt.out_meta.empty() && !WriteStringToFile(opt.out_meta, meta_json, err)) {
+      PrintErrorJson("extract", err);
+      return kCalibExitFail;
+    }
+  } else if (!opt.out_meta.empty()) {
+    std::string meta_json, csv_payload;
+    if (!muon::calibration::SerializePedestalCalibration(
+            res.snapshot, false, meta_json, csv_payload, err) ||
+        !WriteStringToFile(opt.out_meta, meta_json, err)) {
       PrintErrorJson("extract", err);
       return kCalibExitFail;
     }
   }
 
-  std::string stored_blob_sha256;
-  std::int64_t pedestal_iov_id = 0;
-  std::int64_t pedestal_iov_valid_from = 0;
-  if (!opt.conditions_db_dir.empty()) {
-    muon::conditions::SqliteConditionsStore store;
-    if (!store.Open(opt.conditions_db_dir, err)) {
-      PrintErrorJson("extract", "failed to open conditions DB: " + err);
-      return kCalibExitFail;
-    }
-    if (!muon::calibration::StorePedestalCalibration(
-            res.snapshot, store, validator.get(), /*compress_zstd=*/true, stored_blob_sha256,
-            err)) {
-      PrintErrorJson("extract", "failed to store pedestal snapshot: " + err);
-      return kCalibExitFail;
-    }
-    if (!muon::calibration::PublishPedestalCalibrationIov(
-            res.snapshot, store, stored_blob_sha256, opt.valid_from_utc_ns, opt.iov_tag,
-            pedestal_iov_id, pedestal_iov_valid_from, err)) {
-      PrintErrorJson("extract", "failed to publish pedestal IOV: " + err);
-      return kCalibExitFail;
-    }
-  }
-
-  nlohmann::json summary{
+  const nlohmann::json summary{
       {"ok", true},
       {"command", "extract"},
       {"snapshot_id", res.snapshot.meta.snapshot_id},
@@ -369,29 +493,19 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
       {"possible_open_bond_count", res.snapshot.meta.possible_open_bond_count},
       {"unexpected_unconnected_noise_count",
        res.snapshot.meta.unexpected_unconnected_noise_count},
-      {"payload_sha256", res.snapshot.meta.payload_sha256},
-      {"out_csv", opt.out_csv},
+      {"payload_sha256", written_sha},
+      {"out", written_file},
+      {"out_candidate", opt.out_candidate_db},
+      {"quality_grade",
+       ped_doc.calibration().has_value() ? ped_doc.calibration()->quality_grade : "PASS"},
   };
-  if (!opt.out_meta.empty()) {
-    summary["out_meta"] = opt.out_meta;
-  }
-  if (!stored_blob_sha256.empty()) {
-    summary["conditions_blob_sha256"] = stored_blob_sha256;
-  }
-  if (pedestal_iov_id > 0) {
-    summary["pedestal_iov"] = {
-        {"id", pedestal_iov_id},
-        {"subsystem", muon::calibration::kPedestalIovSubsystem},
-        {"tag", opt.iov_tag},
-        {"valid_from_utc_ns", pedestal_iov_valid_from},
-    };
-  }
   std::cout << summary.dump(2) << "\n";
   return kCalibExitOk;
 }
 
 int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
   muon::calibration::ThresholdBuilderOptions opts = opt.opts;
+  std::string err;
   if (!opt.field_relative_mode_str.empty() &&
       !muon::calibration::ParseFieldRelativeMode(opt.field_relative_mode_str,
                                                  opts.field_relative_mode)) {
@@ -399,109 +513,146 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
                    "invalid --field-relative-mode: " + opt.field_relative_mode_str);
     return kCalibExitUsage;
   }
-  if (opt.pedestal_csv_path.empty() || opt.campaign_config_path.empty() || opt.out_csv.empty()) {
-    PrintErrorJson("build-thresholds",
-                   "--pedestal-csv, --campaign-config, and --output/-o/--out-csv are required");
+  const std::string primary_out = !opt.out_file.empty() ? opt.out_file : opt.out_csv;
+  if (opt.pedestal_path.empty() || primary_out.empty()) {
+    PrintErrorJson("build-thresholds", "--pedestal and --output/-o are required");
+    return kCalibExitUsage;
+  }
+  if (!opt.hot_mask_arg.empty() && !ParseHotMaskArg(opt.hot_mask_arg, opts.hot_strip_mask_overlay, err)) {
+    PrintErrorJson("build-thresholds", err);
     return kCalibExitUsage;
   }
 
-  std::string err;
-  if (!opt.hot_mask_arg.empty()) {
-    if (!ParseHotMaskArg(opt.hot_mask_arg, opts.hot_strip_mask_overlay, err)) {
-      PrintErrorJson("build-thresholds", err);
-      return kCalibExitUsage;
+  muon::calibration::ThresholdPolicyConfig policy =
+      (opt.policy_preset == "lab_3sigma")
+          ? muon::calibration::MakeDefaultLab3SigmaPolicy()
+          : muon::calibration::MakeDefaultFieldTbm4SigmaPolicy();
+  if (opt.k_sigma_override > 0.0) {
+    policy.k_sigma = opt.k_sigma_override;
+  }
+
+  std::string ped_doc_detector_model;
+  if (opt.detector_model.empty() && EndsWith(opt.pedestal_path, ".cond.ecsv")) {
+    v3::ConditionDocument ped_probe;
+    std::string perr;
+    if (v3::ParseCondEcsvFile(opt.pedestal_path, ped_probe, perr)) {
+      ped_doc_detector_model = ped_probe.meta().detector_model;
     }
   }
+  const std::string load_detector_model =
+      !opt.detector_model.empty() ? opt.detector_model : ped_doc_detector_model;
 
-  const std::string resolved_contracts = ResolveContractsDir(opt.contracts_dir);
-  if (resolved_contracts.empty()) {
-    PrintErrorJson("build-thresholds",
-                   "--contracts-dir is required to validate campaign config and metadata");
-    return kCalibExitUsage;
-  }
-  muon::conditions::SchemaValidator validator(resolved_contracts);
-
-  muon::conditions::CampaignConfig campaign_cfg;
-  const bool is_json_cfg = EndsWith(opt.campaign_config_path, ".json");
-  const bool loaded_cfg =
-      is_json_cfg
-          ? muon::conditions::LoadCampaignConfigFromJsonFile(
-                opt.campaign_config_path, validator, campaign_cfg, err)
-          : muon::conditions::LoadCampaignConfigFromTomlFile(
-                opt.campaign_config_path, validator, campaign_cfg, err);
-  if (!loaded_cfg) {
-    PrintErrorJson("build-thresholds", "failed to load campaign config: " + err);
-    return kCalibExitFail;
-  }
-
-  std::string ped_csv_text;
-  if (!ReadFileToString(opt.pedestal_csv_path, ped_csv_text, err)) {
+  std::shared_ptr<const v3::PlanarChannelMap> cmap;
+  std::shared_ptr<const v3::PlanarTriggerLogic> tlogic;
+  std::map<std::string, std::string> upstream;
+  if (!LoadV3ChannelMapAndLogic(
+          opt.channel_map_path, opt.conditions_db_path, opt.conditions_package_dir,
+          opt.candidate_overlays, opt.cli_overrides, opt.bind_file, opt.condition_set,
+          load_detector_model, opt.valid_from_utc_ns, cmap, tlogic, upstream, err)) {
     PrintErrorJson("build-thresholds", err);
     return kCalibExitFail;
   }
+
   std::vector<muon::calibration::ChannelPedestalResult> pedestals;
-  if (!muon::calibration::LoadPedestalCalibrationFromCsv(ped_csv_text, pedestals, err)) {
-    PrintErrorJson("build-thresholds", err);
-    return kCalibExitFail;
-  }
-
-  if (!opt.pedestal_meta_path.empty()) {
-    std::string ped_meta_text;
-    if (!ReadFileToString(opt.pedestal_meta_path, ped_meta_text, err)) {
+  if (EndsWith(opt.pedestal_path, ".cond.ecsv")) {
+    v3::ConditionDocument ped_doc;
+    if (!v3::ParseCondEcsvFile(opt.pedestal_path, ped_doc, err)) {
       PrintErrorJson("build-thresholds", err);
       return kCalibExitFail;
     }
-    try {
-      const nlohmann::json j = nlohmann::json::parse(ped_meta_text);
-      opts.pedestal_calibration_sha256 = j.value("payload_sha256", std::string{});
-    } catch (const std::exception& ex) {
-      PrintErrorJson("build-thresholds",
-                     std::string("failed to parse --pedestal-meta: ") + ex.what());
+    const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec("planar.pedestal");
+    v3::CompiledPayloadPtr compiled;
+    if (!codec || !codec->Compile(ped_doc, compiled, err)) {
+      PrintErrorJson("build-thresholds", err);
       return kCalibExitFail;
+    }
+    const auto* tbl = static_cast<const v3::PlanarPedestal*>(compiled.get());
+    std::uint32_t ped_n_samples = 1U;
+    if (ped_doc.calibration().has_value() && !ped_doc.calibration()->diagnostics_json.empty()) {
+      const auto dj = nlohmann::json::parse(ped_doc.calibration()->diagnostics_json, nullptr, false);
+      if (!dj.is_discarded() && dj.is_object()) {
+        const auto frames = dj.value("frames_per_adm_min", 0U);
+        if (frames > 0U) {
+          ped_n_samples = frames;
+        }
+      }
+    }
+    pedestals.reserve(tbl->entries.size());
+    for (const auto& pe : tbl->entries) {
+      muon::calibration::ChannelPedestalResult r{};
+      r.adm = pe.adm;
+      r.chip = pe.chip;
+      r.ch = pe.ch;
+      r.n_samples = ped_n_samples;
+      r.fit_mean = pe.mean_adc;
+      r.fit_sigma = pe.sigma_adc;
+      if (pe.status == "unconnected") {
+        r.quality_flag = muon::calibration::ChannelQualityFlag::kUnconnected;
+      } else if (pe.status == "dead") {
+        r.quality_flag = muon::calibration::ChannelQualityFlag::kDeadStuck;
+      } else if (pe.status == "noisy" || pe.status == "masked" ||
+                 pe.status == "non_gaussian" || pe.status == "out_of_range" ||
+                 pe.status == "underflow") {
+        r.quality_flag = muon::calibration::ChannelQualityFlag::kNoisyEmi;
+      } else {
+        r.quality_flag = muon::calibration::ChannelQualityFlag::kGood;
+        r.possible_open_bond = (pe.status == "open_bond");
+      }
+      pedestals.push_back(r);
+    }
+    std::string psha;
+    if (ped_doc.ComputeParamsCanonicalSha256(psha, err)) {
+      upstream["planar.pedestal"] = psha;
+      opts.pedestal_calibration_sha256 = psha;
     }
   } else {
-    opts.pedestal_calibration_sha256 = muon::conditions::ComputeSha256Hex(ped_csv_text);
-  }
-
-  muon::conditions::ChannelMap cmap;
-  const muon::conditions::ChannelMap* cmap_ptr = nullptr;
-  if (!opt.channel_map_path.empty()) {
-    if (!LoadChannelMapAuto(opt.channel_map_path, &validator, cmap, err)) {
+    std::string ped_csv_text;
+    if (!ReadFileToString(opt.pedestal_path, ped_csv_text, err) ||
+        !muon::calibration::LoadPedestalCalibrationFromCsv(ped_csv_text, pedestals, err)) {
       PrintErrorJson("build-thresholds", err);
       return kCalibExitFail;
     }
-    cmap_ptr = &cmap;
+    opts.pedestal_calibration_sha256 = muon::edm::ComputeSha256Hex(ped_csv_text);
   }
 
+  upstream.erase(v3::PlanarTriggerThreshold::kTypeId);
+
   const muon::calibration::ThresholdBuilder builder;
-  const auto res = builder.Build(pedestals, campaign_cfg, cmap_ptr, opts);
+  const auto res = builder.Build(pedestals, policy, cmap.get(), opts, tlogic.get());
   if (!res.ok) {
     PrintErrorJson("build-thresholds", res.error);
     return kCalibExitFail;
   }
 
-  std::string meta_json;
-  std::string csv_payload;
-  if (!muon::calibration::SerializeTriggerThresholdConfig(
-          res.snapshot, /*compress_zstd=*/false, meta_json, csv_payload, err)) {
+  const std::string eff_detector_model = InferCliDetectorModel(
+      !opt.detector_model.empty()
+          ? opt.detector_model
+          : ((opt.conditions_db_path.empty() && opt.conditions_package_dir.empty() &&
+              opt.channel_map_path.empty())
+                 ? ped_doc_detector_model
+                 : std::string{}),
+      opt.conditions_db_path,
+      !opt.conditions_package_dir.empty()
+          ? opt.conditions_package_dir
+          : (IsDirectory(opt.channel_map_path) ? opt.channel_map_path : std::string{}),
+      cmap.get());
+
+  v3::ConditionDocument th_doc;
+  if (!muon::calibration::ToPlanarTriggerThresholdConditionDocument(
+          res.snapshot, {opt.pedestal_path}, upstream, eff_detector_model, th_doc, err)) {
     PrintErrorJson("build-thresholds", err);
     return kCalibExitFail;
   }
-  if (!validator.ValidateJsonString(
-          muon::calibration::kTriggerThresholdConfigMetaSchemaRelPath, meta_json, err)) {
-    PrintErrorJson("build-thresholds", "schema validation failed: " + err);
-    return kCalibExitFail;
-  }
-  if (!WriteStringToFile(opt.out_csv, csv_payload, err)) {
+
+  std::string written_file;
+  std::string written_sha;
+  if (!muon::calibration::WriteCandidateThresholdDocument(
+          th_doc, primary_out, opt.out_candidate_db, opt.valid_from_utc_ns, written_file,
+          written_sha, err)) {
     PrintErrorJson("build-thresholds", err);
     return kCalibExitFail;
   }
-  if (!opt.out_meta.empty()) {
-    if (!WriteStringToFile(opt.out_meta, meta_json, err)) {
-      PrintErrorJson("build-thresholds", err);
-      return kCalibExitFail;
-    }
-  }
+
   if (!opt.daq_th_csv.empty()) {
     std::string daq_csv;
     if (!muon::calibration::ExportDaqWireThresholdCsv(res.snapshot, daq_csv, err) ||
@@ -510,61 +661,33 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
       return kCalibExitFail;
     }
   }
-
-  std::string stored_blob_sha256;
-  if (!opt.conditions_db_dir.empty()) {
-    muon::conditions::SqliteConditionsStore store;
-    if (!store.Open(opt.conditions_db_dir, err)) {
-      PrintErrorJson("build-thresholds", "failed to open conditions DB: " + err);
+  if (!opt.out_meta.empty()) {
+    std::string meta_json, csv_payload;
+    if (!muon::calibration::SerializeTriggerThresholdConfig(
+            res.snapshot, false, meta_json, csv_payload, err) ||
+        !WriteStringToFile(opt.out_meta, meta_json, err)) {
+      PrintErrorJson("build-thresholds", err);
       return kCalibExitFail;
     }
-    if (!muon::calibration::StoreTriggerThresholdConfig(
-            res.snapshot, store, &validator, /*compress_zstd=*/true, stored_blob_sha256, err)) {
-      PrintErrorJson("build-thresholds", "failed to store threshold snapshot: " + err);
-      return kCalibExitFail;
-    }
-  }
-
-  nlohmann::json planes_json = nlohmann::json::array();
-  for (const auto& p : res.plane_budgets) {
-    planes_json.push_back({
-        {"layer", static_cast<int>(p.layer)},
-        {"axis", std::string(1, p.axis)},
-        {"connected_count", p.connected_count},
-        {"masked_count", p.masked_count},
-        {"masked_frac", p.masked_frac},
-        {"warning", p.warning},
-        {"exceeded", p.exceeded},
-    });
   }
 
   const bool passed = res.snapshot.meta.budget_passed;
-  nlohmann::json summary{
+  const nlohmann::json summary{
       {"ok", passed},
       {"command", "build-thresholds"},
       {"snapshot_id", res.snapshot.meta.snapshot_id},
-      {"firmware_convention",
-       muon::conditions::ToString(res.snapshot.meta.firmware_convention)},
-      {"k_sigma", res.snapshot.meta.k_sigma},
-      {"mask_wire_value", res.snapshot.meta.mask_wire_value},
+      {"policy", policy.preset_origin},
+      {"firmware_convention", muon::calibration::ToString(res.snapshot.meta.firmware_convention)},
       {"channel_count", res.snapshot.meta.channel_count},
       {"masked_total_count", res.snapshot.meta.masked_total_count},
-      {"masked_unconnected_count", res.snapshot.meta.masked_unconnected_count},
-      {"masked_noisy_count", res.snapshot.meta.masked_noisy_count},
-      {"masked_hot_overlay_count", res.snapshot.meta.masked_hot_overlay_count},
-      {"max_plane_masked_frac", res.snapshot.meta.max_plane_masked_frac},
-      {"healthy_x_planes", res.healthy_x_planes},
-      {"healthy_y_planes", res.healthy_y_planes},
       {"budget_passed", passed},
       {"warnings", res.warnings},
       {"budget_failures", res.budget_failures},
-      {"planes", planes_json},
-      {"payload_sha256", res.snapshot.meta.payload_sha256},
-      {"out_csv", opt.out_csv},
+      {"payload_sha256", written_sha},
+      {"out", written_file},
+      {"out_candidate", opt.out_candidate_db},
+      {"daq_th_csv", opt.daq_th_csv},
   };
-  if (!opt.out_meta.empty()) summary["out_meta"] = opt.out_meta;
-  if (!opt.daq_th_csv.empty()) summary["daq_th_csv"] = opt.daq_th_csv;
-  if (!stored_blob_sha256.empty()) summary["conditions_blob_sha256"] = stored_blob_sha256;
   std::cout << summary.dump(2) << "\n";
   return passed ? kCalibExitOk : kCalibExitFail;
 }
@@ -572,73 +695,167 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
 int RunCalibPublishPose(const PublishPoseCliOptions& opt) {
   std::array<double, 3> rot_deg{0.0, 0.0, 0.0};
   std::array<double, 3> origin_m{0.0, 0.0, 0.0};
-  std::string perr;
-  if (!ParseVec3Csv(opt.mount_rotation_csv, rot_deg, perr)) {
-    PrintErrorJson("publish-pose", "--mount-rotation: " + perr);
+  std::string err;
+  if (!ParseVec3Csv(opt.mount_rotation_csv, rot_deg, err)) {
+    PrintErrorJson("publish-pose", "--mount-rotation: " + err);
     return kCalibExitUsage;
   }
-  if (!ParseVec3Csv(opt.origin_m_csv, origin_m, perr)) {
-    PrintErrorJson("publish-pose", "--origin-m: " + perr);
+  if (!ParseVec3Csv(opt.origin_m_csv, origin_m, err)) {
+    PrintErrorJson("publish-pose", "--origin-m: " + err);
     return kCalibExitUsage;
   }
-  muon::conditions::SqliteConditionsStore store;
-  if (!store.Open(opt.conditions_db_dir, perr)) {
-    PrintErrorJson("publish-pose", "failed opening conditions store: " + perr);
-    return kCalibExitFail;
+  if (!opt.conditions_db_path.empty() && opt.out_candidate_db.empty()) {
+    PrintErrorJson("publish-pose",
+                   "refusing direct live DB mutation (--db is strictly read-only); pass --out-candidate and/or --output");
+    return kCalibExitUsage;
   }
-  nlohmann::json payload = {
-      {"schema_version", 1},
-      {"source", opt.source},
-      {"site_pose_6dof",
-       {
-           {"x_m", origin_m[0]},
-           {"y_m", origin_m[1]},
-           {"z_m", origin_m[2]},
-           {"roll_deg", rot_deg[0]},
-           {"pitch_deg", rot_deg[1]},
-           {"yaw_deg", rot_deg[2]},
-       }},
-      {"site_rotation_deg", {rot_deg[0], rot_deg[1], rot_deg[2]}},
+
+  v3::RegisterBuiltinConditionTypes();
+  std::shared_ptr<const v3::PlanarChannelMap> pose_cmap;
+  if (opt.detector_model.empty() &&
+      (!opt.conditions_db_path.empty() || !opt.conditions_package_dir.empty())) {
+    std::shared_ptr<const v3::PlanarTriggerLogic> pose_logic;
+    std::map<std::string, std::string> pose_up;
+    std::string lerr;
+    (void)LoadV3ChannelMapAndLogic(
+        {}, opt.conditions_db_path, opt.conditions_package_dir, {}, {}, {}, "LATEST_RECONCILED",
+        {}, opt.valid_from_utc_ns, pose_cmap, pose_logic, pose_up, lerr);
+  }
+  const std::string eff_detector_model = InferCliDetectorModel(
+      opt.detector_model, opt.conditions_db_path, opt.conditions_package_dir, pose_cmap.get());
+
+  constexpr double kPi = 3.14159265358979323846;
+  const double r = rot_deg[0] * (kPi / 180.0) * 0.5;
+  const double p = rot_deg[1] * (kPi / 180.0) * 0.5;
+  const double y = rot_deg[2] * (kPi / 180.0) * 0.5;
+  const double cr = std::cos(r), sr = std::sin(r);
+  const double cp = std::cos(p), sp = std::sin(p);
+  const double cy = std::cos(y), sy = std::sin(y);
+  const double qw = cr * cp * cy + sr * sp * sy;
+  const double qx = sr * cp * cy - cr * sp * sy;
+  const double qy = cr * sp * cy + sr * cp * sy;
+  const double qz = cr * cp * sy - sr * sp * cy;
+
+  const nlohmann::json params{
+      {"parent_frame_id", "site_metric"},
+      {"child_frame_id", "detector_local"},
+      {"site_origin_id", eff_detector_model.empty() ? "station" : eff_detector_model},
+      {"position_source", opt.source},
+      {"t_m", {origin_m[0], origin_m[1], origin_m[2]}},
+      {"q_xyzw", {qx, qy, qz, qw}},
+      {"cov_6x6", std::vector<double>(36U, 0.0)},
   };
-  const std::string payload_str = payload.dump(2);
-  // Honor explicit --valid-from-utc-ns 0 (or any >= 0) literally; default to now() only when omitted (< 0).
-  const std::int64_t eff_valid_from =
-      (opt.valid_from_utc_ns >= 0)
-          ? opt.valid_from_utc_ns
-          : static_cast<std::int64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::system_clock::now().time_since_epoch())
-                    .count());
+
+  v3::ConditionMeta meta{};
+  meta.author = opt.author.empty() ? "muon-cli" : opt.author;
+  meta.created_utc = FormatUtcRfc3339Z(opt.valid_from_utc_ns);
+  meta.detector_model = eff_detector_model.empty() ? "shentie" : eff_detector_model;
+  meta.pedigree = "SURVEY";
+  meta.label = "station_extrinsics";
+
+  v3::ConditionDocument doc;
+  if (!v3::ConditionDocument::FromJsonTreeString(
+          "station.extrinsics", "station.extrinsics.v1", std::move(meta), std::nullopt,
+          params.dump(), doc, err)) {
+    PrintErrorJson("publish-pose", err);
+    return kCalibExitFail;
+  }
+  const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec("station.extrinsics");
+  if (!codec || !codec->Validate(doc, err)) {
+    PrintErrorJson("publish-pose", "station.extrinsics validation failed: " + err);
+    return kCalibExitFail;
+  }
   std::string sha256;
-  if (!store.PutBlob("station_extrinsics", payload_str, "{}", sha256, perr, "json",
-                     eff_valid_from)) {
-    PrintErrorJson("publish-pose", "PutBlob failed: " + perr);
+  if (!doc.ComputeParamsCanonicalSha256(sha256, err)) {
+    PrintErrorJson("publish-pose", err);
     return kCalibExitFail;
   }
-  muon::conditions::IovRecord iov{};
-  iov.subsystem = "station_extrinsics";
-  iov.tag = opt.iov_tag;
-  iov.valid_from_ns = eff_valid_from;
-  if (opt.valid_to_utc_ns > 0) {
-    iov.valid_to_ns = opt.valid_to_utc_ns;
+
+  if (!opt.out_file.empty()) {
+    std::string toml_text;
+    if (!v3::FormatCondToml(doc, toml_text, err) || !WriteStringToFile(opt.out_file, toml_text, err)) {
+      PrintErrorJson("publish-pose", err);
+      return kCalibExitFail;
+    }
   }
-  iov.blob_sha256 = sha256;
-  iov.origin_tier = "offline_reconciled";
-  std::int64_t iov_id = 0;
-  if (!store.PublishIov(iov, iov_id, perr)) {
-    PrintErrorJson("publish-pose", "PublishIov failed: " + perr);
-    return kCalibExitFail;
+  if (!opt.out_candidate_db.empty()) {
+    const std::int64_t now_ns =
+        (opt.valid_from_utc_ns >= 0)
+            ? opt.valid_from_utc_ns
+            : static_cast<std::int64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count());
+    std::unique_ptr<v3::SqliteConditionsStoreV3> writer;
+    std::error_code ec;
+    if (!std::filesystem::exists(opt.out_candidate_db, ec)) {
+      v3::StationMetaRecord sm{};
+      sm.station_id = eff_detector_model.empty() ? "shentie" : eff_detector_model;
+      sm.detector_serial = eff_detector_model.empty() ? "shentie" : eff_detector_model;
+      sm.db_instance_uuid =
+          muon::edm::ComputeSha256Hex(opt.out_candidate_db + ":" + std::to_string(now_ns))
+              .substr(0, 32);
+      sm.deployment_tier = "candidate_overlay";
+      sm.created_utc_ns = now_ns;
+      if (!v3::SqliteConditionsStoreV3::CreateEmptyWriter(opt.out_candidate_db, sm, writer, err)) {
+        PrintErrorJson("publish-pose", err);
+        return kCalibExitFail;
+      }
+    } else if (!v3::SqliteConditionsStoreV3::OpenWriter(opt.out_candidate_db, writer, err)) {
+      PrintErrorJson("publish-pose", err);
+      return kCalibExitFail;
+    }
+    (void)writer->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, now_ns, err);
+    v3::TimelineRecord tl_on{"station.extrinsics", v3::kTimelineOnline, std::nullopt, "since_stream", "online", now_ns};
+    v3::TimelineRecord tl_rec{"station.extrinsics", v3::kTimelineReconciled, std::string(v3::kTimelineOnline), "overlay_bounded", "candidate", now_ns};
+    if (!writer->EnsureTimeline(tl_on, err) || !writer->EnsureTimeline(tl_rec, err)) {
+      PrintErrorJson("publish-pose", err);
+      return kCalibExitFail;
+    }
+    std::string stored_sha;
+    if (!writer->PutPayload(doc, v3::PayloadFormat::kJsonZst, now_ns, stored_sha, err)) {
+      PrintErrorJson("publish-pose", err);
+      return kCalibExitFail;
+    }
+    v3::WindowInsertSpec ws{};
+    ws.condition_type = "station.extrinsics";
+    ws.timeline = v3::kTimelineReconciled;
+    ws.valid_from_ns = now_ns;
+    ws.is_epoch_promotion = true;
+    ws.payload_sha256 = stored_sha;
+    ws.clock_quality = v3::ClockQuality::kOfflineAuthored;
+    ws.committed_utc_ns = now_ns;
+    ws.author = meta.author;
+    std::uint64_t oseq = 0U, lseq = 0U;
+    if (!writer->InsertWindow(ws, oseq, lseq, err)) {
+      PrintErrorJson("publish-pose", err);
+      return kCalibExitFail;
+    }
+    v3::ConditionSetRecord cs{};
+    cs.condition_set = v3::kConditionSetLatestReconciled;
+    std::string ignore_err;
+    (void)writer->GetConditionSet(v3::kConditionSetLatestReconciled, cs, ignore_err);
+    cs.condition_set = v3::kConditionSetLatestReconciled;
+    cs.locked = false;
+    if (cs.description.empty()) cs.description = "Candidate staged pose overlay";
+    if (cs.created_utc_ns == 0) cs.created_utc_ns = now_ns;
+    if (cs.author.empty()) cs.author = meta.author;
+    cs.members["station.extrinsics"] = v3::kTimelineReconciled;
+    if (!writer->UpsertConditionSet(cs, /*lock_now=*/false, err)) {
+      PrintErrorJson("publish-pose", err);
+      return kCalibExitFail;
+    }
   }
-  nlohmann::json out = {
+
+  const nlohmann::json out{
       {"ok", true},
       {"command", "publish-pose"},
-      {"subsystem", "station_extrinsics"},
-      {"tag", opt.iov_tag},
-      {"iov_id", iov_id},
-      {"blob_sha256", sha256},
-      {"valid_from_ns", eff_valid_from},
-      {"valid_to_ns", opt.valid_to_utc_ns},
-      {"site_pose_6dof", payload["site_pose_6dof"]},
+      {"condition_type", "station.extrinsics"},
+      {"payload_sha256", sha256},
+      {"out", opt.out_file},
+      {"out_candidate", opt.out_candidate_db},
+      {"mount_rotation_deg", rot_deg},
+      {"t_m", origin_m},
   };
   std::cout << out.dump(2) << "\n";
   return kCalibExitOk;
@@ -649,171 +866,120 @@ int RunCalibInspect(const InspectCalibCliOptions& opt) {
     PrintErrorJson("inspect-calib", "--input is required");
     return kCalibExitUsage;
   }
-  std::string text;
+  v3::RegisterBuiltinConditionTypes();
+
   std::string err;
+  if (EndsWith(opt.input_path, ".cond.ecsv") || EndsWith(opt.input_path, ".cond.toml")) {
+    v3::ConditionDocument doc;
+    if (!v3::ParseConditionFile(opt.input_path, doc, err)) {
+      PrintErrorJson("inspect-calib", err);
+      return kCalibExitFail;
+    }
+    const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec(doc.condition_type());
+    const bool valid =
+        codec && codec->Validate(doc, err) && v3::ValidateDocumentAgainstEmbeddedSchema(doc, err);
+    std::string sha;
+    std::string sha_err;
+    (void)doc.ComputeParamsCanonicalSha256(sha, sha_err);
+    nlohmann::json out{
+        {"ok", valid},
+        {"command", "inspect-calib"},
+        {"condition_type", doc.condition_type()},
+        {"schema_id", doc.schema_id()},
+        {"params_sha256", sha},
+        {"detector_model", doc.meta().detector_model},
+        {"pedigree", doc.meta().pedigree},
+        {"schema_valid", valid},
+    };
+    if (doc.repr_kind() == v3::ConditionReprKind::kArrowTable) {
+      out["row_count"] = doc.ArrowRowCount();
+    }
+    if (doc.calibration().has_value()) {
+      out["calibration"] = {
+          {"solver", doc.calibration()->method.solver},
+          {"core_git_sha", doc.calibration()->method.core_git_sha},
+          {"quality_grade", doc.calibration()->quality_grade},
+          {"upstream_conditions", doc.calibration()->inputs.upstream_conditions},
+          {"residual_warnings", doc.calibration()->residual_warnings},
+      };
+    }
+    if (!valid) out["error"] = err;
+    std::cout << out.dump(2) << "\n";
+    return valid ? kCalibExitOk : kCalibExitFail;
+  }
+
+  std::string text;
   if (!ReadFileToString(opt.input_path, text, err)) {
     PrintErrorJson("inspect-calib", err);
     return kCalibExitFail;
   }
-
-  std::size_t first = 0;
-  while (first < text.size() && std::isspace(static_cast<unsigned char>(text[first])) != 0) {
-    ++first;
-  }
-  const bool looks_json =
-      EndsWith(opt.input_path, ".json") || (first < text.size() && text[first] == '{');
-
-  if (looks_json) {
-    nlohmann::json parsed;
-    try {
-      parsed = nlohmann::json::parse(text);
-    } catch (const std::exception& ex) {
-      PrintErrorJson("inspect-calib", std::string("invalid JSON: ") + ex.what());
-      return kCalibExitFail;
-    }
-
-    std::string kind = "json_document";
-    std::string schema_rel;
-    if (parsed.contains("source_baseline_run_id") && parsed.contains("estimator")) {
-      kind = "pedestal_calibration_meta";
-      schema_rel = std::string(muon::calibration::kPedestalCalibrationMetaSchemaRelPath);
-    } else if (parsed.contains("firmware_convention") && parsed.contains("budget_passed")) {
-      kind = "trigger_threshold_config_meta";
-      schema_rel = std::string(muon::calibration::kTriggerThresholdConfigMetaSchemaRelPath);
-    } else if (parsed.contains("map_id") && parsed.contains("mapped_count")) {
-      kind = "channel_map_meta";
-      schema_rel = "science/conditions/channel_map_meta.schema.json";
-    } else if (parsed.contains("campaign_name") && parsed.contains("thresholds")) {
-      kind = "campaign_config";
-      schema_rel = "science/conditions/campaign_config.schema.json";
-    } else if (parsed.contains("geometry_epoch_id") && parsed.contains("shadow_canary_passed")) {
-      kind = "detector_alignment";
-      schema_rel = std::string(muon::conditions::kDetectorAlignmentSchemaRelPath);
-    } else if (parsed.contains("profile_id") && parsed.contains("tuning_epoch_id")) {
-      kind = "layer_tuning_profile";
-      schema_rel = std::string(muon::conditions::kLayerTuningSchemaRelPath);
-    }
-
-    bool schema_valid = true;
-    std::string schema_err;
-    const std::string resolved_contracts = ResolveContractsDir(opt.contracts_dir);
-    if (!schema_rel.empty() && !resolved_contracts.empty()) {
-      muon::conditions::SchemaValidator validator(resolved_contracts);
-      schema_valid = validator.ValidateJsonString(schema_rel, text, schema_err);
-    }
-
-    nlohmann::json summary{
-        {"ok", schema_valid},
-        {"command", "inspect-calib"},
-        {"kind", kind},
-        {"input", opt.input_path},
-        {"sha256", muon::conditions::ComputeSha256Hex(text)},
-        {"schema_valid", schema_valid},
-        {"metadata", parsed},
-    };
-    if (!schema_valid) summary["schema_error"] = schema_err;
-    std::cout << summary.dump(2) << "\n";
-    return schema_valid ? kCalibExitOk : kCalibExitFail;
-  }
-
   std::vector<muon::calibration::ChannelPedestalResult> pedestals;
   std::string ped_err;
   if (muon::calibration::LoadPedestalCalibrationFromCsv(text, pedestals, ped_err)) {
-    std::map<std::string, std::uint32_t> quality_counts;
-    double mean_sum = 0.0, sigma_sum = 0.0;
-    std::uint32_t good_n = 0, open_bonds = 0, unconn_noise = 0;
-    for (const auto& p : pedestals) {
-      ++quality_counts[muon::calibration::ToString(p.quality_flag)];
-      if (p.quality_flag == muon::calibration::ChannelQualityFlag::kGood) {
-        mean_sum += p.fit_mean;
-        sigma_sum += p.fit_sigma;
-        ++good_n;
-      }
-      if (p.possible_open_bond) ++open_bonds;
-      if (p.unexpected_unconnected_noise) ++unconn_noise;
-    }
     const nlohmann::json summary{
         {"ok", true},
         {"command", "inspect-calib"},
         {"kind", "pedestal_calibration_csv"},
-        {"input", opt.input_path},
-        {"sha256", muon::conditions::ComputeSha256Hex(text)},
         {"channel_count", pedestals.size()},
-        {"quality_counts", quality_counts},
-        {"good_mean_avg", good_n > 0U ? mean_sum / static_cast<double>(good_n) : 0.0},
-        {"good_sigma_avg", good_n > 0U ? sigma_sum / static_cast<double>(good_n) : 0.0},
-        {"possible_open_bond_count", open_bonds},
-        {"unexpected_unconnected_noise_count", unconn_noise},
+        {"sha256", muon::edm::ComputeSha256Hex(text)},
     };
     std::cout << summary.dump(2) << "\n";
     return kCalibExitOk;
   }
-
   std::vector<muon::calibration::ChannelThresholdEntry> entries;
   std::string th_err;
   if (muon::calibration::LoadTriggerThresholdEntriesFromCsv(text, entries, th_err)) {
-    std::uint32_t masked = 0, min_wire = 0xFFFFFFFFU, max_wire = 0;
-    std::map<std::string, std::uint32_t> reason_counts;
-    for (const auto& e : entries) {
-      if (e.masked) ++masked;
-      ++reason_counts[e.reason];
-      min_wire = std::min(min_wire, e.wire_threshold);
-      max_wire = std::max(max_wire, e.wire_threshold);
-    }
     const nlohmann::json summary{
         {"ok", true},
         {"command", "inspect-calib"},
         {"kind", "trigger_threshold_config_csv"},
-        {"input", opt.input_path},
-        {"sha256", muon::conditions::ComputeSha256Hex(text)},
         {"channel_count", entries.size()},
-        {"masked_count", masked},
-        {"reason_counts", reason_counts},
-        {"min_wire_threshold", entries.empty() ? 0U : min_wire},
-        {"max_wire_threshold", max_wire},
+        {"sha256", muon::edm::ComputeSha256Hex(text)},
     };
     std::cout << summary.dump(2) << "\n";
     return kCalibExitOk;
   }
-
-  // Try 4-column DAQ wire threshold CSV (`adm,chip,ch,wire_threshold`).
+  // 4-column DAQ wire threshold CSV (`adm,chip,ch,wire_threshold`).
   {
-    muon::conditions::TabularCsvDocument doc;
-    std::string wire_err;
-    if (muon::conditions::ParseTabularCsv(text, {"adm", "chip", "ch", "wire_threshold"}, doc,
-                                          wire_err, true) &&
-        !doc.rows.empty()) {
-      std::uint32_t masked = 0U;
-      std::uint32_t min_wire = 0xFFFFFFFFU;
-      std::uint32_t max_wire = 0U;
-      for (const auto& row : doc.rows) {
-        std::int64_t wt = 0;
-        if (muon::conditions::ParseInt64Classic(row[3], wt) && wt >= 0) {
-          const auto w = static_cast<std::uint32_t>(wt);
-          if (w >= 16384U) ++masked;
-          min_wire = std::min(min_wire, w);
-          max_wire = std::max(max_wire, w);
+    std::istringstream iss(text);
+    std::string hdr;
+    if (std::getline(iss, hdr)) {
+      if (!hdr.empty() && hdr.back() == '\r') hdr.pop_back();
+      if (hdr == "adm,chip,ch,wire_threshold") {
+        std::size_t row_cnt = 0;
+        std::uint32_t masked = 0;
+        std::string line;
+        while (std::getline(iss, line)) {
+          if (line.empty()) continue;
+          const auto last_c = line.rfind(',');
+          if (last_c == std::string::npos) {
+            row_cnt = 0;
+            break;
+          }
+          std::int64_t wt = 0;
+          if (!ParseInt64Simple(std::string_view(line).substr(last_c + 1U), wt) || wt < 0) {
+            row_cnt = 0;
+            break;
+          }
+          if (wt >= 16384) ++masked;
+          ++row_cnt;
+        }
+        if (row_cnt > 0U) {
+          const nlohmann::json summary{
+              {"ok", true},
+              {"command", "inspect-calib"},
+              {"kind", "daq_wire_thresholds_csv"},
+              {"channel_count", row_cnt},
+              {"masked_count", masked},
+              {"sha256", muon::edm::ComputeSha256Hex(text)},
+          };
+          std::cout << summary.dump(2) << "\n";
+          return kCalibExitOk;
         }
       }
-      const nlohmann::json summary{
-          {"ok", true},
-          {"command", "inspect-calib"},
-          {"kind", "daq_wire_thresholds_csv"},
-          {"input", opt.input_path},
-          {"sha256", muon::conditions::ComputeSha256Hex(text)},
-          {"channel_count", doc.rows.size()},
-          {"masked_count", masked},
-          {"min_wire_threshold", min_wire == 0xFFFFFFFFU ? 0U : min_wire},
-          {"max_wire_threshold", max_wire},
-      };
-      std::cout << summary.dump(2) << "\n";
-      return kCalibExitOk;
     }
   }
-
-  PrintErrorJson("inspect-calib",
-                 "unrecognized calibration artifact (pedestal: " + ped_err +
-                     "; threshold: " + th_err + ")");
+  PrintErrorJson("inspect-calib", "unrecognized calibration artifact: " + opt.input_path);
   return kCalibExitFail;
 }
 
