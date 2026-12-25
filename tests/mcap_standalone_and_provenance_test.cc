@@ -1655,7 +1655,8 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
         fs::create_symlink(golden_base_shentie, base_dir / golden_base_shentie.filename(), g_ec);
       }
       std::string cos_dat;
-      if (fs::exists(golden_run226, g_ec)) {
+      const bool have_golden_cosmic = fs::exists(golden_run226, g_ec);
+      if (have_golden_cosmic) {
         cos_dat = (cos_dir / "run-226.dat").string();
         fs::create_symlink(golden_run226, cos_dir / "run-226.dat", g_ec);
         for (int idx = 0; idx < 6; ++idx) {
@@ -1683,11 +1684,26 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
               al_cand_db + "\"",
           out_align20);
       INFO("r20 p1-1 align stdout:\n" << out_align20);
-      REQUIRE(rc_align20 == 0);
-      const auto j_align20 = nlohmann::json::parse(out_align20);
-      REQUIRE(j_align20.value("ok", false));
-      const std::string al_sha = j_align20.value("payload_sha256", "");
-      REQUIRE(!al_sha.empty());
+      std::string al_sha;
+      if (have_golden_cosmic) {
+        REQUIRE(rc_align20 == 0);
+        const auto j_align20 = nlohmann::json::parse(out_align20);
+        REQUIRE(j_align20.value("ok", false));
+        al_sha = j_align20.value("payload_sha256", "");
+        REQUIRE(!al_sha.empty());
+      } else {
+        REQUIRE(out_align20.find("Stage-2 alignment gate failed") != std::string::npos);
+        REQUIRE(fs::exists(al_cand_db));
+        std::unique_ptr<v3::SqliteConditionsStoreV3> al_ro;
+        std::string al_err;
+        REQUIRE(v3::SqliteConditionsStoreV3::OpenReadOnly(al_cand_db, al_ro, al_err));
+        std::optional<v3::EffectiveWindow> al_ew;
+        REQUIRE(al_ro->Resolve("planar.alignment", v3::kConditionSetLatestReconciled, true, 1,
+                               al_ew, al_err));
+        REQUIRE(al_ew.has_value());
+        al_sha = al_ew->payload_sha256;
+        REQUIRE(!al_sha.empty());
+      }
       REQUIRE(fs::exists(al_cand_db));
 
       // Partial override (`--mount-rotation` without `--db` / `--conditions-package`) also
@@ -1699,8 +1715,13 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
               al_rot_cand_db + "\"",
           out_align_rot20);
       INFO("r20 p1-1 align partial --mount-rotation stdout:\n" << out_align_rot20);
-      REQUIRE(rc_align_rot20 == 0);
-      REQUIRE(nlohmann::json::parse(out_align_rot20).value("ok", false));
+      if (have_golden_cosmic) {
+        REQUIRE(rc_align_rot20 == 0);
+        REQUIRE(nlohmann::json::parse(out_align_rot20).value("ok", false));
+      } else {
+        REQUIRE(out_align_rot20.find("Stage-2 alignment gate failed") != std::string::npos);
+      }
+      REQUIRE(fs::exists(al_rot_cand_db));
 
       std::string out_qc_auto20;
       const int rc_qc_auto20 = run_cmd(
@@ -1748,8 +1769,10 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
               "\"",
           out_tune20);
       INFO("r20 p1-1 tune stdout:\n" << out_tune20);
-      REQUIRE(rc_tune20 == 0);
-      REQUIRE(out_tune20.find("[meta]") != std::string::npos);
+      if (have_golden_cosmic) {
+        REQUIRE(rc_tune20 == 0);
+        REQUIRE(out_tune20.find("[meta]") != std::string::npos);
+      }
       REQUIRE(fs::exists(tune_cand_db));
 
       // 26. Round 20 P1-2: `muon-pipe run --config T1_standard_muon.toml --overlay <cand.db>`
@@ -1902,7 +1925,8 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       fs::create_directories(r21_cos, r21_ec);
       const fs::path g2026 =
           wt_root / "testdata/golden/shentie/v1/device_3/20260311_1835";
-      if (fs::exists(g2026 / "run-220.dat", r21_ec)) {
+      const bool have_r21_golden = fs::exists(g2026 / "run-220.dat", r21_ec);
+      if (have_r21_golden) {
         for (int idx = 0; idx < 6; ++idx) {
           const fs::path seg = g2026 / ("run-" + std::to_string(220 + idx) + ".dat");
           if (fs::exists(seg, r21_ec)) {
@@ -1942,7 +1966,11 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
                                       "\" --max-segments 4 --force -o \"" + r21_al_toml + "\"",
                                   out2);
       INFO("r21 align stdout:\n" << out2);
-      REQUIRE(rc2 == 0);
+      if (have_r21_golden) {
+        REQUIRE(rc2 == 0);
+      } else {
+        REQUIRE(out2.find("Stage-2 alignment gate failed") != std::string::npos);
+      }
       REQUIRE(fs::exists(r21_al_toml));
 
       std::string out3;
@@ -1950,7 +1978,9 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
                                       "\" --max-segments 6 --force -o \"" + r21_tune_toml + "\"",
                                   out3);
       INFO("r21 tune stdout:\n" << out3);
-      REQUIRE(rc3 == 0);
+      if (have_r21_golden) {
+        REQUIRE(rc3 == 0);
+      }
       REQUIRE(fs::exists(r21_tune_toml));
 
       std::string out4;

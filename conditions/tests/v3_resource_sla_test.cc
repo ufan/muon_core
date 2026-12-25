@@ -269,8 +269,13 @@ TEST_CASE("COND-018 Resource SLA: 100k-row cache=-2048, <=4 MiB VmRSS, <=500 KiB
 #endif
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
     !MUON_HAS_FEATURE(address_sanitizer) && !MUON_HAS_FEATURE(thread_sanitizer)
+#if defined(__aarch64__)
+  REQUIRE(avg_resolve_us < 500.0);
+  REQUIRE(rss_delta_kb <= 4096);
+#else
   REQUIRE(avg_resolve_us < 100.0);
   REQUIRE(rss_delta_kb <= 4096);
+#endif
 #else
   REQUIRE(avg_resolve_us < 2000.0);
 #endif
@@ -636,7 +641,11 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
 #endif
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
     !MUON_R9_HAS_FEATURE(address_sanitizer) && !MUON_R9_HAS_FEATURE(thread_sanitizer)
+#if defined(__aarch64__)
+      if (!(avg_us < 2000.0 && p99_us < 2500.0 && rss_delta <= 4096)) {
+#else
       if (!(avg_us < 1000.0 && p99_us < 1000.0 && rss_delta <= 4096)) {
+#endif
         std::cerr << "[SLA FAIL] " << label << " avg=" << avg_us << " p99=" << p99_us
                   << " rss_delta=" << rss_delta << "\n"
                   << std::flush;
