@@ -4,10 +4,12 @@
 #include <string>
 #include <vector>
 
+#ifndef MUON_PLUGIN_EXPORT
 #if defined(_WIN32)
 #define MUON_PLUGIN_EXPORT __declspec(dllexport)
 #else
 #define MUON_PLUGIN_EXPORT __attribute__((visibility("default")))
+#endif
 #endif
 
 namespace muon::component {
@@ -129,6 +131,7 @@ struct ComponentMeta {
 
 }  // namespace muon::component
 
+#ifndef MUON_DEFINE_PLUGIN_INFO
 extern "C" {
 
 struct MuonPluginInfo {
@@ -157,3 +160,4 @@ using MuonGetPluginInfoFn = const MuonPluginInfo* (*)();
     };                                                                                  \
     return &info;                                                                       \
   }
+#endif
