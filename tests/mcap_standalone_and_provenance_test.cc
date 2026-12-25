@@ -34,6 +34,7 @@
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/provenance.hh"
 #include "muon/edm/readout_edm.hh"
+#include "muon/edm/tpc_edm.hh"
 #include "muon/io/data_sinks.hh"
 #include "muon/io/data_sources.hh"
 #include "muon/io/edm_io.hh"
@@ -826,7 +827,7 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
       ctx.noise_level = "quiet";
       ctx.motion_state = "stationary";
       ctx.regime_label = "R13_AUX_CTX";
-      ctx.origin_tier = "commissioned";
+      ctx.origin_tier = "commissioned_default";
       v3::ConditionDocument cdoc;
       REQUIRE(ctx_codec->Decompile(&ctx, m, cdoc, err));
       v3::StationMetaRecord am{};
@@ -3169,6 +3170,183 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
         REQUIRE(adoc.meta().detector_model == "nankeda");
         REQUIRE(adoc.calibration().has_value());
         REQUIRE(adoc.calibration()->inputs.upstream_conditions.count("planar.alignment") == 0U);
+      }
+    }
+
+    // 43. Post-Round-30 P2 polish regression coverage:
+    //     - P2-1: default-constructed `v3::StationContext{}` uses schema-valid `"commissioned_default"`
+    //     - R30-P2-1: `extract`, `build-thresholds`, and `publish-pose` infer exact `detector_model`
+    //       from `--db` and `--conditions-package` when `--detector` is omitted
+    //     - R30-P2-2: `--from` resume `L0_acquisition.segment_files` merges newly attached secondary sources
+    //     - R30-P2-3: `--from` resume fails fast when a pruned direct upstream stage's output column
+    //       is missing from the checkpoint on an optional-input merger stage
+    {
+      std::string err30;
+      // P2-1: default StationContext validates cleanly against station.context.v1.schema.json
+      const auto ctx_codec =
+          v3::ConditionTypeRegistry::Instance().FindCodec(v3::StationContext::kTypeId);
+      REQUIRE(ctx_codec != nullptr);
+      v3::StationContext def_ctx{};
+      REQUIRE(def_ctx.origin_tier == "commissioned_default");
+      v3::ConditionDocument def_ctx_doc;
+      REQUIRE(ctx_codec->Decompile(&def_ctx, m, def_ctx_doc, err30));
+      REQUIRE(ctx_codec->Validate(def_ctx_doc, err30));
+
+      // R30-P2-1: extract, build-thresholds, and publish-pose without `--detector`
+      const std::string f1_base_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f1_baseline_t0.dat";
+      for (const std::string pkg_name : {"150only", "shentie"}) {
+        const std::string pkg_dir = std::string(MUON_CORE_CONDITIONS_DIR) + "/" + pkg_name;
+        const std::string db_p = (fs::path(scratch) / ("r30_" + pkg_name + ".cond.db")).string();
+        REQUIRE(v3::ConditionsEditor::InitStore(db_p, pkg_dir, "st-" + pkg_name, "r30", err30));
+
+        // extract via --db and via --conditions-package (trailing slash) without --detector
+        const std::string ped_db_p =
+            (fs::path(scratch) / ("r30_ped_db_" + pkg_name + ".cond.ecsv")).string();
+        const std::string ped_pkg_p =
+            (fs::path(scratch) / ("r30_ped_pkg_" + pkg_name + ".cond.ecsv")).string();
+        std::string cmd_out;
+        REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " extract -i \"" + f1_base_dat +
+                            "\" --db \"" + db_p + "\" -o \"" + ped_db_p + "\"",
+                        cmd_out) == 0);
+        REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " extract -i \"" + f1_base_dat +
+                            "\" --conditions-package \"" + pkg_dir + "/\" -o \"" + ped_pkg_p +
+                            "\"",
+                        cmd_out) == 0);
+        v3::ConditionDocument ped_db_doc, ped_pkg_doc;
+        REQUIRE(v3::ParseCondEcsvFile(ped_db_p, ped_db_doc, err30));
+        REQUIRE(v3::ParseCondEcsvFile(ped_pkg_p, ped_pkg_doc, err30));
+        REQUIRE(ped_db_doc.meta().detector_model == pkg_name);
+        REQUIRE(ped_pkg_doc.meta().detector_model == pkg_name);
+
+        // build-thresholds via --db and via --conditions-package without --detector
+        const std::string th_db_p =
+            (fs::path(scratch) / ("r30_th_db_" + pkg_name + ".cond.ecsv")).string();
+        const std::string th_pkg_p =
+            (fs::path(scratch) / ("r30_th_pkg_" + pkg_name + ".cond.ecsv")).string();
+        REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " build-thresholds --pedestal \"" + ped_db_p +
+                            "\" --db \"" + db_p + "\" -o \"" + th_db_p + "\"",
+                        cmd_out) == 0);
+        REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " build-thresholds --pedestal \"" +
+                            ped_pkg_p + "\" --conditions-package \"" + pkg_dir + "\" -o \"" +
+                            th_pkg_p + "\"",
+                        cmd_out) == 0);
+        v3::ConditionDocument th_db_doc, th_pkg_doc;
+        REQUIRE(v3::ParseCondEcsvFile(th_db_p, th_db_doc, err30));
+        REQUIRE(v3::ParseCondEcsvFile(th_pkg_p, th_pkg_doc, err30));
+        REQUIRE(th_db_doc.meta().detector_model == pkg_name);
+        REQUIRE(th_pkg_doc.meta().detector_model == pkg_name);
+
+        // publish-pose via --db + --out-candidate and via --conditions-package without --detector
+        const std::string pose_db_p =
+            (fs::path(scratch) / ("r30_pose_db_" + pkg_name + ".cond.toml")).string();
+        const std::string pose_cand_p =
+            (fs::path(scratch) / ("r30_pose_cand_" + pkg_name + ".cond.db")).string();
+        const std::string pose_pkg_p =
+            (fs::path(scratch) / ("r30_pose_pkg_" + pkg_name + ".cond.toml")).string();
+        REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) +
+                            " publish-pose --mount-rotation 0,0,0 --db \"" + db_p +
+                            "\" --out-candidate \"" + pose_cand_p + "\" -o \"" + pose_db_p + "\"",
+                        cmd_out) == 0);
+        REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) +
+                            " publish-pose --mount-rotation 0,0,0 --conditions-package \"" +
+                            pkg_dir + "\" -o \"" + pose_pkg_p + "\"",
+                        cmd_out) == 0);
+        v3::ConditionDocument pose_db_doc, pose_pkg_doc;
+        REQUIRE(v3::ParseCondTomlFile(pose_db_p, pose_db_doc, err30));
+        REQUIRE(v3::ParseCondTomlFile(pose_pkg_p, pose_pkg_doc, err30));
+        REQUIRE(pose_db_doc.meta().detector_model == pkg_name);
+        REQUIRE(pose_pkg_doc.meta().detector_model == pkg_name);
+      }
+
+      // R30-P2-2: `--until site_transform` (no `--input-aux`) -> `--from multi_sync --input-aux`
+      // records newly attached `aux.csv` inside `L0_acquisition.segment_files`.
+      {
+        const std::string t5_toml =
+            (fs::path(MUON_CORE_TOPOLOGIES_DIR) / "T5_multi_source_fusion.toml").string();
+        const std::string aux_csv = (fs::path(scratch) / "r30_aux.csv").string();
+        {
+          std::ofstream ofs(aux_csv);
+          ofs << "sync_key,timestamp_ns,sensor_id,pos_x_mm,pos_y_mm,pos_z_mm,pitch_deg,roll_deg,yaw_deg,temp_c,pressure_kpa\n";
+          for (int i = 0; i < 8; ++i) {
+            ofs << i << "," << (1000000 + i * 1000) << ",1,0.0,0.0,0.0,0.0,0.0,0.0,25.0,101.3\n";
+          }
+        }
+        const std::string demo_plugin_dir =
+            (fs::path(MUON_PIPE_BIN).parent_path().parent_path() / "plugins/demo_voxel").string();
+        const std::string env_prefix =
+            "LD_LIBRARY_PATH=\"" + demo_plugin_dir + ":${LD_LIBRARY_PATH:-}\" ";
+        const std::string site_no_aux = (fs::path(scratch) / "r30_t5_site_no_aux.edm").string();
+        const std::string res_with_aux = (fs::path(scratch) / "r30_t5_res_with_aux.edm").string();
+        std::string cmd_out;
+        REQUIRE(run_cmd(env_prefix + std::string(MUON_PIPE_BIN) + " run --config \"" + t5_toml +
+                            "\" --input \"" + dat_path + "\" --until site_transform --output \"" +
+                            site_no_aux + "\"",
+                        cmd_out) == 0);
+        REQUIRE(run_cmd(env_prefix + std::string(MUON_PIPE_BIN) + " run --config \"" + t5_toml +
+                            "\" --input \"" + site_no_aux + "\" --input-aux \"" + aux_csv +
+                            "\" --from multi_sync --output \"" + res_with_aux + "\"",
+                        cmd_out) == 0);
+        muon::io::EdmInspectSummary ei_aux;
+        REQUIRE(muon::io::InspectEdmFile(res_with_aux, ei_aux, err30));
+        REQUIRE(!ei_aux.provenance_json.empty());
+        const auto pj = nlohmann::json::parse(ei_aux.provenance_json);
+        const auto& segs = pj["layers"]["L0_acquisition"]["segment_files"];
+        REQUIRE(segs.is_array());
+        bool found_primary = false;
+        bool found_aux = false;
+        for (const auto& item : segs) {
+          const std::string p =
+              item.is_object() ? item.value("path", std::string{}) : item.get<std::string>();
+          if (p == dat_path) found_primary = true;
+          if (p == aux_csv) {
+            found_aux = true;
+            REQUIRE(item.is_object());
+            REQUIRE(item.value("sha256", std::string{}).size() == 64U);
+          }
+        }
+        REQUIRE(found_primary);
+        REQUIRE(found_aux);
+      }
+
+      // R30-P2-3: `T5_hybrid_planar_tpc.toml` resuming an incomplete checkpoint (missing
+      // `spacepoints.planar` from pruned `planar_sp`) at `--from sp_merge` must fail fast.
+      {
+        const std::string hy_toml =
+            (fs::path(MUON_CORE_TOPOLOGIES_DIR) / "T5_hybrid_planar_tpc.toml").string();
+        muon::pipeline::PipelineConfig hy_cfg;
+        REQUIRE(muon::pipeline::LoadPipelineConfigFromToml(hy_toml, hy_cfg, err30));
+
+        const std::string incomplete_ckpt =
+            (fs::path(scratch) / "r30_hy_incomplete_tpc_only.edm").string();
+        {
+          muon::edm::RegisterBuiltinEdmColumns();
+          muon::edm::BatchSchema ckpt_schema;
+          const auto ev_slot = ckpt_schema.DeclareColumn(
+              "events", muon::edm::EventHeader::kTypeName, "tpc_ckpt", &err30);
+          const auto tpc_slot = ckpt_schema.DeclareColumn(
+              "hits.tpc", muon::edm::TpcHit3D::kTypeName, "tpc_ckpt", &err30);
+          REQUIRE(ev_slot != muon::edm::kInvalidSlotId);
+          REQUIRE(tpc_slot != muon::edm::kInvalidSlotId);
+          muon::io::EdmBinarySink sink(incomplete_ckpt);
+          REQUIRE(sink.Open(ckpt_schema, err30));
+          muon::edm::BatchFrame bf(ckpt_schema);
+          bf.set_batch_id(1U);
+          bf.set_seq_no(1U);
+          bf.MarkSlotWritten(ev_slot);
+          bf.MarkSlotWritten(tpc_slot);
+          REQUIRE(sink.Consume(bf, err30));
+          REQUIRE(sink.Close(err30));
+        }
+
+        muon::pipeline::CompileOptions copts;
+        copts.from_stage = "sp_merge";
+        copts.resume_source = std::make_shared<muon::io::EdmFileSource>(incomplete_ckpt);
+        std::unique_ptr<muon::pipeline::CompiledPipeline> bad_pipe;
+        std::string comp_err;
+        REQUIRE(!muon::pipeline::PipelineCompiler::Compile(hy_cfg, copts, bad_pipe, comp_err));
+        INFO("R30-P2-3 compile error: " << comp_err);
+        REQUIRE(comp_err.find("spacepoints.planar") != std::string::npos);
+        REQUIRE(comp_err.find("missing from upstream schema") != std::string::npos);
       }
     }
   }

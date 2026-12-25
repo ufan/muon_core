@@ -2321,6 +2321,8 @@ int main(int argc, char** argv) {
   cmd_pose->add_option("-o,--output", pose_opt.out_file, "Output station.extrinsics.cond.toml");
   cmd_pose->add_option("--out-candidate", pose_opt.out_candidate_db, "Candidate overlay SQLite DB");
   cmd_pose->add_option("--db,--conditions-db", pose_opt.conditions_db_path, "Read-only DB check");
+  cmd_pose->add_option("--conditions-package", pose_opt.conditions_package_dir,
+                       "Conditions package dir");
   cmd_pose->add_option("--mount-rotation", pose_opt.mount_rotation_csv, "roll,pitch,yaw deg")->required();
   cmd_pose->add_option("--origin-m", pose_opt.origin_m_csv, "Origin x,y,z meters");
   cmd_pose->add_option("--detector", pose_opt.detector_model, "Detector model");

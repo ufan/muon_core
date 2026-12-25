@@ -1125,7 +1125,40 @@ std::string BuildPipelineProvenanceV1Json(
 
   // L0_acquisition
   if (has_up && up_doc.contains("layers") && up_doc["layers"].contains("L0_acquisition")) {
-    root["layers"]["L0_acquisition"] = up_doc["layers"]["L0_acquisition"];
+    nlohmann::json l0 = up_doc["layers"]["L0_acquisition"];
+    if (l0.is_object()) {
+      if (!l0.contains("segment_files") || !l0["segment_files"].is_array()) {
+        l0["segment_files"] = nlohmann::json::array();
+      }
+      auto& segs = l0["segment_files"];
+      auto has_seg_path = [&](const std::string& p) {
+        for (const auto& item : segs) {
+          if (item.is_string() && item.get<std::string>() == p) return true;
+          if (item.is_object() && item.value("path", std::string{}) == p) return true;
+        }
+        return false;
+      };
+      // Append newly attached secondary sources (`cfg.sources[1..N]`) during `--from` resume.
+      for (std::size_t si = 1U; si < cfg.sources.size(); ++si) {
+        const auto& s = cfg.sources[si];
+        std::string spath = s.path;
+        if (spath.empty()) {
+          const auto sit = sources.find(s.id);
+          if (sit != sources.end() && sit->second) {
+            spath = sit->second->SourcePath();
+          }
+        }
+        if (!spath.empty() && !has_seg_path(spath)) {
+          const std::string sha = FileSha256HexSafe(spath);
+          if (sha.size() == 64U) {
+            segs.push_back(nlohmann::json{{"path", spath}, {"sha256", sha}});
+          } else {
+            segs.push_back(spath);
+          }
+        }
+      }
+    }
+    root["layers"]["L0_acquisition"] = std::move(l0);
   } else {
     std::string run_id = cfg.conditions.run_id;
     if (run_id.empty()) {
@@ -3542,13 +3575,26 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
     cs.metrics = std::make_unique<NodeMetrics>(cs.cfg.id, cs.desc.type, cfg.metrics);
     cs.tap_dispatcher = std::make_unique<TapDispatcher>(cs.cfg.id);
 
-    // Remap any `from` reference targeting a stage pruned by `--from` to the primary resume source.
+    // Remap any `from` reference targeting a stage pruned by `--from` to the primary resume source,
+    // and collect output tags of direct pruned upstream stages so missing checkpoint columns on
+    // optional-input join/merger stages fail fast instead of silently dropping an upstream arm.
     std::vector<std::string> eff_from;
+    std::unordered_map<std::string, std::string> direct_pruned_upstream_tags;
     for (const auto& up : resolved_from[i]) {
       auto u_it = orig_stage_idx.find(up);
       if (u_it != orig_stage_idx.end() && !keep_mask[u_it->second]) {
         if (std::find(eff_from.begin(), eff_from.end(), cfg.sources[0].id) == eff_from.end()) {
           eff_from.push_back(cfg.sources[0].id);
+        }
+        if (!opts.from_stage.empty() && opts.resume_source) {
+          for (const auto& up_port : all_descs[u_it->second].ports) {
+            if (up_port.is_output) {
+              direct_pruned_upstream_tags.emplace(
+                  ResolveEffectivePortTag(cfg.stages[u_it->second], all_descs[u_it->second],
+                                          up_port.port),
+                  up);
+            }
+          }
         }
       } else {
         eff_from.push_back(up);
@@ -3565,7 +3611,8 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
       if (!p.is_output) {
         const auto slot = schema.FindSlot(tag);
         if (slot == muon::edm::kInvalidSlotId) {
-          if (p.required) {
+          const auto dp_it = direct_pruned_upstream_tags.find(tag);
+          if (p.required || dp_it != direct_pruned_upstream_tags.end()) {
             error_out = "Stage '" + cs.cfg.id + "' (" + cs.desc.type + ") required input column '" +
                         tag + "' (port '" + p.port + "') is missing from upstream schema";
             return false;

@@ -27,7 +27,7 @@ struct ExtractCliOptions {
   std::vector<std::string> cli_overrides{};
   std::string bind_file{};
   std::string condition_set{"LATEST_RECONCILED"};
-  std::string detector_model{"shentie"};
+  std::string detector_model{};
   std::string polarity{"negative"};
   std::int64_t valid_from_utc_ns{-1};
   std::string regime_str{};
@@ -51,7 +51,7 @@ struct BuildThresholdsCliOptions {
   std::vector<std::string> cli_overrides{};
   std::string bind_file{};
   std::string condition_set{"LATEST_RECONCILED"};
-  std::string detector_model{"shentie"};
+  std::string detector_model{};
   std::string hot_mask_arg{};
   std::string field_relative_mode_str{};
   double k_sigma_override{-1.0};
@@ -63,9 +63,10 @@ struct PublishPoseCliOptions {
   std::string out_file{};
   std::string out_candidate_db{};
   std::string conditions_db_path{};
+  std::string conditions_package_dir{};
   std::string mount_rotation_csv{};
   std::string origin_m_csv{"0,0,0"};
-  std::string detector_model{"shentie"};
+  std::string detector_model{};
   std::string source{"static_survey"};
   std::string author{"muon-cli"};
   std::int64_t valid_from_utc_ns{-1};

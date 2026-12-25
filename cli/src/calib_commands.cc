@@ -314,10 +314,43 @@ std::string InferCliDetectorModel(const std::string& explicit_model,
     return explicit_model;
   }
   if (!conditions_package_dir.empty()) {
-    const std::string bn =
-        std::filesystem::path(conditions_package_dir).filename().string();
+    std::filesystem::path pkg_p = std::filesystem::path(conditions_package_dir).lexically_normal();
+    if (pkg_p.filename().empty() || pkg_p.filename() == ".") {
+      pkg_p = pkg_p.parent_path();
+    }
+    std::error_code ec;
+    const auto manifest_p = pkg_p / "condition_package.toml";
+    if (std::filesystem::is_regular_file(manifest_p, ec)) {
+      std::string manifest_text, perr;
+      if (ReadFileToString(manifest_p.string(), manifest_text, perr)) {
+        const auto pos = manifest_text.find("detector_model");
+        if (pos != std::string::npos) {
+          const auto eq = manifest_text.find('=', pos);
+          const auto q1 = (eq != std::string::npos) ? manifest_text.find('"', eq) : std::string::npos;
+          const auto q2 = (q1 != std::string::npos) ? manifest_text.find('"', q1 + 1U) : std::string::npos;
+          if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1U) {
+            return manifest_text.substr(q1 + 1U, q2 - q1 - 1U);
+          }
+        }
+      }
+    }
+    const std::string bn = pkg_p.filename().string();
     if (!bn.empty() && bn != "." && bn != "..") {
       return bn;
+    }
+  }
+  std::string db_station_fallback;
+  if (!conditions_db_path.empty()) {
+    std::unique_ptr<v3::SqliteConditionsStoreV3> ro;
+    std::string e;
+    if (v3::SqliteConditionsStoreV3::OpenReadOnly(conditions_db_path, ro, e) && ro) {
+      v3::StationMetaRecord sm{};
+      if (ro->ReadStationMeta(sm, e)) {
+        if (!sm.detector_serial.empty()) {
+          return sm.detector_serial;
+        }
+        db_station_fallback = sm.station_id;
+      }
     }
   }
   if (cmap != nullptr && !cmap->entries.empty()) {
@@ -341,17 +374,10 @@ std::string InferCliDetectorModel(const std::string& explicit_model,
       return (connected_count >= 2048U) ? "150only" : "shentie";
     }
   }
-  if (!conditions_db_path.empty()) {
-    std::unique_ptr<v3::SqliteConditionsStoreV3> ro;
-    std::string e;
-    if (v3::SqliteConditionsStoreV3::OpenReadOnly(conditions_db_path, ro, e) && ro) {
-      v3::StationMetaRecord sm{};
-      if (ro->ReadStationMeta(sm, e) && !sm.station_id.empty()) {
-        return sm.station_id;
-      }
-    }
+  if (!db_station_fallback.empty()) {
+    return db_station_fallback;
   }
-  return {};
+  return "shentie";
 }
 
 }  // namespace
@@ -405,7 +431,11 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
 
   upstream.erase(v3::PlanarPedestal::kTypeId);
   const std::string eff_detector_model = InferCliDetectorModel(
-      opt.detector_model, opt.conditions_db_path, opt.conditions_package_dir, cmap.get());
+      opt.detector_model, opt.conditions_db_path,
+      !opt.conditions_package_dir.empty()
+          ? opt.conditions_package_dir
+          : (IsDirectory(opt.channel_map_path) ? opt.channel_map_path : std::string{}),
+      cmap.get());
 
   v3::ConditionDocument ped_doc;
   if (!muon::calibration::ToPlanarPedestalConditionDocument(
@@ -501,13 +531,24 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
     policy.k_sigma = opt.k_sigma_override;
   }
 
+  std::string ped_doc_detector_model;
+  if (opt.detector_model.empty() && EndsWith(opt.pedestal_path, ".cond.ecsv")) {
+    v3::ConditionDocument ped_probe;
+    std::string perr;
+    if (v3::ParseCondEcsvFile(opt.pedestal_path, ped_probe, perr)) {
+      ped_doc_detector_model = ped_probe.meta().detector_model;
+    }
+  }
+  const std::string load_detector_model =
+      !opt.detector_model.empty() ? opt.detector_model : ped_doc_detector_model;
+
   std::shared_ptr<const v3::PlanarChannelMap> cmap;
   std::shared_ptr<const v3::PlanarTriggerLogic> tlogic;
   std::map<std::string, std::string> upstream;
   if (!LoadV3ChannelMapAndLogic(
           opt.channel_map_path, opt.conditions_db_path, opt.conditions_package_dir,
           opt.candidate_overlays, opt.cli_overrides, opt.bind_file, opt.condition_set,
-          opt.detector_model, opt.valid_from_utc_ns, cmap, tlogic, upstream, err)) {
+          load_detector_model, opt.valid_from_utc_ns, cmap, tlogic, upstream, err)) {
     PrintErrorJson("build-thresholds", err);
     return kCalibExitFail;
   }
@@ -584,7 +625,17 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
   }
 
   const std::string eff_detector_model = InferCliDetectorModel(
-      opt.detector_model, opt.conditions_db_path, opt.conditions_package_dir, cmap.get());
+      !opt.detector_model.empty()
+          ? opt.detector_model
+          : ((opt.conditions_db_path.empty() && opt.conditions_package_dir.empty() &&
+              opt.channel_map_path.empty())
+                 ? ped_doc_detector_model
+                 : std::string{}),
+      opt.conditions_db_path,
+      !opt.conditions_package_dir.empty()
+          ? opt.conditions_package_dir
+          : (IsDirectory(opt.channel_map_path) ? opt.channel_map_path : std::string{}),
+      cmap.get());
 
   v3::ConditionDocument th_doc;
   if (!muon::calibration::ToPlanarTriggerThresholdConditionDocument(
@@ -660,6 +711,19 @@ int RunCalibPublishPose(const PublishPoseCliOptions& opt) {
   }
 
   v3::RegisterBuiltinConditionTypes();
+  std::shared_ptr<const v3::PlanarChannelMap> pose_cmap;
+  if (opt.detector_model.empty() &&
+      (!opt.conditions_db_path.empty() || !opt.conditions_package_dir.empty())) {
+    std::shared_ptr<const v3::PlanarTriggerLogic> pose_logic;
+    std::map<std::string, std::string> pose_up;
+    std::string lerr;
+    (void)LoadV3ChannelMapAndLogic(
+        {}, opt.conditions_db_path, opt.conditions_package_dir, {}, {}, {}, "LATEST_RECONCILED",
+        {}, opt.valid_from_utc_ns, pose_cmap, pose_logic, pose_up, lerr);
+  }
+  const std::string eff_detector_model = InferCliDetectorModel(
+      opt.detector_model, opt.conditions_db_path, opt.conditions_package_dir, pose_cmap.get());
+
   constexpr double kPi = 3.14159265358979323846;
   const double r = rot_deg[0] * (kPi / 180.0) * 0.5;
   const double p = rot_deg[1] * (kPi / 180.0) * 0.5;
@@ -675,7 +739,7 @@ int RunCalibPublishPose(const PublishPoseCliOptions& opt) {
   const nlohmann::json params{
       {"parent_frame_id", "site_metric"},
       {"child_frame_id", "detector_local"},
-      {"site_origin_id", opt.detector_model.empty() ? "station" : opt.detector_model},
+      {"site_origin_id", eff_detector_model.empty() ? "station" : eff_detector_model},
       {"position_source", opt.source},
       {"t_m", {origin_m[0], origin_m[1], origin_m[2]}},
       {"q_xyzw", {qx, qy, qz, qw}},
@@ -685,7 +749,7 @@ int RunCalibPublishPose(const PublishPoseCliOptions& opt) {
   v3::ConditionMeta meta{};
   meta.author = opt.author.empty() ? "muon-cli" : opt.author;
   meta.created_utc = FormatUtcRfc3339Z(opt.valid_from_utc_ns);
-  meta.detector_model = opt.detector_model.empty() ? "shentie" : opt.detector_model;
+  meta.detector_model = eff_detector_model.empty() ? "shentie" : eff_detector_model;
   meta.pedigree = "SURVEY";
   meta.label = "station_extrinsics";
 
@@ -726,7 +790,8 @@ int RunCalibPublishPose(const PublishPoseCliOptions& opt) {
     std::error_code ec;
     if (!std::filesystem::exists(opt.out_candidate_db, ec)) {
       v3::StationMetaRecord sm{};
-      sm.station_id = opt.detector_model.empty() ? "shentie" : opt.detector_model;
+      sm.station_id = eff_detector_model.empty() ? "shentie" : eff_detector_model;
+      sm.detector_serial = eff_detector_model.empty() ? "shentie" : eff_detector_model;
       sm.db_instance_uuid =
           muon::edm::ComputeSha256Hex(opt.out_candidate_db + ":" + std::to_string(now_ns))
               .substr(0, 32);

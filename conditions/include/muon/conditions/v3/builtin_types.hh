@@ -65,7 +65,7 @@ struct StationContext {
   std::string noise_level{"quiet"};
   std::string motion_state{"stationary"};
   std::string regime_label{"nominal"};
-  std::string origin_tier{"commissioned"};
+  std::string origin_tier{"commissioned_default"};
 };
 
 // ---------------------------------------------------------------------------

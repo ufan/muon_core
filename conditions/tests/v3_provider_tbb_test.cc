@@ -815,7 +815,7 @@ TEST_CASE("CS-01 CS-02 CS-03 CS-09: Overlay revert_range, overlay condition_set,
     c.noise_level = "quiet";
     c.motion_state = "stationary";
     c.regime_label = label;
-    c.origin_tier = "commissioned";
+    c.origin_tier = "commissioned_default";
     ConditionDocument d;
     REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), d, err));
     return d;
@@ -1122,7 +1122,7 @@ TEST_CASE("P1-2 P1-3 P2-1: Exact before grace across overlays, bracketed_interp 
     c.noise_level = "quiet";
     c.motion_state = "stationary";
     c.regime_label = label;
-    c.origin_tier = "commissioned";
+    c.origin_tier = "commissioned_default";
     ConditionDocument d;
     REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), d, err));
     return d;
@@ -1379,7 +1379,7 @@ TEST_CASE("S4 Round 3 P0-1 P0-2 P1-1 P1-2 P1-3 P1-4: Locked sets, overlay tombst
     c.noise_level = "quiet";
     c.motion_state = "stationary";
     c.regime_label = label;
-    c.origin_tier = "commissioned";
+    c.origin_tier = "commissioned_default";
     ConditionDocument d;
     REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), d, err));
     return d;
@@ -1771,7 +1771,7 @@ TEST_CASE("S4 Round 4 P1-2 P1-3 P1-4 P1-5: Grace tombstones/puts, QuerySwimlanes
     c.noise_level = "quiet";
     c.motion_state = "stationary";
     c.regime_label = label;
-    c.origin_tier = "commissioned";
+    c.origin_tier = "commissioned_default";
     ConditionDocument d;
     REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), d, err));
     return d;
@@ -2163,7 +2163,7 @@ TEST_CASE("S4 Round 6 P1-1 P1-2 P1-3: QuerySwimlanes locked base cut, ExplainAt 
     c.noise_level = "quiet";
     c.motion_state = "stationary";
     c.regime_label = label;
-    c.origin_tier = "commissioned";
+    c.origin_tier = "commissioned_default";
     ConditionDocument doc;
     REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), doc, err));
     return doc;
@@ -2398,7 +2398,7 @@ TEST_CASE("S4 Round 7 P0-1 P0-2 P1-2 P1-3 P1-4: Base alias hijack, holdover cloc
     c.noise_level = "quiet";
     c.motion_state = "stationary";
     c.regime_label = label;
-    c.origin_tier = "commissioned";
+    c.origin_tier = "commissioned_default";
     ConditionDocument doc;
     REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), doc, err));
     return doc;
@@ -2768,7 +2768,7 @@ TEST_CASE("S4 Round 8 F-01 F-02 F-03: Explicit non-base source path, QuerySwimla
     c.noise_level = "quiet";
     c.motion_state = "stationary";
     c.regime_label = label;
-    c.origin_tier = "commissioned";
+    c.origin_tier = "commissioned_default";
     ConditionDocument doc;
     REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), doc, err));
     return doc;
@@ -3170,7 +3170,7 @@ TEST_CASE("S4 Round 11 P1: Unknown source_alias in defaults or bindings fails fa
     c.noise_level = "quiet";
     c.motion_state = "stationary";
     c.regime_label = "R11_BASE";
-    c.origin_tier = "commissioned";
+    c.origin_tier = "commissioned_default";
     ConditionDocument cdoc;
     REQUIRE(ctx_codec->Decompile(&c, MakeMeta(), cdoc, err));
     std::string csha;

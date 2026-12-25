@@ -322,7 +322,7 @@ TEST_CASE("COND-018 Resource SLA: 100k-row cache=-2048, <=4 MiB VmRSS, <=500 KiB
                                      {{"noise_level", "quiet"},
                                       {"motion_state", "stationary"},
                                       {"regime_label", "nominal"},
-                                      {"origin_tier", "commissioned"}});
+                                      {"origin_tier", "commissioned_default"}});
 
   const std::vector<std::pair<std::string, const ConditionDocument*>> streams = {
       {"gas.operating_state", &gas_doc},
