@@ -308,13 +308,15 @@ string(REPLACE ";" "\\;" _prefix_arg "${_extra_prefix}")
 set(_cfg_args
   -S "${area}/consumer"
   -B "${area}/build"
-  "-DCMAKE_PREFIX_PATH=${_extra_prefix}"
 )
 if(DEFINED MUON_CONTRACTS_DIR_HINT AND NOT "${MUON_CONTRACTS_DIR_HINT}" STREQUAL "")
   list(APPEND _cfg_args "-DMuonContracts_DIR=${MUON_CONTRACTS_DIR_HINT}")
 endif()
+if(DEFINED CONSUMER_CXX_FLAGS AND NOT "${CONSUMER_CXX_FLAGS}" STREQUAL "")
+  list(APPEND _cfg_args "-DCMAKE_CXX_FLAGS=${CONSUMER_CXX_FLAGS}")
+endif()
 
-run("${CMAKE_COMMAND}" ${_cfg_args})
+run("${CMAKE_COMMAND}" ${_cfg_args} "-DCMAKE_PREFIX_PATH=${_prefix_arg}")
 run("${CMAKE_COMMAND}" --build "${area}/build")
 run("${CMAKE_CTEST_COMMAND}" --test-dir "${area}/build" --output-on-failure --no-tests=error)
 
