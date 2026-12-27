@@ -21,7 +21,7 @@ ctest --preset dev --output-on-failure
 | `Muon::Pipeline` | `pipeline/` | `IStage`, `StageRegistry`, `oneTBB` `PipelineCompiler`, `NodeMetrics`, `NodeTap` |
 | `Muon::Preprocess` | `preprocess/` | `Fx3PacketFramer`, `Adas1128Decoder`, `PedestalSubtractor`, `CommonModeFilter`, `GasGainNormalizer`, `ZeroSuppressor`, channel mappers |
 | `Muon::Recon` | `recon/` | Clustering, centroids, `TriggerEventBuilder` (`M:1`), 3-zone spacepoints, 3D coupled tracking + Two-Tier scoring, Reference-Telescope + 4-DOF DUT alignment, `SiteFrameTransformer`, `MultiSourceSynchronizer` |
-| `Muon::Calibration` | `calibration/` | Guo LM 3x3 pedestal fitting, thresholds, multi-pass `AlignmentCalibrator`, 5-stage `LayerParameterTuner` (`T1..T5`), closed-loop `AutoRecalibrator`, `muon_calib` (`extract`, `build-thresholds`, `align`, `tune`, `publish-pose`) |
+| `Muon::Calibration` | `calibration/` | Guo LM 3x3 pedestal fitting, thresholds, multi-pass `AlignmentCalibrator`, 5-stage `LayerParameterTuner` (`T1..T5`), closed-loop `AutoRecalibrator`, driven via `muon-pipe` (`calibrate`, `align`, `tune`, `recalibrate`, `conditions`) |
 | `Muon::Monitoring` | `monitoring/` | 4-scope `MetricsRegistry` (`Boost.Histogram`), `DqmAnalyzer`, `TelemetryHarvester`, `SqliteDqmSink` |
 | `Muon::Qc` | `qc/` | Modular `QcEngine`, `QcComponentRegistry`, 9 built-in `IQcComponent`s (including `DutCalibrationQc`, sliding-window `PullRingBuffer`, `90x72` tilt-aware `AngularExposureQc`), 6 TOML profiles in `configs/qc/`, 5-state `UsabilityStatus` |
 | `Muon::Io` | `io/` | `.dat`, `.mcap` (Zstd), `.edm` (Zstd+CRC32), aux CSV, JSONL, metrics CSV |
