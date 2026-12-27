@@ -144,6 +144,7 @@ file(WRITE "${area}/consumer/main.cc" [=[
 #include "muon/conditions/v3/store.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/column_schema.hh"
+#include "muon/observables/observables.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/pipeline/stage_registry.hh"
 #include "muon/preprocess/preprocess_stages.hh"
@@ -162,6 +163,11 @@ int main(int argc, char** argv) {
   namespace v3 = muon::conditions::v3;
   muon::edm::RegisterBuiltinEdmColumns();
   v3::RegisterBuiltinConditionTypes();
+  muon::observables::RegisterBuiltinObservables();
+  if (!muon::observables::ObservableRegistry::Instance().Has("observables.directional_flux")) {
+    std::cerr << "Missing observables.directional_flux\n";
+    return 1;
+  }
   muon::preprocess::RegisterPreprocessStages();
   muon::recon::RegisterReconStages();
 
@@ -277,7 +283,7 @@ cmake_minimum_required(VERSION 3.20)
 project(rnd_fusion_consumer LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-find_package(MuonCore REQUIRED COMPONENTS Component Edm Conditions Pipeline Preprocess Recon Io Core)
+find_package(MuonCore REQUIRED COMPONENTS Component Edm Conditions Pipeline Preprocess Recon Observables Io Core)
 if(NOT TARGET TBB::tbb)
   message(FATAL_ERROR "WS-004: TBB::tbb target missing after find_package(MuonCore)")
 endif()

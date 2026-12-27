@@ -580,11 +580,12 @@ TEST_CASE("S4 Round 9 F-01: 100k-row reconciled (overlay_bounded) Resolve SLA < 
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
-      // Warm up shared-library .text/.rodata pages on a throwaway connection before RSS baseline
+      // Warm up shared-library .text/.rodata pages (including >256-span bounded resolver path)
+      // on a throwaway connection before measuring heap/cache RSS baseline.
       {
         std::string werr;
         std::unique_ptr<SqliteConditionsStoreV3> warm_ro;
-        if (!SqliteConditionsStoreV3::OpenReadOnly(db_disjoint, warm_ro, werr, false)) ::_exit(21);
+        if (!SqliteConditionsStoreV3::OpenReadOnly(db_wide_gt256, warm_ro, werr, false)) ::_exit(21);
         std::optional<EffectiveWindow> wew;
         if (!warm_ro->Resolve("gas.operating_state", kConditionSetLatestReconciled, true,
                               50000000000LL, wew, werr)) {

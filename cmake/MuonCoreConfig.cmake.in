@@ -75,6 +75,7 @@ set(_muon_core_supported
   Pipeline
   Preprocess
   Recon
+  Observables
   Calibration
   Monitoring
   Qc

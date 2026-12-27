@@ -266,7 +266,7 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
                                  : (last_input_timestamp_ns_ > 0U ? last_input_timestamp_ns_
                                                                   : buffered_events_.front().t0_ns);
     out_lease->set_timestamp_ns(ts);
-    out_lease->set_run_id(ctx.run_id);
+    out_lease->set_run_id(!last_run_id_.empty() ? last_run_id_ : ctx.run_id);
 
     std::size_t batch_burst_events = 0U;
     for (std::size_t i = 0; i < take; ++i) {

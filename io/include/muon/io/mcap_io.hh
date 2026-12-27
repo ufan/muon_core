@@ -57,6 +57,7 @@ class McapFileSource final : public muon::pipeline::IDataSource {
                                std::string& error_out) override;
   void Close() noexcept override;
   [[nodiscard]] std::uint64_t TotalBatchesRead() const noexcept override;
+  [[nodiscard]] std::size_t BufferedBatchesCount() const noexcept;
   [[nodiscard]] std::optional<std::string> EmbeddedConditionsBundleZstd() const override;
   [[nodiscard]] std::string SourceProvenanceJson() const override;
   [[nodiscard]] std::string SourcePath() const override { return mcap_path_; }

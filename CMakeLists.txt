@@ -50,6 +50,7 @@ add_subdirectory(conditions)
 add_subdirectory(pipeline)
 add_subdirectory(preprocess)
 add_subdirectory(recon)
+add_subdirectory(observables)
 add_subdirectory(qc)
 add_subdirectory(calibration)
 add_subdirectory(monitoring)
@@ -72,6 +73,7 @@ muon_assert_targets_forbid_links(
     muon_core_pipeline
     muon_core_preprocess
     muon_core_recon
+    muon_core_observables
     muon_core_qc
     muon_core_calibration
     muon_core_monitoring
@@ -102,6 +104,7 @@ foreach(_core_shlib IN ITEMS
     muon_core_pipeline
     muon_core_preprocess
     muon_core_recon
+    muon_core_observables
     muon_core_qc
     muon_core_calibration
     muon_core_monitoring
@@ -125,6 +128,7 @@ target_link_libraries(muon_core_umbrella
     Muon::Pipeline
     Muon::Preprocess
     Muon::Recon
+    Muon::Observables
     Muon::Calibration
     Muon::Monitoring
     Muon::Qc

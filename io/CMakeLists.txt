@@ -7,6 +7,14 @@ muon_provide_threads()
 option(MUON_WITH_ROOT "Enable optional ROOT RDataFrame/TTree export hook" OFF)
 option(MUON_WITH_ARROW "Enable optional Apache Arrow/Parquet export hook" OFF)
 
+if(MUON_WITH_ROOT)
+  find_package(ROOT CONFIG REQUIRED COMPONENTS Core RIO Hist Tree)
+endif()
+if(MUON_WITH_ARROW)
+  find_package(Arrow CONFIG REQUIRED)
+  find_package(Parquet CONFIG REQUIRED)
+endif()
+
 add_library(muon_core_io SHARED
   src/raw_stream_framer.cc
   src/data_sources.cc
@@ -14,6 +22,7 @@ add_library(muon_core_io SHARED
   src/edm_io.cc
   src/data_sinks.cc
   src/arrow_export.cc
+  src/dataset_export.cc
 )
 add_library(Muon::Io ALIAS muon_core_io)
 set_target_properties(muon_core_io PROPERTIES EXPORT_NAME Io)
@@ -42,6 +51,7 @@ target_link_libraries(muon_core_io
     Muon::Pipeline
     Muon::Preprocess
     Muon::Recon
+    Muon::Observables
     Muon::Calibration
     Muon::Monitoring
   PRIVATE
@@ -51,6 +61,8 @@ target_link_libraries(muon_core_io
     Muon::Nanoarrow
     nlohmann_json::nlohmann_json
     Threads::Threads
+    $<$<BOOL:${MUON_WITH_ROOT}>:ROOT::Core ROOT::RIO ROOT::Hist ROOT::Tree>
+    $<$<BOOL:${MUON_WITH_ARROW}>:Parquet::parquet_shared Arrow::arrow_shared>
 )
 
 install(TARGETS muon_core_io

@@ -3385,3 +3385,69 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
   fs::remove_all(scratch, ec);
 }
 #endif
+
+TEST_CASE("McapFileSource & McapChunkSource O(1) bounded-memory lazy streaming",
+          "[v3][mcap][streaming]") {
+  RegisterAll();
+  const std::string scratch = MakeScratchDir("streaming");
+  const std::string f2_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
+  const std::string mcap_path = scratch + "/streamed_multi_batch.mcap";
+
+  std::string err;
+  // Write small 4-frame MCAP messages so the file spans many MCAP messages and batches.
+  REQUIRE(ConvertDatToMcap(f2_dat, mcap_path, "stream-bounded-test", /*frames_per_message=*/4U, err,
+                           1781409600000000000ULL));
+
+  McapInspectSummary summary{};
+  REQUIRE(InspectMcapFile(mcap_path, summary, err));
+  REQUIRE(summary.raw_frame_messages > 4U);
+
+  BatchSchema schema;
+  McapFileSource src(mcap_path, /*frames_per_batch=*/4U);
+  REQUIRE(src.DeclareOutputColumns(schema, "mcap_src", err));
+  REQUIRE(src.Open(schema, err));
+
+  // Verify Open() did NOT pre-buffer raw-frame batches in memory!
+  CHECK(src.BufferedBatchesCount() == 0U);
+  CHECK(src.TotalBatchesRead() == 0U);
+
+  std::uint64_t total_frames_streamed = 0U;
+  std::size_t max_buffered = 0U;
+  while (true) {
+    BatchFrame frame(schema);
+    std::uint64_t bid = 0, seq = 0, ek = 0;
+    bool eof = false;
+    REQUIRE(src.NextBatch(frame, bid, seq, ek, eof, err));
+    max_buffered = std::max(max_buffered, src.BufferedBatchesCount());
+    if (eof) break;
+    const SlotId sid = schema.FindSlot("raw.bytes");
+    REQUIRE(sid != kInvalidSlotId);
+    for (const auto& s : frame.ConstColumn<RawBytesSlice>(sid).rows()) {
+      total_frames_streamed += s.frame_count;
+    }
+  }
+  CHECK(max_buffered <= 2U);
+  CHECK(total_frames_streamed == summary.fx3_frames);
+  CHECK(src.TotalBatchesRead() >= 4U);
+  src.Close();
+
+  // Also verify McapChunkSource streams every raw message lazily with identical byte count.
+  McapChunkSource chunk_src(mcap_path);
+  REQUIRE(chunk_src.Open());
+  std::uint64_t chunk_msgs = 0U;
+  std::uint64_t chunk_bytes = 0U;
+  while (true) {
+    muon::preprocess::RawStreamChunk ck{};
+    const auto st = chunk_src.Read(ck, 0);
+    if (st == muon::preprocess::RawReadStatus::kEndOfStream) break;
+    REQUIRE(st == muon::preprocess::RawReadStatus::kOk);
+    ++chunk_msgs;
+    chunk_bytes += ck.bytes.size();
+  }
+  CHECK(chunk_msgs == summary.raw_frame_messages);
+  CHECK(chunk_bytes == summary.raw_bytes_total);
+  chunk_src.Close();
+
+  std::error_code ec;
+  fs::remove_all(scratch, ec);
+}
