@@ -38,78 +38,7 @@ else()
 endif()
 
 if(NOT TARGET Muon::WireFx3)
-  set(_contracts_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/contracts_stage")
-  set(_contracts_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/contracts_build")
-  get_filename_component(_stage_contracts_real "${_contracts_stage_dir}" REALPATH)
-
-  set(_stage_contracts_from_sibling FALSE)
-  if(DEFINED MuonContracts_DIR AND MuonContracts_DIR)
-    get_filename_component(_cached_contracts_real "${MuonContracts_DIR}" REALPATH)
-    string(FIND "${_cached_contracts_real}" "${_stage_contracts_real}/" _c_stage_pos)
-    if(_c_stage_pos EQUAL 0)
-      set(_stage_contracts_from_sibling TRUE)
-    endif()
-  endif()
-
-  if(NOT _stage_contracts_from_sibling)
-    find_package(MuonContracts CONFIG QUIET COMPONENTS WireFx3)
-    if(NOT MuonContracts_FOUND)
-      set(_stage_contracts_from_sibling TRUE)
-    endif()
-  endif()
-
-  if(_stage_contracts_from_sibling AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../contracts/CMakeLists.txt")
-    set(_cfg_type "${CMAKE_BUILD_TYPE}")
-    if(NOT _cfg_type)
-      set(_cfg_type "RelWithDebInfo")
-    endif()
-    set(_contracts_stage_flags_val
-      "${_cfg_type}|${CMAKE_C_FLAGS}|${CMAKE_CXX_FLAGS}|${CMAKE_EXE_LINKER_FLAGS}|${CMAKE_SHARED_LINKER_FLAGS}")
-    set(_contracts_stage_stamp "${_contracts_build_dir}/.muon_stage_flags")
-    set(_contracts_stage_reconfigure FALSE)
-    if(NOT EXISTS "${_contracts_build_dir}/CMakeCache.txt" OR
-       NOT EXISTS "${_contracts_stage_dir}/lib/cmake/MuonContracts/MuonContractsConfig.cmake" OR
-       NOT EXISTS "${_contracts_stage_stamp}")
-      set(_contracts_stage_reconfigure TRUE)
-    else()
-      file(READ "${_contracts_stage_stamp}" _prev_contracts_stage_flags)
-      if(NOT "${_prev_contracts_stage_flags}" STREQUAL "${_contracts_stage_flags_val}")
-        set(_contracts_stage_reconfigure TRUE)
-      endif()
-    endif()
-    if(_contracts_stage_reconfigure)
-      message(STATUS "MuonCore: configuring sibling ../contracts into ${_contracts_stage_dir}")
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}" -S "${CMAKE_CURRENT_SOURCE_DIR}/../contracts" -B "${_contracts_build_dir}"
-          -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=${_cfg_type}
-          "-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}"
-          "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
-          "-DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
-          "-DCMAKE_SHARED_LINKER_FLAGS=${CMAKE_SHARED_LINKER_FLAGS}"
-          -DCMAKE_INSTALL_RPATH=\$ORIGIN -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=TRUE
-          -DMUON_CONTRACTS_BUILD_WIRE=ON -DMUON_CONTRACTS_BUILD_PROTO=OFF -DBUILD_TESTING=OFF
-          -DCMAKE_INSTALL_PREFIX=${_contracts_stage_dir}
-        RESULT_VARIABLE _rc)
-      if(NOT _rc EQUAL 0)
-        message(FATAL_ERROR "MuonCore: failed to configure ../contracts (${_rc})")
-      endif()
-      file(WRITE "${_contracts_stage_stamp}" "${_contracts_stage_flags_val}")
-    endif()
-    message(STATUS "MuonCore: incrementally building/installing sibling ../contracts into ${_contracts_stage_dir}")
-    execute_process(COMMAND "${CMAKE_COMMAND}" --build "${_contracts_build_dir}" --parallel RESULT_VARIABLE _rc)
-    if(NOT _rc EQUAL 0)
-      message(FATAL_ERROR "MuonCore: failed to build ../contracts (${_rc})")
-    endif()
-    execute_process(COMMAND "${CMAKE_COMMAND}" --install "${_contracts_build_dir}" RESULT_VARIABLE _rc)
-    if(NOT _rc EQUAL 0)
-      message(FATAL_ERROR "MuonCore: failed to install ../contracts (${_rc})")
-    endif()
-    unset(MuonContracts_DIR CACHE)
-    list(PREPEND CMAKE_PREFIX_PATH "${_contracts_stage_dir}")
-    find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3)
-  elseif(NOT TARGET Muon::WireFx3)
-    find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3)
-  endif()
+  find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3)
 endif()
 
 muon_provide_catch2()
@@ -152,8 +81,10 @@ muon_assert_targets_forbid_links(
     Muon::Backbone
     Muon::Daq
     Muon::Gateway
+    Muon::ContractsEnvelope
+    muon_contracts_envelope
     Muon::ContractsProto
-    Muon::ContractsCommon
+    muon_contracts_proto
     protobuf::libprotobuf
     Muon::Zmq
     PkgConfig::LIBUSB
@@ -375,11 +306,21 @@ if(BUILD_TESTING)
   )
   set_tests_properties(core.imaging_exposure_parity_test PROPERTIES LABELS "core:v3:w5")
 
+  set(_core_upstream_contracts_bdir "")
+  if(NOT MuonContracts_DIR AND TARGET muon_wire_fx3)
+    get_target_property(_core_c_bdir muon_wire_fx3 BINARY_DIR)
+    if(_core_c_bdir)
+      set(_core_upstream_contracts_bdir "${_core_c_bdir}")
+    endif()
+  endif()
+
   add_test(NAME core.package_consumer
     COMMAND ${CMAKE_COMMAND}
-      -DCORE_BINARY_DIR=${CMAKE_BINARY_DIR}
+      -DCORE_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}
       -DMUON_CONTRACTS_DIR_HINT=${MuonContracts_DIR}
+      -DUPSTREAM_CONTRACTS_BINARY_DIR=${_core_upstream_contracts_bdir}
       "-DCONSUMER_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
+      -DTEST_CONFIG=$<CONFIG>
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_consumer.cmake
   )
   set_tests_properties(core.package_consumer PROPERTIES LABELS "WS-004")

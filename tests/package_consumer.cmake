@@ -303,6 +303,14 @@ set(_extra_prefix "${area}/relocated")
 if(DEFINED MUON_CONTRACTS_ROOT AND NOT "${MUON_CONTRACTS_ROOT}" STREQUAL "")
   list(APPEND _extra_prefix "${MUON_CONTRACTS_ROOT}")
 endif()
+if(NOT MUON_CONTRACTS_DIR_HINT AND UPSTREAM_CONTRACTS_BINARY_DIR AND EXISTS "${UPSTREAM_CONTRACTS_BINARY_DIR}")
+  if(DEFINED TEST_CONFIG AND NOT "${TEST_CONFIG}" STREQUAL "")
+    run("${CMAKE_COMMAND}" --install "${UPSTREAM_CONTRACTS_BINARY_DIR}" --prefix "${area}/upstream" --config "${TEST_CONFIG}")
+  else()
+    run("${CMAKE_COMMAND}" --install "${UPSTREAM_CONTRACTS_BINARY_DIR}" --prefix "${area}/upstream")
+  endif()
+  list(APPEND _extra_prefix "${area}/upstream")
+endif()
 string(REPLACE ";" "\\;" _prefix_arg "${_extra_prefix}")
 
 set(_cfg_args
@@ -337,7 +345,7 @@ find_package(MuonCore REQUIRED COMPONENTS UnknownDaqHardware)
 set(_missing_args
   -S "${area}/consumer"
   -B "${area}/missing"
-  "-DCMAKE_PREFIX_PATH=${_extra_prefix}"
+  "-DCMAKE_PREFIX_PATH=${_prefix_arg}"
 )
 if(DEFINED MUON_CONTRACTS_DIR_HINT AND NOT "${MUON_CONTRACTS_DIR_HINT}" STREQUAL "")
   list(APPEND _missing_args "-DMuonContracts_DIR=${MUON_CONTRACTS_DIR_HINT}")
