@@ -424,12 +424,12 @@ TEST_CASE("CosmicTrackAligner core-median polish rejects asymmetric delta-ray ta
 }
 
 TEST_CASE("AutoRecalibrator input validation & JSON report contract", "[autorecal]") {
-  muon::calib::AutoRecalibrationOptions opts{};
-  auto rep_missing = muon::calib::RunAutoRecalibration(opts);
+  muon::calibration::AutoRecalibrationOptions opts{};
+  auto rep_missing = muon::calibration::RunAutoRecalibration(opts);
   REQUIRE_FALSE(rep_missing.ok);
   REQUIRE_FALSE(rep_missing.error.empty());
 
-  muon::calib::AutoRecalibrationReport rep{};
+  muon::calibration::AutoRecalibrationReport rep{};
   rep.ok = true;
   rep.recalibration_needed = true;
   rep.recalibration_attempted = true;
@@ -440,7 +440,7 @@ TEST_CASE("AutoRecalibrator input validation & JSON report contract", "[autoreca
   rep.trigger_checks = {"pull_mean"};
   rep.initial_qc.usability_status = muon::qc::UsabilityStatus::kRecalibrationNeeded;
   rep.final_qc.usability_status = muon::qc::UsabilityStatus::kScienceReady;
-  const std::string json = muon::calib::AutoRecalibrationReportToJsonString(rep, false);
+  const std::string json = muon::calibration::AutoRecalibrationReportToJsonString(rep, false);
   REQUIRE(json.find("\"initial_usability_status\": \"RECALIBRATION_NEEDED\"") != std::string::npos);
   REQUIRE(json.find("\"final_usability_status\": \"SCIENCE_READY\"") != std::string::npos);
   REQUIRE(json.find("\"promoted\": true") != std::string::npos);

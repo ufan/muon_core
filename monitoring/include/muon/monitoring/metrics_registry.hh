@@ -15,7 +15,7 @@
 
 #include "muon/pipeline/node_metrics.hh"
 
-namespace muon::mon {
+namespace muon::monitoring {
 
 // Portable cache-line alignment across x86_64 and ARM64 Cortex-A55 (GCC 9.3/10.3 C++17).
 inline constexpr std::size_t kCacheLineBytes = 64U;
@@ -418,4 +418,4 @@ class MetricsRegistry {
   std::vector<CustomGaugeEntry> custom_gauges_{};
 };
 
-}  // namespace muon::mon
+}  // namespace muon::monitoring

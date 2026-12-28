@@ -1144,7 +1144,7 @@ int HandleAlign(const std::string& input_path,
   }
 
   std::string err;
-  muon::calib::AlignmentCalibrationOptions opts{};
+  muon::calibration::AlignmentCalibrationOptions opts{};
   opts.input_files = files;
   opts.config_path = cfg_path;
   opts.detector_model = cond_flags.detector_model;
@@ -1185,7 +1185,7 @@ int HandleAlign(const std::string& input_path,
     return src;
   };
 
-  const auto rep = muon::calib::RunAlignmentCalibration(opts);
+  const auto rep = muon::calibration::RunAlignmentCalibration(opts);
   if (!rep.ok) {
     const nlohmann::json ej{{"ok", false}, {"command", "align"}, {"error", rep.error}};
     std::cout << ej.dump(2) << "\n";
@@ -2049,7 +2049,7 @@ int HandleQc(const std::string& run_dir,
   const std::string cfg_path = ResolveDefaultTopologyConfig(config_path);
 
   if (auto_recalibrate) {
-    muon::calib::AutoRecalibrationOptions ropts{};
+    muon::calibration::AutoRecalibrationOptions ropts{};
     ropts.target_run_dir = run_dir;
     ropts.max_target_segments = max_segments;
     ropts.config_path = cfg_path;
@@ -2087,13 +2087,13 @@ int HandleQc(const std::string& run_dir,
       return src;
     };
 
-    const auto ar = muon::calib::RunAutoRecalibration(ropts);
+    const auto ar = muon::calibration::RunAutoRecalibration(ropts);
     if (!ar.ok) {
       std::cerr << "qc auto-recalibration error: " << ar.error << "\n";
       return 1;
     }
     const std::string dumped =
-        muon::calib::AutoRecalibrationReportToJsonString(ar, include_histograms) + "\n";
+        muon::calibration::AutoRecalibrationReportToJsonString(ar, include_histograms) + "\n";
     if (!output_json.empty()) {
       std::ofstream ofs(output_json, std::ios::out | std::ios::trunc);
       if (ofs.is_open()) ofs << dumped;
@@ -3358,7 +3358,7 @@ int main(int argc, char** argv) {
       "tune", "5-stage chamber response tuning -> planar.chamber_response.cond.toml + --out-candidate");
   std::string tune_input, tune_neg_input, tune_output, tune_out_candidate;
   std::size_t tune_max_segs = 0U;
-  muon::calib::ChamberResponseTuningOptions tune_opts{};
+  muon::calibration::ChamberResponseTuningOptions tune_opts{};
   UniformCondCliFlags tune_cond{};
   cmd_tune->add_option("-i,--input", tune_input, "Cosmic commissioning file or dir")->required();
   cmd_tune->add_option("--negative-control-input", tune_neg_input, "Optional HV-off negative control");
@@ -3458,7 +3458,7 @@ int main(int argc, char** argv) {
     muon::qc::RegisterBuiltinQcComponents();
     std::string m_err;
     const std::string cfg_path = ResolveDefaultTopologyConfig(rec_config);
-    muon::calib::AutoRecalibrationOptions ropts{};
+    muon::calibration::AutoRecalibrationOptions ropts{};
     ropts.target_run_dir = rec_run_dir;
     ropts.max_target_segments = rec_max_segs;
     ropts.config_path = cfg_path;
@@ -3495,13 +3495,13 @@ int main(int argc, char** argv) {
       if (src) ConfigureRawDatSourceTiming(src, rec_cond);
       return src;
     };
-    const auto rep = muon::calib::RunAutoRecalibration(ropts);
+    const auto rep = muon::calibration::RunAutoRecalibration(ropts);
     if (!rep.ok) {
       std::cerr << "recalibrate error: " << rep.error << "\n";
       return 1;
     }
     const std::string dumped =
-        muon::calib::AutoRecalibrationReportToJsonString(rep, rec_include_hist);
+        muon::calibration::AutoRecalibrationReportToJsonString(rep, rec_include_hist);
     if (!rec_output.empty()) {
       std::ofstream ofs(rec_output, std::ios::out | std::ios::trunc);
       if (ofs.is_open()) ofs << dumped;
@@ -3550,7 +3550,7 @@ int main(int argc, char** argv) {
       if (src) ConfigureRawDatSourceTiming(src, tune_cond);
       return src;
     };
-    const auto rep = muon::calib::RunChamberResponseTuning(tune_opts);
+    const auto rep = muon::calibration::RunChamberResponseTuning(tune_opts);
     if (!rep.ok) {
       std::cerr << "tune error: " << rep.error << "\n";
       return 1;

@@ -76,17 +76,17 @@ bool DqmMonitorStage::Configure(const StageConfig& cfg,
 
   auto& reg = analyzer_->registry();
   pipe_hits_counter_ = &reg.RegisterCounter(
-      muon::mon::Scope::kLayer, "dqm_pipeline_hits", "Total StripHits observed by DqmMonitorStage");
+      muon::monitoring::Scope::kLayer, "dqm_pipeline_hits", "Total StripHits observed by DqmMonitorStage");
   pipe_clusters_counter_ = &reg.RegisterCounter(
-      muon::mon::Scope::kLayer, "dqm_pipeline_clusters", "Total Cluster1Ds observed by DqmMonitorStage");
+      muon::monitoring::Scope::kLayer, "dqm_pipeline_clusters", "Total Cluster1Ds observed by DqmMonitorStage");
   pipe_tracks_counter_ = &reg.RegisterCounter(
-      muon::mon::Scope::kEvent, "dqm_pipeline_tracks", "Total reconstructed Tracks observed by DqmMonitorStage");
+      muon::monitoring::Scope::kEvent, "dqm_pipeline_tracks", "Total reconstructed Tracks observed by DqmMonitorStage");
   track_rmse_gauge_ = &reg.RegisterGauge(
-      muon::mon::Scope::kEvent, "dqm_pipeline_mean_track_rmse_mm", "Mean reconstructed track RMSE in mm");
+      muon::monitoring::Scope::kEvent, "dqm_pipeline_mean_track_rmse_mm", "Mean reconstructed track RMSE in mm");
   cluster_charge_gauge_ = &reg.RegisterGauge(
-      muon::mon::Scope::kLayer, "dqm_pipeline_mean_cluster_charge_fc", "Mean reconstructed Cluster1D charge in fC");
+      muon::monitoring::Scope::kLayer, "dqm_pipeline_mean_cluster_charge_fc", "Mean reconstructed Cluster1D charge in fC");
   max_plane_occ_gauge_ = &reg.RegisterGauge(
-      muon::mon::Scope::kLayer, "dqm_pipeline_max_plane_occupancy", "Max per-plane hit occupancy across triggers");
+      muon::monitoring::Scope::kLayer, "dqm_pipeline_max_plane_occupancy", "Max per-plane hit occupancy across triggers");
 
   plane_hits_.clear();
   plane_strips_.clear();

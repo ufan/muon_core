@@ -104,9 +104,9 @@ class DqmAnalyzer final : public muon::preprocess::IDecodedFrameSink {
   // Builds a deterministic callback table binding this analyzer to any IDqmServer transport.
   [[nodiscard]] DqmServerCallbacks MakeServerCallbacks();
 
-  // Direct read access to the underlying 4-scope muon::mon registry.
-  [[nodiscard]] const muon::mon::MetricsRegistry& registry() const noexcept;
-  [[nodiscard]] muon::mon::MetricsRegistry& registry() noexcept;
+  // Direct read access to the underlying 4-scope muon::monitoring registry.
+  [[nodiscard]] const muon::monitoring::MetricsRegistry& registry() const noexcept;
+  [[nodiscard]] muon::monitoring::MetricsRegistry& registry() noexcept;
 
  private:
   struct Impl;

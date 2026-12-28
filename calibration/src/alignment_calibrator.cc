@@ -15,7 +15,7 @@
 #include "muon/edm/ids.hh"
 #include "muon/pipeline/stage_registry.hh"
 
-namespace muon::calib {
+namespace muon::calibration {
 
 namespace {
 
@@ -690,4 +690,4 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
   return rep;
 }
 
-}  // namespace muon::calib
+}  // namespace muon::calibration

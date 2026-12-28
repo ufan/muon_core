@@ -17,7 +17,7 @@
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/recon/cosmic_track_aligner.hh"
 
-namespace muon::calib {
+namespace muon::calibration {
 
 struct AlignmentCalibrationOptions {
   std::vector<std::string> input_files{};
@@ -82,4 +82,4 @@ struct AlignmentCalibrationReport {
 [[nodiscard]] AlignmentCalibrationReport RunAlignmentCalibration(
     const AlignmentCalibrationOptions& opts);
 
-}  // namespace muon::calib
+}  // namespace muon::calibration

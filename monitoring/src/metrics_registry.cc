@@ -8,7 +8,7 @@
 #include <sstream>
 #include <utility>
 
-namespace muon::mon {
+namespace muon::monitoring {
 
 namespace bh = boost::histogram;
 
@@ -532,4 +532,4 @@ std::string MetricsRegistry::RenderOpenMetrics() const {
   return oss.str();
 }
 
-}  // namespace muon::mon
+}  // namespace muon::monitoring

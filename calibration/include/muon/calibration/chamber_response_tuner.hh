@@ -16,7 +16,7 @@
 #include "muon/pipeline/data_endpoint.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
 
-namespace muon::calib {
+namespace muon::calibration {
 
 struct ChamberResponseTuningOptions {
   std::vector<std::string> input_files{};
@@ -99,4 +99,4 @@ struct ChamberResponseTuningReport {
 [[nodiscard]] ChamberResponseTuningReport RunChamberResponseTuning(
     const ChamberResponseTuningOptions& opts);
 
-}  // namespace muon::calib
+}  // namespace muon::calibration

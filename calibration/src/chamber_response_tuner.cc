@@ -18,7 +18,7 @@
 #include "muon/edm/planar_edm.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
 
-namespace muon::calib {
+namespace muon::calibration {
 
 namespace {
 
@@ -947,4 +947,4 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
   return rep;
 }
 
-}  // namespace muon::calib
+}  // namespace muon::calibration

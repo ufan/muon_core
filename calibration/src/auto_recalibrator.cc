@@ -23,7 +23,7 @@
 #include "muon/preprocess/raw_chunk_source.hh"
 #include "muon/qc/qc_engine.hh"
 
-namespace muon::calib {
+namespace muon::calibration {
 
 namespace {
 
@@ -679,4 +679,4 @@ std::string AutoRecalibrationReportToJsonString(const AutoRecalibrationReport& r
   return j.dump(2) + "\n";
 }
 
-}  // namespace muon::calib
+}  // namespace muon::calibration

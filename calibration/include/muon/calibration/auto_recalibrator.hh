@@ -14,7 +14,7 @@
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/qc/qc_types.hh"
 
-namespace muon::calib {
+namespace muon::calibration {
 
 struct AutoRecalibrationOptions {
   std::string target_run_dir{};
@@ -83,4 +83,4 @@ struct AutoRecalibrationReport {
     const AutoRecalibrationReport& report,
     bool include_histograms = false);
 
-}  // namespace muon::calib
+}  // namespace muon::calibration

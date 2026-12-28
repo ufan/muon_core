@@ -44,7 +44,7 @@ Target hardware baseline: Forlinx OK3568-C (`RK3568` 4× Cortex-A55, 4 GB RAM, 3
 
 ---
 
-## `core:ADR-003`: Uniform Telemetry (`muon::mon`) & Modular Scientific QC (`Muon::Qc`)
+## `core:ADR-003`: Uniform Telemetry (`muon::monitoring`) & Modular Scientific QC (`Muon::Qc`)
 
 ### Decision
 

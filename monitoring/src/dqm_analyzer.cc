@@ -23,10 +23,10 @@ namespace muon::monitoring {
 namespace {
 
 using json = nlohmann::json;
-using muon::mon::kAxesPerLayer;
-using muon::mon::kMaxAdms;
-using muon::mon::kMaxChipsPerAdm;
-using muon::mon::kMaxLayers;
+using muon::monitoring::kAxesPerLayer;
+using muon::monitoring::kMaxAdms;
+using muon::monitoring::kMaxChipsPerAdm;
+using muon::monitoring::kMaxLayers;
 using muon::preprocess::DecodedBoardFrame;
 using muon::preprocess::DecodedValidationFlags;
 using muon::preprocess::kFx3TickPeriodNs;
@@ -150,7 +150,7 @@ struct ChipMonitorState {
 
 struct DqmAnalyzer::Impl {
   DqmAnalyzerConfig cfg;
-  muon::mon::MetricsRegistry registry;
+  muon::monitoring::MetricsRegistry registry;
 
   std::array<std::array<std::uint32_t, kAxesPerLayer>, kMaxLayers> mapped_strips{};
 
@@ -206,7 +206,7 @@ struct DqmAnalyzer::Impl {
   std::vector<ProjectedStrip> cmap_lut{};
 
   explicit Impl(DqmAnalyzerConfig config) : cfg(std::move(config)) {
-    muon::mon::RegistryMeta meta{};
+    muon::monitoring::RegistryMeta meta{};
     meta.instance_id = cfg.instance_id;
     meta.mode = cfg.mode;
     meta.regime = ToString(regime);
@@ -1397,11 +1397,11 @@ DqmServerCallbacks DqmAnalyzer::MakeServerCallbacks() {
   return cbs;
 }
 
-const muon::mon::MetricsRegistry& DqmAnalyzer::registry() const noexcept {
+const muon::monitoring::MetricsRegistry& DqmAnalyzer::registry() const noexcept {
   return impl_->registry;
 }
 
-muon::mon::MetricsRegistry& DqmAnalyzer::registry() noexcept {
+muon::monitoring::MetricsRegistry& DqmAnalyzer::registry() noexcept {
   return impl_->registry;
 }
 

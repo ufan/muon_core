@@ -88,7 +88,7 @@ std::size_t CountEventsOfType(const std::vector<muon::monitoring::DqmCloudEvent>
 }
 
 void TestMetricsRegistryAndOpenMetrics() {
-  using namespace muon::mon;
+  using namespace muon::monitoring;
 
   MetricsRegistry reg;
   reg.SetMeta(RegistryMeta{"dqm-unit-0", "replay", "QUIET", "ok"});
@@ -433,6 +433,6 @@ int main() {
     std::cerr << "monitoring_dqm_test FAILED (" << g_failures << " failures)\n";
     return EXIT_FAILURE;
   }
-  std::cout << "monitoring_dqm_test ok (4-scope muon::mon + OpenMetrics 1.0 + cosmic/hot-strip/spark/TBM-hysteresis/SEU/drift/rate)\n";
+  std::cout << "monitoring_dqm_test ok (4-scope muon::monitoring + OpenMetrics 1.0 + cosmic/hot-strip/spark/TBM-hysteresis/SEU/drift/rate)\n";
   return EXIT_SUCCESS;
 }

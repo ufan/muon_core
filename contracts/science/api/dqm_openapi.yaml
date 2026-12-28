@@ -4,7 +4,7 @@ info:
   version: 0.2.0
   summary: Pure muon-intrinsic online Data Quality Monitoring service (ADR-017, ADR-018, core:ADR-003).
   description: >
-    Exposes 4-scope muon::mon telemetry, muon-intrinsic coherent burst / noise observations,
+    Exposes 4-scope muon::monitoring telemetry, muon-intrinsic coherent burst / noise observations,
     hot-strip candidates, per-plane/per-chip snapshots, CloudEvents 1.0 SSE alarms,
     and OpenMetrics 1.0 metrics. Strictly read-only and 100% muon-intrinsic (external sensor
     and TBM PLC signals are ingested by muon_regimed in instrument/, ADR-018).

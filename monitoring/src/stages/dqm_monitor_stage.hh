@@ -40,12 +40,12 @@ class DqmMonitorStage final : public muon::pipeline::IStage {
   bool input_is_raw_{false};
   std::string openmetrics_path_{};
   std::unique_ptr<DqmAnalyzer> analyzer_{};
-  muon::mon::AtomicCounter* pipe_hits_counter_{nullptr};
-  muon::mon::AtomicCounter* pipe_clusters_counter_{nullptr};
-  muon::mon::AtomicCounter* pipe_tracks_counter_{nullptr};
-  muon::mon::AtomicGauge* track_rmse_gauge_{nullptr};
-  muon::mon::AtomicGauge* cluster_charge_gauge_{nullptr};
-  muon::mon::AtomicGauge* max_plane_occ_gauge_{nullptr};
+  muon::monitoring::AtomicCounter* pipe_hits_counter_{nullptr};
+  muon::monitoring::AtomicCounter* pipe_clusters_counter_{nullptr};
+  muon::monitoring::AtomicCounter* pipe_tracks_counter_{nullptr};
+  muon::monitoring::AtomicGauge* track_rmse_gauge_{nullptr};
+  muon::monitoring::AtomicGauge* cluster_charge_gauge_{nullptr};
+  muon::monitoring::AtomicGauge* max_plane_occ_gauge_{nullptr};
   std::map<std::pair<std::int8_t, char>, std::uint64_t> plane_hits_{};
   std::map<std::pair<std::int8_t, char>, std::uint32_t> plane_strips_{};
   std::uint64_t frames_seen_{0};
