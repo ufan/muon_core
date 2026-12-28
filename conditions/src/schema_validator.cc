@@ -1,10 +1,13 @@
 #include "muon/conditions/schema_validator.hh"
 #include "muon/conditions/v3/document.hh"
 
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -90,10 +93,32 @@ std::string TrimTrailingSlash(std::string s) {
   return s;
 }
 
+std::string ResolveDefaultInstalledContractsRoot() {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (const char* env_dir = std::getenv("MUON_CORE_CONTRACTS_DIR");
+      env_dir != nullptr && env_dir[0] != '\0' && fs::is_directory(env_dir, ec)) {
+    return TrimTrailingSlash(fs::absolute(fs::path(env_dir)).lexically_normal().string());
+  }
+  char buf[4096]{};
+  const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n > 0) {
+    buf[n] = '\0';
+    const fs::path cand =
+        fs::path(buf).parent_path().parent_path() / "share" / "muon_core" / "contracts";
+    if (fs::is_directory(cand, ec)) {
+      return TrimTrailingSlash(fs::absolute(cand).lexically_normal().string());
+    }
+  }
+  return {};
+}
+
 }  // namespace
 
 struct SchemaValidator::Impl {
-  explicit Impl(std::string root) : contracts_root(TrimTrailingSlash(std::move(root))) {}
+  explicit Impl(std::string root)
+      : contracts_root(TrimTrailingSlash(root.empty() ? ResolveDefaultInstalledContractsRoot()
+                                                      : std::move(root))) {}
 
   std::string contracts_root;
   mutable std::mutex cache_mu;

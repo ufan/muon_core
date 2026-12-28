@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -9,6 +11,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -27,6 +30,7 @@
 
 #include "calib_commands.hh"
 #include "cond_commands.hh"
+#include "relocatable_paths.hh"
 #include "muon/calibration/alignment_calibrator.hh"
 #include "muon/calibration/auto_recalibrator.hh"
 #include "muon/calibration/baseline_extractor.hh"
@@ -276,16 +280,7 @@ std::shared_ptr<muon::pipeline::IDataSink> MakeSinkForPath(
 }
 
 std::string ResolveDefaultConditionsDir(const std::string& detector_model) {
-#ifdef MUON_DEFAULT_CONDITIONS_DIR
-  const std::filesystem::path p =
-      std::filesystem::path(MUON_DEFAULT_CONDITIONS_DIR) /
-      (detector_model.empty() ? std::string("shentie") : detector_model);
-  std::error_code ec;
-  if (std::filesystem::is_directory(p, ec)) return p.string();
-#else
-  (void)detector_model;
-#endif
-  return {};
+  return muon::cli::ResolveConditionsPackagePath(detector_model);
 }
 
 bool OverlayPrefersLatestReconciled(const std::string& ovl_path) {
@@ -429,7 +424,16 @@ struct UniformCondCliFlags {
           p.find('/') == std::string::npos &&
           p.find('\\') == std::string::npos &&
           !fp.is_absolute();
-      if (is_bare_canonical) return p;
+      if (is_bare_canonical) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(fp, ec) &&
+            std::filesystem::is_regular_file(fp / "condition_package.toml", ec)) {
+          return std::filesystem::absolute(fp).lexically_normal().string();
+        }
+        const std::string resolved_pkg = muon::cli::ResolveConditionsPackagePath(p);
+        if (!resolved_pkg.empty()) return resolved_pkg;
+        return p;
+      }
       return std::filesystem::absolute(fp).lexically_normal().string();
     };
 
@@ -609,8 +613,9 @@ int HandleRun(const std::string& config_path,
               std::uint32_t workers,
               const std::vector<std::string>& cli_taps) {
   std::string err;
+  const std::string resolved_config_path = muon::cli::ResolveTopologyConfigPath(config_path);
   muon::pipeline::PipelineConfig cfg;
-  if (!muon::pipeline::LoadPipelineConfigFromToml(config_path, cfg, err)) {
+  if (!muon::pipeline::LoadPipelineConfigFromToml(resolved_config_path, cfg, err)) {
     std::cerr << "error: " << err << "\n";
     return 1;
   }
@@ -992,20 +997,7 @@ int HandleInspect(const std::string& file_path) {
 }
 
 std::string ResolveDefaultTopologyConfig(const std::string& requested) {
-  if (!requested.empty()) return requested;
-  const char* candidates[] = {
-      "core/configs/topologies/T1_standard_muon.toml",
-      "configs/topologies/T1_standard_muon.toml",
-      "/usr/share/muon_core/topologies/T1_standard_muon.toml",
-#ifdef MUON_DEFAULT_TOPOLOGIES_DIR
-      MUON_DEFAULT_TOPOLOGIES_DIR "/T1_standard_muon.toml",
-#endif
-  };
-  std::error_code ec;
-  for (const char* c : candidates) {
-    if (c != nullptr && std::filesystem::exists(c, ec)) return c;
-  }
-  return "core/configs/topologies/T1_standard_muon.toml";
+  return muon::cli::ResolveTopologyConfigPath(requested);
 }
 
 std::vector<std::string> CollectInputFiles(const std::string& input_path, std::size_t max_segments) {
@@ -2062,7 +2054,7 @@ int HandleQc(const std::string& run_dir,
     ropts.max_target_segments = max_segments;
     ropts.config_path = cfg_path;
     ropts.qc_profile_name = qc_profile_name;
-    ropts.qc_configs_dir = MUON_DEFAULT_QC_CONFIGS_DIR;
+    ropts.qc_configs_dir = muon::cli::ResolveQcConfigsDir();
     ropts.detector_model = cond_flags.detector_model;
     if (cond_flags.HasAnyOverride()) {
       muon::pipeline::PipelineConfig base_cfg;
@@ -2111,7 +2103,8 @@ int HandleQc(const std::string& run_dir,
   }
 
   muon::qc::QcProfile profile{};
-  if (!muon::qc::LoadQcProfile(qc_profile_name, profile, err, MUON_DEFAULT_QC_CONFIGS_DIR)) {
+  if (!muon::qc::LoadQcProfile(
+          qc_profile_name, profile, err, muon::cli::ResolveQcConfigsDir())) {
     std::cerr << "qc profile error: " << err << "\n";
     return 1;
   }
@@ -2209,9 +2202,930 @@ int HandleQc(const std::string& run_dir,
   return 0;
 }
 
+class BoundedBatchDataSource final : public muon::pipeline::IDataSource {
+ public:
+  BoundedBatchDataSource(std::shared_ptr<muon::pipeline::IDataSource> inner,
+                         std::size_t max_batches)
+      : inner_(std::move(inner)), max_batches_(max_batches) {}
+
+  [[nodiscard]] std::string_view Name() const noexcept override {
+    return inner_ ? inner_->Name() : "BoundedBatchDataSource";
+  }
+
+  [[nodiscard]] bool DeclareOutputColumns(muon::edm::BatchSchema& schema,
+                                          std::string_view owner_name,
+                                          std::string& error_out) const override {
+    return inner_ && inner_->DeclareOutputColumns(schema, owner_name, error_out);
+  }
+
+  [[nodiscard]] bool Open(const muon::edm::BatchSchema& schema,
+                          std::string& error_out) override {
+    emitted_ = 0U;
+    return inner_ && inner_->Open(schema, error_out);
+  }
+
+  [[nodiscard]] bool NextBatch(muon::edm::BatchFrame& frame_out,
+                               std::uint64_t& batch_id_out,
+                               std::uint64_t& seq_no_out,
+                               std::uint64_t& event_key_out,
+                               bool& eof_out,
+                               std::string& error_out) override {
+    if (!inner_) {
+      eof_out = true;
+      return true;
+    }
+    if (max_batches_ > 0U && emitted_ >= max_batches_) {
+      eof_out = true;
+      return true;
+    }
+    if (!inner_->NextBatch(frame_out, batch_id_out, seq_no_out, event_key_out, eof_out,
+                           error_out)) {
+      return false;
+    }
+    if (!eof_out) {
+      ++emitted_;
+    }
+    return true;
+  }
+
+  void Close() noexcept override {
+    if (inner_) inner_->Close();
+  }
+
+  [[nodiscard]] std::uint64_t TotalBatchesRead() const noexcept override {
+    return emitted_;
+  }
+
+  [[nodiscard]] std::optional<std::string> EmbeddedConditionsBundleZstd() const override {
+    return inner_ ? inner_->EmbeddedConditionsBundleZstd() : std::nullopt;
+  }
+
+  [[nodiscard]] std::string SourceProvenanceJson() const override {
+    return inner_ ? inner_->SourceProvenanceJson() : std::string{};
+  }
+
+  [[nodiscard]] std::string SourcePath() const override {
+    return inner_ ? inner_->SourcePath() : std::string{};
+  }
+
+ private:
+  std::shared_ptr<muon::pipeline::IDataSource> inner_;
+  std::size_t max_batches_{0U};
+  std::uint64_t emitted_{0U};
+};
+
+class SweepCollectorSink final : public muon::pipeline::IDataSink {
+ public:
+  [[nodiscard]] std::string_view Name() const noexcept override { return "SweepCollectorSink"; }
+
+  [[nodiscard]] bool Open(const muon::edm::BatchSchema& schema, std::string&) override {
+    events_slot_ = schema.FindSlot("events");
+    if (events_slot_ == muon::edm::kInvalidSlotId) {
+      for (const auto& sp : schema.specs()) {
+        if (sp.type_name == muon::edm::EventHeader::kTypeName) events_slot_ = sp.slot;
+      }
+    }
+    hits_slot_ = schema.FindSlot("hits.strip");
+    if (hits_slot_ == muon::edm::kInvalidSlotId) hits_slot_ = schema.FindSlot("hits");
+    if (hits_slot_ == muon::edm::kInvalidSlotId) {
+      for (const auto& sp : schema.specs()) {
+        if (sp.type_name == muon::edm::StripHit::kTypeName) hits_slot_ = sp.slot;
+      }
+    }
+    clusters_slot_ = schema.FindSlot("event.clusters");
+    if (clusters_slot_ == muon::edm::kInvalidSlotId) clusters_slot_ = schema.FindSlot("clusters");
+    if (clusters_slot_ == muon::edm::kInvalidSlotId) {
+      for (const auto& sp : schema.specs()) {
+        if (sp.type_name == muon::edm::Cluster1D::kTypeName) clusters_slot_ = sp.slot;
+      }
+    }
+    sp_slot_ = schema.FindSlot("spacepoints");
+    if (sp_slot_ == muon::edm::kInvalidSlotId) {
+      for (const auto& sp : schema.specs()) {
+        if (sp.type_name == muon::edm::SpacePoint::kTypeName) sp_slot_ = sp.slot;
+      }
+    }
+    tracks_slot_ = schema.FindSlot("tracks.world");
+    if (tracks_slot_ == muon::edm::kInvalidSlotId) tracks_slot_ = schema.FindSlot("tracks");
+    if (tracks_slot_ == muon::edm::kInvalidSlotId) {
+      for (const auto& sp : schema.specs()) {
+        if (sp.type_name == muon::edm::Track::kTypeName) tracks_slot_ = sp.slot;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool Consume(const muon::edm::BatchFrame& frame, std::string&) override {
+    ++sink_batches;
+    if (events_slot_ != muon::edm::kInvalidSlotId && frame.SlotWritten(events_slot_)) {
+      saw_events_slot = true;
+      events_seen += frame.ConstColumn<muon::edm::EventHeader>(events_slot_).size();
+    }
+    if (hits_slot_ != muon::edm::kInvalidSlotId && frame.SlotWritten(hits_slot_)) {
+      saw_hits_slot = true;
+      hits_seen += frame.ConstColumn<muon::edm::StripHit>(hits_slot_).size();
+    }
+    if (clusters_slot_ != muon::edm::kInvalidSlotId && frame.SlotWritten(clusters_slot_)) {
+      saw_clusters_slot = true;
+      clusters_seen += frame.ConstColumn<muon::edm::Cluster1D>(clusters_slot_).size();
+    }
+    if (sp_slot_ != muon::edm::kInvalidSlotId && frame.SlotWritten(sp_slot_)) {
+      saw_sp_slot = true;
+      spacepoints_seen += frame.ConstColumn<muon::edm::SpacePoint>(sp_slot_).size();
+    }
+    if (tracks_slot_ != muon::edm::kInvalidSlotId && frame.SlotWritten(tracks_slot_)) {
+      saw_tracks_slot = true;
+      for (const auto& tr : frame.ConstColumn<muon::edm::Track>(tracks_slot_).rows()) {
+        ++tracks_seen;
+        sum_rmse_mm += std::hypot(tr.rmse_x_mm, tr.rmse_y_mm);
+        if (tr.ndf > 0U) {
+          sum_chi2_ndf += tr.chi2 / static_cast<double>(tr.ndf);
+          ++tracks_with_ndf;
+        }
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool Close(std::string&) override { return true; }
+
+  std::uint64_t sink_batches{0U};
+  std::uint64_t events_seen{0U};
+  std::uint64_t hits_seen{0U};
+  std::uint64_t clusters_seen{0U};
+  std::uint64_t spacepoints_seen{0U};
+  std::uint64_t tracks_seen{0U};
+  std::uint64_t tracks_with_ndf{0U};
+  double sum_chi2_ndf{0.0};
+  double sum_rmse_mm{0.0};
+  bool saw_events_slot{false};
+  bool saw_hits_slot{false};
+  bool saw_clusters_slot{false};
+  bool saw_sp_slot{false};
+  bool saw_tracks_slot{false};
+
+ private:
+  muon::edm::SlotId events_slot_{muon::edm::kInvalidSlotId};
+  muon::edm::SlotId hits_slot_{muon::edm::kInvalidSlotId};
+  muon::edm::SlotId clusters_slot_{muon::edm::kInvalidSlotId};
+  muon::edm::SlotId sp_slot_{muon::edm::kInvalidSlotId};
+  muon::edm::SlotId tracks_slot_{muon::edm::kInvalidSlotId};
+};
+
+struct SweepScalarValue {
+  std::string param_str{};
+  nlohmann::json json_val{};
+};
+
+struct SweepAxisSpec {
+  std::string stage_id{};
+  std::string param_key{};
+  std::string full_key{};
+  std::size_t stage_index{0U};
+  std::vector<SweepScalarValue> values{};
+};
+
+struct SweepPointResult {
+  std::size_t grid_index{0U};
+  std::vector<std::pair<std::string, SweepScalarValue>> overrides{};
+  std::uint64_t batches_processed{0U};
+  std::uint64_t events_processed{0U};
+  std::uint64_t hits_total{0U};
+  std::uint64_t clusters_total{0U};
+  std::uint64_t spacepoints_total{0U};
+  std::uint64_t tracks_total{0U};
+  double tracks_per_event{0.0};
+  double mean_chi2_ndf{0.0};
+  double mean_rmse_mm{0.0};
+  double elapsed_ms{0.0};
+};
+
+std::string TrimAsciiWhitespace(std::string_view sv) {
+  std::size_t b = 0U;
+  while (b < sv.size() && std::isspace(static_cast<unsigned char>(sv[b])) != 0) ++b;
+  std::size_t e = sv.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(sv[e - 1U])) != 0) --e;
+  return std::string(sv.substr(b, e - b));
+}
+
+bool ParseSweepValueList(std::string_view rhs,
+                         std::vector<SweepScalarValue>& out_vals,
+                         std::string& err_out) {
+  if (rhs.empty()) {
+    err_out = "empty value list";
+    return false;
+  }
+
+  struct RawToken {
+    std::string text{};
+    bool quoted{false};
+  };
+  std::vector<RawToken> tokens;
+  RawToken cur{};
+  bool in_quotes = false;
+  char quote_ch = '\0';
+  bool saw_any_char_in_tok = false;
+
+  for (std::size_t i = 0U; i < rhs.size(); ++i) {
+    const char c = rhs[i];
+    if (c == '\\') {
+      if (i + 1U >= rhs.size()) {
+        err_out = "trailing backslash escape in value list";
+        return false;
+      }
+      cur.text.push_back(rhs[++i]);
+      saw_any_char_in_tok = true;
+      continue;
+    }
+    if (in_quotes) {
+      if (c == quote_ch) {
+        in_quotes = false;
+      } else {
+        cur.text.push_back(c);
+      }
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      in_quotes = true;
+      quote_ch = c;
+      cur.quoted = true;
+      saw_any_char_in_tok = true;
+      continue;
+    }
+    if (c == ',') {
+      if (!saw_any_char_in_tok && !cur.quoted && TrimAsciiWhitespace(cur.text).empty()) {
+        err_out = "empty comma-separated value token";
+        return false;
+      }
+      tokens.push_back(std::move(cur));
+      cur = RawToken{};
+      saw_any_char_in_tok = false;
+      continue;
+    }
+    cur.text.push_back(c);
+    if (std::isspace(static_cast<unsigned char>(c)) == 0) {
+      saw_any_char_in_tok = true;
+    }
+  }
+  if (in_quotes) {
+    err_out = "unterminated quoted string in value list";
+    return false;
+  }
+  if (!saw_any_char_in_tok && !cur.quoted && TrimAsciiWhitespace(cur.text).empty()) {
+    err_out = "empty trailing value token";
+    return false;
+  }
+  tokens.push_back(std::move(cur));
+
+  for (const auto& tok : tokens) {
+    SweepScalarValue sv{};
+    if (tok.quoted) {
+      sv.param_str = tok.text;
+      sv.json_val = tok.text;
+      out_vals.push_back(std::move(sv));
+      continue;
+    }
+    const std::string t = TrimAsciiWhitespace(tok.text);
+    if (t.empty()) {
+      err_out = "empty scalar value";
+      return false;
+    }
+    if (t == "true") {
+      sv.param_str = "true";
+      sv.json_val = true;
+    } else if (t == "false") {
+      sv.param_str = "false";
+      sv.json_val = false;
+    } else {
+      bool parsed_num = false;
+      const bool looks_int_candidate =
+          t.find('.') == std::string::npos && t.find('e') == std::string::npos &&
+          t.find('E') == std::string::npos;
+      if (looks_int_candidate) {
+        errno = 0;
+        char* endp = nullptr;
+        const long long iv = std::strtoll(t.c_str(), &endp, 10);
+        if (errno == 0 && endp != t.c_str() && *endp == '\0') {
+          sv.param_str = t;
+          sv.json_val = static_cast<std::int64_t>(iv);
+          parsed_num = true;
+        }
+      }
+      if (!parsed_num) {
+        errno = 0;
+        char* endp = nullptr;
+        const double dv = std::strtod(t.c_str(), &endp);
+        if (errno == 0 && endp != t.c_str() && *endp == '\0') {
+          if (!std::isfinite(dv)) {
+            err_out = "non-finite numeric value '" + t + "'";
+            return false;
+          }
+          sv.param_str = t;
+          sv.json_val = dv;
+          parsed_num = true;
+        }
+      }
+      if (!parsed_num) {
+        sv.param_str = t;
+        sv.json_val = t;
+      }
+    }
+    out_vals.push_back(std::move(sv));
+  }
+  return !out_vals.empty();
+}
+
+bool ParseSweepSetSpecs(const std::vector<std::string>& raw_sets,
+                        const muon::pipeline::PipelineConfig& base_cfg,
+                        std::vector<SweepAxisSpec>& axes_out,
+                        std::string& err_out) {
+  axes_out.clear();
+  if (raw_sets.empty()) {
+    err_out = "at least one --set <stage_id.param_key=val1,val2,...> is required";
+    return false;
+  }
+
+  std::unordered_map<std::string, std::size_t> stage_idx_by_id;
+  for (std::size_t i = 0U; i < base_cfg.stages.size(); ++i) {
+    stage_idx_by_id[base_cfg.stages[i].id] = i;
+  }
+
+  std::unordered_map<std::string, std::size_t> axis_idx_by_key;
+  for (const auto& raw : raw_sets) {
+    const std::size_t eq = raw.find('=');
+    if (eq == std::string::npos || eq == 0U || eq + 1U > raw.size()) {
+      err_out = "invalid --set '" + raw +
+                "' (expected <stage_id>.<param_key>=<val1>[,<val2>...])";
+      return false;
+    }
+    const std::string lhs = TrimAsciiWhitespace(std::string_view(raw).substr(0U, eq));
+    const std::string_view rhs = std::string_view(raw).substr(eq + 1U);
+    const std::size_t dot = lhs.find('.');
+    if (dot == std::string::npos || dot == 0U || dot + 1U >= lhs.size()) {
+      err_out = "invalid --set target '" + lhs +
+                "' (expected <stage_id>.<param_key>=<val1>[,<val2>...])";
+      return false;
+    }
+    const std::string stage_id = TrimAsciiWhitespace(std::string_view(lhs).substr(0U, dot));
+    const std::string param_key = TrimAsciiWhitespace(std::string_view(lhs).substr(dot + 1U));
+    if (stage_id.empty() || param_key.empty()) {
+      err_out = "invalid --set target '" + lhs + "'";
+      return false;
+    }
+
+    const auto sit = stage_idx_by_id.find(stage_id);
+    if (sit == stage_idx_by_id.end()) {
+      std::string valid_ids;
+      for (std::size_t i = 0U; i < base_cfg.stages.size(); ++i) {
+        if (i > 0U) valid_ids += ", ";
+        valid_ids += base_cfg.stages[i].id;
+      }
+      err_out = "unknown stage_id '" + stage_id + "' in --set '" + raw +
+                "' (available stages in '" + base_cfg.name + "': " + valid_ids + ")";
+      return false;
+    }
+
+    std::vector<SweepScalarValue> vals;
+    std::string val_err;
+    if (!ParseSweepValueList(rhs, vals, val_err)) {
+      err_out = "invalid --set '" + raw + "': " + val_err;
+      return false;
+    }
+
+    const std::string full_key = stage_id + "." + param_key;
+    const auto ait = axis_idx_by_key.find(full_key);
+    if (ait == axis_idx_by_key.end()) {
+      SweepAxisSpec ax{};
+      ax.stage_id = stage_id;
+      ax.param_key = param_key;
+      ax.full_key = full_key;
+      ax.stage_index = sit->second;
+      ax.values = std::move(vals);
+      axis_idx_by_key[full_key] = axes_out.size();
+      axes_out.push_back(std::move(ax));
+    } else {
+      auto& existing = axes_out[ait->second].values;
+      existing.insert(existing.end(), vals.begin(), vals.end());
+    }
+  }
+  return !axes_out.empty();
+}
+
+std::string CsvEscapeCell(std::string_view s) {
+  const bool needs_quote = s.find_first_of(",\"\r\n") != std::string_view::npos;
+  if (!needs_quote) return std::string(s);
+  std::string out;
+  out.reserve(s.size() + 4U);
+  out.push_back('"');
+  for (const char c : s) {
+    if (c == '"') out.push_back('"');
+    out.push_back(c);
+  }
+  out.push_back('"');
+  return out;
+}
+
+std::string FormatFixedDouble(double v, int prec) {
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(prec) << v;
+  return oss.str();
+}
+
+std::string FormatOverridesCompact(
+    const std::vector<std::pair<std::string, SweepScalarValue>>& ovs) {
+  std::string out;
+  for (std::size_t i = 0U; i < ovs.size(); ++i) {
+    if (i > 0U) out += ", ";
+    out += ovs[i].first + "=" + ovs[i].second.param_str;
+  }
+  return out;
+}
+
+std::uint64_t FindLastExecutedStageTypeRows(
+    const std::vector<muon::pipeline::StageMetricsSnapshot>& snaps,
+    std::string_view edm_type_name,
+    bool& found_out) {
+  found_out = false;
+  std::uint64_t rows = 0U;
+  for (const auto& ms : snaps) {
+    for (const auto& oc : ms.output_columns) {
+      if (oc.type_name == edm_type_name) {
+        found_out = true;
+        rows = oc.rows;
+      }
+    }
+  }
+  return rows;
+}
+
+int HandleSweep(const std::string& input_path,
+                const std::string& config_path,
+                const std::vector<std::string>& raw_sets,
+                const UniformCondCliFlags& cond_flags,
+                std::size_t max_batches,
+                std::uint32_t workers,
+                const std::vector<std::string>& extra_plugins,
+                const std::string& format_arg,
+                bool json_flag,
+                const std::string& output_path) {
+  std::string fmt = json_flag ? std::string("json") : format_arg;
+  if (fmt.empty()) fmt = "table";
+  if (fmt != "table" && fmt != "json" && fmt != "csv" && fmt != "markdown" && fmt != "md") {
+    std::cerr << "sweep error: unsupported --format '" << fmt
+              << "' (expected table|json|csv|markdown)\n";
+    return 1;
+  }
+
+  std::string err;
+  const std::string cfg_path = ResolveDefaultTopologyConfig(config_path);
+  muon::pipeline::PipelineConfig base_cfg;
+  if (!muon::pipeline::LoadPipelineConfigFromToml(cfg_path, base_cfg, err)) {
+    std::cerr << "sweep config error: " << err << "\n";
+    return 1;
+  }
+
+  std::vector<SweepAxisSpec> axes;
+  if (!ParseSweepSetSpecs(raw_sets, base_cfg, axes, err)) {
+    std::cerr << "sweep error: " << err << "\n";
+    return 1;
+  }
+
+  const auto files = CollectInputFiles(input_path, 0U);
+  if (files.empty()) {
+    std::cerr << "sweep error: no .dat/.mcap/.edm input files found at '" << input_path << "'\n";
+    return 1;
+  }
+  for (const auto& f : files) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(f, ec)) {
+      std::cerr << "sweep error: input file not found: '" << f << "'\n";
+      return 1;
+    }
+  }
+
+  std::size_t min_target_stage_idx = base_cfg.stages.size();
+  std::size_t total_points = 1U;
+  for (const auto& ax : axes) {
+    min_target_stage_idx = std::min(min_target_stage_idx, ax.stage_index);
+    if (ax.values.size() > (100000U / total_points)) {
+      std::cerr << "sweep error: Cartesian parameter grid exceeds 100000 points\n";
+      return 1;
+    }
+    total_points *= ax.values.size();
+  }
+
+  std::vector<SweepPointResult> results;
+  results.reserve(total_points);
+
+  for (std::size_t grid_idx = 0U; grid_idx < total_points; ++grid_idx) {
+    std::vector<std::size_t> coords(axes.size(), 0U);
+    std::size_t rem = grid_idx;
+    for (std::size_t k = axes.size(); k > 0U; --k) {
+      const std::size_t dim = axes[k - 1U].values.size();
+      coords[k - 1U] = rem % dim;
+      rem /= dim;
+    }
+
+    SweepPointResult pt{};
+    pt.grid_index = grid_idx;
+    pt.overrides.reserve(axes.size());
+    for (std::size_t a = 0U; a < axes.size(); ++a) {
+      pt.overrides.emplace_back(axes[a].full_key, axes[a].values[coords[a]]);
+    }
+
+    const auto t_start = std::chrono::steady_clock::now();
+    std::uint64_t total_tracks_with_ndf = 0U;
+    double total_sum_chi2_ndf = 0.0;
+    double total_sum_rmse_mm = 0.0;
+
+    for (const auto& file_path : files) {
+      if (max_batches > 0U && pt.batches_processed >= max_batches) {
+        break;
+      }
+      const std::size_t remaining_batches =
+          (max_batches > 0U)
+              ? static_cast<std::size_t>(max_batches - pt.batches_processed)
+              : 0U;
+
+      muon::pipeline::PipelineConfig cfg = base_cfg;
+      for (std::size_t a = 0U; a < axes.size(); ++a) {
+        cfg.stages[axes[a].stage_index].params.Set(
+            axes[a].param_key, axes[a].values[coords[a]].param_str);
+      }
+
+      const std::string ext = std::filesystem::path(file_path).extension().string();
+      cfg.sources[0].path = file_path;
+      if (ext == ".edm") {
+        cfg.sources[0].kind = "edm";
+      } else if (ext == ".mcap") {
+        cfg.sources[0].kind = "mcap";
+      } else {
+        cfg.sources[0].kind = "raw_dat";
+      }
+
+      muon::pipeline::CompileOptions opts{};
+      opts.extra_plugins = extra_plugins;
+      opts.allow_provenance_mismatch = cond_flags.allow_provenance_mismatch;
+      if (workers > 0U) opts.override_workers = workers;
+      if (cfg.metrics == muon::pipeline::MetricsMode::kOff) {
+        opts.override_metrics = muon::pipeline::MetricsMode::kBasic;
+      }
+      if (cond_flags.HasAnyOverride()) {
+        v3::ConditionsBindingConfig bind{};
+        if (!cond_flags.BuildBinding(cfg.conditions.binding, bind, err)) {
+          std::cerr << "sweep conditions error: " << err << "\n";
+          return 1;
+        }
+        opts.override_conditions_binding = std::move(bind);
+      }
+      auto tun = cfg.tuning;
+      if (!cond_flags.ApplyTuning(tun, err)) {
+        std::cerr << "sweep tuning error: " << err << "\n";
+        return 1;
+      }
+      opts.override_tuning = tun;
+
+      std::shared_ptr<muon::pipeline::IDataSource> primary_tracked_src;
+      if (ext == ".edm") {
+        muon::io::EdmInspectSummary einfo;
+        if (!muon::io::InspectEdmFile(file_path, einfo, err)) {
+          std::cerr << "sweep edm inspect error (" << file_path << "): " << err << "\n";
+          return 1;
+        }
+        std::unordered_set<std::string> present_tags;
+        for (const auto& cs : einfo.columns) {
+          present_tags.insert(cs.tag);
+        }
+        const bool has_raw_bytes = present_tags.count("raw.bytes") > 0U;
+        if (has_raw_bytes) {
+          std::shared_ptr<muon::pipeline::IDataSource> raw_edm_src =
+              std::make_shared<muon::io::EdmFileSource>(file_path);
+          if (remaining_batches > 0U) {
+            raw_edm_src = std::make_shared<BoundedBatchDataSource>(raw_edm_src, remaining_batches);
+          }
+          primary_tracked_src = raw_edm_src;
+          opts.preattached_sources[cfg.sources[0].id] = raw_edm_src;
+        } else {
+          std::optional<std::size_t> last_present;
+          for (std::size_t i = 0U; i < cfg.stages.size(); ++i) {
+            auto st = muon::pipeline::StageRegistry::Instance().Create(cfg.stages[i].type);
+            if (!st) continue;
+            const auto desc = st->Describe();
+            bool has_outputs = false;
+            bool all_present = true;
+            for (const auto& p : desc.ports) {
+              if (!p.is_output) continue;
+              has_outputs = true;
+              const std::string eff_tag =
+                  muon::pipeline::ResolveEffectivePortTag(cfg.stages[i], desc, p.port);
+              if (present_tags.count(eff_tag) == 0U) {
+                all_present = false;
+                break;
+              }
+            }
+            if (has_outputs && all_present) {
+              last_present = i;
+            }
+          }
+          if (!last_present.has_value()) {
+            std::cerr << "sweep edm error: '" << file_path
+                      << "' does not contain any complete stage output\n";
+            return 1;
+          }
+          if (*last_present + 1U >= cfg.stages.size()) {
+            std::cerr << "sweep edm error: '" << file_path
+                      << "' already contains final stage output (no downstream stage to resume)\n";
+            return 1;
+          }
+          if (min_target_stage_idx <= *last_present) {
+            std::cerr << "sweep edm error: checkpoint '" << file_path << "' resumes at stage '"
+                      << cfg.stages[*last_present + 1U].id
+                      << "', after overridden upstream stage '"
+                      << cfg.stages[min_target_stage_idx].id << "'\n";
+            return 1;
+          }
+          opts.from_stage = cfg.stages[*last_present + 1U].id;
+          std::shared_ptr<muon::pipeline::IDataSource> res_src =
+              std::make_shared<muon::io::EdmFileSource>(file_path);
+          if (remaining_batches > 0U) {
+            res_src = std::make_shared<BoundedBatchDataSource>(res_src, remaining_batches);
+          }
+          primary_tracked_src = res_src;
+          opts.resume_source = res_src;
+          opts.preattached_sources[cfg.sources[0].id] = res_src;
+        }
+      } else {
+        for (std::size_t si = 0U; si < cfg.sources.size(); ++si) {
+          const auto& s = cfg.sources[si];
+          if (s.path.empty()) continue;
+          auto src = muon::io::CreateDataSourceFromSpec(s, err);
+          if (!src) {
+            std::cerr << "sweep source error (" << s.id << "): " << err << "\n";
+            return 1;
+          }
+          ConfigureRawDatSourceTiming(src, cond_flags);
+          if (si == 0U && remaining_batches > 0U) {
+            src = std::make_shared<BoundedBatchDataSource>(src, remaining_batches);
+          }
+          if (si == 0U) {
+            primary_tracked_src = src;
+          }
+          opts.preattached_sources[s.id] = src;
+        }
+      }
+
+      std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
+      if (!muon::pipeline::PipelineCompiler::Compile(cfg, opts, pipe, err)) {
+        std::cerr << "sweep compile error (point " << grid_idx << "): " << err << "\n";
+        return 1;
+      }
+
+      const std::string out_id =
+          pipe->config().outputs.empty() ? std::string("default") : pipe->config().outputs[0].id;
+      auto sink = std::make_shared<SweepCollectorSink>();
+      if (!pipe->AttachSink(out_id, sink, err)) {
+        std::cerr << "sweep attach sink error: " << err << "\n";
+        return 1;
+      }
+      if (!pipe->Run(err)) {
+        std::cerr << "sweep execution error (point " << grid_idx << "): " << err << "\n";
+        return 1;
+      }
+
+      const auto snaps = pipe->MetricsSnapshots();
+      pt.batches_processed +=
+          primary_tracked_src ? primary_tracked_src->TotalBatchesRead() : sink->sink_batches;
+
+      bool found_stage_rows = false;
+      if (sink->saw_events_slot) {
+        pt.events_processed += sink->events_seen;
+      } else {
+        const auto r =
+            FindLastExecutedStageTypeRows(snaps, muon::edm::EventHeader::kTypeName, found_stage_rows);
+        if (found_stage_rows) pt.events_processed += r;
+      }
+
+      const auto stage_hits =
+          FindLastExecutedStageTypeRows(snaps, muon::edm::StripHit::kTypeName, found_stage_rows);
+      if (found_stage_rows) {
+        pt.hits_total += stage_hits;
+      } else if (sink->saw_hits_slot) {
+        pt.hits_total += sink->hits_seen;
+      }
+
+      if (sink->saw_clusters_slot) {
+        pt.clusters_total += sink->clusters_seen;
+      } else {
+        const auto r =
+            FindLastExecutedStageTypeRows(snaps, muon::edm::Cluster1D::kTypeName, found_stage_rows);
+        if (found_stage_rows) pt.clusters_total += r;
+      }
+
+      if (sink->saw_sp_slot) {
+        pt.spacepoints_total += sink->spacepoints_seen;
+      } else {
+        const auto r =
+            FindLastExecutedStageTypeRows(snaps, muon::edm::SpacePoint::kTypeName, found_stage_rows);
+        if (found_stage_rows) pt.spacepoints_total += r;
+      }
+
+      pt.tracks_total += sink->tracks_seen;
+      total_tracks_with_ndf += sink->tracks_with_ndf;
+      total_sum_chi2_ndf += sink->sum_chi2_ndf;
+      total_sum_rmse_mm += sink->sum_rmse_mm;
+    }
+
+    pt.elapsed_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_start)
+                        .count();
+    pt.tracks_per_event =
+        (pt.events_processed > 0U)
+            ? (static_cast<double>(pt.tracks_total) / static_cast<double>(pt.events_processed))
+            : 0.0;
+    pt.mean_chi2_ndf =
+        (total_tracks_with_ndf > 0U)
+            ? (total_sum_chi2_ndf / static_cast<double>(total_tracks_with_ndf))
+            : 0.0;
+    pt.mean_rmse_mm =
+        (pt.tracks_total > 0U)
+            ? (total_sum_rmse_mm / static_cast<double>(pt.tracks_total))
+            : 0.0;
+    results.push_back(std::move(pt));
+  }
+
+  std::string formatted;
+  if (fmt == "json") {
+    nlohmann::json pts_arr = nlohmann::json::array();
+    for (const auto& pt : results) {
+      nlohmann::json ov_obj = nlohmann::json::object();
+      for (const auto& kv : pt.overrides) {
+        ov_obj[kv.first] = kv.second.json_val;
+      }
+      pts_arr.push_back({
+          {"grid_index", pt.grid_index},
+          {"overrides", std::move(ov_obj)},
+          {"batches_processed", pt.batches_processed},
+          {"events_processed", pt.events_processed},
+          {"hits_total", pt.hits_total},
+          {"clusters_total", pt.clusters_total},
+          {"spacepoints_total", pt.spacepoints_total},
+          {"tracks_total", pt.tracks_total},
+          {"tracks_per_event", pt.tracks_per_event},
+          {"mean_chi2_ndf", pt.mean_chi2_ndf},
+          {"mean_rmse_mm", pt.mean_rmse_mm},
+          {"elapsed_ms", pt.elapsed_ms},
+      });
+    }
+    const nlohmann::json root{
+        {"schema", "muon.pipe.sweep.v1"},
+        {"input", input_path},
+        {"topology", cfg_path},
+        {"pipeline", base_cfg.name},
+        {"points", std::move(pts_arr)},
+    };
+    formatted = root.dump(2) + "\n";
+  } else if (fmt == "csv") {
+    std::ostringstream oss;
+    oss << "grid_index";
+    for (const auto& ax : axes) {
+      oss << ',' << CsvEscapeCell(ax.full_key);
+    }
+    oss << ",overrides,batches_processed,events_processed,hits_total,clusters_total,"
+           "spacepoints_total,tracks_total,tracks_per_event,mean_chi2_ndf,mean_rmse_mm,"
+           "elapsed_ms\n";
+    for (const auto& pt : results) {
+      oss << pt.grid_index;
+      for (const auto& kv : pt.overrides) {
+        oss << ',' << CsvEscapeCell(kv.second.param_str);
+      }
+      oss << ',' << CsvEscapeCell(FormatOverridesCompact(pt.overrides))
+          << ',' << pt.batches_processed
+          << ',' << pt.events_processed
+          << ',' << pt.hits_total
+          << ',' << pt.clusters_total
+          << ',' << pt.spacepoints_total
+          << ',' << pt.tracks_total
+          << ',' << FormatFixedDouble(pt.tracks_per_event, 6)
+          << ',' << FormatFixedDouble(pt.mean_chi2_ndf, 6)
+          << ',' << FormatFixedDouble(pt.mean_rmse_mm, 6)
+          << ',' << FormatFixedDouble(pt.elapsed_ms, 3) << '\n';
+    }
+    formatted = oss.str();
+  } else {
+    const bool is_md = (fmt == "markdown" || fmt == "md");
+    const std::array<std::string, 12> headers{{
+        "grid_index",
+        "overrides",
+        "batches",
+        "events",
+        "hits",
+        "clusters",
+        "spacepoints",
+        "tracks",
+        "tracks/ev",
+        "mean_chi2_ndf",
+        "mean_rmse_mm",
+        "elapsed_ms",
+    }};
+    std::vector<std::array<std::string, 12>> rows;
+    rows.reserve(results.size());
+    std::array<std::size_t, 12> widths{};
+    for (std::size_t c = 0U; c < headers.size(); ++c) {
+      widths[c] = headers[c].size();
+    }
+    for (const auto& pt : results) {
+      std::array<std::string, 12> r{{
+          std::to_string(pt.grid_index),
+          FormatOverridesCompact(pt.overrides),
+          std::to_string(pt.batches_processed),
+          std::to_string(pt.events_processed),
+          std::to_string(pt.hits_total),
+          std::to_string(pt.clusters_total),
+          std::to_string(pt.spacepoints_total),
+          std::to_string(pt.tracks_total),
+          FormatFixedDouble(pt.tracks_per_event, 4),
+          FormatFixedDouble(pt.mean_chi2_ndf, 4),
+          FormatFixedDouble(pt.mean_rmse_mm, 4),
+          FormatFixedDouble(pt.elapsed_ms, 2),
+      }};
+      for (std::size_t c = 0U; c < r.size(); ++c) {
+        widths[c] = std::max(widths[c], r[c].size());
+      }
+      rows.push_back(std::move(r));
+    }
+
+    std::ostringstream oss;
+    if (is_md) {
+      oss << "|";
+      for (std::size_t c = 0U; c < headers.size(); ++c) {
+        oss << ' ' << std::setw(static_cast<int>(widths[c])) << std::left << headers[c] << " |";
+      }
+      oss << "\n|";
+      for (std::size_t c = 0U; c < headers.size(); ++c) {
+        oss << ' ' << std::string(widths[c], '-') << " |";
+      }
+      oss << '\n';
+      for (const auto& r : rows) {
+        oss << "|";
+        for (std::size_t c = 0U; c < r.size(); ++c) {
+          oss << ' ' << std::setw(static_cast<int>(widths[c]))
+              << (c == 1U ? std::left : std::right) << r[c] << " |";
+        }
+        oss << '\n';
+      }
+    } else {
+      oss << "# muon-pipe sweep | pipeline: " << base_cfg.name
+          << " | topology: " << cfg_path
+          << " | input: " << input_path
+          << " | points: " << results.size() << '\n';
+      for (std::size_t c = 0U; c < headers.size(); ++c) {
+        if (c > 0U) oss << "  ";
+        oss << std::setw(static_cast<int>(widths[c]))
+            << (c == 1U ? std::left : std::right) << headers[c];
+      }
+      oss << '\n';
+      for (std::size_t c = 0U; c < headers.size(); ++c) {
+        if (c > 0U) oss << "  ";
+        oss << std::string(widths[c], '-');
+      }
+      oss << '\n';
+      for (const auto& r : rows) {
+        for (std::size_t c = 0U; c < r.size(); ++c) {
+          if (c > 0U) oss << "  ";
+          oss << std::setw(static_cast<int>(widths[c]))
+              << (c == 1U ? std::left : std::right) << r[c];
+        }
+        oss << '\n';
+      }
+    }
+    formatted = oss.str();
+  }
+
+  if (!output_path.empty()) {
+    const auto parent = std::filesystem::path(output_path).parent_path();
+    if (!parent.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(parent, ec);
+    }
+    std::ofstream ofs(output_path, std::ios::out | std::ios::trunc);
+    if (!ofs.is_open()) {
+      std::cerr << "sweep error: failed to open --output '" << output_path << "'\n";
+      return 1;
+    }
+    ofs << formatted;
+    if (!ofs.good()) {
+      std::cerr << "sweep error: failed writing --output '" << output_path << "'\n";
+      return 1;
+    }
+  }
+  std::cout << formatted;
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  muon::cli::InitCliExecutablePath(argc > 0 ? argv[0] : nullptr);
   RegisterAllBuiltinStages();
 
   CLI::App app{"muon-pipe — Standalone Hardware-Free MuonCore Offline Science CLI"};
@@ -2463,7 +3377,36 @@ int main(int argc, char** argv) {
   cmd_tune->add_flag("--force", tune_opts.force_candidate, "Force candidate output even if unqualified");
   tune_cond.AttachTo(cmd_tune);
 
-  // 11 & 12: conditions (8 verbs) & mcap pack-standalone
+  // 11. sweep
+  auto* cmd_sweep = app.add_subcommand(
+      "sweep", "Evaluate a Cartesian grid of stage parameter overrides over .dat/.mcap/.edm input");
+  std::string sweep_input, sweep_config, sweep_format = "table", sweep_output;
+  std::vector<std::string> sweep_sets, sweep_plugins;
+  std::size_t sweep_max_batches = 0U;
+  std::uint32_t sweep_workers = 0U;
+  bool sweep_json = false;
+  UniformCondCliFlags sweep_cond{};
+  cmd_sweep->add_option("-i,--input", sweep_input, "Primary input (.dat, .mcap, .edm, or dir)")
+      ->required()
+      ->envname("MUON_PIPE_INPUT");
+  cmd_sweep->add_option("-c,--config", sweep_config,
+                        "Pipeline TOML recipe path, filename, or stem (default: T1_standard_muon.toml)")
+      ->envname("MUON_PIPE_CONFIG");
+  cmd_sweep->add_option("--set", sweep_sets,
+                        "Stage parameter override list `<stage_id.param_key=val1,val2,...>` (repeatable)")
+      ->required();
+  cmd_sweep->add_option("--max-batches", sweep_max_batches,
+                        "Maximum input batches to process per grid point (0=all)");
+  cmd_sweep->add_option("--workers,-j", sweep_workers, "TBB worker threads (0=auto)")
+      ->envname("MUON_PIPE_WORKERS");
+  cmd_sweep->add_option("--plugin", sweep_plugins, "Dynamic plugin shared library (.so)");
+  cmd_sweep->add_option("--format", sweep_format, "Output format (table|json|csv|markdown)")
+      ->check(CLI::IsMember({"table", "json", "csv", "markdown", "md"}));
+  cmd_sweep->add_flag("--json", sweep_json, "Emit JSON output (`muon.pipe.sweep.v1`)");
+  cmd_sweep->add_option("-o,--output", sweep_output, "Optional scorecard output file path");
+  sweep_cond.AttachTo(cmd_sweep);
+
+  // 12 & 13: conditions (8 verbs) & mcap pack-standalone
   muon::cli::RegisterConditionsSubcommands(app);
   muon::cli::RegisterMcapSubcommands(app);
 
@@ -2520,7 +3463,7 @@ int main(int argc, char** argv) {
     ropts.max_target_segments = rec_max_segs;
     ropts.config_path = cfg_path;
     ropts.qc_profile_name = rec_profile;
-    ropts.qc_configs_dir = MUON_DEFAULT_QC_CONFIGS_DIR;
+    ropts.qc_configs_dir = muon::cli::ResolveQcConfigsDir();
     ropts.detector_model = rec_cond.detector_model;
     if (rec_cond.HasAnyOverride()) {
       muon::pipeline::PipelineConfig base_cfg;
@@ -2614,6 +3557,10 @@ int main(int argc, char** argv) {
     }
     std::cout << rep.payload_toml << "\n";
     return rep.qualified ? 0 : 1;
+  }
+  if (*cmd_sweep) {
+    return HandleSweep(sweep_input, sweep_config, sweep_sets, sweep_cond, sweep_max_batches,
+                       sweep_workers, sweep_plugins, sweep_format, sweep_json, sweep_output);
   }
   return 0;
 }

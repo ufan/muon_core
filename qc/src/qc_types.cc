@@ -1,9 +1,11 @@
 #include "muon/qc/qc_types.hh"
 
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <nlohmann/json.hpp>
 #include <toml.hpp>
+#include <unistd.h>
 
 namespace muon::qc {
 
@@ -183,17 +185,38 @@ bool LoadQcProfile(std::string_view name_or_path,
   }
 
   namespace fs = std::filesystem;
+  std::error_code ec;
   fs::path candidate(name_or_path);
-  bool found_file = fs::exists(candidate) && fs::is_regular_file(candidate);
-  if (!found_file && !configs_root.empty()) {
-    fs::path p1 = fs::path(configs_root) / (std::string(name_or_path) + ".toml");
-    fs::path p2 = fs::path(configs_root) / std::string(name_or_path);
-    if (fs::exists(p1) && fs::is_regular_file(p1)) {
+  bool found_file = fs::exists(candidate, ec) && fs::is_regular_file(candidate, ec);
+  auto try_root = [&](std::string_view root) {
+    if (found_file || root.empty()) return;
+    const fs::path p1 = fs::path(root) / (std::string(name_or_path) + ".toml");
+    const fs::path p2 = fs::path(root) / std::string(name_or_path);
+    if (fs::exists(p1, ec) && fs::is_regular_file(p1, ec)) {
       candidate = p1;
       found_file = true;
-    } else if (fs::exists(p2) && fs::is_regular_file(p2)) {
+    } else if (fs::exists(p2, ec) && fs::is_regular_file(p2, ec)) {
       candidate = p2;
       found_file = true;
+    }
+  };
+  try_root(configs_root);
+  if (!found_file) {
+    if (const char* env_qc = std::getenv("MUON_CORE_QC_DIR");
+        env_qc != nullptr && env_qc[0] != '\0') {
+      try_root(env_qc);
+    }
+  }
+  if (!found_file) {
+    char buf[4096]{};
+    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+      buf[n] = '\0';
+      const fs::path prefix = fs::path(buf).parent_path().parent_path();
+      const fs::path reloc_qc = prefix / "share" / "muon_core" / "qc";
+      if (fs::is_directory(reloc_qc, ec)) {
+        try_root(reloc_qc.string());
+      }
     }
   }
 

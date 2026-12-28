@@ -3399,6 +3399,192 @@ TEST_CASE("muon-pipe CLI export/inspect Arrow provenance and --conditions-packag
   std::error_code ec;
   fs::remove_all(scratch, ec);
 }
+
+TEST_CASE("muon-pipe sweep parameter grid & relocatable $ORIGIN/../share/muon_core discovery",
+          "[v3][cli][sweep][relocatable]") {
+  RegisterAll();
+  const std::string scratch = MakeScratchDir("sweep_reloc");
+  const std::string dat_path = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
+  const std::string topo_dir = std::string(MUON_CORE_TOPOLOGIES_DIR);
+  const std::string cond_dir = std::string(MUON_CORE_CONDITIONS_DIR);
+  const fs::path qc_dir = fs::path(topo_dir).parent_path() / "qc";
+  const fs::path contracts_dir = fs::path(topo_dir).parent_path().parent_path() / "contracts";
+
+  auto run_cmd = [](const std::string& cmd, std::string& stdout_str) -> int {
+    stdout_str.clear();
+    FILE* pipe = ::popen(cmd.c_str(), "r");
+    if (!pipe) return -1;
+    char buf[4096];
+    while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+      stdout_str += buf;
+    }
+    const int rc = ::pclose(pipe);
+    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+  };
+
+  // 1. `muon-pipe sweep` with bare topology stem `T1_standard_muon` + real 2x2 Cartesian grid
+  //    producing real measurable differences across grid points, plus CSV/table/--output/fail-fast.
+  {
+    const std::string sweep_json_out = scratch + "/sweep_report.json";
+    std::string out_json;
+    const std::string cmd_sweep =
+        std::string(MUON_PIPE_BIN) + " sweep --input \"" + dat_path +
+        "\" --config T1_standard_muon"
+        " --set zero_suppress.min_signal_adc=20,5000"
+        " --set spacepoint_builder.emit_single_axis_points=true,false"
+        " --json --output \"" + sweep_json_out + "\"";
+    const int rc = run_cmd(cmd_sweep, out_json);
+    INFO("sweep --json stdout:\n" << out_json);
+    REQUIRE(rc == 0);
+    REQUIRE(fs::exists(sweep_json_out));
+
+    const auto sj = nlohmann::json::parse(out_json);
+    REQUIRE(sj.value("schema", "") == "muon.pipe.sweep.v1");
+    REQUIRE(sj.value("input", "") == dat_path);
+    REQUIRE(sj.value("topology", "").find("T1_standard_muon.toml") != std::string::npos);
+    REQUIRE(sj.contains("points"));
+    REQUIRE(sj["points"].is_array());
+    REQUIRE(sj["points"].size() == 4U);
+
+    const auto& p0 = sj["points"][0];
+    const auto& p2 = sj["points"][2];
+    CHECK(p0["grid_index"].get<std::size_t>() == 0U);
+    CHECK(p0["overrides"]["zero_suppress.min_signal_adc"].get<std::int64_t>() == 20);
+    CHECK(p0["overrides"]["spacepoint_builder.emit_single_axis_points"].get<bool>() == true);
+    CHECK(p0["batches_processed"].get<std::uint64_t>() >= 1U);
+    CHECK(p0["events_processed"].get<std::uint64_t>() >= 7U);
+    CHECK(p0["hits_total"].get<std::uint64_t>() > 0U);
+    CHECK(p0["clusters_total"].get<std::uint64_t>() > 0U);
+    CHECK(p0["spacepoints_total"].get<std::uint64_t>() > 0U);
+    CHECK(p0["tracks_total"].get<std::uint64_t>() >= 7U);
+    CHECK(p0["tracks_per_event"].get<double>() > 0.0);
+    CHECK(p0["mean_chi2_ndf"].get<double>() > 0.0);
+    CHECK(p0["mean_rmse_mm"].get<double>() > 0.0);
+    CHECK(p0["elapsed_ms"].get<double>() > 0.0);
+
+    // High ADC threshold (5000) produces measurably fewer hits and tracks than nominal (20).
+    CHECK(p2["grid_index"].get<std::size_t>() == 2U);
+    CHECK(p2["overrides"]["zero_suppress.min_signal_adc"].get<std::int64_t>() == 5000);
+    CHECK(p2["hits_total"].get<std::uint64_t>() < p0["hits_total"].get<std::uint64_t>());
+    CHECK(p2["tracks_total"].get<std::uint64_t>() < p0["tracks_total"].get<std::uint64_t>());
+
+    // Verify table and CSV formatters and fail-fast on unknown stage_id.
+    std::string out_csv;
+    REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " sweep --input \"" + dat_path +
+                        "\" --config T1_standard_muon.toml"
+                        " --set zero_suppress.min_signal_adc=20,5000 --format csv",
+                    out_csv) == 0);
+    CHECK(out_csv.find("grid_index,zero_suppress.min_signal_adc,overrides,batches_processed") !=
+          std::string::npos);
+
+    std::string out_tbl;
+    REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " sweep --input \"" + dat_path +
+                        "\" --set zero_suppress.min_signal_adc=20,5000 --max-batches 1",
+                    out_tbl) == 0);
+    CHECK(out_tbl.find("muon-pipe sweep") != std::string::npos);
+    CHECK(out_tbl.find("mean_chi2_ndf") != std::string::npos);
+
+    std::string out_bad_stage;
+    REQUIRE(run_cmd(std::string(MUON_PIPE_BIN) + " sweep --input \"" + dat_path +
+                        "\" --set nonexistent_stage.foo=1,2 --json 2>&1",
+                    out_bad_stage) != 0);
+    CHECK(out_bad_stage.find("unknown stage_id 'nonexistent_stage'") != std::string::npos);
+  }
+
+  // 2. Relocated `cmake --install` prefix (`$ORIGIN/../lib` + `$ORIGIN/../share/muon_core/...`)
+  //    outside `core/` invoked with working directory `/tmp` (`cd /tmp`).
+  {
+    const fs::path reloc_prefix = fs::path(scratch) / "relocated_oem_prefix";
+    const fs::path core_bdir = fs::path(MUON_PIPE_BIN).parent_path().parent_path();
+    std::string inst_out;
+    const int rc_inst = run_cmd(
+        "cmake --install \"" + core_bdir.string() + "\" --prefix \"" + reloc_prefix.string() + "\"",
+        inst_out);
+    INFO("cmake --install stdout:\n" << inst_out);
+    REQUIRE(rc_inst == 0);
+
+    const fs::path reloc_exe = reloc_prefix / "bin" / "muon-pipe";
+    const fs::path reloc_share = reloc_prefix / "share" / "muon_core";
+    REQUIRE(fs::exists(reloc_exe));
+    REQUIRE(fs::is_directory(reloc_share / "topologies"));
+
+    // Also add a relocated-only topology & QC profile that do NOT exist anywhere in the workspace
+    // source tree to prove `$ORIGIN/../share/muon_core` takes strict precedence with zero source fallback.
+    fs::copy_file(reloc_share / "topologies" / "T1_standard_muon.toml",
+                  reloc_share / "topologies" / "T_reloc_only_oem.toml",
+                  fs::copy_options::overwrite_existing);
+    {
+      std::ofstream qcf(reloc_share / "qc" / "reloc_only_bench.toml");
+      qcf << "profile_id = \"reloc_only_bench\"\n"
+          << "description = \"Relocated share/muon_core/qc profile test\"\n"
+          << "min_events_qc = 5\n"
+          << "min_tracks_qc = 3\n"
+          << "enable_angular_tvd_check = false\n";
+    }
+
+    const std::string expected_reloc_t1 =
+        fs::weakly_canonical(reloc_share / "topologies" / "T1_standard_muon.toml").string();
+    const std::string expected_reloc_custom =
+        fs::weakly_canonical(reloc_share / "topologies" / "T_reloc_only_oem.toml").string();
+    const std::string expected_reloc_shentie =
+        fs::weakly_canonical(reloc_share / "conditions" / "shentie").string();
+
+    // (a) Invoke relocated muon-pipe from `/tmp` with bare `--config T1_standard_muon`.
+    std::string out_reloc;
+    const int rc_reloc = run_cmd(
+        "cd /tmp && \"" + reloc_exe.string() + "\" sweep --input \"" + dat_path +
+            "\" --config T1_standard_muon --set zero_suppress.min_signal_adc=20,5000 --json",
+        out_reloc);
+    INFO("relocated sweep stdout:\n" << out_reloc);
+    REQUIRE(rc_reloc == 0);
+    const auto rj = nlohmann::json::parse(out_reloc);
+    CHECK(rj.value("schema", "") == "muon.pipe.sweep.v1");
+    CHECK(fs::weakly_canonical(rj.at("topology").get<std::string>()).string() == expected_reloc_t1);
+    REQUIRE(rj["points"].size() == 2U);
+    CHECK(rj["points"][0]["tracks_total"].get<std::uint64_t>() >= 7U);
+    CHECK(rj["points"][1]["tracks_total"].get<std::uint64_t>() <
+          rj["points"][0]["tracks_total"].get<std::uint64_t>());
+
+    // (b) Invoke relocated muon-pipe from `/tmp` with relocated-only topology stem & `--detector shentie`
+    //     plus relocated-only QC profile, verifying `$ORIGIN/../share/muon_core/{topologies,conditions,qc}`.
+    std::string out_custom;
+    const int rc_custom = run_cmd(
+        "cd /tmp && \"" + reloc_exe.string() + "\" sweep --input \"" + dat_path +
+            "\" --config T_reloc_only_oem --detector shentie"
+            " --set track_fitter.max_rmse_mm=3.0,0.02 --json",
+        out_custom);
+    INFO("relocated custom topology stdout:\n" << out_custom);
+    REQUIRE(rc_custom == 0);
+    const auto cj = nlohmann::json::parse(out_custom);
+    CHECK(fs::weakly_canonical(cj.at("topology").get<std::string>()).string() ==
+          expected_reloc_custom);
+    REQUIRE(cj["points"].size() == 2U);
+    CHECK(cj["points"][0]["tracks_total"].get<std::uint64_t>() >= 7U);
+
+    std::string out_qc;
+    const int rc_qc = run_cmd(
+        "cd /tmp && \"" + reloc_exe.string() + "\" qc -r \"" + dat_path +
+            "\" --profile reloc_only_bench",
+        out_qc);
+    INFO("relocated qc stdout:\n" << out_qc);
+    REQUIRE(rc_qc == 0);
+    const auto qj = nlohmann::json::parse(out_qc);
+    CHECK(qj.value("profile_id", "") == "reloc_only_bench");
+    REQUIRE(qj.contains("conditions_receipt"));
+    bool saw_reloc_conditions_target = false;
+    for (const auto& e : qj["conditions_receipt"]["entries"]) {
+      const std::string st = e.value("source_target", "");
+      if (!st.empty() && fs::exists(st) &&
+          fs::weakly_canonical(st).string() == expected_reloc_shentie) {
+        saw_reloc_conditions_target = true;
+      }
+    }
+    CHECK(saw_reloc_conditions_target);
+  }
+
+  std::error_code ec;
+  fs::remove_all(scratch, ec);
+}
 #endif
 
 TEST_CASE("McapFileSource & McapChunkSource O(1) bounded-memory lazy streaming",

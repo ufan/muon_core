@@ -1,4 +1,5 @@
 #include "calib_commands.hh"
+#include "relocatable_paths.hh"
 
 #include <algorithm>
 #include <array>
@@ -203,12 +204,7 @@ std::string FormatUtcRfc3339Z(std::int64_t utc_ns) {
 }
 
 std::string ResolveDefaultConditionsPackageDir(const std::string& model) {
-#ifdef MUON_DEFAULT_CONDITIONS_DIR
-  const std::filesystem::path p = std::filesystem::path(MUON_DEFAULT_CONDITIONS_DIR) /
-                                  (model.empty() ? std::string("shentie") : model);
-  if (IsDirectory(p.string())) return p.string();
-#endif
-  return {};
+  return ResolveConditionsPackagePath(model);
 }
 
 bool LoadV3ChannelMapAndLogic(
@@ -258,7 +254,8 @@ bool LoadV3ChannelMapAndLogic(
   }
   if (!db_path.empty()) cfg.db_path = db_path;
   if (!package_dir.empty()) {
-    cfg.package_dir = package_dir;
+    const std::string resolved_pkg = ResolveConditionsPackagePath(package_dir);
+    cfg.package_dir = resolved_pkg.empty() ? package_dir : resolved_pkg;
   } else if (!channel_map_path.empty() && IsDirectory(channel_map_path)) {
     cfg.package_dir = channel_map_path;
   } else if (!cfg.db_path.has_value() && !cfg.package_dir.has_value()) {

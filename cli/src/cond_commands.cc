@@ -1,4 +1,5 @@
 #include "cond_commands.hh"
+#include "relocatable_paths.hh"
 
 #include <algorithm>
 #include <chrono>
@@ -204,8 +205,13 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       "Deployment tier (standalone|appliance|fleet_edge|fleet_center|candidate_overlay|portable_bundle)");
   sub_init->callback([init_o]() {
     std::string err;
+    std::string eff_pkg = init_o->package_dir;
+    if (!std::filesystem::is_directory(eff_pkg)) {
+      const std::string resolved_pkg = ResolveConditionsPackagePath(eff_pkg);
+      if (!resolved_pkg.empty()) eff_pkg = resolved_pkg;
+    }
     if (!v3::ConditionsEditor::InitStore(
-            init_o->db_path, init_o->package_dir, init_o->station_id, init_o->author, err,
+            init_o->db_path, eff_pkg, init_o->station_id, init_o->author, err,
             init_o->tier)) {
       std::cerr << "conditions init error: " << err << "\n";
       std::exit(1);
@@ -214,7 +220,7 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
         {"ok", true},
         {"command", "conditions init"},
         {"db", init_o->db_path},
-        {"conditions_package", init_o->package_dir},
+        {"conditions_package", eff_pkg},
         {"station_id", init_o->station_id},
         {"tier", init_o->tier},
     };
