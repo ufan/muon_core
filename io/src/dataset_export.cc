@@ -28,6 +28,7 @@
 #include <arrow/api.h>
 #include <arrow/io/file.h>
 #include <parquet/arrow/writer.h>
+#include <parquet/properties.h>
 #endif
 
 namespace muon::io {
@@ -428,7 +429,10 @@ bool WriteNativeParquetDataset(const DatasetExportRequest& req,
     error_out = "Apache Parquet FileOutputStream::Open failed: " + out_res.status().ToString();
     return false;
   }
-  auto st = parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *out_res);
+  const auto arrow_props = parquet::ArrowWriterProperties::Builder().store_schema()->build();
+  auto st = parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *out_res,
+                                       parquet::DEFAULT_MAX_ROW_GROUP_LENGTH,
+                                       parquet::default_writer_properties(), arrow_props);
   if (!st.ok()) {
     error_out = "Apache Parquet WriteTable failed: " + st.ToString();
     return false;

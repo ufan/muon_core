@@ -35,6 +35,9 @@ endif()
 if(MUON_WITH_ARROW)
   target_compile_definitions(muon_core_io PUBLIC MUON_WITH_ARROW=1)
 endif()
+if(UNIX AND NOT APPLE AND (MUON_WITH_ROOT OR MUON_WITH_ARROW))
+  set_target_properties(muon_core_io PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
+endif()
 target_compile_definitions(muon_core_io PRIVATE MCAP_COMPRESSION_NO_LZ4=1)
 
 target_include_directories(muon_core_io

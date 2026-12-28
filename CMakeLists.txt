@@ -164,6 +164,14 @@ install(DIRECTORY configs/conditions/ DESTINATION ${CMAKE_INSTALL_DATADIR}/muon_
 install(DIRECTORY contracts/ DESTINATION ${CMAKE_INSTALL_DATADIR}/muon_core/contracts)
 
 if(BUILD_TESTING)
+  if(MUON_WITH_ROOT)
+    find_package(ROOT CONFIG REQUIRED COMPONENTS Core RIO Hist Tree)
+  endif()
+  if(MUON_WITH_ARROW)
+    find_package(Arrow CONFIG REQUIRED)
+    find_package(Parquet CONFIG REQUIRED)
+  endif()
+
   add_executable(muon_core_pipeline_integration_test
     tests/pipeline_integration_test.cc
   )
@@ -284,6 +292,8 @@ if(BUILD_TESTING)
       Muon::Mcap
       nlohmann_json::nlohmann_json
       Catch2::Catch2WithMain
+      $<$<BOOL:${MUON_WITH_ROOT}>:ROOT::Core ROOT::RIO ROOT::Hist ROOT::Tree>
+      $<$<BOOL:${MUON_WITH_ARROW}>:Parquet::parquet_shared Arrow::arrow_shared>
   )
   add_test(NAME core.mcap_standalone_and_provenance_test
     COMMAND muon_core_mcap_standalone_and_provenance_test
@@ -318,11 +328,14 @@ if(BUILD_TESTING)
     endif()
   endif()
 
+  string(REPLACE ";" "|" _core_extra_prefix_pipe "${CMAKE_PREFIX_PATH}")
+
   add_test(NAME core.package_consumer
     COMMAND ${CMAKE_COMMAND}
       -DCORE_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}
       -DMUON_CONTRACTS_DIR_HINT=${MuonContracts_DIR}
       -DUPSTREAM_CONTRACTS_BINARY_DIR=${_core_upstream_contracts_bdir}
+      "-DEXTRA_PREFIX_PATHS_PIPE=${_core_extra_prefix_pipe}"
       "-DCONSUMER_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
       -DTEST_CONFIG=$<CONFIG>
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/package_consumer.cmake

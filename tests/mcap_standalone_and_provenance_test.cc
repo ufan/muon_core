@@ -37,8 +37,23 @@
 #include "muon/edm/tpc_edm.hh"
 #include "muon/io/data_sinks.hh"
 #include "muon/io/data_sources.hh"
+#include "muon/io/dataset_export.hh"
 #include "muon/io/edm_io.hh"
 #include "muon/io/mcap_io.hh"
+
+#if defined(MUON_WITH_ROOT) && MUON_WITH_ROOT
+#include <TFile.h>
+#include <TH1D.h>
+#include <TNamed.h>
+#include <TTree.h>
+#endif
+
+#if defined(MUON_WITH_ARROW) && MUON_WITH_ARROW
+#include <arrow/api.h>
+#include <arrow/io/file.h>
+#include <arrow/util/key_value_metadata.h>
+#include <parquet/arrow/reader.h>
+#endif
 #include "muon/monitoring/monitoring_stages.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/pipeline/stage_registry.hh"
@@ -3447,6 +3462,131 @@ TEST_CASE("McapFileSource & McapChunkSource O(1) bounded-memory lazy streaming",
   CHECK(chunk_msgs == summary.raw_frame_messages);
   CHECK(chunk_bytes == summary.raw_bytes_total);
   chunk_src.Close();
+
+  std::error_code ec;
+  fs::remove_all(scratch, ec);
+}
+
+TEST_CASE("Muon::Io ExportDatasetToFile capability contract and native ROOT/Parquet readback",
+          "[v3][io][export]") {
+  RegisterAll();
+  const std::string scratch = MakeScratchDir("export_parity");
+
+  DatasetExportRequest base_req{};
+  base_req.run_id = "run_export_verify";
+  base_req.coordinate_frame = "detector";
+  base_req.pose_source = "conditions.v3";
+  base_req.provenance_json = R"({"schema":"muon.provenance.v1","run_id":"run_export_verify"})";
+
+  for (std::uint32_t i = 0U; i < 4U; ++i) {
+    ArrowExportTrackRow row{};
+    row.track.event_key = static_cast<std::uint64_t>(100U + i);
+    row.track.trigger_id = 1000U + i;
+    row.track.t0_ns = 1781409600000000000ULL + static_cast<std::uint64_t>(i) * 1000ULL;
+    row.track.ref_z_mm = 0.0;
+    row.track.x0_mm = 5.0 * static_cast<double>(i);
+    row.track.y0_mm = -3.0 * static_cast<double>(i);
+    row.track.kx = 0.1 * static_cast<double>(i + 1U);
+    row.track.ky = -0.05 * static_cast<double>(i + 1U);
+    row.track.theta_deg = 12.5 + 4.0 * static_cast<double>(i);
+    row.track.phi_deg = 30.0 * static_cast<double>(i);
+    row.track.rmse_x_mm = 0.12;
+    row.track.rmse_y_mm = 0.09;
+    row.track.chi2 = 1.4;
+    row.track.ndf = 2U;
+    row.track.n_layers_x = 3U;
+    row.track.n_layers_y = 3U;
+    row.track.quality_flags = 1U;
+    row.file_index = 0U;
+    row.source_file = "f2_cosmic_t0.dat";
+    row.utc_timestamp_ns = row.track.t0_ns;
+    row.timestamp_quality = "SYNCED";
+    base_req.track_rows.push_back(row);
+    base_req.track_charges_fc.push_back(42.5 + static_cast<double>(i));
+  }
+
+  for (const char* always_fmt : {"csv", "arrow", "json", "svg"}) {
+    REQUIRE(IsExportFormatCompiled(always_fmt));
+    DatasetExportRequest req = base_req;
+    req.format = always_fmt;
+    req.output_path = scratch + "/tracks_out." + always_fmt;
+    const auto res = ExportDatasetToFile(req);
+    INFO("format=" << always_fmt << " err=" << res.error);
+    REQUIRE(res.ok);
+    CHECK(res.bytes_written > 0U);
+  }
+
+  // Native CERN ROOT backend (`-DMUON_WITH_ROOT=ON`) vs honest disabled reporting (`OFF`).
+  {
+    DatasetExportRequest rreq = base_req;
+    rreq.format = "root";
+    rreq.output_path = scratch + "/tracks_out.root";
+    const auto rres = ExportDatasetToFile(rreq);
+#if defined(MUON_WITH_ROOT) && MUON_WITH_ROOT
+    REQUIRE(IsExportFormatCompiled("root"));
+    INFO("root err=" << rres.error);
+    REQUIRE(rres.ok);
+    REQUIRE(rres.bytes_written > 0U);
+
+    TFile rf(rreq.output_path.c_str(), "READ");
+    REQUIRE(!rf.IsZombie());
+    REQUIRE(rf.IsOpen());
+    auto* tree = dynamic_cast<TTree*>(rf.Get("tracks"));
+    auto* hz = dynamic_cast<TH1D*>(rf.Get("h_zenith"));
+    auto* hc = dynamic_cast<TH1D*>(rf.Get("h_charge"));
+    auto* hr = dynamic_cast<TH1D*>(rf.Get("h_residual"));
+    auto* prov = dynamic_cast<TNamed*>(rf.Get("muon_provenance_v1"));
+    REQUIRE(tree != nullptr);
+    REQUIRE(hz != nullptr);
+    REQUIRE(hc != nullptr);
+    REQUIRE(hr != nullptr);
+    REQUIRE(prov != nullptr);
+    CHECK(tree->GetEntries() == 4);
+    CHECK(tree->GetListOfBranches()->GetEntries() == 16);
+    CHECK(std::string(prov->GetTitle()) == base_req.provenance_json);
+    rf.Close();
+#else
+    CHECK_FALSE(IsExportFormatCompiled("root"));
+    CHECK_FALSE(rres.ok);
+    CHECK(rres.error.find("-DMUON_WITH_ROOT") != std::string::npos);
+#endif
+  }
+
+  // Native Apache Parquet backend (`-DMUON_WITH_ARROW=ON`) vs honest disabled reporting (`OFF`).
+  {
+    DatasetExportRequest preq = base_req;
+    preq.format = "parquet";
+    preq.output_path = scratch + "/tracks_out.parquet";
+    const auto pres = ExportDatasetToFile(preq);
+#if defined(MUON_WITH_ARROW) && MUON_WITH_ARROW
+    REQUIRE(IsExportFormatCompiled("parquet"));
+    INFO("parquet err=" << pres.error);
+    REQUIRE(pres.ok);
+    REQUIRE(pres.bytes_written > 0U);
+
+    auto infile_res = arrow::io::ReadableFile::Open(preq.output_path);
+    REQUIRE(infile_res.ok());
+    auto reader_res = parquet::arrow::OpenFile(*infile_res, arrow::default_memory_pool());
+    REQUIRE(reader_res.ok());
+    std::shared_ptr<arrow::Table> table;
+    REQUIRE((*reader_res)->ReadTable(&table).ok());
+    REQUIRE(table != nullptr);
+    CHECK(table->num_rows() == 4);
+    CHECK(table->num_columns() == 21);
+    const auto meta = table->schema()->metadata();
+    REQUIRE(meta != nullptr);
+    auto prov_res = meta->Get("muon.provenance.v1");
+    REQUIRE(prov_res.ok());
+    CHECK(*prov_res == base_req.provenance_json);
+    auto frame_res = meta->Get("muon.coordinate_frame");
+    REQUIRE(frame_res.ok());
+    CHECK(*frame_res == "detector");
+#else
+    CHECK_FALSE(IsExportFormatCompiled("parquet"));
+    CHECK_FALSE(pres.ok);
+    CHECK(pres.error.find("-DMUON_WITH_ARROW") != std::string::npos);
+#endif
+  }
 
   std::error_code ec;
   fs::remove_all(scratch, ec);
