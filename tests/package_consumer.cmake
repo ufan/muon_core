@@ -144,6 +144,7 @@ file(WRITE "${area}/consumer/main.cc" [=[
 #include "muon/conditions/v3/store.hh"
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/column_schema.hh"
+#include "muon/observables/observables.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/pipeline/stage_registry.hh"
 #include "muon/preprocess/preprocess_stages.hh"
@@ -162,6 +163,11 @@ int main(int argc, char** argv) {
   namespace v3 = muon::conditions::v3;
   muon::edm::RegisterBuiltinEdmColumns();
   v3::RegisterBuiltinConditionTypes();
+  muon::observables::RegisterBuiltinObservables();
+  if (!muon::observables::ObservableRegistry::Instance().Has("observables.directional_flux")) {
+    std::cerr << "Missing observables.directional_flux\n";
+    return 1;
+  }
   muon::preprocess::RegisterPreprocessStages();
   muon::recon::RegisterReconStages();
 
@@ -277,7 +283,7 @@ cmake_minimum_required(VERSION 3.20)
 project(rnd_fusion_consumer LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-find_package(MuonCore REQUIRED COMPONENTS Component Edm Conditions Pipeline Preprocess Recon Io Core)
+find_package(MuonCore REQUIRED COMPONENTS Component Edm Conditions Pipeline Preprocess Recon Observables Io Core)
 if(NOT TARGET TBB::tbb)
   message(FATAL_ERROR "WS-004: TBB::tbb target missing after find_package(MuonCore)")
 endif()
@@ -302,6 +308,14 @@ add_test(NAME run COMMAND rnd_fusion_consumer "$<TARGET_FILE:mock_tpc_plugin>")
 set(_extra_prefix "${area}/relocated")
 if(DEFINED MUON_CONTRACTS_ROOT AND NOT "${MUON_CONTRACTS_ROOT}" STREQUAL "")
   list(APPEND _extra_prefix "${MUON_CONTRACTS_ROOT}")
+endif()
+if(DEFINED EXTRA_PREFIX_PATHS_PIPE AND NOT "${EXTRA_PREFIX_PATHS_PIPE}" STREQUAL "")
+  string(REPLACE "|" ";" _extra_pfx_list "${EXTRA_PREFIX_PATHS_PIPE}")
+  foreach(_ep IN LISTS _extra_pfx_list)
+    if(NOT "${_ep}" STREQUAL "")
+      list(APPEND _extra_prefix "${_ep}")
+    endif()
+  endforeach()
 endif()
 if(NOT MUON_CONTRACTS_DIR_HINT AND UPSTREAM_CONTRACTS_BINARY_DIR AND EXISTS "${UPSTREAM_CONTRACTS_BINARY_DIR}")
   if(DEFINED TEST_CONFIG AND NOT "${TEST_CONFIG}" STREQUAL "")

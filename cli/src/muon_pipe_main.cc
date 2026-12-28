@@ -43,6 +43,7 @@
 #include "muon/edm/planar_edm.hh"
 #include "muon/io/data_sinks.hh"
 #include "muon/io/data_sources.hh"
+#include "muon/io/dataset_export.hh"
 #include "muon/io/edm_io.hh"
 #include "muon/io/mcap_io.hh"
 #include "muon/io/raw_stream_framer.hh"
@@ -1293,17 +1294,6 @@ class MemoryTrackExportCollector final : public muon::pipeline::IDataSink {
   muon::edm::SlotId tr_slot_{muon::edm::kInvalidSlotId};
 };
 
-std::string CsvEscape(std::string_view sv) {
-  if (sv.find_first_of(",\"\r\n") == std::string_view::npos) return std::string(sv);
-  std::string out = "\"";
-  for (char c : sv) {
-    if (c == '"') out.push_back('"');
-    out.push_back(c);
-  }
-  out.push_back('"');
-  return out;
-}
-
 std::uint64_t GetFileMtimeUtcNs(const std::string& path) noexcept {
   struct stat st {};
   if (::stat(path.c_str(), &st) != 0 || st.st_mtim.tv_sec < 0) return 0U;
@@ -1425,11 +1415,28 @@ int HandleExport(const std::string& input_path,
 
   std::string fmt = format_arg;
   if (fmt.empty() || fmt == "auto") {
-    const std::string ext = std::filesystem::path(output_path).extension().string();
-    fmt = (ext == ".csv") ? "csv" : "arrow";
+    std::string ext = std::filesystem::path(output_path).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".csv") fmt = "csv";
+    else if (ext == ".json") fmt = "json";
+    else if (ext == ".svg") fmt = "svg";
+    else if (ext == ".parquet") fmt = "parquet";
+    else if (ext == ".root") fmt = "root";
+    else fmt = "arrow";
   }
-  if (fmt != "arrow" && fmt != "csv") {
-    std::cerr << "export error: unsupported format '" << fmt << "' (expected arrow|csv)\n";
+  if (fmt != "arrow" && fmt != "csv" && fmt != "json" && fmt != "svg" && fmt != "parquet" &&
+      fmt != "root") {
+    std::cerr << "export error: unsupported format '" << fmt
+              << "' (expected arrow|csv|json|svg|parquet|root)\n";
+    return 1;
+  }
+  if (!muon::io::IsExportFormatCompiled(fmt)) {
+    muon::io::DatasetExportRequest probe{};
+    probe.format = fmt;
+    probe.output_path = output_path;
+    const auto probe_res = muon::io::ExportDatasetToFile(probe);
+    std::cerr << "export error: " << probe_res.error << "\n";
     return 1;
   }
 
@@ -1970,33 +1977,20 @@ int HandleExport(const std::string& input_path,
     std::filesystem::create_directories(parent, ec);
   }
 
-  if (fmt == "csv") {
-    std::ofstream ofs(output_path, std::ios::out | std::ios::trunc);
-    if (!ofs.is_open()) {
-      std::cerr << "export error: failed to open '" << output_path << "'\n";
-      return 1;
-    }
-    ofs << "event_key,trigger_id,timestamp_ns,ref_z_mm,x0_mm,y0_mm,kx,ky,theta_deg,phi_deg,"
-           "rmse_mm,chi2,ndf,n_planes,quality_flags,file_index,source_file,utc_timestamp_ns,"
-           "timestamp_quality,frame_id,exposure_epoch_idx\n";
-    for (const auto& r : rows) {
-      const auto& t = r.track;
-      ofs << t.event_key << ',' << t.trigger_id << ',' << t.t0_ns << ',' << t.ref_z_mm << ','
-          << t.x0_mm << ',' << t.y0_mm << ',' << t.kx << ',' << t.ky << ',' << t.theta_deg << ','
-          << t.phi_deg << ',' << std::hypot(t.rmse_x_mm, t.rmse_y_mm) << ',' << t.chi2 << ','
-          << t.ndf << ',' << (t.n_layers_x + t.n_layers_y) << ','
-          << static_cast<unsigned>(t.quality_flags) << ',' << r.file_index << ','
-          << CsvEscape(r.source_file) << ',' << r.utc_timestamp_ns << ','
-          << r.timestamp_quality << ',' << static_cast<unsigned>(t.frame_id) << ','
-          << t.exposure_epoch_idx << '\n';
-    }
-  } else {
-    if (!muon::io::WriteTracksArrowIpcFile(
-            output_path, rows, coordinate_frame, pose_source, resolved_mount_rot,
-            provenance_json, err)) {
-      std::cerr << "export error: " << err << "\n";
-      return 1;
-    }
+  muon::io::DatasetExportRequest exp_req{};
+  exp_req.format = fmt;
+  exp_req.output_path = output_path;
+  exp_req.run_id = std::filesystem::path(output_path).stem().string();
+  exp_req.source_label = input_path;
+  exp_req.coordinate_frame = coordinate_frame;
+  exp_req.pose_source = pose_source;
+  exp_req.mount_rotation_deg = resolved_mount_rot;
+  exp_req.provenance_json = provenance_json;
+  exp_req.track_rows = rows;
+  const auto exp_res = muon::io::ExportDatasetToFile(exp_req);
+  if (!exp_res.ok) {
+    std::cerr << "export error: " << exp_res.error << "\n";
+    return 1;
   }
 
   std::error_code ec;
@@ -2380,14 +2374,17 @@ int main(int argc, char** argv) {
   align_cond.AttachTo(cmd_align);
 
   // 7. export
-  auto* cmd_export = app.add_subcommand("export", "Export reconstructed tracks to Arrow IPC (.arrow) or CSV");
+  auto* cmd_export = app.add_subcommand(
+      "export",
+      "Export reconstructed tracks & observables (arrow|csv|json|svg; optional parquet|root)");
   std::string export_input, export_config, export_output, export_fmt = "auto",
                                                           export_working_point = "all";
   UniformCondCliFlags export_cond{};
   cmd_export->add_option("-i,--input", export_input, "Input .mcap/.dat/.edm or dir")->required();
   cmd_export->add_option("-c,--config", export_config, "Pipeline TOML recipe");
-  cmd_export->add_option("-o,--output", export_output, "Output .arrow or .csv path")->required();
-  cmd_export->add_option("--format", export_fmt, "Output format (auto|arrow|csv)");
+  cmd_export->add_option("-o,--output", export_output, "Output dataset file path")->required();
+  cmd_export->add_option("--format", export_fmt,
+                         "Output format (auto|arrow|csv|json|svg|parquet|root)");
   cmd_export->add_option("--working-point", export_working_point,
                          "Working-point filter (all|tight|mva|mva_guarded)")
       ->check(CLI::IsMember({"all", "tight", "mva", "mva_guarded"}));

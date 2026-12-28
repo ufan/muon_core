@@ -11,6 +11,17 @@
       }
     },
     {
+      "name": "workstation-full",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build/workstation-full",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "MUON_WITH_ROOT": "ON",
+        "MUON_WITH_ARROW": "ON",
+        "CMAKE_PREFIX_PATH": "$env{HOME}/software/root/latest;$env{HOME}/software/arrow/latest;$env{CMAKE_PREFIX_PATH}"
+      }
+    },
+    {
       "name": "release",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/release",
@@ -74,6 +85,10 @@
       "configurePreset": "dev"
     },
     {
+      "name": "workstation-full",
+      "configurePreset": "workstation-full"
+    },
+    {
       "name": "release",
       "configurePreset": "release"
     },
@@ -98,6 +113,12 @@
     {
       "name": "dev",
       "configurePreset": "dev",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error", "jobs": 8 }
+    },
+    {
+      "name": "workstation-full",
+      "configurePreset": "workstation-full",
       "output": { "outputOnFailure": true },
       "execution": { "noTestsAction": "error", "jobs": 8 }
     },

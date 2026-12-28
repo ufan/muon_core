@@ -2042,7 +2042,7 @@ bool CompiledPipeline::Run(std::string& error_out) {
               lease->set_batch_id(bid);
               lease->set_seq_no(seq);
               lease->set_event_key(ekey);
-              if (!impl_->conditions.run_id.empty()) {
+              if (lease->run_id().empty() && !impl_->conditions.run_id.empty()) {
                 lease->set_run_id(impl_->conditions.run_id);
               }
               if (HasConfiguredConditionsSource(impl_->conditions.binding) ||
@@ -2425,7 +2425,10 @@ bool CompiledPipeline::Run(std::string& error_out) {
                   if (ts_window_ns <= 0 || aux_lease->timestamp_ns() == 0U) {
                     aux_lease->set_timestamp_ns(f0->timestamp_ns());
                   }
-                  aux_lease->set_run_id(impl_->conditions.run_id);
+                  if (aux_lease->run_id().empty()) {
+                    aux_lease->set_run_id(!f0->run_id().empty() ? f0->run_id()
+                                                                : impl_->conditions.run_id);
+                  }
                   if (HasConfiguredConditionsSource(impl_->conditions.binding) ||
                       impl_->conditions.binding.spec.defaults.missing_policy ==
                           muon::conditions::v3::MissingPolicy::kAllowSyntheticDefaults) {

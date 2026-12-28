@@ -107,12 +107,12 @@ bool ReadAttachmentByName(mcap::McapReader& reader,
 }  // namespace
 
 struct McapChunkSource::Impl {
-  struct QueuedMsg {
-    std::vector<std::byte> bytes;
-    std::uint64_t log_time_ns{0};
-    bool is_status{false};
-  };
-  std::deque<QueuedMsg> messages{};
+  std::unique_ptr<mcap::McapReader> reader{};
+  std::optional<mcap::LinearMessageView> view{};
+  std::optional<mcap::LinearMessageView::Iterator> it{};
+  std::optional<mcap::LinearMessageView::Iterator> end_it{};
+  std::unordered_set<std::string> raw_topics{};
+  bool filter_by_topic{false};
   std::uint64_t seq{0};
   std::uint64_t offset{0};
   RawSourceMetadata meta{};
@@ -129,13 +129,14 @@ McapChunkSource::~McapChunkSource() { Close(); }
 
 bool McapChunkSource::Open() {
   Close();
-  mcap::McapReader reader;
-  const auto st = reader.open(mcap_path_);
+  impl_->reader = std::make_unique<mcap::McapReader>();
+  const auto st = impl_->reader->open(mcap_path_);
   if (!st.ok()) {
     impl_->last_error = "Failed to open MCAP '" + mcap_path_ + "': " + st.message;
+    impl_->reader.reset();
     return false;
   }
-  (void)reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
+  (void)impl_->reader->readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
 
   impl_->meta = RawSourceMetadata{};
   impl_->meta.mode = "mcap";
@@ -144,12 +145,13 @@ bool McapChunkSource::Open() {
   impl_->meta.run_id = run_id_override_;
 
   if (impl_->meta.run_id.empty()) {
-    const auto md_range = reader.metadataIndexes().equal_range("muon.run_provenance");
+    const auto md_range = impl_->reader->metadataIndexes().equal_range("muon.run_provenance");
     for (auto it = md_range.first; it != md_range.second; ++it) {
       mcap::Record rec;
       mcap::Metadata md;
-      if (reader.dataSource() != nullptr &&
-          mcap::McapReader::ReadRecord(*reader.dataSource(), it->second.offset, &rec).ok() &&
+      if (impl_->reader->dataSource() != nullptr &&
+          mcap::McapReader::ReadRecord(*impl_->reader->dataSource(), it->second.offset, &rec)
+              .ok() &&
           mcap::McapReader::ParseMetadata(rec, &md).ok()) {
         auto r_it = md.metadata.find("run_id");
         if (r_it != md.metadata.end()) {
@@ -160,25 +162,39 @@ bool McapChunkSource::Open() {
     }
   }
 
-  impl_->messages.clear();
-  std::string prob_err;
-  auto view = reader.readMessages([&](const mcap::Status& s) {
-    if (!s.ok()) prob_err = s.message;
-  });
-  for (const auto& msg_view : view) {
-    const auto& ch = *msg_view.channel;
-    const std::string_view sch_name =
-        msg_view.schema ? std::string_view(msg_view.schema->name) : std::string_view{};
-    if (IsRawFramesTopic(ch.topic, sch_name) || IsControlStatusTopic(ch.topic)) {
-      Impl::QueuedMsg qm;
-      qm.bytes.assign(msg_view.message.data,
-                      msg_view.message.data + msg_view.message.dataSize);
-      qm.log_time_ns = msg_view.message.logTime;
-      qm.is_status = IsControlStatusTopic(ch.topic);
-      impl_->messages.push_back(std::move(qm));
+  impl_->raw_topics.clear();
+  for (const auto& [cid, ch_ptr] : impl_->reader->channels()) {
+    (void)cid;
+    if (!ch_ptr) continue;
+    std::string_view sch_name{};
+    if (ch_ptr->schemaId != 0U) {
+      const auto sch_ptr = impl_->reader->schema(ch_ptr->schemaId);
+      if (sch_ptr) sch_name = sch_ptr->name;
+    }
+    if (IsRawFramesTopic(ch_ptr->topic, sch_name)) {
+      impl_->raw_topics.insert(ch_ptr->topic);
     }
   }
-  reader.close();
+
+  mcap::ReadMessageOptions opts{};
+  opts.readOrder = mcap::ReadMessageOptions::ReadOrder::FileOrder;
+  impl_->filter_by_topic = !impl_->reader->channels().empty();
+  if (impl_->filter_by_topic) {
+    const auto allowed = impl_->raw_topics;
+    opts.topicFilter = [allowed](std::string_view topic) {
+      return allowed.find(std::string(topic)) != allowed.end();
+    };
+  }
+
+  impl_->view.emplace(impl_->reader->readMessages(
+      [this](const mcap::Status& s) {
+        if (!s.ok() && impl_->last_error.empty()) {
+          impl_->last_error = s.message;
+        }
+      },
+      opts));
+  impl_->it.emplace(impl_->view->begin());
+  impl_->end_it.emplace(impl_->view->end());
   impl_->seq = 0U;
   impl_->offset = 0U;
   impl_->open = true;
@@ -187,36 +203,51 @@ bool McapChunkSource::Open() {
 
 void McapChunkSource::Close() noexcept {
   if (impl_) {
-    impl_->messages.clear();
+    impl_->it.reset();
+    impl_->end_it.reset();
+    impl_->view.reset();
+    if (impl_->reader) {
+      impl_->reader->close();
+      impl_->reader.reset();
+    }
+    impl_->raw_topics.clear();
     impl_->open = false;
   }
 }
 
 RawReadStatus McapChunkSource::Read(RawStreamChunk& chunk_out, int /*timeout_ms*/) {
-  if (!impl_->open) {
+  if (!impl_->open || !impl_->view.has_value() || !impl_->it.has_value() ||
+      !impl_->end_it.has_value()) {
     impl_->last_error = "McapChunkSource not open";
     return RawReadStatus::kError;
   }
-  while (!impl_->messages.empty() && impl_->messages.front().is_status) {
-    impl_->messages.pop_front();
+  while (*impl_->it != *impl_->end_it) {
+    const auto& msg_view = **impl_->it;
+    const auto& ch = *msg_view.channel;
+    const std::string_view sch_name =
+        msg_view.schema ? std::string_view(msg_view.schema->name) : std::string_view{};
+    if (!IsRawFramesTopic(ch.topic, sch_name) || IsControlStatusTopic(ch.topic)) {
+      ++(*impl_->it);
+      continue;
+    }
+    chunk_out = RawStreamChunk{};
+    chunk_out.bytes.assign(msg_view.message.data,
+                           msg_view.message.data + msg_view.message.dataSize);
+    const std::uint64_t log_time_ns = msg_view.message.logTime;
+    ++(*impl_->it);
+
+    chunk_out.sequence_no = impl_->seq++;
+    chunk_out.stream_offset_bytes = impl_->offset;
+    impl_->offset += chunk_out.bytes.size();
+    chunk_out.observed_mono_ns = log_time_ns;
+    chunk_out.recorded_mono_ns = log_time_ns;
+    chunk_out.clock_policy = RawClockPolicy::kReplayRecordedTime;
+    chunk_out.flags = (chunk_out.sequence_no == 0U) ? kRawChunkFlagRunStart : 0U;
+    chunk_out.run_id = impl_->meta.run_id;
+    chunk_out.source_id = mcap_path_;
+    return RawReadStatus::kOk;
   }
-  if (impl_->messages.empty()) {
-    return RawReadStatus::kEndOfStream;
-  }
-  auto qm = std::move(impl_->messages.front());
-  impl_->messages.pop_front();
-  chunk_out = RawStreamChunk{};
-  chunk_out.bytes = std::move(qm.bytes);
-  chunk_out.sequence_no = impl_->seq++;
-  chunk_out.stream_offset_bytes = impl_->offset;
-  impl_->offset += chunk_out.bytes.size();
-  chunk_out.observed_mono_ns = qm.log_time_ns;
-  chunk_out.recorded_mono_ns = qm.log_time_ns;
-  chunk_out.clock_policy = RawClockPolicy::kReplayRecordedTime;
-  chunk_out.flags = (chunk_out.sequence_no == 0U) ? kRawChunkFlagRunStart : 0U;
-  chunk_out.run_id = impl_->meta.run_id;
-  chunk_out.source_id = mcap_path_;
-  return RawReadStatus::kOk;
+  return RawReadStatus::kEndOfStream;
 }
 
 RawSourceMetadata McapChunkSource::metadata() const {
@@ -229,7 +260,16 @@ std::string McapChunkSource::last_error() const {
 
 struct McapFileSource::Impl {
   SlotId slot{kInvalidSlotId};
-  std::deque<FramedRawChunk> batches{};
+  std::unique_ptr<mcap::McapReader> reader{};
+  std::optional<mcap::LinearMessageView> view{};
+  std::optional<mcap::LinearMessageView::Iterator> it{};
+  std::optional<mcap::LinearMessageView::Iterator> end_it{};
+  std::unique_ptr<IRawStreamFramer> framer{};
+  std::vector<McapClockAnchor> clock_anchors{};
+  std::uint64_t base_utc{0U};
+  bool framer_flushed{false};
+  std::string stream_error{};
+  std::deque<FramedRawChunk> ready_batches{};
   std::uint64_t batches_emitted{0};
   bool open{false};
   mutable bool meta_loaded{false};
@@ -246,11 +286,11 @@ struct McapFileSource::Impl {
     if (ExtractMcapConditionsBundleZstd(path, bundle, ignore_err) && !bundle.empty()) {
       cond_bundle_zstd = std::move(bundle);
     }
-    mcap::McapReader reader;
-    if (reader.open(path).ok()) {
-      (void)reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
-      (void)ReadAttachmentByName(reader, kMcapProvenanceAttachmentName, provenance_json);
-      reader.close();
+    mcap::McapReader meta_reader;
+    if (meta_reader.open(path).ok()) {
+      (void)meta_reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
+      (void)ReadAttachmentByName(meta_reader, kMcapProvenanceAttachmentName, provenance_json);
+      meta_reader.close();
     }
   }
 };
@@ -282,37 +322,67 @@ bool McapFileSource::Open(const BatchSchema& schema, std::string& error_out) {
     return false;
   }
 
-  mcap::McapReader reader;
-  const auto st = reader.open(mcap_path_);
+  impl_->reader = std::make_unique<mcap::McapReader>();
+  const auto st = impl_->reader->open(mcap_path_);
   if (!st.ok()) {
     error_out = "McapFileSource: failed to open '" + mcap_path_ + "': " + st.message;
+    impl_->reader.reset();
     return false;
   }
-  (void)reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
+  (void)impl_->reader->readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
 
-  auto framer = RawStreamFramerRegistry::Instance().Create("fx3_raw");
-  if (!framer) {
+  impl_->framer = RawStreamFramerRegistry::Instance().Create("fx3_raw");
+  if (!impl_->framer) {
     error_out = "McapFileSource: missing 'fx3_raw' stream framer";
+    Close();
     return false;
   }
-  std::uint64_t base_utc = ParseRunStartUtcNsFromPath(mcap_path_);
-  framer->Reset();
-  framer->SetMaxFramesPerBatch(frames_per_batch_);
-  framer->SetBaseTimestampUtcNs(base_utc);
+  impl_->base_utc = ParseRunStartUtcNsFromPath(mcap_path_);
+  impl_->framer->Reset();
+  impl_->framer->SetMaxFramesPerBatch(frames_per_batch_);
+  impl_->framer->SetBaseTimestampUtcNs(impl_->base_utc);
 
-  std::vector<McapClockAnchor> clock_anchors;
-  struct PendingRawMsg {
-    std::uint64_t log_time_ns{0};
-    std::vector<std::byte> bytes{};
-  };
-  std::vector<PendingRawMsg> raw_msgs;
+  // Discover clock-correlation vs raw-frame topics from MCAP channel table.
+  std::unordered_set<std::string> clock_topics;
+  std::unordered_set<std::string> raw_topics;
+  const bool has_channel_summary = !impl_->reader->channels().empty();
+  for (const auto& [cid, ch_ptr] : impl_->reader->channels()) {
+    (void)cid;
+    if (!ch_ptr) continue;
+    std::string_view sch_name{};
+    if (ch_ptr->schemaId != 0U) {
+      const auto sch_ptr = impl_->reader->schema(ch_ptr->schemaId);
+      if (sch_ptr) sch_name = sch_ptr->name;
+    }
+    if (IsClockCorrTopic(ch_ptr->topic, sch_name)) {
+      clock_topics.insert(ch_ptr->topic);
+    }
+    if (IsRawFramesTopic(ch_ptr->topic, sch_name)) {
+      raw_topics.insert(ch_ptr->topic);
+    }
+  }
 
-  auto view = reader.readMessages([](const mcap::Status&) {});
-  for (const auto& msg_view : view) {
-    const auto& ch = *msg_view.channel;
-    const std::string_view sch_name =
-        msg_view.schema ? std::string_view(msg_view.schema->name) : std::string_view{};
-    if (IsClockCorrTopic(ch.topic, sch_name)) {
+  // Lightweight pre-pass strictly over `/daq/clock_corr` anchors (skipping raw-frame chunks
+  // whenever channel/chunk summary indexes exist; 0 chunks read if no clock_corr channel exists).
+  impl_->clock_anchors.clear();
+  if (!has_channel_summary || !clock_topics.empty()) {
+    mcap::ReadMessageOptions clock_opts{};
+    clock_opts.readOrder = mcap::ReadMessageOptions::ReadOrder::FileOrder;
+    if (has_channel_summary) {
+      clock_opts.topicFilter = [clock_topics](std::string_view topic) {
+        return clock_topics.find(std::string(topic)) != clock_topics.end();
+      };
+    } else {
+      clock_opts.topicFilter = [](std::string_view topic) {
+        return IsClockCorrTopic(topic, {});
+      };
+    }
+    auto clock_view = impl_->reader->readMessages([](const mcap::Status&) {}, clock_opts);
+    for (const auto& msg_view : clock_view) {
+      const auto& ch = *msg_view.channel;
+      const std::string_view sch_name =
+          msg_view.schema ? std::string_view(msg_view.schema->name) : std::string_view{};
+      if (!IsClockCorrTopic(ch.topic, sch_name)) continue;
       try {
         const std::string payload(reinterpret_cast<const char*>(msg_view.message.data),
                                   msg_view.message.dataSize);
@@ -331,71 +401,46 @@ bool McapFileSource::Open(const BatchSchema& schema, std::string& error_out) {
           } else {
             a.dev_ns = static_cast<std::int64_t>(msg_view.message.logTime);
           }
-          clock_anchors.push_back(a);
+          impl_->clock_anchors.push_back(a);
         } else if (j.contains("offset_ns")) {
           a.offset_ns = j["offset_ns"].get<std::int64_t>();
           a.dev_ns = static_cast<std::int64_t>(msg_view.message.logTime);
-          clock_anchors.push_back(a);
+          impl_->clock_anchors.push_back(a);
         }
       } catch (...) {
       }
-      continue;
-    }
-    if (IsRawFramesTopic(ch.topic, sch_name)) {
-      PendingRawMsg pm;
-      pm.log_time_ns = msg_view.message.logTime;
-      pm.bytes.assign(msg_view.message.data,
-                      msg_view.message.data + msg_view.message.dataSize);
-      raw_msgs.push_back(std::move(pm));
     }
   }
-  reader.close();
 
-  if (!clock_anchors.empty()) {
-    std::sort(clock_anchors.begin(), clock_anchors.end(),
+  if (!impl_->clock_anchors.empty()) {
+    std::sort(impl_->clock_anchors.begin(), impl_->clock_anchors.end(),
               [](const McapClockAnchor& a, const McapClockAnchor& b) noexcept {
                 return a.dev_ns < b.dev_ns;
               });
-    // When explicit clock anchors exist, map device/mono timestamps cleanly using anchors.
-    base_utc = 0U;
-    framer->SetBaseTimestampUtcNs(0U);
+    impl_->base_utc = 0U;
+    impl_->framer->SetBaseTimestampUtcNs(0U);
   }
 
-  for (const auto& pm : raw_msgs) {
-    if (clock_anchors.empty() && base_utc == 0U && pm.log_time_ns > 1000000000000000000ULL) {
-      base_utc = pm.log_time_ns;
-      framer->SetBaseTimestampUtcNs(base_utc);
-    }
-    const std::uint64_t obs_ts =
-        clock_anchors.empty() ? pm.log_time_ns : ApplyClockAnchors(pm.log_time_ns, clock_anchors);
-    std::vector<FramedRawChunk> chunks;
-    framer->IngestBytes(pm.bytes.data(), pm.bytes.size(), obs_ts, chunks);
-    for (auto& ck : chunks) {
-      if (!ck.is_control_status) {
-        if (!clock_anchors.empty()) {
-          ck.timestamp_ns = (ck.host_mono_ns > 0U)
-                                ? ck.host_mono_ns
-                                : ApplyClockAnchors(ck.timestamp_ns, clock_anchors);
-        }
-        impl_->batches.push_back(std::move(ck));
-      }
-    }
+  // Open lazy raw-frame iterator: `Open()` retains ZERO raw-frame payloads in RAM!
+  mcap::ReadMessageOptions raw_opts{};
+  raw_opts.readOrder = mcap::ReadMessageOptions::ReadOrder::FileOrder;
+  if (has_channel_summary) {
+    raw_opts.topicFilter = [raw_topics](std::string_view topic) {
+      return raw_topics.find(std::string(topic)) != raw_topics.end();
+    };
   }
-  {
-    std::vector<FramedRawChunk> tail;
-    framer->Finish(tail);
-    for (auto& ck : tail) {
-      if (!ck.is_control_status) {
-        if (!clock_anchors.empty()) {
-          ck.timestamp_ns = (ck.host_mono_ns > 0U)
-                                ? ck.host_mono_ns
-                                : ApplyClockAnchors(ck.timestamp_ns, clock_anchors);
+  impl_->stream_error.clear();
+  impl_->view.emplace(impl_->reader->readMessages(
+      [this](const mcap::Status& s) {
+        if (!s.ok() && impl_->stream_error.empty()) {
+          impl_->stream_error = s.message;
         }
-        impl_->batches.push_back(std::move(ck));
-      }
-    }
-  }
-
+      },
+      raw_opts));
+  impl_->it.emplace(impl_->view->begin());
+  impl_->end_it.emplace(impl_->view->end());
+  impl_->framer_flushed = false;
+  impl_->ready_batches.clear();
   impl_->batches_emitted = 0U;
   impl_->open = true;
   return true;
@@ -407,17 +452,65 @@ bool McapFileSource::NextBatch(BatchFrame& frame_out,
                                std::uint64_t& event_key_out,
                                bool& eof_out,
                                std::string& error_out) {
-  if (!impl_->open) {
+  if (!impl_->open || !impl_->view.has_value() || !impl_->it.has_value() ||
+      !impl_->end_it.has_value() || !impl_->framer) {
     error_out = "McapFileSource::NextBatch called while closed";
     return false;
   }
-  if (impl_->batches.empty()) {
+
+  auto push_framed = [this](std::vector<FramedRawChunk>& chunks) {
+    for (auto& ck : chunks) {
+      if (!ck.is_control_status) {
+        if (!impl_->clock_anchors.empty()) {
+          ck.timestamp_ns = (ck.host_mono_ns > 0U)
+                                ? ck.host_mono_ns
+                                : ApplyClockAnchors(ck.timestamp_ns, impl_->clock_anchors);
+        }
+        impl_->ready_batches.push_back(std::move(ck));
+      }
+    }
+  };
+
+  while (impl_->ready_batches.empty()) {
+    if (*impl_->it != *impl_->end_it) {
+      const auto& msg_view = **impl_->it;
+      const auto& ch = *msg_view.channel;
+      const std::string_view sch_name =
+          msg_view.schema ? std::string_view(msg_view.schema->name) : std::string_view{};
+      if (!IsRawFramesTopic(ch.topic, sch_name)) {
+        ++(*impl_->it);
+        continue;
+      }
+      const std::uint64_t log_time_ns = msg_view.message.logTime;
+      if (impl_->clock_anchors.empty() && impl_->base_utc == 0U &&
+          log_time_ns > 1000000000000000000ULL) {
+        impl_->base_utc = log_time_ns;
+        impl_->framer->SetBaseTimestampUtcNs(impl_->base_utc);
+      }
+      const std::uint64_t obs_ts = impl_->clock_anchors.empty()
+                                       ? log_time_ns
+                                       : ApplyClockAnchors(log_time_ns, impl_->clock_anchors);
+      std::vector<FramedRawChunk> chunks;
+      impl_->framer->IngestBytes(msg_view.message.data, msg_view.message.dataSize, obs_ts, chunks);
+      ++(*impl_->it);
+      push_framed(chunks);
+    } else if (!impl_->framer_flushed) {
+      impl_->framer_flushed = true;
+      std::vector<FramedRawChunk> tail;
+      impl_->framer->Finish(tail);
+      push_framed(tail);
+    } else {
+      break;
+    }
+  }
+
+  if (impl_->ready_batches.empty()) {
     eof_out = true;
     return true;
   }
 
-  auto batch = std::move(impl_->batches.front());
-  impl_->batches.pop_front();
+  auto batch = std::move(impl_->ready_batches.front());
+  impl_->ready_batches.pop_front();
 
   auto& raw_col = frame_out.MutableColumn<RawBytesSlice>(impl_->slot);
   raw_col.clear_keep_capacity();
@@ -448,13 +541,26 @@ bool McapFileSource::NextBatch(BatchFrame& frame_out,
 
 void McapFileSource::Close() noexcept {
   if (impl_) {
-    impl_->batches.clear();
+    impl_->ready_batches.clear();
+    impl_->it.reset();
+    impl_->end_it.reset();
+    impl_->view.reset();
+    if (impl_->reader) {
+      impl_->reader->close();
+      impl_->reader.reset();
+    }
+    impl_->framer.reset();
+    impl_->clock_anchors.clear();
     impl_->open = false;
   }
 }
 
 std::uint64_t McapFileSource::TotalBatchesRead() const noexcept {
   return impl_ ? impl_->batches_emitted : 0U;
+}
+
+std::size_t McapFileSource::BufferedBatchesCount() const noexcept {
+  return impl_ ? impl_->ready_batches.size() : 0U;
 }
 
 std::optional<std::string> McapFileSource::EmbeddedConditionsBundleZstd() const {

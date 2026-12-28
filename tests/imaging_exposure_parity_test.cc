@@ -26,6 +26,7 @@
 #include "muon/edm/column_schema.hh"
 #include "muon/edm/planar_edm.hh"
 #include "muon/monitoring/monitoring_stages.hh"
+#include "muon/observables/observables.hh"
 #include "muon/pipeline/data_endpoint.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/pipeline/stage_registry.hh"
@@ -354,6 +355,11 @@ TEST_CASE("V3 Imaging Exposure Parity: R(kx, ky) = 1.000 +/- 1e-3 across mid-run
           tr.t0_ns = static_cast<std::uint64_t>(ts);
           tr.kx = bins[bi].kx;
           tr.ky = bins[bi].ky;
+          const double inv_norm =
+              1.0 / std::sqrt(1.0 + tr.kx * tr.kx + tr.ky * tr.ky);
+          tr.dir_x = static_cast<float>(tr.kx * inv_norm);
+          tr.dir_y = static_cast<float>(tr.ky * inv_norm);
+          tr.dir_z = static_cast<float>(inv_norm);
           tr.n_layers_x = 3;
           tr.n_layers_y = 3;
           tr.ndf = 2;
@@ -433,6 +439,30 @@ TEST_CASE("V3 Imaging Exposure Parity: R(kx, ky) = 1.000 +/- 1e-3 across mid-run
     INFO("bin " << bi << " normalized R(kx, ky)=" << ratio);
     REQUIRE(ratio == Catch::Approx(1.0).margin(1e-3));
   }
+
+  // Also verify via Muon::Observables (`ComputeDirectionalFluxArtifact` empirical ratio)!
+  muon::observables::DirectionalFluxGridConfig gcfg{};
+  gcfg.bins_kx = 8U;
+  gcfg.bins_ky = 8U;
+  gcfg.kx_min = -0.4;
+  gcfg.kx_max = 0.4;
+  gcfg.ky_min = -0.4;
+  gcfg.ky_max = 0.4;
+  muon::observables::ObservableArtifact open_art, target_art;
+  REQUIRE(muon::observables::ComputeDirectionalFluxArtifact(
+      tracks_open, epochs_open, gcfg, nullptr, open_art, err));
+  REQUIRE(muon::observables::ComputeDirectionalFluxArtifact(
+      tracks_target, epochs_target, gcfg, &open_art, target_art, err));
+  const auto& obs_counts = target_art.series.at("counts");
+  const auto& obs_ratios = target_art.series.at("transmission_ratio");
+  std::size_t populated_bins = 0U;
+  for (std::size_t idx = 0; idx < obs_counts.size(); ++idx) {
+    if (obs_counts[idx] > 0.0) {
+      ++populated_bins;
+      REQUIRE(obs_ratios[idx] == Catch::Approx(1.0).margin(2e-2));
+    }
+  }
+  REQUIRE(populated_bins == 4U);
 
   std::error_code ec;
   fs::remove_all(scratch, ec);
