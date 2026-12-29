@@ -34,6 +34,31 @@ class McapChunkSource final : public muon::preprocess::IRawChunkSource {
   std::unique_ptr<Impl> impl_;
 };
 
+// Sequential multi-segment IRawChunkSource streaming an ordered list of `.mcap` and/or `.dat`
+// captures into PreprocessRunner (`muon-pipe calibrate`) with clean `kRawChunkFlagRunStart`
+// demuxer stream-boundary resets between segments (TD-QUAL-19).
+class MultiSegmentChunkSource final : public muon::preprocess::IRawChunkSource {
+ public:
+  MultiSegmentChunkSource(std::vector<std::string> segment_paths,
+                          std::string run_id_override = {},
+                          std::size_t dat_chunk_bytes = 262144U);
+  ~MultiSegmentChunkSource() override;
+
+  [[nodiscard]] bool Open() override;
+  void Close() noexcept override;
+  [[nodiscard]] muon::preprocess::RawReadStatus Read(muon::preprocess::RawStreamChunk& chunk_out,
+                                                     int timeout_ms) override;
+  [[nodiscard]] muon::preprocess::RawSourceMetadata metadata() const override;
+  [[nodiscard]] std::string last_error() const override;
+
+ private:
+  struct Impl;
+  std::vector<std::string> segment_paths_;
+  std::string run_id_override_;
+  std::size_t dat_chunk_bytes_;
+  std::unique_ptr<Impl> impl_;
+};
+
 // Pipeline IDataSource reading raw FX3 frames from an MCAP file into ReadoutDepot ("raw.bytes").
 class McapFileSource final : public muon::pipeline::IDataSource {
  public:
@@ -61,6 +86,7 @@ class McapFileSource final : public muon::pipeline::IDataSource {
   [[nodiscard]] std::optional<std::string> EmbeddedConditionsBundleZstd() const override;
   [[nodiscard]] std::string SourceProvenanceJson() const override;
   [[nodiscard]] std::string SourcePath() const override { return mcap_path_; }
+  [[nodiscard]] std::optional<std::int64_t> InitialTimestampUtcNs() const noexcept override;
 
  private:
   struct Impl;

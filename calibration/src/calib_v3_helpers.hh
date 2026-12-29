@@ -25,6 +25,15 @@
 
 namespace muon::calibration::detail {
 
+inline constexpr std::int64_t kMinValidUtcEpochNs = 946'684'800'000'000'000LL;
+
+inline std::int64_t NowUtcNs() noexcept {
+  return static_cast<std::int64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+
 inline std::string CurrentCoreGitSha() {
 #ifdef MUON_CORE_GIT_SHA
   const std::string s(MUON_CORE_GIT_SHA);
@@ -88,24 +97,104 @@ inline muon::conditions::v3::CalibrationCertificate BuildCalibrationCertificate(
   return cert;
 }
 
+inline bool IsCanonicalDetectorModelName(std::string_view name) noexcept {
+  return name == "shentie" || name == "150only" || name == "150fullsys" || name == "nankeda";
+}
+
+inline std::string TryExtractDetectorModelFromTomlFile(const std::filesystem::path& file_path) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(file_path, ec)) {
+    return {};
+  }
+  std::ifstream ifs(file_path, std::ios::binary);
+  if (!ifs.is_open()) {
+    return {};
+  }
+  std::string line;
+  while (std::getline(ifs, line)) {
+    const auto hash = line.find('#');
+    if (hash != std::string::npos) {
+      line.resize(hash);
+    }
+    const auto pos = line.find("detector_model");
+    if (pos == std::string::npos) continue;
+    const auto eq = line.find('=', pos + 14U);
+    if (eq == std::string::npos) continue;
+    const auto q1 = line.find('"', eq + 1U);
+    const auto q2 = (q1 != std::string::npos) ? line.find('"', q1 + 1U) : std::string::npos;
+    if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1U) {
+      const std::string val = line.substr(q1 + 1U, q2 - q1 - 1U);
+      if (!val.empty()) {
+        return val;
+      }
+    }
+  }
+  return {};
+}
+
+inline std::string TryInferDetectorModelFromPackageDir(const std::string& raw_dir) {
+  if (raw_dir.empty()) {
+    return {};
+  }
+  std::filesystem::path pkg_p = std::filesystem::path(raw_dir).lexically_normal();
+  if (pkg_p.filename().empty() || pkg_p.filename() == ".") {
+    pkg_p = pkg_p.parent_path();
+  }
+  for (const char* fname :
+       {"condition_package.toml", "planar.geometry.cond.toml", "planar.channel_map.cond.ecsv"}) {
+    const std::string from_file = TryExtractDetectorModelFromTomlFile(pkg_p / fname);
+    if (!from_file.empty()) {
+      return from_file;
+    }
+  }
+  const std::string bn = pkg_p.filename().string();
+  if (IsCanonicalDetectorModelName(bn)) {
+    return bn;
+  }
+  return {};
+}
+
 inline std::string InferDetectorModelFromConditions(
     const muon::conditions::v3::ConditionsBindingConfig& binding,
     const muon::conditions::v3::PlanarEffectiveGeometry* eff_geom,
     const muon::conditions::v3::PlanarChannelMap* cmap) {
   if (binding.package_dir.has_value() && !binding.package_dir->empty()) {
-    const std::string bn =
-        std::filesystem::path(*binding.package_dir).filename().string();
-    if (!bn.empty() && bn != "." && bn != "..") {
-      return bn;
+    const std::string m = TryInferDetectorModelFromPackageDir(*binding.package_dir);
+    if (!m.empty()) {
+      return m;
     }
-  } else if (!binding.spec.defaults.source.empty()) {
+  }
+  if (!binding.spec.defaults.source.empty()) {
     const auto sit = binding.spec.sources.find(binding.spec.defaults.source);
     if (sit != binding.spec.sources.end() && sit->second.kind == "package" &&
         !sit->second.path.empty()) {
-      const std::string bn =
-          std::filesystem::path(sit->second.path).filename().string();
-      if (!bn.empty() && bn != "." && bn != "..") {
-        return bn;
+      const std::string m = TryInferDetectorModelFromPackageDir(sit->second.path);
+      if (!m.empty()) {
+        return m;
+      }
+    }
+  }
+  for (const auto& [_, src] : binding.spec.sources) {
+    if (src.kind == "package" && !src.path.empty()) {
+      const std::string m = TryInferDetectorModelFromPackageDir(src.path);
+      if (!m.empty()) {
+        return m;
+      }
+    }
+  }
+  std::string db_serial_fallback;
+  const std::string db_cand =
+      (binding.db_path.has_value() && !binding.db_path->empty()) ? *binding.db_path : std::string{};
+  if (!db_cand.empty()) {
+    std::unique_ptr<muon::conditions::v3::SqliteConditionsStoreV3> ro;
+    std::string ignore_err;
+    if (muon::conditions::v3::SqliteConditionsStoreV3::OpenReadOnly(db_cand, ro, ignore_err) && ro) {
+      muon::conditions::v3::StationMetaRecord sm{};
+      if (ro->ReadStationMeta(sm, ignore_err) && !sm.detector_serial.empty()) {
+        if (IsCanonicalDetectorModelName(sm.detector_serial)) {
+          return sm.detector_serial;
+        }
+        db_serial_fallback = sm.detector_serial;
       }
     }
   }
@@ -134,6 +223,9 @@ inline std::string InferDetectorModelFromConditions(
     }
   } else if (eff_geom != nullptr && eff_geom->chambers.size() >= 4U) {
     return "150fullsys";
+  }
+  if (!db_serial_fallback.empty()) {
+    return db_serial_fallback;
   }
   return "shentie";
 }
@@ -209,36 +301,33 @@ inline bool WriteCandidateDocumentAndOverlay(
 
   if (!out_candidate_overlay_db.empty()) {
     std::error_code ec;
-    const std::int64_t now_ns =
-        (valid_from_utc_ns >= 0)
-            ? valid_from_utc_ns
-            : static_cast<std::int64_t>(
-                  std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      std::chrono::system_clock::now().time_since_epoch())
-                      .count());
+    const std::string resolved_overlay_db =
+        v3::ResolveConditionsDbFilePath(out_candidate_overlay_db, true);
+    const std::int64_t commit_now_ns = NowUtcNs();
+    const std::int64_t eff_valid_from_ns = (valid_from_utc_ns >= 0) ? valid_from_utc_ns : 0;
     std::unique_ptr<v3::SqliteConditionsStoreV3> writer;
-    if (!std::filesystem::exists(out_candidate_overlay_db, ec)) {
+    if (!std::filesystem::exists(resolved_overlay_db, ec)) {
       v3::StationMetaRecord sm{};
       sm.station_id = detector_model.empty() ? "shentie" : detector_model;
       sm.db_instance_uuid =
-          muon::edm::ComputeSha256Hex(out_candidate_overlay_db + ":" + std::to_string(now_ns))
+          muon::edm::ComputeSha256Hex(resolved_overlay_db + ":" + std::to_string(commit_now_ns))
               .substr(0, 32);
       sm.detector_serial = detector_model.empty() ? "shentie" : detector_model;
       sm.deployment_tier = "candidate_overlay";
-      sm.created_utc_ns = now_ns;
+      sm.created_utc_ns = commit_now_ns;
       if (!v3::SqliteConditionsStoreV3::CreateEmptyWriter(
-              out_candidate_overlay_db, sm, writer, error_out)) {
+              resolved_overlay_db, sm, writer, error_out)) {
         return false;
       }
     } else {
       if (!v3::SqliteConditionsStoreV3::OpenWriter(
-              out_candidate_overlay_db, writer, error_out)) {
+              resolved_overlay_db, writer, error_out)) {
         return false;
       }
     }
     const std::string author =
         doc.meta().author.empty() ? std::string("muon-calibration") : doc.meta().author;
-    if (!writer->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, now_ns,
+    if (!writer->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, commit_now_ns,
                                       error_out)) {
       return false;
     }
@@ -248,7 +337,7 @@ inline bool WriteCandidateDocumentAndOverlay(
     tl_online.parent_timeline = std::nullopt;
     tl_online.timeline_policy = "since_stream";
     tl_online.description = "Online baseline";
-    tl_online.created_utc_ns = now_ns;
+    tl_online.created_utc_ns = commit_now_ns;
     if (!writer->EnsureTimeline(tl_online, error_out)) {
       return false;
     }
@@ -258,7 +347,7 @@ inline bool WriteCandidateDocumentAndOverlay(
     tl.parent_timeline = std::string(v3::kTimelineOnline);
     tl.timeline_policy = "overlay_bounded";
     tl.description = "Candidate calibration overlay";
-    tl.created_utc_ns = now_ns;
+    tl.created_utc_ns = commit_now_ns;
     if (!writer->EnsureTimeline(tl, error_out)) {
       return false;
     }
@@ -267,7 +356,7 @@ inline bool WriteCandidateDocumentAndOverlay(
             ? v3::PayloadFormat::kArrowZst
             : v3::PayloadFormat::kJsonZst;
     std::string stored_sha;
-    if (!writer->PutPayload(doc, fmt, now_ns, stored_sha, error_out)) {
+    if (!writer->PutPayload(doc, fmt, commit_now_ns, stored_sha, error_out)) {
       return false;
     }
     std::string calib_json = "{}";
@@ -277,13 +366,13 @@ inline bool WriteCandidateDocumentAndOverlay(
     v3::WindowInsertSpec ws{};
     ws.condition_type = doc.condition_type();
     ws.timeline = v3::kTimelineReconciled;
-    ws.valid_from_ns = now_ns;
+    ws.valid_from_ns = eff_valid_from_ns;
     ws.valid_to_ns = std::nullopt;
     ws.is_epoch_promotion = true;
     ws.epoch_id = 1U;
     ws.payload_sha256 = stored_sha;
     ws.clock_quality = v3::ClockQuality::kOfflineAuthored;
-    ws.committed_utc_ns = now_ns;
+    ws.committed_utc_ns = commit_now_ns;
     ws.author = author;
     ws.calibration_json = std::move(calib_json);
     std::uint64_t oseq = 0U;
@@ -291,7 +380,8 @@ inline bool WriteCandidateDocumentAndOverlay(
     if (!writer->InsertWindow(ws, oseq, lseq, error_out)) {
       return false;
     }
-    for (const char* set_name : {v3::kConditionSetLatestReconciled}) {
+    for (const char* set_name :
+         {v3::kConditionSetLatestReconciled, v3::kConditionSetLiveOnline}) {
       v3::ConditionSetRecord cs{};
       cs.condition_set = set_name;
       std::string ignore_err;
@@ -299,7 +389,7 @@ inline bool WriteCandidateDocumentAndOverlay(
       cs.condition_set = set_name;
       cs.locked = false;
       if (cs.description.empty()) cs.description = "Candidate staged calibration overlay";
-      if (cs.created_utc_ns == 0) cs.created_utc_ns = now_ns;
+      if (cs.created_utc_ns == 0) cs.created_utc_ns = commit_now_ns;
       if (cs.author.empty()) cs.author = author;
       cs.members[doc.condition_type()] = v3::kTimelineReconciled;
       if (!writer->UpsertConditionSet(cs, /*lock_now=*/false, error_out)) {
@@ -317,21 +407,33 @@ inline bool OverlayPrefersLatestReconciled(const std::string& ovl_path) {
   if (!v3::SqliteConditionsStoreV3::OpenReadOnly(ovl_path, ovl, oerr) || !ovl) {
     return false;
   }
+  v3::StationMetaRecord sm{};
+  const bool is_cand_tier =
+      ovl->ReadStationMeta(sm, oerr) && sm.deployment_tier == "candidate_overlay";
   std::vector<v3::ConditionSetRecord> sets;
   if (!ovl->ListConditionSets(sets, oerr)) {
     return false;
   }
-  bool has_live_online = false;
+  bool has_live_online_only_online = false;
   bool has_latest_reconciled = false;
   for (const auto& s : sets) {
     if (s.condition_set == v3::kConditionSetLiveOnline && !s.members.empty()) {
-      has_live_online = true;
+      bool all_online = true;
+      for (const auto& [_, tl] : s.members) {
+        if (tl != v3::kTimelineOnline) {
+          all_online = false;
+          break;
+        }
+      }
+      if (all_online && !is_cand_tier) {
+        has_live_online_only_online = true;
+      }
     }
     if (s.condition_set == v3::kConditionSetLatestReconciled && !s.members.empty()) {
       has_latest_reconciled = true;
     }
   }
-  if (has_live_online) {
+  if (has_live_online_only_online) {
     return false;
   }
   if (has_latest_reconciled) {

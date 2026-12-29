@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "muon/edm/planar_edm.hh"
+#include "muon/edm/readout_edm.hh"
 #include "muon/pipeline/stage.hh"
 
 namespace muon::recon {
@@ -54,8 +55,10 @@ class TriggerEventBuilder final : public muon::pipeline::IStage {
   void MarkRetired(std::uint64_t event_key);
 
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
+  muon::edm::SlotId diags_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId events_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId ev_clusters_slot_{muon::edm::kInvalidSlotId};
+  std::deque<muon::edm::ChipDiag> pending_diags_{};
   std::unordered_set<std::int32_t> dut_chambers_{};
   std::unordered_set<std::int32_t> disabled_chambers_{};
   bool has_explicit_expected_layers_{false};

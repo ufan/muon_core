@@ -136,6 +136,18 @@ class DenseChannelMapCache {
 
   [[nodiscard]] bool has_mux_mappings() const noexcept { return has_mux_mappings_; }
 
+  [[nodiscard]] float NominalFcPerAdcForAdm(std::uint8_t adm, float fallback) const noexcept {
+    if (adm < adm_fc_per_lsb_.size() && adm_fc_per_lsb_[adm] > 0.0) {
+      return static_cast<float>(adm_fc_per_lsb_[adm]);
+    }
+    for (double v : adm_fc_per_lsb_) {
+      if (v > 0.0) {
+        return static_cast<float>(v);
+      }
+    }
+    return fallback;
+  }
+
  private:
   std::array<MappedChannelEntry, kDenseTotal> dense_primary_{};
   std::array<std::uint8_t, kDenseTotal> dense_valid_{};

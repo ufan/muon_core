@@ -51,6 +51,8 @@ struct ChamberResponseTuningOptions {
 
   std::string out_candidate_file_or_dir{};
   std::string out_candidate_overlay_db{};
+  std::string out_alignment_file{};
+  bool polish_alignment{true};
   bool force_candidate{false};
 
   std::function<std::shared_ptr<muon::pipeline::IDataSource>(
@@ -91,6 +93,10 @@ struct ChamberResponseTuningReport {
   muon::conditions::v3::PlanarChamberResponse response{};
   std::vector<ChamberPullDiagnostics> chamber_diagnostics{};
   std::string payload_toml{};
+  bool alignment_polished{false};
+  std::string alignment_written_file{};
+  std::string alignment_blob_sha256{};
+  std::string alignment_payload_toml{};
 };
 
 // Executes the 5-stage T1..T5 chamber-response tuning procedure on v3 ConditionsSlice /

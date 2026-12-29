@@ -16,6 +16,7 @@ inline constexpr int kCalibExitUsage = 2;
 
 struct ExtractCliOptions {
   std::string input_path{};
+  std::vector<std::string> input_paths{};
   std::string out_file{};
   std::string out_csv{};
   std::string out_meta{};
@@ -39,6 +40,8 @@ struct ExtractCliOptions {
 struct BuildThresholdsCliOptions {
   std::string pedestal_path{};
   std::string policy_preset{"field_tbm_4sigma"};
+  bool has_explicit_policy{false};
+  std::string convention_str{};
   std::string out_file{};
   std::string out_csv{};
   std::string out_meta{};

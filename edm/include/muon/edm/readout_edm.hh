@@ -169,6 +169,21 @@ struct ChipDiag {
   }
 };
 
+// ADAS1128 charge conversion factor per REG0[7:0] gain code F (`2.048 * 0.15492e-3 = 0.00031727616`
+// fC/LSB per unit F in both Word Mode `REG0[8]=1` and Byte Mode `REG0[8]=0`; adas1128.pdf Tables 7 & 9).
+inline constexpr double kAdas1128FcCoeffPerGainCode = 2.048 * 0.15492e-3;
+
+// Extracts authoritative ADAS1128 REG0[7:0] gain code F (`1..255`) from a `0x82` chip trailer row,
+// returning `0` when absent, CRC/error-flagged, `RESET` (`bit[22]`), or `ADDR != 0` (`bit[21]`).
+[[nodiscard]] constexpr std::uint8_t ExtractValidAdas1128Reg0GainCode(
+    const ChipDiag& cd) noexcept {
+  if (cd.crc_ok && cd.error_flags == 0U && cd.has_cr0 &&
+      ((cd.cr0_raw & 0x600000U) == 0U) && ((cd.cr0_raw & 0xFFU) != 0U)) {
+    return static_cast<std::uint8_t>(cd.cr0_raw & 0xFFU);
+  }
+  return 0U;
+}
+
 // Waveform readout digi for FADC / TPC pad electronics.
 struct WaveformDigi {
   static constexpr const char* kTypeName = "muon.edm.WaveformDigi";

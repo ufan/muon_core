@@ -45,6 +45,11 @@ class IDataSource {
   }
   [[nodiscard]] virtual std::string SourceProvenanceJson() const { return {}; }
   [[nodiscard]] virtual std::string SourcePath() const { return {}; }
+  // Optional earliest authoritative UTC timestamp (>= 2000-01-01Z) for seeding initial
+  // ConditionsSlice acquisition during PipelineCompiler::Compile (TD-QUAL-09).
+  [[nodiscard]] virtual std::optional<std::int64_t> InitialTimestampUtcNs() const noexcept {
+    return std::nullopt;
+  }
 };
 
 // Abstract sink consuming completed BatchFrames at terminal or --until/-o endpoints.

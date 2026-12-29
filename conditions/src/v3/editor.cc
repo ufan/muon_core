@@ -1136,10 +1136,11 @@ bool ConditionsEditor::InitStore(const std::string& db_path,
     return false;
   }
 
-  const std::filesystem::path target_p(db_path);
+  const std::string resolved_db_path = ResolveConditionsDbFilePath(db_path, true);
+  const std::filesystem::path target_p(resolved_db_path);
   std::error_code ec;
   if (std::filesystem::exists(target_p, ec)) {
-    error_out = "InitStore: target database already exists: " + db_path;
+    error_out = "InitStore: target database already exists: " + resolved_db_path;
     return false;
   }
   if (target_p.has_parent_path()) {
@@ -1161,7 +1162,7 @@ bool ConditionsEditor::InitStore(const std::string& db_path,
   meta.schema_version = 3;
 
   std::unique_ptr<SqliteConditionsStoreV3> store;
-  if (!SqliteConditionsStoreV3::CreateEmptyWriter(db_path, meta, store, error_out)) {
+  if (!SqliteConditionsStoreV3::CreateEmptyWriter(resolved_db_path, meta, store, error_out)) {
     return false;
   }
 
@@ -1537,17 +1538,18 @@ bool ConditionsEditor::ApplyOverlay(const IConditionsStore& base_store,
   ovl_meta.deployment_tier = "candidate_overlay";
   ovl_meta.created_utc_ns = now_ns;
 
+  const std::string resolved_ovl_path = ResolveConditionsDbFilePath(overlay_db_path, true);
   std::error_code ec;
-  if (std::filesystem::exists(overlay_db_path, ec)) {
-    std::filesystem::remove(overlay_db_path, ec);
+  if (std::filesystem::exists(resolved_ovl_path, ec)) {
+    std::filesystem::remove(resolved_ovl_path, ec);
   }
-  const std::filesystem::path ovl_p(overlay_db_path);
+  const std::filesystem::path ovl_p(resolved_ovl_path);
   if (ovl_p.has_parent_path()) {
     std::filesystem::create_directories(ovl_p.parent_path(), ec);
   }
 
   std::unique_ptr<SqliteConditionsStoreV3> ovl_store;
-  if (!SqliteConditionsStoreV3::CreateEmptyWriter(overlay_db_path, ovl_meta, ovl_store, error_out)) {
+  if (!SqliteConditionsStoreV3::CreateEmptyWriter(resolved_ovl_path, ovl_meta, ovl_store, error_out)) {
     return false;
   }
 

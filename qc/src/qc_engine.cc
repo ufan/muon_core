@@ -10,6 +10,7 @@
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/planar_edm.hh"
+#include "muon/edm/readout_edm.hh"
 
 namespace muon::qc {
 
@@ -191,9 +192,13 @@ bool QcEngine::Configure(const QcProfile& profile,
   if (tracks_slot_ == muon::edm::kInvalidSlotId) {
     tracks_slot_ = schema.FindSlot("tracks");
   }
+  diags_slot_ = schema.FindSlot("chips.diag");
   total_events_ = 0U;
   total_clusters_ = 0U;
   total_tracks_ = 0U;
+  observed_adm_gain_f_.fill(0U);
+  latest_observed_gain_f_ = 0U;
+  reg0_gain_mismatch_digis_ = 0U;
   components_.clear();
 
   std::vector<std::string> ids = profile_.enabled_components;
@@ -311,6 +316,41 @@ void QcEngine::Observe(const muon::edm::BatchFrame& frame) {
       eff_geom_ = eg;
     }
   }
+  if (diags_slot_ != muon::edm::kInvalidSlotId && frame.SlotWritten(diags_slot_)) {
+    std::shared_ptr<const muon::conditions::v3::PlanarChannelMap> cmap;
+    if (frame_slice) {
+      const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
+      cmap = frame_slice->Get<muon::conditions::v3::PlanarChannelMap>(
+          reg.SlotForType(muon::conditions::v3::PlanarChannelMap::kTypeId));
+    }
+    const auto& diags = frame.ConstColumn<muon::edm::ChipDiag>(diags_slot_);
+    for (const auto& cd : diags.rows()) {
+      const std::uint8_t hw_f = muon::edm::ExtractValidAdas1128Reg0GainCode(cd);
+      if (hw_f == 0U) continue;
+      latest_observed_gain_f_ = hw_f;
+      if (cd.adm < observed_adm_gain_f_.size()) {
+        observed_adm_gain_f_[cd.adm] = hw_f;
+      }
+      double nominal_fc = 15.0 * muon::edm::kAdas1128FcCoeffPerGainCode;
+      if (cmap && !cmap->adc_fc_per_lsb.empty()) {
+        if (cd.adm < cmap->adc_fc_per_lsb.size() && cmap->adc_fc_per_lsb[cd.adm] > 0.0) {
+          nominal_fc = cmap->adc_fc_per_lsb[cd.adm];
+        } else {
+          for (double v : cmap->adc_fc_per_lsb) {
+            if (v > 0.0) {
+              nominal_fc = v;
+              break;
+            }
+          }
+        }
+      }
+      const double hw_fc = static_cast<double>(hw_f) * muon::edm::kAdas1128FcCoeffPerGainCode;
+      if (std::fabs(hw_fc - nominal_fc) > 1e-3 * std::max(1e-6, nominal_fc)) {
+        reg0_gain_mismatch_digis_ +=
+            (cd.hit_count > 0U) ? static_cast<std::uint64_t>(cd.hit_count) : 1ULL;
+      }
+    }
+  }
   UpdateExposureEpochLocked(frame_slice, t_min, t_max);
 
   for (auto& c : components_) {
@@ -406,21 +446,35 @@ QcReport QcEngine::BuildReport() const {
     if (max_z > min_z) report.detector_lever_arm_z_mm = max_z - min_z;
   }
 
-  double fc_per_adc = 0.0;
+  double nominal_fc_per_lsb = 0.0;
   if (slice != nullptr) {
     const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
     if (const auto cmap = slice->Get<muon::conditions::v3::PlanarChannelMap>(
             reg.SlotForType(muon::conditions::v3::PlanarChannelMap::kTypeId))) {
       for (double v : cmap->adc_fc_per_lsb) {
         if (v > 0.0) {
-          fc_per_adc = v;
+          nominal_fc_per_lsb = v;
           break;
         }
       }
     }
   }
-  if (fc_per_adc > 0.0) {
-    report.adc_clip_charge_fc = 16384.0 * fc_per_adc;
+  std::uint8_t hw_f = latest_observed_gain_f_;
+  if (hw_f == 0U) {
+    for (std::uint8_t f : observed_adm_gain_f_) {
+      if (f != 0U) {
+        hw_f = f;
+        break;
+      }
+    }
+  }
+  report.observed_adc_gain_code_f = hw_f;
+  report.reg0_gain_mismatch_digis = reg0_gain_mismatch_digis_;
+  const double effective_fc_per_lsb =
+      (hw_f > 0U) ? (static_cast<double>(hw_f) * muon::edm::kAdas1128FcCoeffPerGainCode)
+                  : nominal_fc_per_lsb;
+  if (effective_fc_per_lsb > 0.0) {
+    report.adc_clip_charge_fc = 16384.0 * effective_fc_per_lsb;
   }
 
   constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
@@ -479,6 +533,9 @@ void QcEngine::Reset() {
   total_events_ = 0U;
   total_clusters_ = 0U;
   total_tracks_ = 0U;
+  observed_adm_gain_f_.fill(0U);
+  latest_observed_gain_f_ = 0U;
+  reg0_gain_mismatch_digis_ = 0U;
   epochs_.clear();
   last_regime_key_.clear();
   components_.clear();

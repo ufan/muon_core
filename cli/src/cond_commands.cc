@@ -210,8 +210,9 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       const std::string resolved_pkg = ResolveConditionsPackagePath(eff_pkg);
       if (!resolved_pkg.empty()) eff_pkg = resolved_pkg;
     }
+    const std::string resolved_db = v3::ResolveConditionsDbFilePath(init_o->db_path, true);
     if (!v3::ConditionsEditor::InitStore(
-            init_o->db_path, eff_pkg, init_o->station_id, init_o->author, err,
+            resolved_db, eff_pkg, init_o->station_id, init_o->author, err,
             init_o->tier)) {
       std::cerr << "conditions init error: " << err << "\n";
       std::exit(1);
@@ -219,7 +220,7 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
     const nlohmann::json j{
         {"ok", true},
         {"command", "conditions init"},
-        {"db", init_o->db_path},
+        {"db", resolved_db},
         {"conditions_package", eff_pkg},
         {"station_id", init_o->station_id},
         {"tier", init_o->tier},
@@ -277,12 +278,20 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       }
     }
     if (!insp_o->db_path.empty()) {
-      cfg.db_path = insp_o->db_path;
+      cfg.db_path = EndsWith(insp_o->db_path, ".mcap")
+                        ? insp_o->db_path
+                        : v3::ResolveConditionsDbFilePath(insp_o->db_path, false);
       cfg.package_dir.reset();
     }
     if (!insp_o->overlays.empty()) {
-      cfg.candidate_overlay_paths.insert(
-          cfg.candidate_overlay_paths.end(), insp_o->overlays.begin(), insp_o->overlays.end());
+      for (const auto& ov : insp_o->overlays) {
+        cfg.candidate_overlay_paths.push_back(v3::ResolveConditionsDbFilePath(ov, false));
+      }
+    }
+    for (auto& kv : cfg.spec.sources) {
+      if (kv.second.kind == "db" && !kv.second.path.empty()) {
+        kv.second.path = v3::ResolveConditionsDbFilePath(kv.second.path, false);
+      }
     }
     cfg.cli_overrides = insp_o->overrides;
     if (opt_insp_set->count() > 0U || cfg.spec.defaults.condition_set.empty()) {
@@ -987,15 +996,17 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       std::exit(1);
     }
     const std::string base_dir = std::filesystem::path(ovl_o->patch_path).parent_path().string();
-    if (!v3::ConditionsEditor::ApplyOverlay(*store, patch, base_dir, ovl_o->out_overlay, err)) {
+    const std::string resolved_base = v3::ResolveConditionsDbFilePath(ovl_o->db_path, false);
+    const std::string resolved_out = v3::ResolveConditionsDbFilePath(ovl_o->out_overlay, true);
+    if (!v3::ConditionsEditor::ApplyOverlay(*store, patch, base_dir, resolved_out, err)) {
       std::cerr << "conditions apply-overlay error: " << err << "\n";
       std::exit(1);
     }
     const nlohmann::json out{
         {"ok", true},
         {"command", "conditions apply-overlay"},
-        {"base_db", ovl_o->db_path},
-        {"out", ovl_o->out_overlay},
+        {"base_db", resolved_base},
+        {"out", resolved_out},
     };
     std::cout << out.dump(2) << "\n";
   });
@@ -1154,10 +1165,12 @@ void RegisterConditionsSubcommands(CLI::App& parent_app) {
       std::exit(1);
     }
     if (pack_o->mode == "backup" && !EndsWith(pack_o->out_path, ".zst")) {
-      if (!store->BackupToFile(pack_o->out_path, err)) {
+      const std::string resolved_out = v3::ResolveConditionsDbFilePath(pack_o->out_path, true);
+      if (!store->BackupToFile(resolved_out, err)) {
         std::cerr << "conditions pack backup error: " << err << "\n";
         std::exit(1);
       }
+      pack_o->out_path = resolved_out;
     } else {
       std::optional<v3::BundleMetaRecord> bmeta;
       if (pack_o->mode == "upgrade" || pack_o->mode == "seed") {

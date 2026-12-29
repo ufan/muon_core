@@ -1014,6 +1014,15 @@ struct ConditionsProvider::Impl {
     slice->receipt.reproducible_grade = true;
 
     bool any_bracket_interpolated = false;
+    bool has_any_overlay_store = false;
+    bool any_overlay_tombstone_applied = false;
+    std::size_t overlay_winner_count = 0U;
+    for (const auto& ovl_sp : overlay_stores) {
+      if (ovl_sp) {
+        has_any_overlay_store = true;
+        break;
+      }
+    }
     std::int64_t max_clamped_target_from_ns = 0;
     auto& reg = ConditionTypeRegistry::Instance();
 
@@ -1251,6 +1260,34 @@ struct ConditionsProvider::Impl {
           if (!ovl.GetConditionSet(target_name, dummy_cs, ignore_err)) {
             st_target = ovl_fallback_tl;
             st_is_set = ovl_fallback_is_set;
+          }
+        }
+        if ((st_is_set && st_target == kConditionSetLiveOnline) ||
+            (!st_is_set && st_target == kTimelineOnline)) {
+          StationMetaRecord ovl_meta{};
+          std::string ignore_err;
+          if (ovl.ReadStationMeta(ovl_meta, ignore_err) &&
+              ovl_meta.deployment_tier == "candidate_overlay") {
+            std::vector<EffectiveWindow> on_wins;
+            const bool online_empty =
+                !ovl.ListWindowsInRange(ctype, kTimelineOnline, 0, kOpenEndedValidToNs, nullptr,
+                                        on_wins, ignore_err) ||
+                on_wins.empty();
+            if (online_empty) {
+              ConditionSetRecord ovl_cs{};
+              if (st_is_set && ovl.GetConditionSet(kConditionSetLiveOnline, ovl_cs, ignore_err)) {
+                const auto mit = ovl_cs.members.find(ctype);
+                if (mit != ovl_cs.members.end() && mit->second != kTimelineOnline) {
+                  st_target = mit->second;
+                  st_is_set = false;
+                  return;
+                }
+              }
+              if (store_has_timeline(ovl, kTimelineReconciled)) {
+                st_target = st_is_set ? std::string(kConditionSetLatestReconciled)
+                                      : std::string(kTimelineReconciled);
+              }
+            }
           }
         }
       };
@@ -1798,6 +1835,7 @@ struct ConditionsProvider::Impl {
         }
         if (resolved) {
           winning_or_reverted_rev_idx = rev_idx;
+          ++overlay_winner_count;
           slice->receipt.reproducible_grade = false;
           query_base_for_overridden();
           slice->receipt.entries.push_back(std::move(entry));
@@ -1808,6 +1846,7 @@ struct ConditionsProvider::Impl {
         if (check_overlay_revert_tombstone_at(**oit_s, st_target, st_is_set, utc_ns, rev_parent,
                                               tomb_from, tomb_to)) {
           winning_or_reverted_rev_idx = rev_idx;
+          any_overlay_tombstone_applied = true;
           p1_target = std::move(rev_parent);
           p1_is_set = false;
           if (p1_has_set && base_cs.locked) {
@@ -1910,6 +1949,7 @@ struct ConditionsProvider::Impl {
           entry.payload_sha256s.push_back(best_win->payload_sha256);
           entry.active_window = std::move(best_win);
           if (!best_is_p1) {
+            ++overlay_winner_count;
             query_base_for_overridden();
           }
           slice->receipt.entries.push_back(std::move(entry));
@@ -1938,6 +1978,14 @@ struct ConditionsProvider::Impl {
       error_out = "missing authoritative condition window for '" + ctype + "' at utc_ns=" +
                   std::to_string(utc_ns);
       return false;
+    }
+
+    if (has_any_overlay_store && overlay_winner_count == 0U && !any_overlay_tombstone_applied) {
+      std::ostringstream woss;
+      woss << "candidate overlay store configured (" << overlay_stores.size()
+           << ") resolved 0 active windows at query_utc_ns=" << utc_ns
+           << " (verify overlay IOV valid_from_ns or condition_set)";
+      slice->receipt.warnings.push_back(woss.str());
     }
 
     if (any_bracket_interpolated) {
@@ -2017,12 +2065,27 @@ ConditionsProvider::~ConditionsProvider() = default;
 ConditionsProvider::ConditionsProvider(ConditionsProvider&&) noexcept = default;
 ConditionsProvider& ConditionsProvider::operator=(ConditionsProvider&&) noexcept = default;
 
-bool ConditionsProvider::Open(const ConditionsBindingConfig& config,
+bool ConditionsProvider::Open(const ConditionsBindingConfig& raw_config,
                               std::unique_ptr<ConditionsProvider>& out,
                               std::string& error_out) {
   error_out.clear();
   out.reset();
   RegisterBuiltinConditionTypes();
+
+  ConditionsBindingConfig config = raw_config;
+  if (config.db_path.has_value() && !config.db_path->empty()) {
+    config.db_path = ResolveConditionsDbFilePath(*config.db_path, false);
+  }
+  for (auto& ov : config.candidate_overlay_paths) {
+    if (!ov.empty()) {
+      ov = ResolveConditionsDbFilePath(ov, false);
+    }
+  }
+  for (auto& kv : config.spec.sources) {
+    if (kv.second.kind == "db" && !kv.second.path.empty()) {
+      kv.second.path = ResolveConditionsDbFilePath(kv.second.path, false);
+    }
+  }
 
   std::shared_ptr<const IConditionsStore> base;
   std::vector<std::shared_ptr<const IConditionsStore>> overlays;
@@ -2103,7 +2166,7 @@ bool ConditionsProvider::Open(const ConditionsBindingConfig& config,
   return true;
 }
 
-bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& config,
+bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& raw_config,
                                         std::shared_ptr<const IConditionsStore> base_store,
                                         std::shared_ptr<const IConditionsStore> overlay_store,
                                         std::unique_ptr<ConditionsProvider>& out,
@@ -2111,6 +2174,21 @@ bool ConditionsProvider::OpenFromStores(const ConditionsBindingConfig& config,
   error_out.clear();
   out.reset();
   RegisterBuiltinConditionTypes();
+
+  ConditionsBindingConfig config = raw_config;
+  if (config.db_path.has_value() && !config.db_path->empty()) {
+    config.db_path = ResolveConditionsDbFilePath(*config.db_path, false);
+  }
+  for (auto& ov : config.candidate_overlay_paths) {
+    if (!ov.empty()) {
+      ov = ResolveConditionsDbFilePath(ov, false);
+    }
+  }
+  for (auto& kv : config.spec.sources) {
+    if (kv.second.kind == "db" && !kv.second.path.empty()) {
+      kv.second.path = ResolveConditionsDbFilePath(kv.second.path, false);
+    }
+  }
 
   std::shared_ptr<const IConditionsStore> base = std::move(base_store);
   std::map<std::string, std::shared_ptr<const IConditionsStore>> extra_stores;

@@ -289,21 +289,33 @@ bool OverlayPrefersLatestReconciled(const std::string& ovl_path) {
   if (!v3::SqliteConditionsStoreV3::OpenReadOnly(ovl_path, ovl, oerr) || !ovl) {
     return false;
   }
+  v3::StationMetaRecord sm{};
+  const bool is_cand_tier =
+      ovl->ReadStationMeta(sm, oerr) && sm.deployment_tier == "candidate_overlay";
   std::vector<v3::ConditionSetRecord> sets;
   if (!ovl->ListConditionSets(sets, oerr)) {
     return false;
   }
-  bool has_live_online = false;
+  bool has_live_online_only_online = false;
   bool has_latest_reconciled = false;
   for (const auto& s : sets) {
     if (s.condition_set == v3::kConditionSetLiveOnline && !s.members.empty()) {
-      has_live_online = true;
+      bool all_online = true;
+      for (const auto& [_, tl] : s.members) {
+        if (tl != v3::kTimelineOnline) {
+          all_online = false;
+          break;
+        }
+      }
+      if (all_online && !is_cand_tier) {
+        has_live_online_only_online = true;
+      }
     }
     if (s.condition_set == v3::kConditionSetLatestReconciled && !s.members.empty()) {
       has_latest_reconciled = true;
     }
   }
-  if (has_live_online) {
+  if (has_live_online_only_online) {
     return false;
   }
   if (has_latest_reconciled) {
@@ -444,7 +456,7 @@ struct UniformCondCliFlags {
       }
     }
     if (!db_path.empty()) {
-      out.db_path = anchor_cli_path(db_path);
+      out.db_path = v3::ResolveConditionsDbFilePath(anchor_cli_path(db_path), false);
       out.package_dir.reset();
       if (!out.spec.defaults.source.empty()) {
         out.spec.sources.erase(out.spec.defaults.source);
@@ -476,7 +488,8 @@ struct UniformCondCliFlags {
     }
     if (!overlays.empty()) {
       for (const auto& ov : overlays) {
-        out.candidate_overlay_paths.push_back(anchor_cli_path(ov));
+        out.candidate_overlay_paths.push_back(
+            v3::ResolveConditionsDbFilePath(anchor_cli_path(ov), false));
       }
     }
     if (!condition_set.empty()) {
@@ -576,6 +589,26 @@ void ConfigureRawDatSourceTiming(const std::shared_ptr<muon::pipeline::IDataSour
     if (!flags.time_manifest.empty()) raw_src->SetTimeManifestPath(flags.time_manifest);
     if (flags.tz_offset_hours != 0.0) raw_src->SetTzOffsetHours(flags.tz_offset_hours);
   }
+}
+
+void WarnIfOverlayUnused(const UniformCondCliFlags& cond_flags,
+                         const v3::ConditionsReceipt& r) {
+  if (cond_flags.overlays.empty()) {
+    return;
+  }
+  for (const auto& e : r.entries) {
+    if (e.authority_status == v3::AuthorityStatus::kCandidateOverlay) {
+      return;
+    }
+  }
+  for (const auto& w : r.warnings) {
+    if (w.find("overlay") != std::string::npos) {
+      std::cerr << "WARN: " << w << "\n";
+      return;
+    }
+  }
+  std::cerr << "WARN: --overlay resolved 0 active candidate windows across processed frames "
+               "(verify overlay IOV valid_from_ns or condition_set)\n";
 }
 
 nlohmann::json ReceiptToSummaryJson(const v3::ConditionsReceipt& r) {
@@ -808,6 +841,7 @@ int HandleRun(const std::string& config_path,
     std::cerr << "metrics write error: " << err << "\n";
     return 1;
   }
+  WarnIfOverlayUnused(cond_flags, pipe->conditions_receipt());
 
   const auto dstats = pipe->DepotStats();
   nlohmann::json report{
@@ -1177,7 +1211,8 @@ int HandleAlign(const std::string& input_path,
   opts.max_iterations = max_iterations;
   opts.target_tracks = target_tracks;
   opts.out_candidate_file_or_dir = output_json;
-  opts.out_candidate_overlay_db = out_candidate;
+  opts.out_candidate_overlay_db =
+      out_candidate.empty() ? std::string{} : v3::ResolveConditionsDbFilePath(out_candidate, true);
   opts.force_candidate = force_candidate;
   opts.source_factory = [cond_flags](const muon::pipeline::SourceSpec& s, std::string& e) {
     auto src = muon::io::CreateDataSourceFromSpec(s, e);
@@ -1931,6 +1966,7 @@ int HandleExport(const std::string& input_path,
       any_cli_rot ? "cli_mount_rotation"
                   : (any_station_extrinsics ? "station_extrinsics" : "identity");
   if (!accum_receipt.entries.empty()) {
+    WarnIfOverlayUnused(cond_flags, accum_receipt);
     receipt_json = ReceiptToSummaryJson(accum_receipt);
   } else if (!provenance_json.empty()) {
     const auto pj = nlohmann::json::parse(provenance_json, nullptr, false);
@@ -2069,7 +2105,10 @@ int HandleQc(const std::string& run_dir,
       }
       ropts.conditions_binding = std::move(bind);
     }
-    ropts.out_candidate_overlay_db = out_candidate_overlay_db;
+    ropts.out_candidate_overlay_db =
+        out_candidate_overlay_db.empty()
+            ? std::string{}
+            : v3::ResolveConditionsDbFilePath(out_candidate_overlay_db, true);
     ropts.out_candidate_dir = out_candidate_dir;
     ropts.dut_layers = ParseChamberListCsv(cond_flags.dut_layers_csv);
     if (!ParseMountRotationCsv(cond_flags.mount_rotation_csv, ropts.has_mount_rotation_deg,
@@ -2117,6 +2156,7 @@ int HandleQc(const std::string& run_dir,
 
   auto engine = std::make_shared<muon::qc::QcEngine>();
   bool engine_configured = false;
+  v3::ConditionsReceipt accum_qc_receipt{};
   nlohmann::json receipt_json = nlohmann::json::object();
   for (const auto& f : files) {
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
@@ -2125,7 +2165,6 @@ int HandleQc(const std::string& run_dir,
       return 1;
     }
     if (!engine_configured) {
-      receipt_json = ReceiptToSummaryJson(pipe->conditions_receipt());
       if (!engine->Configure(profile, pipe->resolved_conditions(), pipe->schema(), err)) {
         std::cerr << "qc engine configure error: " << err << "\n";
         return 1;
@@ -2151,7 +2190,10 @@ int HandleQc(const std::string& run_dir,
       std::cerr << "qc run error (" << f << "): " << err << "\n";
       return 1;
     }
+    muon::pipeline::MergeConditionsReceipt(accum_qc_receipt, pipe->conditions_receipt());
   }
+  WarnIfOverlayUnused(cond_flags, accum_qc_receipt);
+  receipt_json = ReceiptToSummaryJson(accum_qc_receipt);
 
   std::string manifest_run_id;
   std::error_code ec;
@@ -2266,6 +2308,10 @@ class BoundedBatchDataSource final : public muon::pipeline::IDataSource {
 
   [[nodiscard]] std::string SourcePath() const override {
     return inner_ ? inner_->SourcePath() : std::string{};
+  }
+
+  [[nodiscard]] std::optional<std::int64_t> InitialTimestampUtcNs() const noexcept override {
+    return inner_ ? inner_->InitialTimestampUtcNs() : std::nullopt;
   }
 
  private:
@@ -2891,6 +2937,9 @@ int HandleSweep(const std::string& input_path,
         std::cerr << "sweep execution error (point " << grid_idx << "): " << err << "\n";
         return 1;
       }
+      if (grid_idx == 0U) {
+        WarnIfOverlayUnused(cond_flags, pipe->conditions_receipt());
+      }
 
       const auto snaps = pipe->MetricsSnapshots();
       pt.batches_processed +=
@@ -3143,7 +3192,7 @@ int main(int argc, char** argv) {
   std::uint32_t run_workers = 0U;
   UniformCondCliFlags run_cond{};
   cmd_run->add_option("--config", run_config, "Pipeline TOML recipe")->required()->envname("MUON_PIPE_CONFIG");
-  cmd_run->add_option("--input", run_input, "Primary input (.dat, .mcap, .edm)")->envname("MUON_PIPE_INPUT");
+  cmd_run->add_option("-i,--input", run_input, "Primary input (.dat, .mcap, .edm)")->envname("MUON_PIPE_INPUT");
   cmd_run->add_option("--input-aux", run_input_aux, "Auxiliary sensor CSV input")->envname("MUON_PIPE_INPUT_AUX");
   cmd_run->add_option("--output,-o", run_output, "Output file (.jsonl, .edm, .mcap)")->envname("MUON_PIPE_OUTPUT");
   cmd_run->add_option("--output-dir", run_output_dir, "Directory for [[outputs]]")->envname("MUON_PIPE_OUTPUT_DIR");
@@ -3163,7 +3212,9 @@ int main(int argc, char** argv) {
       "calibrate", "Extract pedestal baselines from .dat/.mcap -> planar.pedestal.cond.ecsv + optional --out-candidate");
   cmd_cal->alias("extract");
   muon::cli::ExtractCliOptions cal_opt{};
-  cmd_cal->add_option("-i,--input", cal_opt.input_path, "Baseline run dir, .mcap, or .dat")->required();
+  cmd_cal->add_option("-i,--input", cal_opt.input_paths,
+                      "Baseline run dir, .mcap, or .dat (repeatable)")
+      ->required();
   cmd_cal->add_option("-o,--output", cal_opt.out_file, "Output candidate planar.pedestal.cond.ecsv path");
   cmd_cal->add_option("--out-csv", cal_opt.out_csv, "Optional raw pedestal CSV path");
   cmd_cal->add_option("--out-meta", cal_opt.out_meta, "Optional pedestal metadata JSON");
@@ -3194,7 +3245,11 @@ int main(int argc, char** argv) {
   cmd_build_th->add_option("--pedestal,--pedestal-csv", build_th_opt.pedestal_path,
                            "Input planar.pedestal.cond.ecsv or CSV")
       ->required();
-  cmd_build_th->add_option("--policy", build_th_opt.policy_preset, "Policy preset (field_tbm_4sigma|lab_3sigma)");
+  auto* opt_build_th_policy =
+      cmd_build_th->add_option("--policy", build_th_opt.policy_preset,
+                               "Policy preset (field_tbm_4sigma|lab_3sigma)");
+  cmd_build_th->add_option("--convention,--threshold-convention", build_th_opt.convention_str,
+                           "Firmware threshold convention (field_relative|lab_absolute)");
   auto* opt_build_th_ksigma =
       cmd_build_th->add_option("--k-sigma", build_th_opt.k_sigma_override, "Optional k_sigma override (> 0)");
   cmd_build_th->add_option("-o,--output", build_th_opt.out_file,
@@ -3261,7 +3316,7 @@ int main(int argc, char** argv) {
   auto* cmd_conv = app.add_subcommand("convert", "Convert raw .dat capture to Zstd MCAP");
   std::string conv_in, conv_out, conv_run_id;
   std::size_t conv_batch = 32U;
-  cmd_conv->add_option("--input", conv_in, "Input raw .dat file")->required();
+  cmd_conv->add_option("-i,--input", conv_in, "Input raw .dat file")->required();
   cmd_conv->add_option("--output,-o", conv_out, "Output .mcap file")->required();
   cmd_conv->add_option("--run-id", conv_run_id, "Run provenance ID");
   cmd_conv->add_option("--frames-per-msg", conv_batch, "FX3 frames per MCAP message");
@@ -3314,7 +3369,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> qc_calib_search_dirs;
   std::size_t qc_max_segs = 0U, qc_max_calib_segs = 24U, qc_min_calib_tracks = 200U;
   UniformCondCliFlags qc_cond{};
-  cmd_qc->add_option("-r,--run-dir", qc_run_dir, "Run directory or MCAP/.dat file");
+  cmd_qc->add_option("-i,--input,-r,--run-dir", qc_run_dir, "Run directory or MCAP/.dat file");
   cmd_qc->add_option("-c,--config", qc_config, "Pipeline TOML recipe");
   cmd_qc->add_option("-o,--output", qc_output, "Optional QC JSON report output path");
   cmd_qc->add_option("--emit-hot-mask", qc_emit_hot_mask, "Write hot-strip CSV");
@@ -3359,13 +3414,19 @@ int main(int argc, char** argv) {
       "tune", "5-stage chamber response tuning -> planar.chamber_response.cond.toml + --out-candidate");
   std::string tune_input, tune_neg_input, tune_output, tune_out_candidate;
   std::size_t tune_max_segs = 0U;
+  bool tune_align_polish_flag = true;
   muon::calibration::ChamberResponseTuningOptions tune_opts{};
   UniformCondCliFlags tune_cond{};
   cmd_tune->add_option("-i,--input", tune_input, "Cosmic commissioning file or dir")->required();
   cmd_tune->add_option("--negative-control-input", tune_neg_input, "Optional HV-off negative control");
   cmd_tune->add_option("-c,--config", tune_opts.config_path, "Pipeline TOML recipe");
   cmd_tune->add_option("-o,--output", tune_output, "Output planar.chamber_response.cond.toml");
+  cmd_tune->add_option("--out-alignment", tune_opts.out_alignment_file,
+                       "Optional polished planar.alignment.cond.toml output path");
   cmd_tune->add_option("--out-candidate", tune_out_candidate, "Candidate overlay SQLite DB");
+  auto* opt_tune_polish = cmd_tune->add_flag(
+      "--align-polish,!--no-align-polish", tune_align_polish_flag,
+      "Run automatic post-tune alignment polish pass (default: enabled when writing --out-candidate or --out-alignment)");
   cmd_tune->add_option("--valid-from-utc-ns", tune_opts.valid_from_utc_ns, "Valid-from UTC ns")
       ->check(CLI::NonNegativeNumber);
   cmd_tune->add_option("--max-top-strip-occ", tune_opts.max_top_strip_occupancy, "T5 max top-strip occ");
@@ -3420,6 +3481,7 @@ int main(int argc, char** argv) {
   }
   if (*cmd_cal) return muon::cli::RunCalibExtract(cal_opt);
   if (*cmd_build_th) {
+    build_th_opt.has_explicit_policy = (opt_build_th_policy->count() > 0U);
     build_th_opt.has_k_sigma_override = (opt_build_th_ksigma->count() > 0U);
     return muon::cli::RunCalibBuildThresholds(build_th_opt);
   }
@@ -3482,7 +3544,9 @@ int main(int argc, char** argv) {
       }
       ropts.conditions_binding = std::move(bind);
     }
-    ropts.out_candidate_overlay_db = rec_out_candidate;
+    ropts.out_candidate_overlay_db =
+        rec_out_candidate.empty() ? std::string{}
+                                  : v3::ResolveConditionsDbFilePath(rec_out_candidate, true);
     ropts.out_candidate_dir = rec_out_candidate_dir;
     ropts.dut_layers = ParseChamberListCsv(rec_cond.dut_layers_csv);
     if (!ParseMountRotationCsv(rec_cond.mount_rotation_csv, ropts.has_mount_rotation_deg,
@@ -3540,7 +3604,22 @@ int main(int argc, char** argv) {
     tune_opts.hot_strip_occupancy_limit = tune_cond.hot_strip_occ_limit;
     tune_opts.clip_box = tune_cond.clip_box;
     tune_opts.out_candidate_file_or_dir = tune_output;
-    tune_opts.out_candidate_overlay_db = tune_out_candidate;
+    tune_opts.out_candidate_overlay_db =
+        tune_out_candidate.empty() ? std::string{}
+                                   : v3::ResolveConditionsDbFilePath(tune_out_candidate, true);
+    if (opt_tune_polish->count() > 0U) {
+      tune_opts.polish_alignment = tune_align_polish_flag;
+    } else {
+      std::error_code dir_ec;
+      const bool out_is_dir =
+          !tune_output.empty() &&
+          (std::filesystem::is_directory(tune_output, dir_ec) ||
+           tune_output.back() == '/' || tune_output.back() == '\\');
+      tune_opts.polish_alignment =
+          !tune_opts.out_candidate_overlay_db.empty() ||
+          !tune_opts.out_alignment_file.empty() ||
+          out_is_dir;
+    }
     if (!ParseMountRotationCsv(tune_cond.mount_rotation_csv, tune_opts.has_mount_rotation_deg,
                                tune_opts.mount_rotation_deg, err)) {
       std::cerr << "tune error: " << err << "\n";

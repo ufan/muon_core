@@ -42,6 +42,7 @@ class EdmFileSource final : public muon::pipeline::IDataSource {
   [[nodiscard]] std::uint64_t TotalBatchesRead() const noexcept override;
   [[nodiscard]] std::string SourceProvenanceJson() const override;
   [[nodiscard]] std::string SourcePath() const override { return edm_path_; }
+  [[nodiscard]] std::optional<std::int64_t> InitialTimestampUtcNs() const noexcept override;
 
  private:
   struct Impl;

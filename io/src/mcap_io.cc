@@ -258,6 +258,176 @@ std::string McapChunkSource::last_error() const {
   return impl_ ? impl_->last_error : std::string{};
 }
 
+namespace {
+
+bool IsMcapFileHeaderOrExt(const std::string& file_path) {
+  std::ifstream ifs(file_path, std::ios::binary);
+  if (ifs.is_open()) {
+    char magic[8]{};
+    ifs.read(magic, sizeof(magic));
+    static constexpr char kMcapMagic[8] = {'\x89', 'M', 'C', 'A', 'P', '0', '\r', '\n'};
+    if (ifs.gcount() == 8 && std::equal(std::begin(kMcapMagic), std::end(kMcapMagic), magic)) {
+      return true;
+    }
+  }
+  const auto ext = std::filesystem::path(file_path).extension().string();
+  return ext == ".mcap" || ext == ".MCAP";
+}
+
+std::string TryReadRunManifestId(const std::string& seg_path) {
+  std::error_code ec;
+  const auto parent = std::filesystem::path(seg_path).parent_path();
+  if (parent.empty()) return {};
+  for (const auto& cand : {parent / "run_manifest.json", parent.parent_path() / "run_manifest.json"}) {
+    if (!cand.empty() && std::filesystem::is_regular_file(cand, ec)) {
+      std::ifstream mfs(cand);
+      if (mfs.is_open()) {
+        try {
+          const auto j = nlohmann::json::parse(mfs);
+          if (j.is_object() && j.contains("run_id") && j["run_id"].is_string()) {
+            const auto rid = j["run_id"].get<std::string>();
+            if (!rid.empty()) return rid;
+          }
+        } catch (...) {
+        }
+      }
+    }
+  }
+  return {};
+}
+
+}  // namespace
+
+struct MultiSegmentChunkSource::Impl {
+  std::unique_ptr<IRawChunkSource> current{};
+  std::size_t seg_idx{0U};
+  std::uint64_t global_seq{0U};
+  std::uint64_t global_offset{0U};
+  bool seg_first_chunk{true};
+  RawSourceMetadata meta{};
+  std::string last_error{};
+  bool open{false};
+
+  bool OpenSegmentAt(std::size_t idx,
+                     const std::vector<std::string>& paths,
+                     const std::string& run_id,
+                     std::size_t dat_chunk_bytes) {
+    current.reset();
+    if (idx >= paths.size()) return false;
+    const std::string& p = paths[idx];
+    if (IsMcapFileHeaderOrExt(p)) {
+      current = std::make_unique<McapChunkSource>(p, run_id);
+    } else {
+      current = std::make_unique<RawDatChunkSource>(p, dat_chunk_bytes, run_id);
+    }
+    if (!current->Open()) {
+      last_error = current->last_error();
+      if (last_error.empty()) {
+        last_error = "Failed opening segment '" + p + "'";
+      }
+      current.reset();
+      return false;
+    }
+    seg_idx = idx;
+    seg_first_chunk = true;
+    return true;
+  }
+};
+
+MultiSegmentChunkSource::MultiSegmentChunkSource(std::vector<std::string> segment_paths,
+                                                 std::string run_id_override,
+                                                 std::size_t dat_chunk_bytes)
+    : segment_paths_(std::move(segment_paths)),
+      run_id_override_(std::move(run_id_override)),
+      dat_chunk_bytes_(dat_chunk_bytes == 0U ? 262144U : dat_chunk_bytes),
+      impl_(std::make_unique<Impl>()) {}
+
+MultiSegmentChunkSource::~MultiSegmentChunkSource() { Close(); }
+
+bool MultiSegmentChunkSource::Open() {
+  Close();
+  if (segment_paths_.empty()) {
+    impl_->last_error = "MultiSegmentChunkSource requires at least one segment file";
+    return false;
+  }
+  std::string eff_run_id = run_id_override_;
+  if (eff_run_id.empty()) {
+    eff_run_id = TryReadRunManifestId(segment_paths_.front());
+  }
+  if (!impl_->OpenSegmentAt(0U, segment_paths_, eff_run_id, dat_chunk_bytes_)) {
+    return false;
+  }
+  impl_->meta = impl_->current->metadata();
+  if (!eff_run_id.empty()) {
+    impl_->meta.run_id = eff_run_id;
+  }
+  if (segment_paths_.size() > 1U) {
+    impl_->meta.source_id = segment_paths_.front();
+  }
+  impl_->global_seq = 0U;
+  impl_->global_offset = 0U;
+  impl_->open = true;
+  return true;
+}
+
+void MultiSegmentChunkSource::Close() noexcept {
+  if (impl_) {
+    if (impl_->current) {
+      impl_->current->Close();
+      impl_->current.reset();
+    }
+    impl_->open = false;
+  }
+}
+
+RawReadStatus MultiSegmentChunkSource::Read(RawStreamChunk& chunk_out, int timeout_ms) {
+  if (!impl_ || !impl_->open) {
+    if (impl_) impl_->last_error = "MultiSegmentChunkSource is not open";
+    return RawReadStatus::kError;
+  }
+  while (impl_->current) {
+    const auto st = impl_->current->Read(chunk_out, timeout_ms);
+    if (st == RawReadStatus::kOk) {
+      chunk_out.sequence_no = impl_->global_seq++;
+      chunk_out.stream_offset_bytes = impl_->global_offset;
+      impl_->global_offset += chunk_out.bytes.size();
+      if (impl_->seg_first_chunk) {
+        chunk_out.flags |= kRawChunkFlagRunStart;
+        impl_->seg_first_chunk = false;
+      } else {
+        chunk_out.flags &= ~kRawChunkFlagRunStart;
+      }
+      if (!impl_->meta.run_id.empty()) {
+        chunk_out.run_id = impl_->meta.run_id;
+      }
+      return RawReadStatus::kOk;
+    }
+    if (st == RawReadStatus::kEndOfStream) {
+      impl_->current->Close();
+      impl_->current.reset();
+      const std::size_t next_idx = impl_->seg_idx + 1U;
+      if (next_idx >= segment_paths_.size()) {
+        return RawReadStatus::kEndOfStream;
+      }
+      if (!impl_->OpenSegmentAt(next_idx, segment_paths_, impl_->meta.run_id, dat_chunk_bytes_)) {
+        return RawReadStatus::kError;
+      }
+      continue;
+    }
+    impl_->last_error = impl_->current->last_error();
+    return st;
+  }
+  return RawReadStatus::kEndOfStream;
+}
+
+RawSourceMetadata MultiSegmentChunkSource::metadata() const {
+  return impl_ ? impl_->meta : RawSourceMetadata{};
+}
+
+std::string MultiSegmentChunkSource::last_error() const {
+  return impl_ ? impl_->last_error : std::string{};
+}
+
 struct McapFileSource::Impl {
   SlotId slot{kInvalidSlotId};
   std::unique_ptr<mcap::McapReader> reader{};
@@ -275,6 +445,8 @@ struct McapFileSource::Impl {
   mutable bool meta_loaded{false};
   mutable std::optional<std::string> cond_bundle_zstd{};
   mutable std::string provenance_json{};
+  mutable bool ts_probed{false};
+  mutable std::optional<std::int64_t> initial_utc_ns{};
 
   void EnsureMetaLoaded(const std::string& path) const {
     if (meta_loaded) {
@@ -577,6 +749,170 @@ std::string McapFileSource::SourceProvenanceJson() const {
   }
   impl_->EnsureMetaLoaded(mcap_path_);
   return impl_->provenance_json;
+}
+
+std::optional<std::int64_t> McapFileSource::InitialTimestampUtcNs() const noexcept {
+  constexpr std::int64_t kMinValidUtcEpochNs = 946'684'800'000'000'000LL;
+  if (!impl_) {
+    return std::nullopt;
+  }
+  if (impl_->ts_probed) {
+    return impl_->initial_utc_ns;
+  }
+  impl_->ts_probed = true;
+  try {
+    std::optional<std::int64_t> best_ts;
+    auto consider_ts = [&](std::int64_t cand) {
+      if (cand >= kMinValidUtcEpochNs && (!best_ts.has_value() || cand < *best_ts)) {
+        best_ts = cand;
+      }
+    };
+
+    mcap::McapReader probe;
+    if (probe.open(mcap_path_).ok()) {
+      (void)probe.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
+
+      // 1. Check `muon.run_provenance` metadata `start_utc_ns`.
+      if (probe.dataSource() != nullptr) {
+        const auto md_range = probe.metadataIndexes().equal_range("muon.run_provenance");
+        for (auto it = md_range.first; it != md_range.second; ++it) {
+          mcap::Record rec;
+          mcap::Metadata md;
+          if (mcap::McapReader::ReadRecord(*probe.dataSource(), it->second.offset, &rec).ok() &&
+              mcap::McapReader::ParseMetadata(rec, &md).ok()) {
+            const auto sit = md.metadata.find("start_utc_ns");
+            if (sit != md.metadata.end() && !sit->second.empty()) {
+              try {
+                consider_ts(std::stoll(sit->second));
+              } catch (...) {
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Check `/daq/clock_corr` anchors and earliest raw-frame message `logTime`.
+      std::unordered_set<std::string> clock_topics;
+      std::unordered_set<std::string> raw_topics;
+      const bool has_ch = !probe.channels().empty();
+      for (const auto& [cid, ch_ptr] : probe.channels()) {
+        (void)cid;
+        if (!ch_ptr) continue;
+        std::string_view sch_name{};
+        if (ch_ptr->schemaId != 0U) {
+          if (const auto sch_ptr = probe.schema(ch_ptr->schemaId)) sch_name = sch_ptr->name;
+        }
+        if (IsClockCorrTopic(ch_ptr->topic, sch_name)) clock_topics.insert(ch_ptr->topic);
+        if (IsRawFramesTopic(ch_ptr->topic, sch_name)) raw_topics.insert(ch_ptr->topic);
+      }
+
+      std::vector<McapClockAnchor> anchors;
+      if (!has_ch || !clock_topics.empty()) {
+        mcap::ReadMessageOptions copts{};
+        copts.readOrder = mcap::ReadMessageOptions::ReadOrder::FileOrder;
+        if (has_ch) {
+          copts.topicFilter = [clock_topics](std::string_view t) {
+            return clock_topics.find(std::string(t)) != clock_topics.end();
+          };
+        } else {
+          copts.topicFilter = [](std::string_view t) { return IsClockCorrTopic(t, {}); };
+        }
+        for (const auto& mv : probe.readMessages([](const mcap::Status&) {}, copts)) {
+          const std::string_view sch_name =
+              mv.schema ? std::string_view(mv.schema->name) : std::string_view{};
+          if (!IsClockCorrTopic(mv.channel->topic, sch_name)) continue;
+          try {
+            const std::string payload(reinterpret_cast<const char*>(mv.message.data),
+                                      mv.message.dataSize);
+            const auto j = nlohmann::json::parse(payload);
+            McapClockAnchor a{};
+            if (j.contains("slope")) a.slope = j["slope"].get<double>();
+            if (j.contains("utc_ns")) {
+              a.utc_ns = j["utc_ns"].get<std::int64_t>();
+              a.has_utc_pair = true;
+              if (j.contains("device_ns")) a.dev_ns = j["device_ns"].get<std::int64_t>();
+              else if (j.contains("mono_ns")) a.dev_ns = j["mono_ns"].get<std::int64_t>();
+              else if (j.contains("unwrapped_ticks")) {
+                a.dev_ns = j["unwrapped_ticks"].get<std::int64_t>() * 8LL;
+              } else {
+                a.dev_ns = static_cast<std::int64_t>(mv.message.logTime);
+              }
+              anchors.push_back(a);
+            } else if (j.contains("offset_ns")) {
+              a.offset_ns = j["offset_ns"].get<std::int64_t>();
+              a.dev_ns = static_cast<std::int64_t>(mv.message.logTime);
+              anchors.push_back(a);
+            }
+          } catch (...) {
+          }
+        }
+      }
+      if (!anchors.empty()) {
+        std::sort(anchors.begin(), anchors.end(),
+                  [](const McapClockAnchor& a, const McapClockAnchor& b) noexcept {
+                    return a.dev_ns < b.dev_ns;
+                  });
+      }
+
+      if (!has_ch || !raw_topics.empty()) {
+        mcap::ReadMessageOptions ropts{};
+        ropts.readOrder = mcap::ReadMessageOptions::ReadOrder::FileOrder;
+        if (has_ch) {
+          ropts.topicFilter = [raw_topics](std::string_view t) {
+            return raw_topics.find(std::string(t)) != raw_topics.end();
+          };
+        }
+        for (const auto& mv : probe.readMessages([](const mcap::Status&) {}, ropts)) {
+          const std::string_view sch_name =
+              mv.schema ? std::string_view(mv.schema->name) : std::string_view{};
+          if (!IsRawFramesTopic(mv.channel->topic, sch_name) ||
+              IsControlStatusTopic(mv.channel->topic)) {
+            continue;
+          }
+          const std::uint64_t raw_log = mv.message.logTime;
+          const std::uint64_t mapped =
+              anchors.empty() ? raw_log : ApplyClockAnchors(raw_log, anchors);
+          consider_ts(static_cast<std::int64_t>(mapped));
+          break;
+        }
+      }
+      if (!best_ts.has_value() && !anchors.empty()) {
+        for (const auto& a : anchors) {
+          if (a.has_utc_pair) consider_ts(a.utc_ns);
+        }
+      }
+
+      // 3. Check `muon.provenance.v1` attachment `exposure_epochs`.
+      if (!best_ts.has_value()) {
+        std::string prov_json;
+        if (ReadAttachmentByName(probe, kMcapProvenanceAttachmentName, prov_json) &&
+            !prov_json.empty()) {
+          const auto pj = nlohmann::json::parse(prov_json, nullptr, false);
+          if (!pj.is_discarded() && pj.is_object() && pj.contains("exposure_epochs") &&
+              pj["exposure_epochs"].is_array()) {
+            for (const auto& ep : pj["exposure_epochs"]) {
+              if (ep.is_object() && ep.contains("valid_from_utc_ns")) {
+                consider_ts(ep["valid_from_utc_ns"].get<std::int64_t>());
+              }
+            }
+          }
+        }
+      }
+      probe.close();
+    }
+
+    // 4. Fallback to path-encoded UTC timestamp if >= 2000-01-01Z.
+    if (!best_ts.has_value()) {
+      const std::uint64_t path_ns = ParseRunStartUtcNsFromPath(mcap_path_);
+      if (path_ns >= static_cast<std::uint64_t>(kMinValidUtcEpochNs)) {
+        consider_ts(static_cast<std::int64_t>(path_ns));
+      }
+    }
+    impl_->initial_utc_ns = best_ts;
+  } catch (...) {
+    impl_->initial_utc_ns = std::nullopt;
+  }
+  return impl_->initial_utc_ns;
 }
 
 struct McapFileSink::Impl {
@@ -986,14 +1322,16 @@ bool PackStandaloneMcap(const std::string& in_mcap_path,
                         const std::string& out_mcap_path,
                         std::string& error_out) {
   error_out.clear();
-  std::ifstream bifs(cond_db_or_zst_path, std::ios::binary);
+  const std::string resolved_bundle_path =
+      muon::conditions::v3::ResolveConditionsDbFilePath(cond_db_or_zst_path, false);
+  std::ifstream bifs(resolved_bundle_path, std::ios::binary);
   if (!bifs.is_open()) {
-    error_out = "PackStandaloneMcap: failed to open bundle '" + cond_db_or_zst_path + "'";
+    error_out = "PackStandaloneMcap: failed to open bundle '" + resolved_bundle_path + "'";
     return false;
   }
   std::string raw_or_zst((std::istreambuf_iterator<char>(bifs)), std::istreambuf_iterator<char>());
   if (raw_or_zst.empty()) {
-    error_out = "PackStandaloneMcap: bundle file is empty: " + cond_db_or_zst_path;
+    error_out = "PackStandaloneMcap: bundle file is empty: " + resolved_bundle_path;
     return false;
   }
 
@@ -1012,9 +1350,9 @@ bool PackStandaloneMcap(const std::string& in_mcap_path,
   } else if (is_sqlite) {
     std::unique_ptr<muon::conditions::v3::SqliteConditionsStoreV3> store;
     if (!muon::conditions::v3::SqliteConditionsStoreV3::OpenReadOnly(
-            cond_db_or_zst_path, store, error_out)) {
+            resolved_bundle_path, store, error_out)) {
       error_out = "PackStandaloneMcap failed opening SQLite conditions DB '" +
-                  cond_db_or_zst_path + "': " + error_out;
+                  resolved_bundle_path + "': " + error_out;
       return false;
     }
     std::vector<std::uint8_t> exported_zst;

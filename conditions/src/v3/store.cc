@@ -1,5 +1,7 @@
 #include "muon/conditions/v3/store.hh"
 
+#include <filesystem>
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -832,9 +834,10 @@ bool SqliteConditionsStoreV3::OpenReadOnly(const std::string& db_path,
     error_out = "OpenReadOnly requires non-empty db_path";
     return false;
   }
+  const std::string resolved_path = ResolveConditionsDbFilePath(db_path, false);
   struct stat st {};
-  if (::stat(db_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
-    error_out = "conditions db does not exist or is not a regular file: " + db_path;
+  if (::stat(resolved_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    error_out = "conditions db does not exist or is not a regular file: " + resolved_path;
     return false;
   }
 
@@ -844,10 +847,10 @@ bool SqliteConditionsStoreV3::OpenReadOnly(const std::string& db_path,
     sqlite3* raw_db = nullptr;
     int rc = SQLITE_OK;
     if (use_immutable) {
-      const std::string uri = detail::PercentEncodeFileUri(db_path, "immutable=1");
+      const std::string uri = detail::PercentEncodeFileUri(resolved_path, "immutable=1");
       rc = sqlite3_open_v2(uri.c_str(), &raw_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nullptr);
     } else {
-      rc = sqlite3_open_v2(db_path.c_str(), &raw_db, SQLITE_OPEN_READONLY, nullptr);
+      rc = sqlite3_open_v2(resolved_path.c_str(), &raw_db, SQLITE_OPEN_READONLY, nullptr);
     }
     detail::UniqueSqliteDb candidate(raw_db);
     if (rc != SQLITE_OK || !candidate) {
@@ -867,7 +870,7 @@ bool SqliteConditionsStoreV3::OpenReadOnly(const std::string& db_path,
 
     auto tmp_store = std::make_unique<SqliteConditionsStoreV3>();
     tmp_store->impl_->db = std::move(candidate);
-    tmp_store->impl_->db_path = db_path;
+    tmp_store->impl_->db_path = resolved_path;
     tmp_store->impl_->read_only = true;
     tmp_store->impl_->is_memory = false;
     if (!tmp_store->impl_->ReadStationMetaUnlocked(meta_out, err_tmp)) {
@@ -883,7 +886,7 @@ bool SqliteConditionsStoreV3::OpenReadOnly(const std::string& db_path,
     if (!immutable) {
       struct stat wal_st {};
       const bool no_pending_wal =
-          (::stat((db_path + "-wal").c_str(), &wal_st) != 0) || (wal_st.st_size == 0);
+          (::stat((resolved_path + "-wal").c_str(), &wal_st) != 0) || (wal_st.st_size == 0);
       std::string imm_err;
       if (no_pending_wal && try_open_ro(/*use_immutable=*/true, db, meta, imm_err)) {
         error_out.clear();
@@ -897,7 +900,7 @@ bool SqliteConditionsStoreV3::OpenReadOnly(const std::string& db_path,
 
   auto store = std::make_unique<SqliteConditionsStoreV3>();
   store->impl_->db = std::move(db);
-  store->impl_->db_path = db_path;
+  store->impl_->db_path = resolved_path;
   store->impl_->read_only = true;
   store->impl_->is_memory = false;
   store->impl_->origin_db_uuid = meta.db_instance_uuid;
@@ -918,14 +921,15 @@ bool SqliteConditionsStoreV3::OpenWriter(const std::string& db_path,
     error_out = "OpenWriter requires non-empty db_path";
     return false;
   }
+  const std::string resolved_path = ResolveConditionsDbFilePath(db_path, true);
   struct stat st {};
-  if (::stat(db_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 100) {
-    error_out = "v3 conditions db does not exist or is empty: " + db_path;
+  if (::stat(resolved_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 100) {
+    error_out = "v3 conditions db does not exist or is empty: " + resolved_path;
     return false;
   }
 
   sqlite3* raw_db = nullptr;
-  const int rc = sqlite3_open_v2(db_path.c_str(), &raw_db, SQLITE_OPEN_READWRITE, nullptr);
+  const int rc = sqlite3_open_v2(resolved_path.c_str(), &raw_db, SQLITE_OPEN_READWRITE, nullptr);
   detail::UniqueSqliteDb db(raw_db);
   if (rc != SQLITE_OK || !db) {
     error_out = std::string("sqlite3_open_v2(READWRITE) failed: ") +
@@ -958,7 +962,7 @@ bool SqliteConditionsStoreV3::OpenWriter(const std::string& db_path,
 
   auto store = std::make_unique<SqliteConditionsStoreV3>();
   store->impl_->db = std::move(db);
-  store->impl_->db_path = db_path;
+  store->impl_->db_path = resolved_path;
   store->impl_->read_only = false;
   store->impl_->is_memory = false;
 
@@ -1002,20 +1006,21 @@ bool SqliteConditionsStoreV3::CreateEmptyWriter(const std::string& db_path,
   }
 
   const bool is_mem = (db_path == ":memory:");
+  const std::string resolved_path = is_mem ? db_path : ResolveConditionsDbFilePath(db_path, true);
   if (!is_mem) {
     struct stat st {};
-    if (::stat(db_path.c_str(), &st) == 0 && st.st_size > 0) {
-      error_out = "target database already exists and is non-empty: " + db_path;
+    if (::stat(resolved_path.c_str(), &st) == 0 && st.st_size > 0) {
+      error_out = "target database already exists and is non-empty: " + resolved_path;
       return false;
     }
-    if (!detail::EnsureDirectoryRecursive(detail::ParentDirectory(db_path), error_out)) {
+    if (!detail::EnsureDirectoryRecursive(detail::ParentDirectory(resolved_path), error_out)) {
       return false;
     }
   }
 
   sqlite3* raw_db = nullptr;
   const int rc = sqlite3_open_v2(
-      db_path.c_str(), &raw_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+      resolved_path.c_str(), &raw_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
   detail::UniqueSqliteDb db(raw_db);
   if (rc != SQLITE_OK || !db) {
     error_out = std::string("sqlite3_open_v2(CREATE) failed: ") +
@@ -1089,7 +1094,7 @@ bool SqliteConditionsStoreV3::CreateEmptyWriter(const std::string& db_path,
 
   auto store = std::make_unique<SqliteConditionsStoreV3>();
   store->impl_->db = std::move(db);
-  store->impl_->db_path = db_path;
+  store->impl_->db_path = resolved_path;
   store->impl_->origin_db_uuid = station_meta.db_instance_uuid;
   store->impl_->read_only = false;
   store->impl_->is_memory = is_mem;
@@ -3586,6 +3591,32 @@ bool SqliteConditionsStoreV3::SynthesizeExtrinsicsWithHistoricalAttitude(
   }
   promotion_id_out = promo_id;
   return true;
+}
+
+std::string ResolveConditionsDbFilePath(const std::string& raw_path,
+                                        bool for_create_or_write) {
+  if (raw_path.empty() || raw_path == ":memory:") {
+    return raw_path;
+  }
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const bool trailing_sep = (raw_path.back() == '/' || raw_path.back() == '\\');
+  const fs::path p(raw_path);
+  if (trailing_sep || fs::is_directory(p, ec)) {
+    std::string trimmed = raw_path;
+    while (trimmed.size() > 1U && (trimmed.back() == '/' || trimmed.back() == '\\')) {
+      trimmed.pop_back();
+    }
+    const fs::path dir_p(trimmed);
+    if (for_create_or_write && !dir_p.empty()) {
+      fs::create_directories(dir_p, ec);
+    }
+    return (dir_p / "conditions.db").string();
+  }
+  if (for_create_or_write && !p.parent_path().empty()) {
+    fs::create_directories(p.parent_path(), ec);
+  }
+  return p.string();
 }
 
 }  // namespace muon::conditions::v3

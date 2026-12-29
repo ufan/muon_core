@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "calib_v3_helpers.hh"
+#include "muon/calibration/alignment_calibrator.hh"
 #include "muon/conditions/v3/registry.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/ids.hh"
@@ -503,7 +504,8 @@ bool BuildChamberResponseDoc(const ChamberResponseTuningReport& rep,
 
   v3::ConditionMeta meta{};
   meta.author = "muon-calibration";
-  meta.created_utc = muon::calibration::detail::FormatUtcRfc3339Z(opts.valid_from_utc_ns);
+  meta.created_utc =
+      muon::calibration::detail::FormatUtcRfc3339Z(muon::calibration::detail::NowUtcNs());
   meta.detector_model = opts.detector_model.empty() ? std::string("shentie") : opts.detector_model;
   meta.pedigree = "CALIBRATED";
   meta.label = opts.profile_id.empty() ? std::string("chamber-response") : opts.profile_id;
@@ -572,10 +574,18 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
 
   std::shared_ptr<const v3::PlanarEffectiveGeometry> eff_geom;
   std::shared_ptr<const v3::PlanarChamberResponse> prev_resp;
+  std::shared_ptr<const v3::PlanarAlignment> prev_align;
   std::shared_ptr<const v3::PlanarChannelMap> cmap;
   std::string inferred_detector_model = opts.detector_model;
+  std::optional<std::int64_t> min_observed_utc_ns;
   v3::ConditionsReceipt receipt{};
   std::shared_ptr<TuningCollectorSink> collector;
+  auto consider_utc_ts = [&](std::int64_t ts) {
+    if (ts >= muon::calibration::detail::kMinValidUtcEpochNs &&
+        (!min_observed_utc_ns.has_value() || ts < *min_observed_utc_ns)) {
+      min_observed_utc_ns = ts;
+    }
+  };
 
   for (const auto& fpath : opts.input_files) {
     PipelineConfig cfg = base_cfg;
@@ -588,6 +598,17 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
 
     CompileOptions copts{};
     copts.until_stage = "track_fitter";
+    if (opts.source_factory && !cfg.sources.empty()) {
+      auto pre_src = opts.source_factory(cfg.sources[0], err);
+      if (!pre_src) {
+        rep.error = "failed creating tuning source for '" + fpath + "': " + err;
+        return rep;
+      }
+      if (const auto ts_opt = pre_src->InitialTimestampUtcNs(); ts_opt.has_value()) {
+        consider_utc_ts(*ts_opt);
+      }
+      copts.preattached_sources[cfg.sources[0].id] = std::move(pre_src);
+    }
     std::unique_ptr<CompiledPipeline> pipe;
     if (!PipelineCompiler::Compile(cfg, copts, pipe, err)) {
       rep.error = "tuning pipeline compile failed on '" + fpath + "': " + err;
@@ -598,6 +619,9 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
       const auto rslot =
           v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChamberResponse::kTypeId);
       prev_resp = pipe->initial_conditions_slice()->Get<v3::PlanarChamberResponse>(rslot);
+      const auto aslot =
+          v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarAlignment::kTypeId);
+      prev_align = pipe->initial_conditions_slice()->Get<v3::PlanarAlignment>(aslot);
       const auto cslot =
           v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChannelMap::kTypeId);
       cmap = pipe->initial_conditions_slice()->Get<v3::PlanarChannelMap>(cslot);
@@ -609,18 +633,14 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
       collector = std::make_shared<TuningCollectorSink>(eff_geom, opts.dut_layers,
                                                         opts.disabled_layers);
     }
-    if (opts.source_factory && !pipe->config().sources.empty()) {
-      auto src = opts.source_factory(pipe->config().sources[0], err);
-      if (!src || !pipe->AttachSource(pipe->config().sources[0].id, src, err)) {
-        rep.error = "failed attaching tuning source for '" + fpath + "': " + err;
-        return rep;
-      }
-    }
     const std::string out_id =
         pipe->config().outputs.empty() ? std::string("default") : pipe->config().outputs[0].id;
     if (!collector || !pipe->AttachSink(out_id, collector, err) || !pipe->Run(err)) {
       rep.error = "tuning pipeline run failed on '" + fpath + "': " + (err.empty() ? "no collector" : err);
       return rep;
+    }
+    for (const auto& ep : pipe->exposure_epochs()) {
+      consider_utc_ts(ep.valid_from_utc_ns);
     }
   }
 
@@ -754,6 +774,14 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
           ApplyTuningBinding(rcfg, ref_opts);
           CompileOptions copts{};
           copts.until_stage = "track_fitter";
+          if (opts.source_factory && !rcfg.sources.empty()) {
+            auto pre_src = opts.source_factory(rcfg.sources[0], err);
+            if (!pre_src) {
+              ref_ok = false;
+              break;
+            }
+            copts.preattached_sources[rcfg.sources[0].id] = std::move(pre_src);
+          }
           std::unique_ptr<CompiledPipeline> rpipe;
           if (!PipelineCompiler::Compile(rcfg, copts, rpipe, err)) {
             ref_ok = false;
@@ -763,13 +791,6 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
             auto rg = rpipe->initial_conditions_slice()->GetDerived<v3::PlanarEffectiveGeometry>();
             ref_collector =
                 std::make_shared<TuningCollectorSink>(rg, opts.dut_layers, opts.disabled_layers);
-          }
-          if (opts.source_factory && !rpipe->config().sources.empty()) {
-            auto src = opts.source_factory(rpipe->config().sources[0], err);
-            if (!src || !rpipe->AttachSource(rpipe->config().sources[0].id, src, err)) {
-              ref_ok = false;
-              break;
-            }
           }
           const std::string out_id =
               rpipe->config().outputs.empty() ? std::string("default") : rpipe->config().outputs[0].id;
@@ -819,16 +840,19 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
       ApplyTuningBinding(ncfg, opts);
       CompileOptions copts{};
       copts.until_stage = "track_fitter";
-      std::unique_ptr<CompiledPipeline> npipe;
-      if (PipelineCompiler::Compile(ncfg, copts, npipe, err)) {
-        bool src_ok = true;
-        if (opts.source_factory && !npipe->config().sources.empty()) {
-          auto src = opts.source_factory(npipe->config().sources[0], err);
-          src_ok = src && npipe->AttachSource(npipe->config().sources[0].id, src, err);
+      bool src_ok = true;
+      if (opts.source_factory && !ncfg.sources.empty()) {
+        auto pre_src = opts.source_factory(ncfg.sources[0], err);
+        src_ok = (pre_src != nullptr);
+        if (src_ok) {
+          copts.preattached_sources[ncfg.sources[0].id] = std::move(pre_src);
         }
+      }
+      std::unique_ptr<CompiledPipeline> npipe;
+      if (src_ok && PipelineCompiler::Compile(ncfg, copts, npipe, err)) {
         const std::string out_id =
             npipe->config().outputs.empty() ? std::string("default") : npipe->config().outputs[0].id;
-        if (src_ok && npipe->AttachSink(out_id, neg_collector, err)) {
+        if (npipe->AttachSink(out_id, neg_collector, err)) {
           (void)npipe->Run(err);
         }
       }
@@ -924,6 +948,8 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
     return rep;
   }
 
+  const std::int64_t eff_valid_from_ns =
+      (opts.valid_from_utc_ns >= 0) ? opts.valid_from_utc_ns : min_observed_utc_ns.value_or(0);
   const bool want_write =
       !opts.out_candidate_file_or_dir.empty() || !opts.out_candidate_overlay_db.empty();
   if (want_write) {
@@ -935,13 +961,125 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
     }
     if (!muon::calibration::detail::WriteCandidateDocumentAndOverlay(
             doc, opts.out_candidate_file_or_dir, opts.out_candidate_overlay_db,
-            opts.valid_from_utc_ns, eff_opts.detector_model, rep.written_file, rep.blob_sha256,
+            eff_valid_from_ns, eff_opts.detector_model, rep.written_file, rep.blob_sha256,
             err)) {
       rep.error = "failed writing planar.chamber_response candidate: " + err;
       rep.ok = false;
       return rep;
     }
     rep.candidate_written = true;
+  }
+
+  // TD-QUAL-20: Automatic post-tune alignment polish pass (`align -> tune -> align` closure)
+  // with the newly tuned `planar.chamber_response` active so studentized `pull_mean` closes near 0.
+  std::error_code dir_ec;
+  const bool out_is_dir =
+      !opts.out_candidate_file_or_dir.empty() &&
+      (std::filesystem::is_directory(opts.out_candidate_file_or_dir, dir_ec) ||
+       opts.out_candidate_file_or_dir.back() == '/' ||
+       opts.out_candidate_file_or_dir.back() == '\\');
+  const std::string eff_out_align_file =
+      !opts.out_alignment_file.empty()
+          ? opts.out_alignment_file
+          : (out_is_dir ? opts.out_candidate_file_or_dir : std::string{});
+  const bool should_polish_align =
+      opts.polish_alignment && (rep.qualified || opts.force_candidate) &&
+      (!opts.out_candidate_overlay_db.empty() || !eff_out_align_file.empty());
+  if (should_polish_align) {
+    TempFileGuard tmp_resp_guard{};
+    AlignmentCalibrationOptions aopts{};
+    aopts.input_files = opts.input_files;
+    aopts.config_path = opts.config_path;
+    aopts.run_id = opts.run_id;
+    aopts.detector_model = eff_opts.detector_model;
+    aopts.conditions_db_path = opts.conditions_db_path;
+    aopts.conditions_package_dir = opts.conditions_package_dir;
+    aopts.conditions_binding = opts.conditions_binding;
+    aopts.candidate_overlays = opts.candidate_overlays;
+    aopts.cli_overrides = opts.cli_overrides;
+    if (!opts.out_candidate_overlay_db.empty()) {
+      const std::string resolved_ovl =
+          v3::ResolveConditionsDbFilePath(opts.out_candidate_overlay_db, false);
+      if (std::find(aopts.candidate_overlays.begin(), aopts.candidate_overlays.end(),
+                    resolved_ovl) == aopts.candidate_overlays.end() &&
+          std::find(aopts.candidate_overlays.begin(), aopts.candidate_overlays.end(),
+                    opts.out_candidate_overlay_db) == aopts.candidate_overlays.end()) {
+        aopts.candidate_overlays.push_back(resolved_ovl);
+      }
+      if (aopts.conditions_binding.has_value()) {
+        auto& b_ovls = aopts.conditions_binding->candidate_overlay_paths;
+        if (std::find(b_ovls.begin(), b_ovls.end(), resolved_ovl) == b_ovls.end()) {
+          b_ovls.push_back(resolved_ovl);
+        }
+        if (aopts.conditions_binding->spec.defaults.condition_set.empty() ||
+            aopts.conditions_binding->spec.defaults.condition_set == v3::kConditionSetLiveOnline) {
+          aopts.conditions_binding->spec.defaults.condition_set =
+              v3::kConditionSetLatestReconciled;
+        }
+      }
+    } else if (!rep.written_file.empty()) {
+      aopts.cli_overrides.push_back("planar.chamber_response=" + rep.written_file);
+    } else {
+      static std::atomic<std::uint64_t> s_pol_seq{0U};
+      tmp_resp_guard.path = std::filesystem::temp_directory_path() /
+                            ("muon_tune_polish_resp_" + std::to_string(::getpid()) + "_" +
+                             std::to_string(++s_pol_seq) + ".cond.toml");
+      std::ofstream ofs(tmp_resp_guard.path, std::ios::binary | std::ios::trunc);
+      if (ofs.is_open()) {
+        ofs << rep.payload_toml;
+        ofs.close();
+        aopts.cli_overrides.push_back("planar.chamber_response=" + tmp_resp_guard.path.string());
+      }
+    }
+    aopts.dut_layers = opts.dut_layers;
+    aopts.disabled_layers = opts.disabled_layers;
+    aopts.hot_mask_spec = opts.hot_mask_spec;
+    aopts.hot_strip_occupancy_limit = opts.hot_strip_occupancy_limit;
+    aopts.clip_box = opts.clip_box;
+    aopts.has_mount_rotation_deg = opts.has_mount_rotation_deg;
+    aopts.mount_rotation_deg = opts.mount_rotation_deg;
+    aopts.trigger_reason = "post_tune_alignment_polish";
+    aopts.valid_from_utc_ns = eff_valid_from_ns;
+    aopts.min_tracks_for_qualification = std::min<std::size_t>(
+        50U, static_cast<std::size_t>(std::max<std::uint64_t>(6U, opts.min_tracks_for_qualification)));
+    aopts.out_candidate_file_or_dir = eff_out_align_file;
+    aopts.out_candidate_overlay_db = opts.out_candidate_overlay_db;
+    aopts.force_candidate = opts.force_candidate;
+    aopts.source_factory = opts.source_factory;
+
+    bool has_nonzero_seed = false;
+    if (prev_align && opts.dut_layers.empty()) {
+      for (const auto& ch : prev_align->chambers) {
+        if (std::fabs(ch.dx_mm) > 1e-6 || std::fabs(ch.dy_mm) > 1e-6 ||
+            std::fabs(ch.dz_mm) > 1e-6 || std::fabs(ch.dphi_z_rad) > 1e-8) {
+          has_nonzero_seed = true;
+          break;
+        }
+      }
+    }
+    AlignmentCalibrationReport arep{};
+    if (has_nonzero_seed) {
+      aopts.seed_alignment = *prev_align;
+      arep = RunAlignmentCalibration(aopts);
+      if (!arep.candidate_written) {
+        aopts.seed_alignment.reset();
+        arep = RunAlignmentCalibration(aopts);
+      }
+    } else {
+      arep = RunAlignmentCalibration(aopts);
+    }
+    if (arep.candidate_written) {
+      rep.alignment_polished = true;
+      rep.alignment_written_file = arep.written_file;
+      rep.alignment_blob_sha256 = arep.blob_sha256;
+      rep.alignment_payload_toml = arep.payload_toml;
+    } else if (!opts.out_alignment_file.empty()) {
+      rep.error = "post-tune alignment polish failed: " + arep.error;
+      rep.ok = false;
+      return rep;
+    } else if (!arep.error.empty()) {
+      rep.residual_warnings.push_back("post_tune_alignment_polish_skipped: " + arep.error);
+    }
   }
 
   return rep;

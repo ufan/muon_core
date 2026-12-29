@@ -35,6 +35,7 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
                                       std::string& error_out) {
   const auto desc = Describe();
   in_slot_ = ResolveConfiguredSlot(cfg, desc, "clusters", schema, true, error_out);
+  diags_slot_ = schema.FindSlot("chips.diag");
   events_slot_ = ResolveConfiguredSlot(cfg, desc, "events", schema, true, error_out);
   ev_clusters_slot_ =
       ResolveConfiguredSlot(cfg, desc, "event_clusters", schema, true, error_out);
@@ -78,6 +79,7 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
   retired_set_.clear();
   retired_fifo_.clear();
   buffered_events_.clear();
+  pending_diags_.clear();
   emitted_batches_ = 0U;
   last_input_timestamp_ns_ = 0U;
   last_emit_wall_ns_ = 0U;
@@ -122,6 +124,15 @@ bool TriggerEventBuilder::ProcessWindowed(const FrameLease& in_lease,
   const bool is_utc_online = (wall_ns >= kMinUtcEpochNs) && (max_open_dwell_ns_ > 0U);
   if (wall_ns > 0U) {
     last_input_timestamp_ns_ = wall_ns;
+  }
+  if (diags_slot_ != kInvalidSlotId && in_lease->SlotWritten(diags_slot_)) {
+    const auto& in_diags = in_lease->ConstColumn<ChipDiag>(diags_slot_);
+    for (const auto& cd : in_diags.rows()) {
+      pending_diags_.push_back(cd);
+      if (pending_diags_.size() > 16384U) {
+        pending_diags_.pop_front();
+      }
+    }
   }
   const auto& in_clusters = in_lease->ConstColumn<Cluster1D>(in_slot_);
   for (const auto& c : in_clusters.rows()) {
@@ -252,6 +263,16 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
     ev_tbl.clear_keep_capacity();
     cl_tbl.clear_keep_capacity();
     ev_tbl.reserve(take);
+    if (diags_slot_ != kInvalidSlotId && !pending_diags_.empty()) {
+      auto& diag_tbl = out_lease->MutableColumn<ChipDiag>(diags_slot_);
+      diag_tbl.clear_keep_capacity();
+      diag_tbl.reserve(pending_diags_.size());
+      for (const auto& cd : pending_diags_) {
+        diag_tbl.push_back(cd);
+      }
+      out_lease->MarkSlotWritten(diags_slot_);
+      pending_diags_.clear();
+    }
 
     const std::uint64_t idx = emitted_batches_++;
     out_lease->set_batch_id(idx);

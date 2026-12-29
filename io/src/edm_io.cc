@@ -6,10 +6,12 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <unordered_set>
 
 #include "muon/edm/flat_table.hh"
 #include "muon/edm/sha256.hh"
+#include "muon/io/raw_stream_framer.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
 
 namespace muon::io {
@@ -328,6 +330,64 @@ std::string EdmFileSource::SourceProvenanceJson() const {
     impl_->prov_loaded = true;
   }
   return impl_->provenance_json;
+}
+
+std::optional<std::int64_t> EdmFileSource::InitialTimestampUtcNs() const noexcept {
+  constexpr std::int64_t kMinValidUtcEpochNs = 946'684'800'000'000'000LL;
+  try {
+    const std::string prov = SourceProvenanceJson();
+    if (!prov.empty()) {
+      const auto pj = nlohmann::json::parse(prov, nullptr, false);
+      if (!pj.is_discarded() && pj.is_object() && pj.contains("exposure_epochs") &&
+          pj["exposure_epochs"].is_array()) {
+        std::optional<std::int64_t> best_ep;
+        for (const auto& ep : pj["exposure_epochs"]) {
+          if (ep.is_object() && ep.contains("valid_from_utc_ns")) {
+            const auto ts = ep["valid_from_utc_ns"].get<std::int64_t>();
+            if (ts >= kMinValidUtcEpochNs && (!best_ep.has_value() || ts < *best_ep)) {
+              best_ep = ts;
+            }
+          }
+        }
+        if (best_ep.has_value()) {
+          return best_ep;
+        }
+      }
+    }
+    std::ifstream pfs(edm_path_, std::ios::binary);
+    if (pfs.is_open()) {
+      char magic[8]{};
+      std::uint32_t ver = 0U, ncols = 0U, hcrc = 0U;
+      if (pfs.read(magic, 8) && std::memcmp(magic, kEdmMagic, 8U) == 0 &&
+          ReadPod(pfs, ver) && ver == kEdmFormatVersion && ReadPod(pfs, ncols)) {
+        bool hdr_ok = true;
+        for (std::uint32_t i = 0; i < ncols; ++i) {
+          std::string s1, s2, s3;
+          if (!ReadStr(pfs, s1) || !ReadStr(pfs, s2) || !ReadStr(pfs, s3)) {
+            hdr_ok = false;
+            break;
+          }
+        }
+        if (hdr_ok && ReadPod(pfs, hcrc)) {
+          char fmagic[4]{};
+          std::uint64_t bid = 0U, seq = 0U, ekey = 0U, ts_ns = 0U;
+          if (pfs.read(fmagic, 4) && std::memcmp(fmagic, kFrameMagic, 4U) == 0 &&
+              ReadPod(pfs, bid) && ReadPod(pfs, seq) && ReadPod(pfs, ekey) &&
+              ReadPod(pfs, ts_ns)) {
+            if (ts_ns >= static_cast<std::uint64_t>(kMinValidUtcEpochNs)) {
+              return static_cast<std::int64_t>(ts_ns);
+            }
+          }
+        }
+      }
+    }
+    const std::uint64_t path_ns = ParseRunStartUtcNsFromPath(edm_path_);
+    if (path_ns >= static_cast<std::uint64_t>(kMinValidUtcEpochNs)) {
+      return static_cast<std::int64_t>(path_ns);
+    }
+  } catch (...) {
+  }
+  return std::nullopt;
 }
 
 struct EdmBinarySink::Impl {

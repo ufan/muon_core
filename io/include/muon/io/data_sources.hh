@@ -36,6 +36,7 @@ class RawDatFileSource final : public muon::pipeline::IDataSource {
   void Close() noexcept override;
   [[nodiscard]] std::uint64_t TotalBatchesRead() const noexcept override;
   [[nodiscard]] std::string SourcePath() const override { return file_path_; }
+  [[nodiscard]] std::optional<std::int64_t> InitialTimestampUtcNs() const noexcept override;
 
   void SetTimeManifestPath(std::string manifest_path);
   void SetTzOffsetHours(double tz_offset_hours) noexcept;

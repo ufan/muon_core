@@ -180,6 +180,32 @@ bool ResolveTargetTimelineForType(
   }
 
   parent_timeline_out.reset();
+  if (timeline_out == kTimelineOnline) {
+    StationMetaRecord sm{};
+    std::string merr;
+    if (store.ReadStationMeta(sm, merr) && sm.deployment_tier == "candidate_overlay") {
+      std::vector<EffectiveWindow> on_wins;
+      const bool online_empty =
+          !store.ListWindowsInRange(condition_type, kTimelineOnline, 0, kOpenEndedValidToNs,
+                                    nullptr, on_wins, merr) ||
+          on_wins.empty();
+      if (online_empty) {
+        std::vector<TimelineRecord> tls;
+        if (store.ListTimelines(condition_type, tls, merr)) {
+          for (const auto& tl : tls) {
+            if (tl.timeline == kTimelineReconciled) {
+              timeline_out = kTimelineReconciled;
+              parent_timeline_out = tl.parent_timeline.has_value()
+                                        ? tl.parent_timeline
+                                        : std::optional<std::string>(kTimelineOnline);
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+
   auto check_timelines = [&](const IConditionsStore& s) -> bool {
     std::vector<TimelineRecord> tls;
     std::string err;

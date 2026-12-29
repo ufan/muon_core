@@ -346,6 +346,35 @@ std::uint64_t RawDatFileSource::TotalBatchesRead() const noexcept {
   return impl_ ? impl_->batches_emitted : 0U;
 }
 
+std::optional<std::int64_t> RawDatFileSource::InitialTimestampUtcNs() const noexcept {
+  constexpr std::uint64_t kMinValidUtcEpochNs = 946'684'800'000'000'000ULL;
+  try {
+    std::uint64_t base_utc_ns = 0U;
+    if (base_utc_override_ns_.has_value()) {
+      base_utc_ns = *base_utc_override_ns_;
+    } else if (!time_manifest_path_.empty()) {
+      std::string ignore_err;
+      if (!LookupTimeManifestUtcNs(time_manifest_path_, file_path_, run_id_, base_utc_ns,
+                                   ignore_err)) {
+        base_utc_ns = 0U;
+      }
+    } else {
+      base_utc_ns = ParseRunStartUtcNsFromPath(file_path_);
+      if (base_utc_ns > 0U && tz_offset_hours_ != 0.0) {
+        const std::int64_t delta_ns =
+            static_cast<std::int64_t>(std::llround(tz_offset_hours_ * 3600.0)) * 1'000'000'000LL;
+        const std::int64_t adj = static_cast<std::int64_t>(base_utc_ns) - delta_ns;
+        base_utc_ns = (adj > 0) ? static_cast<std::uint64_t>(adj) : 0U;
+      }
+    }
+    if (base_utc_ns >= kMinValidUtcEpochNs) {
+      return static_cast<std::int64_t>(base_utc_ns);
+    }
+  } catch (...) {
+  }
+  return std::nullopt;
+}
+
 std::uint64_t RawDatFileSource::total_fx3_frames_read() const noexcept {
   return impl_ ? impl_->fx3_frames_read : 0U;
 }

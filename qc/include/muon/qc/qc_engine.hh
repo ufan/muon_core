@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -87,9 +88,13 @@ class QcEngine {
   muon::edm::SlotId events_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId clusters_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId tracks_slot_{muon::edm::kInvalidSlotId};
+  muon::edm::SlotId diags_slot_{muon::edm::kInvalidSlotId};
   std::uint64_t total_events_{0U};
   std::uint64_t total_clusters_{0U};
   std::uint64_t total_tracks_{0U};
+  std::array<std::uint8_t, 8> observed_adm_gain_f_{};
+  std::uint8_t latest_observed_gain_f_{0U};
+  std::uint64_t reg0_gain_mismatch_digis_{0U};
   std::string run_id_{};
   std::string run_dir_{};
   std::size_t segments_checked_{0U};

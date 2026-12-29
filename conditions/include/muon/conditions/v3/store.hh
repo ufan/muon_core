@@ -389,4 +389,17 @@ class SqliteConditionsStoreV3 final : public IConditionsStore {
   std::unique_ptr<Impl> impl_;
 };
 
+// Resolves a conditions SQLite DB path supporting seamless file-or-directory ergonomics
+// (TD-QUAL-21): empty -> "", directory or trailing '/' / '\\' -> "<dir>/conditions.db"
+// (creating `<dir>` when `for_create_or_write`), otherwise `<file>` (creating parent dir
+// when `for_create_or_write`).
+[[nodiscard]] std::string ResolveConditionsDbFilePath(const std::string& raw_path,
+                                                      bool for_create_or_write = false);
+
 }  // namespace muon::conditions::v3
+
+namespace muon::conditions {
+
+using v3::ResolveConditionsDbFilePath;
+
+}  // namespace muon::conditions

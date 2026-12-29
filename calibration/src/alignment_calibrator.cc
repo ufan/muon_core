@@ -237,10 +237,18 @@ bool CollectAlignmentSamplesForPass(
     std::string& error_out,
     std::size_t* files_processed_out = nullptr,
     std::string* stop_reason_out = nullptr,
-    std::string* inferred_detector_model_out = nullptr) {
+    std::string* inferred_detector_model_out = nullptr,
+    std::optional<std::int64_t>* min_observed_utc_ns_out = nullptr) {
   samples_out.clear();
   std::size_t processed = 0U;
   std::string stop_reason = "all_files_processed";
+  auto consider_utc_ts = [&](std::int64_t ts) {
+    if (min_observed_utc_ns_out == nullptr) return;
+    if (ts >= muon::calibration::detail::kMinValidUtcEpochNs &&
+        (!min_observed_utc_ns_out->has_value() || ts < **min_observed_utc_ns_out)) {
+      *min_observed_utc_ns_out = ts;
+    }
+  };
 
   for (const auto& fpath : opts.input_files) {
     PipelineConfig cfg = template_cfg;
@@ -253,6 +261,17 @@ bool CollectAlignmentSamplesForPass(
 
     CompileOptions copts{};
     copts.until_stage = "track_fitter";
+    if (opts.source_factory && !cfg.sources.empty()) {
+      auto pre_src = opts.source_factory(cfg.sources[0], error_out);
+      if (!pre_src) {
+        error_out = "failed creating source for '" + fpath + "': " + error_out;
+        return false;
+      }
+      if (const auto ts_opt = pre_src->InitialTimestampUtcNs(); ts_opt.has_value()) {
+        consider_utc_ts(*ts_opt);
+      }
+      copts.preattached_sources[cfg.sources[0].id] = std::move(pre_src);
+    }
     std::unique_ptr<CompiledPipeline> pipe;
     if (!PipelineCompiler::Compile(cfg, copts, pipe, error_out)) {
       error_out = "pipeline compile failed on '" + fpath + "': " + error_out;
@@ -270,13 +289,6 @@ bool CollectAlignmentSamplesForPass(
                 pipe->config().conditions.binding, geom_out.get(), cmap.get());
       }
     }
-    if (opts.source_factory && !pipe->config().sources.empty()) {
-      auto src = opts.source_factory(pipe->config().sources[0], error_out);
-      if (!src || !pipe->AttachSource(pipe->config().sources[0].id, src, error_out)) {
-        error_out = "failed attaching source for '" + fpath + "': " + error_out;
-        return false;
-      }
-    }
     auto collector =
         std::make_shared<AlignSampleCollectorSink>(geom_out, opts.dut_layers, fine_closest_inlier);
     const std::string out_id =
@@ -288,6 +300,9 @@ bool CollectAlignmentSamplesForPass(
     if (!pipe->Run(error_out)) {
       error_out = "pipeline execution failed on '" + fpath + "': " + error_out;
       return false;
+    }
+    for (const auto& ep : pipe->exposure_epochs()) {
+      consider_utc_ts(ep.valid_from_utc_ns);
     }
     if (receipt_out.entries.empty()) {
       receipt_out = pipe->conditions_receipt();
@@ -376,7 +391,8 @@ bool BuildAlignmentDocument(const muon::recon::CosmicAlignmentSolution& sol,
 
   v3::ConditionMeta meta{};
   meta.author = "muon-calibration";
-  meta.created_utc = muon::calibration::detail::FormatUtcRfc3339Z(opts.valid_from_utc_ns);
+  meta.created_utc =
+      muon::calibration::detail::FormatUtcRfc3339Z(muon::calibration::detail::NowUtcNs());
   meta.detector_model =
       opts.detector_model.empty() ? sol.payload.detector_model : opts.detector_model;
   meta.pedigree = "CALIBRATED";
@@ -460,6 +476,7 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
 
   std::shared_ptr<const v3::PlanarEffectiveGeometry> eff_geom;
   std::string inferred_detector_model = opts.detector_model;
+  std::optional<std::int64_t> min_observed_utc_ns;
   v3::ConditionsReceipt receipt{};
   muon::recon::CosmicAlignmentOptions aopts1{};
   muon::recon::CosmicAlignmentSolution best_sol{};
@@ -474,6 +491,16 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     ApplyBindingOverridesToConfig(probe_cfg, opts);
     CompileOptions copts{};
     copts.until_stage = "track_fitter";
+    if (opts.source_factory && !probe_cfg.sources.empty()) {
+      std::string serr;
+      if (auto pre_src = opts.source_factory(probe_cfg.sources[0], serr)) {
+        if (const auto ts_opt = pre_src->InitialTimestampUtcNs();
+            ts_opt.has_value() && *ts_opt >= muon::calibration::detail::kMinValidUtcEpochNs) {
+          min_observed_utc_ns = *ts_opt;
+        }
+        copts.preattached_sources[probe_cfg.sources[0].id] = std::move(pre_src);
+      }
+    }
     std::unique_ptr<CompiledPipeline> pipe;
     if (!PipelineCompiler::Compile(probe_cfg, copts, pipe, err)) {
       rep.error = "seeded alignment compile failed: " + err;
@@ -516,7 +543,8 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     std::vector<muon::recon::AlignmentTrackSample> pass1_samples;
     if (!CollectAlignmentSamplesForPass(pass1_cfg, opts, /*fine_closest_inlier=*/false, eff_geom,
                                         receipt, pass1_samples, err, &rep.files_processed,
-                                        &rep.stop_reason, &inferred_detector_model)) {
+                                        &rep.stop_reason, &inferred_detector_model,
+                                        &min_observed_utc_ns)) {
       rep.error = err;
       return rep;
     }
@@ -543,7 +571,7 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
   if (opts.enable_two_pass_refinement && best_sol.ok && best_sol.payload.tracks_used >= 20U &&
       opts.dut_layers.empty()) {
     const int start_pass = opts.seed_alignment.has_value() ? 1 : 0;
-    const int end_pass = opts.seed_alignment.has_value() ? 2 : 3;
+    const int end_pass = 3;
     for (int fine_pass = start_pass; fine_pass < end_pass; ++fine_pass) {
       v3::ConditionDocument tmp_doc;
       std::string tmp_toml;
@@ -586,7 +614,8 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       std::vector<muon::recon::AlignmentTrackSample> fine_samples;
       std::string err2;
       if (!CollectAlignmentSamplesForPass(fine_cfg, fine_opts, /*fine_closest_inlier=*/true,
-                                          aligned_geom, fine_rec, fine_samples, err2) ||
+                                          aligned_geom, fine_rec, fine_samples, err2, nullptr,
+                                          nullptr, nullptr, &min_observed_utc_ns) ||
           fine_samples.size() < 20U) {
         break;
       }
@@ -676,9 +705,11 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       rep.ok = false;
       return rep;
     }
+    const std::int64_t eff_valid_from_ns =
+        (opts.valid_from_utc_ns >= 0) ? opts.valid_from_utc_ns : min_observed_utc_ns.value_or(0);
     if (!muon::calibration::detail::WriteCandidateDocumentAndOverlay(
             doc, opts.out_candidate_file_or_dir, opts.out_candidate_overlay_db,
-            opts.valid_from_utc_ns, eff_opts.detector_model, rep.written_file, rep.blob_sha256,
+            eff_valid_from_ns, eff_opts.detector_model, rep.written_file, rep.blob_sha256,
             err)) {
       rep.error = "failed writing planar.alignment candidate: " + err;
       rep.ok = false;

@@ -37,6 +37,17 @@ else()
   find_package(MuonCMake REQUIRED)
 endif()
 
+if(UNIX AND NOT APPLE AND CMAKE_BUILD_RPATH)
+  set(_muon_core_build_rpaths "")
+  foreach(_core_sub IN ITEMS
+      io monitoring calibration qc observables recon preprocess pipeline conditions component edm)
+    list(APPEND _muon_core_build_rpaths "${CMAKE_CURRENT_BINARY_DIR}/${_core_sub}")
+  endforeach()
+  list(PREPEND CMAKE_BUILD_RPATH ${_muon_core_build_rpaths})
+  unset(_core_sub)
+  unset(_muon_core_build_rpaths)
+endif()
+
 if(NOT TARGET Muon::WireFx3)
   find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3)
 endif()
@@ -319,6 +330,32 @@ if(BUILD_TESTING)
     COMMAND muon_core_imaging_exposure_parity_test
   )
   set_tests_properties(core.imaging_exposure_parity_test PROPERTIES LABELS "core:v3:w5")
+
+  add_executable(muon_core_wave1_qual_remediations_test
+    tests/wave1_qual_remediations_test.cc
+  )
+  muon_apply_compile_options(muon_core_wave1_qual_remediations_test)
+  target_compile_definitions(muon_core_wave1_qual_remediations_test
+    PRIVATE
+      MUON_CORE_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+      MUON_CORE_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/topologies"
+      MUON_CORE_CONDITIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/configs/conditions"
+      MUON_PIPE_BIN="$<TARGET_FILE:muon-pipe>"
+      MCAP_COMPRESSION_NO_LZ4=1
+  )
+  target_link_libraries(muon_core_wave1_qual_remediations_test
+    PRIVATE
+      Muon::Core
+      Muon::Mcap
+      nlohmann_json::nlohmann_json
+      Catch2::Catch2WithMain
+  )
+  foreach(_tid TD-QUAL-14 TD-QUAL-21 TD-QUAL-19 TD-QUAL-09 TD-QUAL-16 TD-QUAL-20)
+    add_test(NAME "core.${_tid}"
+      COMMAND muon_core_wave1_qual_remediations_test "[${_tid}]"
+    )
+    set_tests_properties("core.${_tid}" PROPERTIES LABELS "${_tid};core:wave1")
+  endforeach()
 
   set(_core_upstream_contracts_bdir "")
   if(NOT MuonContracts_DIR AND TARGET muon_wire_fx3)

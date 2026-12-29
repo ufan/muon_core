@@ -244,6 +244,8 @@ struct QcReport {
   double detector_lever_arm_z_mm{0.0};
   double detector_pitch_tilt_deg{0.0};
   double adc_clip_charge_fc{0.0};
+  std::uint32_t observed_adc_gain_code_f{0U};
+  std::uint64_t reg0_gain_mismatch_digis{0U};
 
   // Backward-compatible legacy 4 boolean gates:
   bool plane_balance_ok{false};

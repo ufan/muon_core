@@ -219,17 +219,23 @@ std::string ResolveConditionsArtifactPath(const std::string& base_dir,
 void ResolveBindingPaths(const std::string& base_dir,
                          muon::conditions::v3::ConditionsBindingConfig& binding) {
   if (binding.db_path.has_value() && !binding.db_path->empty()) {
-    binding.db_path = ResolveConditionsArtifactPath(base_dir, *binding.db_path, false);
+    binding.db_path = muon::conditions::v3::ResolveConditionsDbFilePath(
+        ResolveConditionsArtifactPath(base_dir, *binding.db_path, false), false);
   }
   if (binding.package_dir.has_value() && !binding.package_dir->empty()) {
     binding.package_dir = ResolveConditionsArtifactPath(base_dir, *binding.package_dir, true);
   }
   for (auto& ov : binding.candidate_overlay_paths) {
-    ov = ResolveConditionsArtifactPath(base_dir, ov, false);
+    ov = muon::conditions::v3::ResolveConditionsDbFilePath(
+        ResolveConditionsArtifactPath(base_dir, ov, false), false);
   }
   for (auto& kv : binding.spec.sources) {
     const bool is_pkg = (kv.second.kind == "package");
     kv.second.path = ResolveConditionsArtifactPath(base_dir, kv.second.path, is_pkg);
+    if (kv.second.kind == "db" && !kv.second.path.empty()) {
+      kv.second.path =
+          muon::conditions::v3::ResolveConditionsDbFilePath(kv.second.path, false);
+    }
   }
   for (auto& kv : binding.spec.bindings) {
     if (!kv.second.file.empty()) {
@@ -525,11 +531,29 @@ bool CompiledPipeline::AttachSource(std::string_view source_id,
     impl_->provider = std::move(mcap_prov);
     std::shared_ptr<const muon::conditions::v3::ConditionsSlice> init_slice;
     std::string probe_err;
+    const std::int64_t init_ts = source->InitialTimestampUtcNs().value_or(0);
     if (impl_->provider->AcquireSlice(
-            0, init_slice, probe_err, impl_->conditions.tuning.pre_iov_grace_s)) {
+            init_ts, init_slice, probe_err, impl_->conditions.tuning.pre_iov_grace_s)) {
       impl_->initial_slice = init_slice;
       impl_->conditions.initial_slice = init_slice;
       if (init_slice) {
+        impl_->latest_receipt = init_slice->receipt;
+      }
+    }
+  } else if (impl_->provider != nullptr &&
+             (HasConfiguredConditionsSource(impl_->conditions.binding) ||
+              impl_->conditions.binding.spec.defaults.missing_policy ==
+                  muon::conditions::v3::MissingPolicy::kAllowSyntheticDefaults) &&
+             (!impl_->initial_slice || impl_->latest_receipt.query_utc_ns == 0)) {
+    const auto init_ts_opt = source->InitialTimestampUtcNs();
+    if (init_ts_opt.has_value() && *init_ts_opt > 0) {
+      std::shared_ptr<const muon::conditions::v3::ConditionsSlice> init_slice;
+      std::string probe_err;
+      if (impl_->provider->AcquireSlice(
+              *init_ts_opt, init_slice, probe_err, impl_->conditions.tuning.pre_iov_grace_s) &&
+          init_slice) {
+        impl_->initial_slice = init_slice;
+        impl_->conditions.initial_slice = init_slice;
         impl_->latest_receipt = init_slice->receipt;
       }
     }
@@ -3438,6 +3462,27 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
             }
           }
         } catch (...) {
+        }
+      }
+    }
+    if (probe_timestamps.empty()) {
+      constexpr std::int64_t kMinUtcEpochNs = 946'684'800'000'000'000LL;
+      for (const auto& s : cfg.sources) {
+        const auto pit = opts.preattached_sources.find(s.id);
+        if (pit != opts.preattached_sources.end() && pit->second) {
+          const auto ts_opt = pit->second->InitialTimestampUtcNs();
+          if (ts_opt.has_value() && *ts_opt >= kMinUtcEpochNs) {
+            probe_timestamps.push_back(*ts_opt);
+          }
+        }
+      }
+      if (probe_timestamps.empty()) {
+        for (const auto& [_, src_ptr] : opts.preattached_sources) {
+          if (!src_ptr) continue;
+          const auto ts_opt = src_ptr->InitialTimestampUtcNs();
+          if (ts_opt.has_value() && *ts_opt >= kMinUtcEpochNs) {
+            probe_timestamps.push_back(*ts_opt);
+          }
         }
       }
     }

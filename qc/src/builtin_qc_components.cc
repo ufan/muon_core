@@ -1266,6 +1266,7 @@ class TrackingStatisticalQc final : public IQcComponent {
     tracks_slot_ = schema.FindSlot("tracks");
     if (tracks_slot_ == kInvalidSlotId) tracks_slot_ = schema.FindSlot("tracks.world");
     sp_slot_ = schema.FindSlot("spacepoints");
+    diags_slot_ = schema.FindSlot("chips.diag");
     roles_.Init(conds.tuning);
     eff_geom_ = conds.initial_slice
                     ? conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
@@ -1277,6 +1278,10 @@ class TrackingStatisticalQc final : public IQcComponent {
     } else {
       cmap_.reset();
     }
+    RebuildChamberAdmLookup();
+    observed_adm_gain_f_.fill(0U);
+    latest_observed_gain_f_ = 0U;
+    reg0_gain_mismatch_digis_ = 0U;
     n_layers_ = GeomChamberCount(eff_geom_.get());
     has_dut_ = !roles_.DutChambers(eff_geom_.get()).empty();
     const std::size_t tracker_n = roles_.TrackerCount(eff_geom_.get());
@@ -1342,7 +1347,39 @@ class TrackingStatisticalQc final : public IQcComponent {
       const auto& reg = muon::conditions::v3::ConditionTypeRegistry::Instance();
       if (const auto cm = fs->Get<muon::conditions::v3::PlanarChannelMap>(
               reg.SlotForType(muon::conditions::v3::PlanarChannelMap::kTypeId))) {
-        cmap_ = cm;
+        if (cm != cmap_) {
+          cmap_ = cm;
+          RebuildChamberAdmLookup();
+        }
+      }
+    }
+    if (diags_slot_ != kInvalidSlotId && frame.SlotWritten(diags_slot_)) {
+      const auto& diags = frame.ConstColumn<ChipDiag>(diags_slot_);
+      for (const auto& cd : diags.rows()) {
+        const std::uint8_t hw_f = ExtractValidAdas1128Reg0GainCode(cd);
+        if (hw_f == 0U) continue;
+        latest_observed_gain_f_ = hw_f;
+        if (cd.adm < observed_adm_gain_f_.size()) {
+          observed_adm_gain_f_[cd.adm] = hw_f;
+        }
+        double nominal_fc = 15.0 * kAdas1128FcCoeffPerGainCode;
+        if (cmap_ && !cmap_->adc_fc_per_lsb.empty()) {
+          if (cd.adm < cmap_->adc_fc_per_lsb.size() && cmap_->adc_fc_per_lsb[cd.adm] > 0.0) {
+            nominal_fc = cmap_->adc_fc_per_lsb[cd.adm];
+          } else {
+            for (double v : cmap_->adc_fc_per_lsb) {
+              if (v > 0.0) {
+                nominal_fc = v;
+                break;
+              }
+            }
+          }
+        }
+        const double hw_fc = static_cast<double>(hw_f) * kAdas1128FcCoeffPerGainCode;
+        if (std::fabs(hw_fc - nominal_fc) > 1e-3 * std::max(1e-6, nominal_fc)) {
+          reg0_gain_mismatch_digis_ +=
+              (cd.hit_count > 0U) ? static_cast<std::uint64_t>(cd.hit_count) : 1ULL;
+        }
       }
     }
     if (tracks_slot_ == kInvalidSlotId || !frame.SlotWritten(tracks_slot_)) return;
@@ -1477,24 +1514,45 @@ class TrackingStatisticalQc final : public IQcComponent {
               ++ontrack_q_entries_;
             }
           }
-          auto record_1d_plane_q = [&](double q_raw, char /*axis*/) {
+          auto record_1d_plane_q = [&](double q_raw, char axis) {
             if (!(q_raw > 0.0) || !std::isfinite(q_raw)) return;
             const double dq_1d = q_raw * cos_theta;
             ontrack_1d_charge_h_(dq_1d);
             ontrack_1d_q_sum_ += dq_1d;
             ontrack_1d_q_sum2_ += dq_1d * dq_1d;
             ++ontrack_1d_q_entries_;
-            double fc_per_adc = 0.00475914;
+            double nominal_fc_per_lsb = 15.0 * kAdas1128FcCoeffPerGainCode;
+            const std::int8_t adm_hint =
+                (l < chamber_axis_adm_.size())
+                    ? chamber_axis_adm_[l][(axis == 'Y') ? 1U : 0U]
+                    : static_cast<std::int8_t>(-1);
             if (cmap_) {
-              for (double v : cmap_->adc_fc_per_lsb) {
-                if (v > 0.0) {
-                  fc_per_adc = v;
-                  break;
+              if (adm_hint >= 0 &&
+                  static_cast<std::size_t>(adm_hint) < cmap_->adc_fc_per_lsb.size() &&
+                  cmap_->adc_fc_per_lsb[static_cast<std::size_t>(adm_hint)] > 0.0) {
+                nominal_fc_per_lsb = cmap_->adc_fc_per_lsb[static_cast<std::size_t>(adm_hint)];
+              } else {
+                for (double v : cmap_->adc_fc_per_lsb) {
+                  if (v > 0.0) {
+                    nominal_fc_per_lsb = v;
+                    break;
+                  }
                 }
               }
             }
-            const double q_rail = 16384.0 * fc_per_adc;
-            if (q_rail > 5.0 &&
+            std::uint8_t hw_f = 0U;
+            if (adm_hint >= 0 &&
+                static_cast<std::size_t>(adm_hint) < observed_adm_gain_f_.size() &&
+                observed_adm_gain_f_[static_cast<std::size_t>(adm_hint)] != 0U) {
+              hw_f = observed_adm_gain_f_[static_cast<std::size_t>(adm_hint)];
+            } else {
+              hw_f = latest_observed_gain_f_;
+            }
+            const double effective_fc_per_lsb =
+                (hw_f > 0U) ? (static_cast<double>(hw_f) * kAdas1128FcCoeffPerGainCode)
+                            : nominal_fc_per_lsb;
+            const double q_rail = 16384.0 * effective_fc_per_lsb;
+            if (q_rail > 0.5 &&
                 (std::fabs(q_raw - q_rail) <= 0.04 * q_rail ||
                  std::fabs(q_raw - 2.0 * q_rail) <= 0.03 * q_rail)) {
               ++ontrack_adc_clip_entries_;
@@ -1693,6 +1751,12 @@ class TrackingStatisticalQc final : public IQcComponent {
 
     report.on_track_charge_entries = ontrack_1d_q_entries_;
     report.on_track_adc_clip_entries = ontrack_adc_clip_entries_;
+    if (report.observed_adc_gain_code_f == 0U && latest_observed_gain_f_ > 0U) {
+      report.observed_adc_gain_code_f = latest_observed_gain_f_;
+    }
+    if (report.reg0_gain_mismatch_digis == 0U && reg0_gain_mismatch_digis_ > 0U) {
+      report.reg0_gain_mismatch_digis = reg0_gain_mismatch_digis_;
+    }
     report.on_track_adc_clip_fraction =
         (ontrack_1d_q_entries_ > 0U)
             ? static_cast<double>(ontrack_adc_clip_entries_) /
@@ -1766,11 +1830,27 @@ class TrackingStatisticalQc final : public IQcComponent {
   }
 
  private:
+  void RebuildChamberAdmLookup() {
+    chamber_axis_adm_.assign(16U, {-1, -1});
+    if (!cmap_) return;
+    for (const auto& e : cmap_->entries) {
+      if (!e.connected || e.chamber < 0 || static_cast<std::size_t>(e.chamber) >= 16U) continue;
+      const std::size_t ax = (!e.view.empty() && (e.view[0] == 'Y' || e.view[0] == 'y')) ? 1U : 0U;
+      auto& dst = chamber_axis_adm_[static_cast<std::size_t>(e.chamber)][ax];
+      if (dst < 0) dst = static_cast<std::int8_t>(e.adm);
+    }
+  }
+
   SlotId tracks_slot_{kInvalidSlotId};
   SlotId sp_slot_{kInvalidSlotId};
+  SlotId diags_slot_{kInvalidSlotId};
   ChamberRoleConfig roles_{};
   std::shared_ptr<const muon::conditions::v3::PlanarEffectiveGeometry> eff_geom_{};
   std::shared_ptr<const muon::conditions::v3::PlanarChannelMap> cmap_{};
+  std::vector<std::array<std::int8_t, 2>> chamber_axis_adm_{};
+  std::array<std::uint8_t, 8> observed_adm_gain_f_{};
+  std::uint8_t latest_observed_gain_f_{0U};
+  std::uint64_t reg0_gain_mismatch_digis_{0U};
   std::size_t n_layers_{3U};
   std::size_t n_ref_layers_{3U};
   bool has_dut_{false};

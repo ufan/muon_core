@@ -30,6 +30,7 @@
 #include "muon/conditions/v3/store.hh"
 #include "muon/conditions/v3/types.hh"
 #include "muon/edm/sha256.hh"
+#include "muon/io/data_sources.hh"
 #include "muon/io/mcap_io.hh"
 #include "muon/preprocess/raw_chunk_source.hh"
 
@@ -37,6 +38,178 @@ namespace muon::cli {
 namespace {
 
 namespace v3 = muon::conditions::v3;
+constexpr std::int64_t kMinValidUtcEpochNs = 946'684'800'000'000'000LL;
+
+std::int64_t NowUtcNs() noexcept {
+  return static_cast<std::int64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+
+bool NaturalPathLessCalib(const std::string& a, const std::string& b) {
+  const std::string na = std::filesystem::path(a).filename().string();
+  const std::string nb = std::filesystem::path(b).filename().string();
+  std::size_t ia = 0U, ib = 0U;
+  while (ia < na.size() && ib < nb.size()) {
+    const bool da = std::isdigit(static_cast<unsigned char>(na[ia])) != 0;
+    const bool db = std::isdigit(static_cast<unsigned char>(nb[ib])) != 0;
+    if (da && db) {
+      std::size_t ja = ia, jb = ib;
+      while (ja < na.size() && std::isdigit(static_cast<unsigned char>(na[ja])) != 0) ++ja;
+      while (jb < nb.size() && std::isdigit(static_cast<unsigned char>(nb[jb])) != 0) ++jb;
+      std::uint64_t va = 0U, vb = 0U;
+      try {
+        va = std::stoull(na.substr(ia, ja - ia));
+        vb = std::stoull(nb.substr(ib, jb - ib));
+      } catch (...) {
+      }
+      if (va != vb) return va < vb;
+      if ((ja - ia) != (jb - ib)) return (ja - ia) < (jb - ib);
+      ia = ja;
+      ib = jb;
+    } else {
+      if (na[ia] != nb[ib]) return na[ia] < nb[ib];
+      ++ia;
+      ++ib;
+    }
+  }
+  return (na.size() != nb.size()) ? (na.size() < nb.size()) : (a < b);
+}
+
+bool ExpandCalibrateInputSegments(const std::vector<std::string>& raw_inputs,
+                                  std::vector<std::string>& segments_out,
+                                  std::string& error_out) {
+  segments_out.clear();
+  error_out.clear();
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  for (const auto& raw : raw_inputs) {
+    if (raw.empty()) continue;
+    const fs::path p(raw);
+    if (!fs::exists(p, ec)) {
+      error_out = "input path does not exist: '" + raw + "'";
+      return false;
+    }
+    if (fs::is_regular_file(p, ec)) {
+      segments_out.push_back(p.string());
+      continue;
+    }
+    if (fs::is_directory(p, ec)) {
+      std::vector<std::string> mcaps;
+      std::vector<std::string> dats;
+      for (const auto& entry :
+           fs::recursive_directory_iterator(p, fs::directory_options::follow_directory_symlink, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string ext = entry.path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".mcap") {
+          mcaps.push_back(entry.path().string());
+        } else if (ext == ".dat") {
+          dats.push_back(entry.path().string());
+        }
+      }
+      std::sort(mcaps.begin(), mcaps.end(), NaturalPathLessCalib);
+      std::sort(dats.begin(), dats.end(), NaturalPathLessCalib);
+      const auto& chosen = !mcaps.empty() ? mcaps : dats;
+      if (chosen.empty()) {
+        error_out = "no .mcap or .dat segment files found in run directory '" + raw + "'";
+        return false;
+      }
+      segments_out.insert(segments_out.end(), chosen.begin(), chosen.end());
+      continue;
+    }
+    error_out = "unsupported input path (expected .mcap/.dat file or run directory): '" + raw + "'";
+    return false;
+  }
+  if (segments_out.empty()) {
+    error_out = "--input and --output/-o are required";
+    return false;
+  }
+  return true;
+}
+
+std::optional<std::int64_t> ProbeSegmentsEarliestUtcNs(const std::vector<std::string>& segments) {
+  std::optional<std::int64_t> best;
+  auto consider = [&](std::optional<std::int64_t> cand) {
+    if (cand.has_value() && *cand >= kMinValidUtcEpochNs &&
+        (!best.has_value() || *cand < *best)) {
+      best = *cand;
+    }
+  };
+  for (const auto& seg : segments) {
+    std::string ext = std::filesystem::path(seg).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext == ".mcap") {
+      muon::io::McapFileSource src(seg);
+      consider(src.InitialTimestampUtcNs());
+    } else {
+      muon::io::RawDatFileSource src(seg);
+      consider(src.InitialTimestampUtcNs());
+    }
+  }
+  return best;
+}
+
+bool OverlayPrefersLatestReconciledCli(const std::string& ovl_path) {
+  std::unique_ptr<v3::SqliteConditionsStoreV3> ovl;
+  std::string oerr;
+  if (!v3::SqliteConditionsStoreV3::OpenReadOnly(ovl_path, ovl, oerr) || !ovl) {
+    return false;
+  }
+  v3::StationMetaRecord sm{};
+  const bool is_cand_tier =
+      ovl->ReadStationMeta(sm, oerr) && sm.deployment_tier == "candidate_overlay";
+  std::vector<v3::ConditionSetRecord> sets;
+  if (!ovl->ListConditionSets(sets, oerr)) {
+    return false;
+  }
+  bool has_live_online_only_online = false;
+  bool has_latest_reconciled = false;
+  for (const auto& s : sets) {
+    if (s.condition_set == v3::kConditionSetLiveOnline && !s.members.empty()) {
+      bool all_online = true;
+      for (const auto& [_, tl] : s.members) {
+        if (tl != v3::kTimelineOnline) {
+          all_online = false;
+          break;
+        }
+      }
+      if (all_online && !is_cand_tier) {
+        has_live_online_only_online = true;
+      }
+    }
+    if (s.condition_set == v3::kConditionSetLatestReconciled && !s.members.empty()) {
+      has_latest_reconciled = true;
+    }
+  }
+  if (has_live_online_only_online) {
+    return false;
+  }
+  if (has_latest_reconciled) {
+    return true;
+  }
+  std::vector<v3::ConditionTypeTraits> types;
+  if (ovl->ListRegisteredTypes(types, oerr)) {
+    for (const auto& t : types) {
+      std::vector<v3::TimelineRecord> tls;
+      if (ovl->ListTimelines(t.condition_type, tls, oerr)) {
+        for (const auto& tl : tls) {
+          if (tl.timeline == v3::kTimelineReconciled) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool IsCanonicalDetectorModelNameCli(std::string_view bn) noexcept {
+  return bn == "shentie" || bn == "150only" || bn == "150fullsys" || bn == "nankeda";
+}
 
 bool IsDirectory(const std::string& path) {
   std::error_code ec;
@@ -46,22 +219,6 @@ bool IsDirectory(const std::string& path) {
 bool EndsWith(std::string_view str, std::string_view suffix) {
   return str.size() >= suffix.size() &&
          str.substr(str.size() - suffix.size()) == suffix;
-}
-
-bool IsMcapContainerInput(const std::string& path) {
-  std::error_code ec;
-  const std::filesystem::path p(path);
-  if (std::filesystem::is_regular_file(p, ec)) {
-    return p.extension() == ".mcap";
-  }
-  if (std::filesystem::is_directory(p, ec)) {
-    for (const auto& entry : std::filesystem::directory_iterator(p, ec)) {
-      if (entry.is_regular_file(ec) && entry.path().extension() == ".mcap") {
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 bool ReadFileToString(const std::string& path, std::string& out, std::string& error_out) {
@@ -252,7 +409,7 @@ bool LoadV3ChannelMapAndLogic(
       return false;
     }
   }
-  if (!db_path.empty()) cfg.db_path = db_path;
+  if (!db_path.empty()) cfg.db_path = v3::ResolveConditionsDbFilePath(db_path, false);
   if (!package_dir.empty()) {
     const std::string resolved_pkg = ResolveConditionsPackagePath(package_dir);
     cfg.package_dir = resolved_pkg.empty() ? package_dir : resolved_pkg;
@@ -262,9 +419,23 @@ bool LoadV3ChannelMapAndLogic(
     const std::string def_pkg = ResolveDefaultConditionsPackageDir(detector_model);
     if (!def_pkg.empty()) cfg.package_dir = def_pkg;
   }
-  if (!overlays.empty()) cfg.candidate_overlay_paths = overlays;
+  if (!overlays.empty()) {
+    for (const auto& ov : overlays) {
+      cfg.candidate_overlay_paths.push_back(v3::ResolveConditionsDbFilePath(ov, false));
+    }
+  }
   if (!overrides.empty()) cfg.cli_overrides = overrides;
   if (!condition_set.empty()) cfg.spec.defaults.condition_set = condition_set;
+  if (!cfg.candidate_overlay_paths.empty() &&
+      (cfg.spec.defaults.condition_set.empty() ||
+       cfg.spec.defaults.condition_set == v3::kConditionSetLiveOnline)) {
+    for (const auto& ovl_p : cfg.candidate_overlay_paths) {
+      if (OverlayPrefersLatestReconciledCli(ovl_p)) {
+        cfg.spec.defaults.condition_set = v3::kConditionSetLatestReconciled;
+        break;
+      }
+    }
+  }
   cfg.spec.defaults.missing_policy = v3::MissingPolicy::kAllowSyntheticDefaults;
 
   if (!cfg.db_path.has_value() && !cfg.package_dir.has_value() && cfg.spec.sources.empty()) {
@@ -275,16 +446,23 @@ bool LoadV3ChannelMapAndLogic(
   if (!v3::ConditionsProvider::Open(cfg, prov, error_out)) {
     return false;
   }
-  const std::int64_t q_ns =
-      (at_utc_ns >= 0)
-          ? at_utc_ns
-          : static_cast<std::int64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::system_clock::now().time_since_epoch())
-                    .count());
+  const std::int64_t q_ns = (at_utc_ns >= 0) ? at_utc_ns : NowUtcNs();
   std::shared_ptr<const v3::ConditionsSlice> slice;
   if (!prov->AcquireSlice(q_ns, slice, error_out)) {
     return false;
+  }
+  if (!cfg.candidate_overlay_paths.empty() && slice) {
+    bool any_ovl_used = false;
+    for (const auto& re : slice->receipt.entries) {
+      if (re.authority_status == v3::AuthorityStatus::kCandidateOverlay) {
+        any_ovl_used = true;
+        break;
+      }
+    }
+    if (!any_ovl_used) {
+      std::cerr << "WARN: --overlay resolved 0 active candidate windows at query_utc_ns=" << q_ns
+                << " (verify overlay IOV valid_from_ns or condition_set)\n";
+    }
   }
   const auto cmap_slot = prov->ResolveSlot(v3::PlanarChannelMap::kTypeId);
   if (cmap_slot != v3::kInvalidCondSlotId) {
@@ -316,23 +494,31 @@ std::string InferCliDetectorModel(const std::string& explicit_model,
       pkg_p = pkg_p.parent_path();
     }
     std::error_code ec;
-    const auto manifest_p = pkg_p / "condition_package.toml";
-    if (std::filesystem::is_regular_file(manifest_p, ec)) {
-      std::string manifest_text, perr;
-      if (ReadFileToString(manifest_p.string(), manifest_text, perr)) {
-        const auto pos = manifest_text.find("detector_model");
-        if (pos != std::string::npos) {
-          const auto eq = manifest_text.find('=', pos);
-          const auto q1 = (eq != std::string::npos) ? manifest_text.find('"', eq) : std::string::npos;
-          const auto q2 = (q1 != std::string::npos) ? manifest_text.find('"', q1 + 1U) : std::string::npos;
-          if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1U) {
-            return manifest_text.substr(q1 + 1U, q2 - q1 - 1U);
+    for (const char* fname : {"condition_package.toml", "planar.geometry.cond.toml"}) {
+      const auto manifest_p = pkg_p / fname;
+      if (std::filesystem::is_regular_file(manifest_p, ec)) {
+        std::string manifest_text, perr;
+        if (ReadFileToString(manifest_p.string(), manifest_text, perr)) {
+          std::istringstream iss(manifest_text);
+          std::string line;
+          while (std::getline(iss, line)) {
+            const auto hash = line.find('#');
+            if (hash != std::string::npos) line.resize(hash);
+            const auto pos = line.find("detector_model");
+            if (pos == std::string::npos) continue;
+            const auto eq = line.find('=', pos);
+            const auto q1 = (eq != std::string::npos) ? line.find('"', eq) : std::string::npos;
+            const auto q2 =
+                (q1 != std::string::npos) ? line.find('"', q1 + 1U) : std::string::npos;
+            if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1U) {
+              return line.substr(q1 + 1U, q2 - q1 - 1U);
+            }
           }
         }
       }
     }
     const std::string bn = pkg_p.filename().string();
-    if (!bn.empty() && bn != "." && bn != "..") {
+    if (IsCanonicalDetectorModelNameCli(bn)) {
       return bn;
     }
   }
@@ -393,29 +579,42 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
     return kCalibExitUsage;
   }
   const std::string primary_out = !opt.out_file.empty() ? opt.out_file : opt.out_csv;
-  if (opt.input_path.empty() || primary_out.empty()) {
+  std::vector<std::string> raw_inputs = opt.input_paths;
+  if (raw_inputs.empty() && !opt.input_path.empty()) {
+    raw_inputs.push_back(opt.input_path);
+  }
+  if (raw_inputs.empty() || primary_out.empty()) {
     PrintErrorJson("extract", "--input and --output/-o are required");
     return kCalibExitUsage;
   }
-
+  std::vector<std::string> segments;
   std::string err;
+  if (!ExpandCalibrateInputSegments(raw_inputs, segments, err)) {
+    PrintErrorJson("extract", err);
+    return kCalibExitFail;
+  }
+
+  const std::optional<std::int64_t> probed_utc_ns = ProbeSegmentsEarliestUtcNs(segments);
+  const std::int64_t eff_valid_from_ns =
+      (opt.valid_from_utc_ns >= 0) ? opt.valid_from_utc_ns : probed_utc_ns.value_or(0);
+  const std::int64_t query_utc_ns =
+      (opt.valid_from_utc_ns >= 0)
+          ? opt.valid_from_utc_ns
+          : (probed_utc_ns.has_value() ? *probed_utc_ns : -1);
+
   std::shared_ptr<const v3::PlanarChannelMap> cmap;
   std::shared_ptr<const v3::PlanarTriggerLogic> tlogic;
   std::map<std::string, std::string> upstream;
   if (!LoadV3ChannelMapAndLogic(
           opt.channel_map_path, opt.conditions_db_path, opt.conditions_package_dir,
           opt.candidate_overlays, opt.cli_overrides, opt.bind_file, opt.condition_set,
-          opt.detector_model, opt.valid_from_utc_ns, cmap, tlogic, upstream, err)) {
+          opt.detector_model, query_utc_ns, cmap, tlogic, upstream, err)) {
     PrintErrorJson("extract", err);
     return kCalibExitFail;
   }
 
-  std::unique_ptr<muon::preprocess::IRawChunkSource> source;
-  if (IsMcapContainerInput(opt.input_path)) {
-    source = std::make_unique<muon::io::McapChunkSource>(opt.input_path);
-  } else {
-    source = std::make_unique<muon::preprocess::RawDatChunkSource>(opt.input_path);
-  }
+  auto source = std::make_unique<muon::io::MultiSegmentChunkSource>(
+      segments, opt.cfg.source_baseline_run_id_override);
 
   const muon::calibration::BaselineExtractor extractor(cfg);
   const std::string map_sha =
@@ -436,16 +635,19 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
 
   v3::ConditionDocument ped_doc;
   if (!muon::calibration::ToPlanarPedestalConditionDocument(
-          res.snapshot, {opt.input_path}, upstream, eff_detector_model, opt.polarity, ped_doc,
+          res.snapshot, segments, upstream, eff_detector_model, opt.polarity, ped_doc,
           err)) {
     PrintErrorJson("extract", err);
     return kCalibExitFail;
   }
 
+  const std::string resolved_out_cand =
+      opt.out_candidate_db.empty() ? std::string{}
+                                   : v3::ResolveConditionsDbFilePath(opt.out_candidate_db, true);
   std::string written_file;
   std::string written_sha;
   if (!muon::calibration::WriteCandidatePedestalDocument(
-          ped_doc, primary_out, opt.out_candidate_db, opt.valid_from_utc_ns, written_file,
+          ped_doc, primary_out, resolved_out_cand, eff_valid_from_ns, written_file,
           written_sha, err)) {
     PrintErrorJson("extract", err);
     return kCalibExitFail;
@@ -491,8 +693,9 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
       {"unexpected_unconnected_noise_count",
        res.snapshot.meta.unexpected_unconnected_noise_count},
       {"payload_sha256", written_sha},
+      {"segments_processed", segments.size()},
       {"out", written_file},
-      {"out_candidate", opt.out_candidate_db},
+      {"out_candidate", resolved_out_cand},
       {"quality_grade",
        ped_doc.calibration().has_value() ? ped_doc.calibration()->quality_grade : "PASS"},
   };
@@ -503,11 +706,31 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
 int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
   muon::calibration::ThresholdBuilderOptions opts = opt.opts;
   std::string err;
-  if (opt.policy_preset != "field_tbm_4sigma" && opt.policy_preset != "lab_3sigma") {
+  std::string eff_policy_preset = opt.policy_preset;
+  if (eff_policy_preset != "field_tbm_4sigma" && eff_policy_preset != "lab_3sigma") {
     PrintErrorJson(
         "build-thresholds",
-        "invalid --policy: '" + opt.policy_preset + "' (expected field_tbm_4sigma or lab_3sigma)");
+        "invalid --policy: '" + eff_policy_preset + "' (expected field_tbm_4sigma or lab_3sigma)");
     return kCalibExitUsage;
+  }
+  if (!opt.convention_str.empty()) {
+    if (opt.convention_str != "field_relative" && opt.convention_str != "lab_absolute") {
+      PrintErrorJson("build-thresholds",
+                     "invalid --convention: '" + opt.convention_str +
+                         "' (expected field_relative or lab_absolute)");
+      return kCalibExitUsage;
+    }
+    const std::string implied_policy =
+        (opt.convention_str == "lab_absolute") ? "lab_3sigma" : "field_tbm_4sigma";
+    if (opt.has_explicit_policy && eff_policy_preset != implied_policy) {
+      PrintErrorJson("build-thresholds",
+                     "conflicting --policy '" + eff_policy_preset + "' and --convention '" +
+                         opt.convention_str + "'");
+      return kCalibExitUsage;
+    }
+    if (!opt.has_explicit_policy) {
+      eff_policy_preset = implied_policy;
+    }
   }
   const bool explicit_k_sigma = opt.has_k_sigma_override || (opt.k_sigma_override != -1.0);
   if (explicit_k_sigma && (!std::isfinite(opt.k_sigma_override) || opt.k_sigma_override <= 0.0)) {
@@ -532,7 +755,7 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
   }
 
   muon::calibration::ThresholdPolicyConfig policy =
-      (opt.policy_preset == "lab_3sigma")
+      (eff_policy_preset == "lab_3sigma")
           ? muon::calibration::MakeDefaultLab3SigmaPolicy()
           : muon::calibration::MakeDefaultFieldTbm4SigmaPolicy();
   if (explicit_k_sigma) {
@@ -540,11 +763,22 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
   }
 
   std::string ped_doc_detector_model;
-  if (opt.detector_model.empty() && EndsWith(opt.pedestal_path, ".cond.ecsv")) {
+  std::optional<std::int64_t> ped_probed_utc_ns;
+  if (EndsWith(opt.pedestal_path, ".cond.ecsv")) {
     v3::ConditionDocument ped_probe;
     std::string perr;
     if (v3::ParseCondEcsvFile(opt.pedestal_path, ped_probe, perr)) {
-      ped_doc_detector_model = ped_probe.meta().detector_model;
+      if (opt.detector_model.empty()) {
+        ped_doc_detector_model = ped_probe.meta().detector_model;
+      }
+      if (opt.valid_from_utc_ns < 0 && ped_probe.calibration().has_value()) {
+        for (const auto& sr : ped_probe.calibration()->inputs.source_runs) {
+          const auto ts = ProbeSegmentsEarliestUtcNs(sr.segment_files);
+          if (ts.has_value() && (!ped_probed_utc_ns.has_value() || *ts < *ped_probed_utc_ns)) {
+            ped_probed_utc_ns = *ts;
+          }
+        }
+      }
     }
   }
   const std::string load_detector_model =
@@ -652,10 +886,15 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
     return kCalibExitFail;
   }
 
+  const std::string resolved_out_cand =
+      opt.out_candidate_db.empty() ? std::string{}
+                                   : v3::ResolveConditionsDbFilePath(opt.out_candidate_db, true);
+  const std::int64_t eff_valid_from_ns =
+      (opt.valid_from_utc_ns >= 0) ? opt.valid_from_utc_ns : ped_probed_utc_ns.value_or(0);
   std::string written_file;
   std::string written_sha;
   if (!muon::calibration::WriteCandidateThresholdDocument(
-          th_doc, primary_out, opt.out_candidate_db, opt.valid_from_utc_ns, written_file,
+          th_doc, primary_out, resolved_out_cand, eff_valid_from_ns, written_file,
           written_sha, err)) {
     PrintErrorJson("build-thresholds", err);
     return kCalibExitFail;
@@ -685,6 +924,7 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
       {"command", "build-thresholds"},
       {"snapshot_id", res.snapshot.meta.snapshot_id},
       {"policy", policy.preset_origin},
+      {"k_sigma", policy.k_sigma},
       {"firmware_convention", muon::calibration::ToString(res.snapshot.meta.firmware_convention)},
       {"channel_count", res.snapshot.meta.channel_count},
       {"masked_total_count", res.snapshot.meta.masked_total_count},
@@ -693,7 +933,7 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
       {"budget_failures", res.budget_failures},
       {"payload_sha256", written_sha},
       {"out", written_file},
-      {"out_candidate", opt.out_candidate_db},
+      {"out_candidate", resolved_out_cand},
       {"daq_th_csv", opt.daq_th_csv},
   };
   std::cout << summary.dump(2) << "\n";
@@ -754,9 +994,10 @@ int RunCalibPublishPose(const PublishPoseCliOptions& opt) {
       {"cov_6x6", std::vector<double>(36U, 0.0)},
   };
 
+  const std::int64_t commit_now_ns = NowUtcNs();
   v3::ConditionMeta meta{};
   meta.author = opt.author.empty() ? "muon-cli" : opt.author;
-  meta.created_utc = FormatUtcRfc3339Z(opt.valid_from_utc_ns);
+  meta.created_utc = FormatUtcRfc3339Z(commit_now_ns);
   meta.detector_model = eff_detector_model.empty() ? "shentie" : eff_detector_model;
   meta.pedigree = "SURVEY";
   meta.label = "station_extrinsics";
@@ -786,72 +1027,77 @@ int RunCalibPublishPose(const PublishPoseCliOptions& opt) {
       return kCalibExitFail;
     }
   }
-  if (!opt.out_candidate_db.empty()) {
-    const std::int64_t now_ns =
-        (opt.valid_from_utc_ns >= 0)
-            ? opt.valid_from_utc_ns
-            : static_cast<std::int64_t>(
-                  std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      std::chrono::system_clock::now().time_since_epoch())
-                      .count());
+  const std::string resolved_out_cand =
+      opt.out_candidate_db.empty() ? std::string{}
+                                   : v3::ResolveConditionsDbFilePath(opt.out_candidate_db, true);
+  if (!resolved_out_cand.empty()) {
+    const std::int64_t eff_valid_from_ns =
+        (opt.valid_from_utc_ns >= 0) ? opt.valid_from_utc_ns : 0;
     std::unique_ptr<v3::SqliteConditionsStoreV3> writer;
     std::error_code ec;
-    if (!std::filesystem::exists(opt.out_candidate_db, ec)) {
+    if (!std::filesystem::exists(resolved_out_cand, ec)) {
       v3::StationMetaRecord sm{};
       sm.station_id = eff_detector_model.empty() ? "shentie" : eff_detector_model;
       sm.detector_serial = eff_detector_model.empty() ? "shentie" : eff_detector_model;
       sm.db_instance_uuid =
-          muon::edm::ComputeSha256Hex(opt.out_candidate_db + ":" + std::to_string(now_ns))
+          muon::edm::ComputeSha256Hex(resolved_out_cand + ":" + std::to_string(commit_now_ns))
               .substr(0, 32);
       sm.deployment_tier = "candidate_overlay";
-      sm.created_utc_ns = now_ns;
-      if (!v3::SqliteConditionsStoreV3::CreateEmptyWriter(opt.out_candidate_db, sm, writer, err)) {
+      sm.created_utc_ns = commit_now_ns;
+      if (!v3::SqliteConditionsStoreV3::CreateEmptyWriter(resolved_out_cand, sm, writer, err)) {
         PrintErrorJson("publish-pose", err);
         return kCalibExitFail;
       }
-    } else if (!v3::SqliteConditionsStoreV3::OpenWriter(opt.out_candidate_db, writer, err)) {
+    } else if (!v3::SqliteConditionsStoreV3::OpenWriter(resolved_out_cand, writer, err)) {
       PrintErrorJson("publish-pose", err);
       return kCalibExitFail;
     }
-    (void)writer->EnsureTypeRegistered(codec->Traits(), codec->Traits().schema_json, now_ns, err);
-    v3::TimelineRecord tl_on{"station.extrinsics", v3::kTimelineOnline, std::nullopt, "since_stream", "online", now_ns};
-    v3::TimelineRecord tl_rec{"station.extrinsics", v3::kTimelineReconciled, std::string(v3::kTimelineOnline), "overlay_bounded", "candidate", now_ns};
+    (void)writer->EnsureTypeRegistered(
+        codec->Traits(), codec->Traits().schema_json, commit_now_ns, err);
+    v3::TimelineRecord tl_on{"station.extrinsics", v3::kTimelineOnline, std::nullopt,
+                             "since_stream", "online", commit_now_ns};
+    v3::TimelineRecord tl_rec{"station.extrinsics", v3::kTimelineReconciled,
+                              std::string(v3::kTimelineOnline), "overlay_bounded", "candidate",
+                              commit_now_ns};
     if (!writer->EnsureTimeline(tl_on, err) || !writer->EnsureTimeline(tl_rec, err)) {
       PrintErrorJson("publish-pose", err);
       return kCalibExitFail;
     }
     std::string stored_sha;
-    if (!writer->PutPayload(doc, v3::PayloadFormat::kJsonZst, now_ns, stored_sha, err)) {
+    if (!writer->PutPayload(doc, v3::PayloadFormat::kJsonZst, commit_now_ns, stored_sha, err)) {
       PrintErrorJson("publish-pose", err);
       return kCalibExitFail;
     }
     v3::WindowInsertSpec ws{};
     ws.condition_type = "station.extrinsics";
     ws.timeline = v3::kTimelineReconciled;
-    ws.valid_from_ns = now_ns;
+    ws.valid_from_ns = eff_valid_from_ns;
     ws.is_epoch_promotion = true;
     ws.payload_sha256 = stored_sha;
     ws.clock_quality = v3::ClockQuality::kOfflineAuthored;
-    ws.committed_utc_ns = now_ns;
+    ws.committed_utc_ns = commit_now_ns;
     ws.author = meta.author;
     std::uint64_t oseq = 0U, lseq = 0U;
     if (!writer->InsertWindow(ws, oseq, lseq, err)) {
       PrintErrorJson("publish-pose", err);
       return kCalibExitFail;
     }
-    v3::ConditionSetRecord cs{};
-    cs.condition_set = v3::kConditionSetLatestReconciled;
-    std::string ignore_err;
-    (void)writer->GetConditionSet(v3::kConditionSetLatestReconciled, cs, ignore_err);
-    cs.condition_set = v3::kConditionSetLatestReconciled;
-    cs.locked = false;
-    if (cs.description.empty()) cs.description = "Candidate staged pose overlay";
-    if (cs.created_utc_ns == 0) cs.created_utc_ns = now_ns;
-    if (cs.author.empty()) cs.author = meta.author;
-    cs.members["station.extrinsics"] = v3::kTimelineReconciled;
-    if (!writer->UpsertConditionSet(cs, /*lock_now=*/false, err)) {
-      PrintErrorJson("publish-pose", err);
-      return kCalibExitFail;
+    for (const char* set_name :
+         {v3::kConditionSetLatestReconciled, v3::kConditionSetLiveOnline}) {
+      v3::ConditionSetRecord cs{};
+      cs.condition_set = set_name;
+      std::string ignore_err;
+      (void)writer->GetConditionSet(set_name, cs, ignore_err);
+      cs.condition_set = set_name;
+      cs.locked = false;
+      if (cs.description.empty()) cs.description = "Candidate staged pose overlay";
+      if (cs.created_utc_ns == 0) cs.created_utc_ns = commit_now_ns;
+      if (cs.author.empty()) cs.author = meta.author;
+      cs.members["station.extrinsics"] = v3::kTimelineReconciled;
+      if (!writer->UpsertConditionSet(cs, /*lock_now=*/false, err)) {
+        PrintErrorJson("publish-pose", err);
+        return kCalibExitFail;
+      }
     }
   }
 
@@ -861,7 +1107,7 @@ int RunCalibPublishPose(const PublishPoseCliOptions& opt) {
       {"condition_type", "station.extrinsics"},
       {"payload_sha256", sha256},
       {"out", opt.out_file},
-      {"out_candidate", opt.out_candidate_db},
+      {"out_candidate", resolved_out_cand},
       {"mount_rotation_deg", rot_deg},
       {"t_m", origin_m},
   };

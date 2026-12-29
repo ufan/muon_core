@@ -17,6 +17,8 @@ class GasGainNormalizer final : public muon::pipeline::IStage {
  public:
   static constexpr std::size_t kMaxGainLayers = 16U;
   static constexpr std::size_t kDenseGainTotal = 8U * 8U * 128U;
+  static constexpr std::size_t kMaxDiagAdms = 8U;
+  static constexpr std::size_t kMaxDiagChips = 32U;
 
   struct TownsendEnvFactors {
     float mean_factor{1.0f};
@@ -46,6 +48,7 @@ class GasGainNormalizer final : public muon::pipeline::IStage {
   [[nodiscard]] float LookupChannelGain(std::uint32_t eid) const noexcept;
 
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
+  muon::edm::SlotId diags_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId out_slot_{muon::edm::kInvalidSlotId};
   muon::conditions::v3::CondSlotId cmap_slot_{muon::conditions::v3::kInvalidCondSlotId};
   muon::conditions::v3::CondSlotId resp_slot_{muon::conditions::v3::kInvalidCondSlotId};
@@ -56,6 +59,7 @@ class GasGainNormalizer final : public muon::pipeline::IStage {
   double ref_pressure_kpa_{101.325};
   double ref_mesh_hv_v_{880.0};
   bool apply_townsend_{true};
+  bool auto_scale_reg0_gain_{true};
   bool has_static_env_override_{false};
   double override_temp_c_{25.0};
   double override_pressure_kpa_{101.325};

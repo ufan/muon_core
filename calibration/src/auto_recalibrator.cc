@@ -219,8 +219,16 @@ bool EvaluateQcOnFiles(const std::vector<std::string>& files,
       cfg.tuning.override_pose_deg = opts.mount_rotation_deg;
     }
 
+    muon::pipeline::CompileOptions copts{};
+    if (opts.source_factory && !cfg.sources.empty()) {
+      auto pre_src = opts.source_factory(cfg.sources[0], error_out);
+      if (!pre_src) {
+        return false;
+      }
+      copts.preattached_sources[cfg.sources[0].id] = std::move(pre_src);
+    }
     std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
-    if (!muon::pipeline::PipelineCompiler::Compile(cfg, {}, pipe, error_out)) {
+    if (!muon::pipeline::PipelineCompiler::Compile(cfg, copts, pipe, error_out)) {
       error_out = "QC compile failed on '" + fpath + "': " + error_out;
       return false;
     }
@@ -241,12 +249,6 @@ bool EvaluateQcOnFiles(const std::vector<std::string>& files,
         return false;
       }
       configured = true;
-    }
-    if (opts.source_factory && !pipe->config().sources.empty()) {
-      auto src = opts.source_factory(pipe->config().sources[0], error_out);
-      if (!src || !pipe->AttachSource(pipe->config().sources[0].id, src, error_out)) {
-        return false;
-      }
     }
     const std::string out_id =
         pipe->config().outputs.empty() ? std::string("default") : pipe->config().outputs[0].id;
@@ -377,7 +379,7 @@ bool TryStageBaselineFromDir(const fs::path& bdir,
     }
     std::string written_path;
     if (!muon::calibration::WriteCandidatePedestalDocument(
-            doc, out_dir, overlay_db, 1, written_path, sha_out, err)) {
+            doc, out_dir, overlay_db, 0, written_path, sha_out, err)) {
       continue;
     }
     selected_file_out = bf;
