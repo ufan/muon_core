@@ -1,7 +1,7 @@
 # Machine-readable board-independent host DAQ lifecycle state machine contract.
-# Derived from core/daq/doc/specs/state_machine.md and core/daq/doc/architecture-decisions.md (ADR-008).
+# Derived from daq/openspec/specs/ and daq/doc/architecture-decisions.md (ADR-002, ADR-007).
 # Target-specific wire framing, opcodes, register retention, and IBoardWorkflow step chains live in
-# core/daq/ref/<target>/profile.yaml (e.g. core/daq/ref/fx3/gen1/profile.yaml).
+# daq/ref/<target>/profile.yaml (e.g. daq/ref/fx3/gen1/profile.yaml).
 # Schemas decide; prose explains (core/contracts/AGENTS.md).
 
 schema_version: 2
