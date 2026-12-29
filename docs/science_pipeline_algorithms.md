@@ -101,6 +101,7 @@ flowchart LR
 - For negative-polarity Micromegas strip signals:
   $$s_i = \mu_{\text{ped}}(e_i) - \text{ADC}_i, \qquad \text{S/N}_i = \frac{s_i}{\max(\sigma_{\text{ped}}(e_i),\, 0.5)}$$
   Masked or bad channels receive `kCalibFlagMasked` and uncalibrated fallback channels (`default_pedestal = 16384.0`, `default_sigma = 250.0`) receive `kCalibFlagPedFallback`, propagated through `StripHit::calib_flags -> Cluster1D::calib_flags -> EventHeader::event_status (kEventStatusPedFallback)` so `calibration_health_qc` evaluates fallback coverage on both ReadoutDepot and EventDepot frames.
+- **Non-Blocking ADC Rail-Saturation Tag (`kCalibFlagAdcSaturated`)**: Samples hitting the front-end ADC rail (e.g., `adc_signed <= 1` at the ADAS1128 `0x0000` negative rail on large Micromegas pulses) receive `kCalibFlagAdcSaturated` (propagated to `StripHit::calib_flags` and `Cluster1D::calib_flags`, plus stage gauge `adc_saturated_digis`). This tag is **purely observational** for energy-loss (`dE/dx`) spectroscopy stratification — downstream zero-suppression, clustering, spacepoint building, 3D track reconstruction, flux/count observables, and `Muon::Qc` usability gates NEVER reject or penalize saturated hits/clusters.
 
 ### 4.2 `CommonModeFilter` (Two-Pass Clipped Estimator with Dense-Occupancy Guard)
 - **Implementation**: `core/preprocess/src/stages/common_mode_filter.cc`.

@@ -127,6 +127,7 @@ bool PedestalSubtractor::Process(BatchFrame& frame,
 
   std::size_t ema_updates = 0U;
   std::size_t fallback_digis = 0U;
+  std::size_t saturated_digis = 0U;
   for (const auto& r : raw.rows()) {
     const std::uint32_t eid = r.effective_elec_id();
     const PedestalCalibEntry ped = active_store->Lookup(eid);
@@ -187,6 +188,17 @@ bool PedestalSubtractor::Process(BatchFrame& frame,
     if (ped.masked) {
       c.flags |= kCalibFlagMasked;
     }
+    const bool neg_rail_sat =
+        (polarity_ == SignalPolarity::kNegative || polarity_ == SignalPolarity::kAbs) &&
+        (r.adc_signed <= 1);
+    const bool pos_rail_sat =
+        (polarity_ == SignalPolarity::kPositive || polarity_ == SignalPolarity::kAbs) &&
+        (r.adc_signed >= 0xFFFF && (r.adc_raw == 0xFFFFU || r.adc_raw >= 0xFFFFFEU));
+    if (neg_rail_sat || pos_rail_sat) {
+      // Purely observational metadata tag: never blocks/suppresses hit or track reconstruction.
+      c.flags |= kCalibFlagAdcSaturated;
+      ++saturated_digis;
+    }
     out.push_back(c);
   }
   if (ctx.metrics != nullptr) {
@@ -196,6 +208,10 @@ bool PedestalSubtractor::Process(BatchFrame& frame,
     if (fallback_digis > 0U) {
       ctx.metrics->AddCustomGauge("pedestal_fallback_digis",
                                   static_cast<double>(fallback_digis));
+    }
+    if (saturated_digis > 0U) {
+      ctx.metrics->AddCustomGauge("adc_saturated_digis",
+                                  static_cast<double>(saturated_digis));
     }
   }
   return true;

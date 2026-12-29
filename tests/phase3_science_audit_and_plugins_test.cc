@@ -1617,3 +1617,100 @@ TEST_CASE("BENCH-QUAL-06: Single-worker arena (-j 1) with all 13 stages tapped p
   REQUIRE(pipe->DepotStats().readout_acquired == pipe->DepotStats().readout_recycled);
   REQUIRE(pipe->DepotStats().event_acquired == pipe->DepotStats().event_recycled);
 }
+
+TEST_CASE("kCalibFlagAdcSaturated tags 0x0000 bottom-rail hits without blocking clustering or 3D track reconstruction",
+          "[core][phase3][saturation]") {
+  class SaturatedMipSource final : public IDataSource {
+   public:
+    std::string_view Name() const noexcept override { return "SaturatedMipSource"; }
+    bool DeclareOutputColumns(BatchSchema& s, std::string_view owner,
+                              std::string& e) const override {
+      return s.DeclareColumn("digis.raw", RawDigi::kTypeName, owner, &e) != kInvalidSlotId;
+    }
+    bool Open(const BatchSchema& s, std::string&) override {
+      slot_ = s.FindSlot("digis.raw");
+      done_ = false;
+      return slot_ != kInvalidSlotId;
+    }
+    bool NextBatch(BatchFrame& f, std::uint64_t& bid, std::uint64_t& seq, std::uint64_t& ekey,
+                   bool& eof, std::string&) override {
+      if (done_) {
+        eof = true;
+        return true;
+      }
+      done_ = true;
+      bid = 0U;
+      seq = 0U;
+      ekey = 1U;
+      auto& col = f.MutableColumn<RawDigi>(slot_);
+      col.clear_keep_capacity();
+      // Emit a vertical 3-chamber cosmic muon across ADMs 0..2 (chip 0 X, chip 3 Y, ch 40)
+      // where every seed strip is hard-saturated at raw_adc == 0x0000!
+      for (std::uint8_t adm = 0U; adm < 3U; ++adm) {
+        for (std::uint8_t chip : {std::uint8_t{0}, std::uint8_t{3}}) {
+          RawDigi rd{};
+          rd.event_key = 1U;
+          rd.trigger_id = 1U;
+          rd.unwrapped_ticks = 1000U;
+          rd.adm = adm;
+          rd.chip = chip;
+          rd.ch = 40U;
+          rd.elec_id = MakeFx3ElecId(adm, chip, 40U);
+          rd.adc_raw = 0U;
+          rd.adc_signed = 0;
+          rd.trigger_mode = 0x0BU;
+          col.push_back(rd);
+        }
+      }
+      f.CommitSlotWritten(slot_);
+      return true;
+    }
+    void Close() noexcept override {}
+    std::uint64_t TotalBatchesRead() const noexcept override { return done_ ? 1U : 0U; }
+
+   private:
+    SlotId slot_{kInvalidSlotId};
+    bool done_{false};
+  };
+
+  std::string err;
+  const std::string t1_toml = std::string(MUON_CORE_TOPOLOGIES_DIR) + "/T1_standard_muon.toml";
+  PipelineConfig cfg;
+  REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
+  // Drop fx3_framer + decoder so our synthetic RawDigi source feeds ped_sub -> ... -> site_transform.
+  cfg.stages.erase(cfg.stages.begin(), cfg.stages.begin() + 2);
+  cfg.stages.front().from = {"primary"};
+  cfg.sources[0].kind = "edm";
+
+  CompileOptions copts;
+  copts.preattached_sources["primary"] = std::make_shared<SaturatedMipSource>();
+  copts.keep_stages = {"ped_sub", "centroid_fitter", "track_fitter"};
+
+  std::unique_ptr<CompiledPipeline> pipe;
+  REQUIRE(PipelineCompiler::Compile(cfg, copts, pipe, err));
+
+  std::size_t sat_clusters_seen = 0U;
+  REQUIRE(pipe->EnableTap(
+      "centroid_fitter",
+      1000.0,
+      [&](std::string_view, const FrameLease& lease) {
+        const auto cl_slot = pipe->schema().FindSlot("clusters");
+        if (cl_slot != kInvalidSlotId && lease->SlotWritten(cl_slot)) {
+          for (const auto& c : lease->ConstColumn<Cluster1D>(cl_slot).rows()) {
+            if ((c.calib_flags & kCalibFlagAdcSaturated) != 0U) {
+              ++sat_clusters_seen;
+            }
+          }
+        }
+      },
+      err));
+
+  auto sink = std::make_shared<CollectOutputSink>();
+  REQUIRE(pipe->AttachSink("default", sink, err));
+  REQUIRE(pipe->Run(err));
+
+  // Saturated hits MUST be tagged in Cluster1D::calib_flags AND MUST still reconstruct a valid 3D track!
+  CHECK(sat_clusters_seen == 6U);
+  REQUIRE(sink->events.size() == 1U);
+  REQUIRE(sink->tracks.size() == 1U);
+}

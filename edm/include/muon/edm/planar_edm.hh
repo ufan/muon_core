@@ -16,6 +16,10 @@ enum CalibDigiFlags : std::uint8_t {
   kCalibFlagGainApplied = 1U << 2U,
   kCalibFlagPedFallback = 1U << 3U,
   kCalibFlagCmSubtracted = 1U << 4U,
+  // Purely observational diagnostic bit indicating raw ADC hit a rail (e.g. ADAS1128 0x0000 bottom
+  // rail on high-charge Micromegas pulses). NEVER rejects or blocks hits/clusters in tracking or
+  // flux counting; used solely for dE/dx spectroscopy stratification and saturation telemetry.
+  kCalibFlagAdcSaturated = 1U << 5U,
 };
 
 // Calibrated channel sample flowing through PedestalSubtractor -> CommonModeFilter ->
