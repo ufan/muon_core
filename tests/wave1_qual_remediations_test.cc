@@ -421,18 +421,23 @@ TEST_CASE("TD-QUAL-14: Auto-derive & cross-check adc_fc_per_lsb from WireFx3 0x8
       f_off.MutableColumn<ChipDiag>(diag_s).push_back(cd_f1);
       f_off.MarkSlotWritten(diag_s);
 
+      NodeMetrics metrics_off("gain_norm", "GasGainNormalizer", MetricsMode::kBasic);
       StageExecContext ctx{};
       ctx.conditions = &conds;
       ctx.slice = slice.get();
+      ctx.metrics = &metrics_off;
       REQUIRE(stage_off->Process(f_off, ctx, err));
       CHECK(f_off.ConstColumn<CalibDigi>(out_s).rows()[0].charge_fc ==
             Approx(1000.0 * nominal_fc).epsilon(1e-4));
+      const auto snap_off = metrics_off.Snapshot();
+      CHECK(FindCustomGauge(snap_off, "observed_adc_gain_code_f") == Approx(1.0));
+      CHECK(FindCustomGauge(snap_off, "reg0_gain_mismatch_digis") == Approx(1.0));
     }
   }
 
-  // 3. TriggerEventBuilder forwards `chips.diag` onto EventDepot frames, and QcEngine /
-  //    TrackingStatisticalQc dynamically compute `16384 * effective_fc_per_lsb` (~5.198 fC for F=1),
-  //    count rail clips, emit JSON telemetry, and preserve SCIENCE_READY.
+  // 3. TriggerEventBuilder forwards `chips.diag` -> `event.chips.diag` as per-event CSR slices
+  //    across multi-batch (`>= 3` EventDepot batches) and multi-epoch (`F=15 -> F=30`) boundaries,
+  //    and QcEngine / TrackingStatisticalQc prefer `event.chips.diag` over `chips.diag`.
   {
     BatchSchema eb_schema;
     const SlotId cl_in =
@@ -443,21 +448,39 @@ TEST_CASE("TD-QUAL-14: Auto-derive & cross-check adc_fc_per_lsb from WireFx3 0x8
         eb_schema.DeclareColumn("events", EventHeader::kTypeName, "event_builder", &err);
     const SlotId ev_cl_out =
         eb_schema.DeclareColumn("event.clusters", Cluster1D::kTypeName, "event_builder", &err);
+    const SlotId ev_dg_out =
+        eb_schema.DeclareColumn("event.chips.diag", ChipDiag::kTypeName, "event_builder", &err);
     REQUIRE(cl_in != kInvalidSlotId);
     REQUIRE(dg_in != kInvalidSlotId);
     REQUIRE(ev_out != kInvalidSlotId);
     REQUIRE(ev_cl_out != kInvalidSlotId);
+    REQUIRE(ev_dg_out != kInvalidSlotId);
 
     auto eb = StageRegistry::Instance().Create("TriggerEventBuilder");
     REQUIRE(eb != nullptr);
+    const auto eb_desc = eb->Describe();
+    bool saw_diags_in_port = false;
+    bool saw_ev_diags_out_port = false;
+    for (const auto& p : eb_desc.ports) {
+      if (p.port == "diags" && p.default_tag == "chips.diag" && !p.required && !p.is_output) {
+        saw_diags_in_port = true;
+      }
+      if (p.port == "event_diags" && p.default_tag == "event.chips.diag" && !p.required &&
+          p.is_output) {
+        saw_ev_diags_out_port = true;
+      }
+    }
+    CHECK(saw_diags_in_port);
+    CHECK(saw_ev_diags_out_port);
+
     StageConfig eb_cfg{};
     eb_cfg.id = "event_builder";
     eb_cfg.type = "TriggerEventBuilder";
-    eb_cfg.params.Set("window_triggers", "8");
-    eb_cfg.params.Set("events_per_frame", "8");
+    eb_cfg.params.Set("window_triggers", "4");
+    eb_cfg.params.Set("events_per_frame", "2");
     REQUIRE(eb->Configure(eb_cfg, conds, eb_schema, err));
 
-    FrameDepot readout_depot(4U, eb_schema, DepotKind::kReadout);
+    FrameDepot readout_depot(8U, eb_schema, DepotKind::kReadout);
     FrameDepot event_depot(8U, eb_schema, DepotKind::kEvent);
     std::vector<FrameLease> emitted;
     StageExecContext eb_ctx{};
@@ -466,49 +489,107 @@ TEST_CASE("TD-QUAL-14: Auto-derive & cross-check adc_fc_per_lsb from WireFx3 0x8
     eb_ctx.schema = &eb_schema;
     eb_ctx.event_depot = &event_depot;
 
-    auto in_lease = readout_depot.TryAcquire();
-    REQUIRE(static_cast<bool>(in_lease));
-    in_lease->SetConditionsSliceOpaque(slice);
-    Cluster1D c0{};
-    c0.trigger_id = 10U;
-    c0.unwrapped_ticks = 1000U;
-    c0.layer = 0;
-    c0.axis = 'X';
-    c0.strip_count = 1U;
-    c0.total_charge_fc = 5.20f;
-    c0.max_sn = 15.0f;
-    in_lease->MutableColumn<Cluster1D>(cl_in).push_back(c0);
-    in_lease->MarkSlotWritten(cl_in);
+    // Push 4 readout frames spanning 8 real events (2 events/frame -> 4 emitted EventDepot frames):
+    //   Events 1..4: epoch 0, gain F=15 (cr0_raw = 0x00010F), 2 ADM diags/event
+    //   Events 5..8: epoch 1, gain F=30 (cr0_raw = 0x00011E), 3 ADM diags/event
+    //   Plus a zero-cluster diag-only trigger (event_key=999) to ensure no phantom event/leakage.
+    for (std::uint32_t rf = 0U; rf < 4U; ++rf) {
+      auto in_lease = readout_depot.TryAcquire();
+      REQUIRE(static_cast<bool>(in_lease));
+      const std::uint32_t epoch_idx = (rf < 2U) ? 0U : 1U;
+      const std::uint8_t gain_f = (rf < 2U) ? 15U : 30U;
+      const std::size_t n_adms = (rf < 2U) ? 2U : 3U;
+      in_lease->SetConditionsSliceOpaque(slice);
+      in_lease->set_exposure_epoch_idx(epoch_idx);
 
-    ChipDiag cd{};
-    cd.trigger_id = 10U;
-    cd.adm = 0U;
-    cd.chip = 0U;
-    cd.crc_ok = true;
-    cd.has_cr0 = true;
-    cd.cr0_raw = 0x000101U;
-    in_lease->MutableColumn<ChipDiag>(dg_in).push_back(cd);
-    in_lease->MarkSlotWritten(dg_in);
+      for (std::uint32_t off = 0U; off < 2U; ++off) {
+        const std::uint64_t ev_key = static_cast<std::uint64_t>(rf * 2U + off + 1U);
+        Cluster1D c{};
+        c.event_key = ev_key;
+        c.trigger_id = static_cast<std::uint32_t>(ev_key);
+        c.unwrapped_ticks = ev_key * 1000ULL;
+        c.layer = 0;
+        c.axis = 'X';
+        c.strip_count = 1U;
+        c.total_charge_fc = 25.0f;
+        c.max_sn = 15.0f;
+        in_lease->MutableColumn<Cluster1D>(cl_in).push_back(c);
 
-    REQUIRE(eb->ProcessWindowed(in_lease, emitted, eb_ctx, err));
+        for (std::size_t adm = 0U; adm < n_adms; ++adm) {
+          ChipDiag cd{};
+          cd.event_key = ev_key;
+          cd.trigger_id = static_cast<std::uint32_t>(ev_key);
+          cd.unwrapped_ticks = c.unwrapped_ticks;
+          cd.adm = static_cast<std::uint8_t>(adm);
+          cd.chip = 0U;
+          cd.crc_ok = true;
+          cd.has_cr0 = true;
+          cd.cr0_raw = 0x000100U | static_cast<std::uint32_t>(gain_f);
+          in_lease->MutableColumn<ChipDiag>(dg_in).push_back(cd);
+        }
+      }
+      if (rf == 1U) {
+        ChipDiag empty_trig_cd{};
+        empty_trig_cd.event_key = 999U;
+        empty_trig_cd.trigger_id = 999U;
+        empty_trig_cd.adm = 0U;
+        empty_trig_cd.crc_ok = true;
+        empty_trig_cd.has_cr0 = true;
+        empty_trig_cd.cr0_raw = 0x00017FU;
+        in_lease->MutableColumn<ChipDiag>(dg_in).push_back(empty_trig_cd);
+      }
+      in_lease->MarkSlotWritten(cl_in);
+      in_lease->MarkSlotWritten(dg_in);
+      REQUIRE(eb->ProcessWindowed(in_lease, emitted, eb_ctx, err));
+    }
     REQUIRE(eb->FlushWindowed(emitted, eb_ctx, err));
-    REQUIRE(emitted.size() == 1U);
-    REQUIRE(emitted[0]->SlotWritten(dg_in));
-    REQUIRE(emitted[0]->ConstColumn<ChipDiag>(dg_in).size() == 1U);
-    CHECK(ExtractValidAdas1128Reg0GainCode(emitted[0]->ConstColumn<ChipDiag>(dg_in).rows()[0]) ==
-          1U);
+    REQUIRE(emitted.size() == 4U);
 
-    // Full QcEngine + TrackingStatisticalQc check with F=1 hardware diag vs F=15 cmap.
+    for (std::size_t b = 0U; b < emitted.size(); ++b) {
+      const auto& out_f = *emitted[b];
+      REQUIRE(out_f.SlotWritten(ev_out));
+      REQUIRE(out_f.SlotWritten(ev_cl_out));
+      REQUIRE(out_f.SlotWritten(ev_dg_out));
+      CHECK_FALSE(out_f.SlotWritten(dg_in));
+
+      const auto& ev_tbl = out_f.ConstColumn<EventHeader>(ev_out);
+      const auto& diag_tbl = out_f.ConstColumn<ChipDiag>(ev_dg_out);
+      REQUIRE(ev_tbl.size() == 2U);
+      REQUIRE(diag_tbl.EventCount() == ev_tbl.size());
+
+      const std::uint32_t exp_epoch = (b < 2U) ? 0U : 1U;
+      const std::uint8_t exp_f = (b < 2U) ? 15U : 30U;
+      const std::size_t exp_adms = (b < 2U) ? 2U : 3U;
+      CHECK(out_f.exposure_epoch_idx() == exp_epoch);
+
+      for (std::size_t ei = 0U; ei < ev_tbl.size(); ++ei) {
+        const std::uint64_t expected_ekey = static_cast<std::uint64_t>(b * 2U + ei + 1U);
+        CHECK(ev_tbl[ei].event_key == expected_ekey);
+        const auto dslice = diag_tbl.event_slice(ei);
+        REQUIRE(dslice.size == exp_adms);
+        for (std::size_t di = 0U; di < dslice.size; ++di) {
+          CHECK(dslice[di].event_key == expected_ekey);
+          CHECK(dslice[di].adm == static_cast<std::uint8_t>(di));
+          CHECK(ExtractValidAdas1128Reg0GainCode(dslice[di]) == exp_f);
+        }
+      }
+    }
+
+    // Full QcEngine + TrackingStatisticalQc check preferring `event.chips.diag` over `chips.diag`.
     BatchSchema qc_schema;
     const SlotId s_ev = qc_schema.DeclareColumn("events", EventHeader::kTypeName, "eb", &err);
     const SlotId s_cl = qc_schema.DeclareColumn("clusters", Cluster1D::kTypeName, "eb", &err);
     const SlotId s_sp = qc_schema.DeclareColumn("spacepoints", SpacePoint::kTypeName, "sp", &err);
     const SlotId s_tr = qc_schema.DeclareColumn("tracks", Track::kTypeName, "tf", &err);
-    const SlotId s_dg = qc_schema.DeclareColumn("chips.diag", ChipDiag::kTypeName, "eb", &err);
+    const SlotId s_raw_dg =
+        qc_schema.DeclareColumn("chips.diag", ChipDiag::kTypeName, "dec", &err);
+    const SlotId s_dg =
+        qc_schema.DeclareColumn("event.chips.diag", ChipDiag::kTypeName, "eb", &err);
     REQUIRE(s_ev != kInvalidSlotId);
     REQUIRE(s_cl != kInvalidSlotId);
     REQUIRE(s_sp != kInvalidSlotId);
     REQUIRE(s_tr != kInvalidSlotId);
+    REQUIRE(s_raw_dg != kInvalidSlotId);
     REQUIRE(s_dg != kInvalidSlotId);
 
     muon::qc::QcProfile prof{};
@@ -658,6 +739,15 @@ TEST_CASE("TD-QUAL-21: Seamless file-or-directory ResolveConditionsDbFilePath ac
   CHECK(muon::conditions::ResolveConditionsDbFilePath(explicit_ro_file.string(), true) ==
         explicit_ro_file.string());
   CHECK(fs::is_directory(explicit_ro_file.parent_path()));
+
+  // SqliteConditionsStoreV3::OpenWriter on a non-existent path must NOT create stray parent dirs.
+  {
+    const fs::path missing_writer_file = scratch.path / "no_stray_writer_parent" / "missing.db";
+    std::unique_ptr<v3::SqliteConditionsStoreV3> wr_bad;
+    std::string wr_err;
+    CHECK_FALSE(v3::SqliteConditionsStoreV3::OpenWriter(missing_writer_file.string(), wr_bad, wr_err));
+    CHECK_FALSE(fs::exists(missing_writer_file.parent_path()));
+  }
 
   // 2. End-to-end CLI + ConditionsProvider directory resolution:
   //    `conditions init --db <existing_dir>`, `publish-pose --db <existing_dir> --out-candidate <ovl_dir/>`,

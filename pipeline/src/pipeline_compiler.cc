@@ -3368,7 +3368,7 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
           bool has_output = false;
           bool all_outputs_present = true;
           for (const auto& p : all_descs[i].ports) {
-            if (p.is_output) {
+            if (p.is_output && p.required) {
               has_output = true;
               const std::string tag =
                   ResolveEffectivePortTag(cfg.stages[i], all_descs[i], p.port);
@@ -3659,7 +3659,7 @@ bool PipelineCompiler::Compile(const PipelineConfig& raw_cfg,
         }
         if (!opts.from_stage.empty() && opts.resume_source) {
           for (const auto& up_port : all_descs[u_it->second].ports) {
-            if (up_port.is_output) {
+            if (up_port.is_output && up_port.required) {
               direct_pruned_upstream_tags.emplace(
                   ResolveEffectivePortTag(cfg.stages[u_it->second], all_descs[u_it->second],
                                           up_port.port),

@@ -23,8 +23,10 @@ StageDescriptor TriggerEventBuilder::Describe() const {
       "M:1 ordered window builder assembling readout-level clusters into complete EventDepot frames",
       {
           {"clusters", "clusters", Cluster1D::kTypeName, true, false},
+          {"diags", "chips.diag", ChipDiag::kTypeName, false, false},
           {"events", "events", EventHeader::kTypeName, true, true},
           {"event_clusters", "event.clusters", Cluster1D::kTypeName, true, true},
+          {"event_diags", "event.chips.diag", ChipDiag::kTypeName, false, true},
       },
   };
 }
@@ -35,10 +37,12 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
                                       std::string& error_out) {
   const auto desc = Describe();
   in_slot_ = ResolveConfiguredSlot(cfg, desc, "clusters", schema, true, error_out);
-  diags_slot_ = schema.FindSlot("chips.diag");
+  diags_in_slot_ = ResolveConfiguredSlot(cfg, desc, "diags", schema, false, error_out);
   events_slot_ = ResolveConfiguredSlot(cfg, desc, "events", schema, true, error_out);
   ev_clusters_slot_ =
       ResolveConfiguredSlot(cfg, desc, "event_clusters", schema, true, error_out);
+  ev_diags_slot_ =
+      ResolveConfiguredSlot(cfg, desc, "event_diags", schema, false, error_out);
   window_triggers_ = static_cast<std::size_t>(
       std::max<std::int64_t>(4, cfg.params.GetInt("window_triggers", 256)));
   events_per_frame_ = static_cast<std::size_t>(
@@ -79,7 +83,8 @@ bool TriggerEventBuilder::Configure(const StageConfig& cfg,
   retired_set_.clear();
   retired_fifo_.clear();
   buffered_events_.clear();
-  pending_diags_.clear();
+  open_cluster_events_ = 0U;
+  saw_input_diags_ = false;
   emitted_batches_ = 0U;
   last_input_timestamp_ns_ = 0U;
   last_emit_wall_ns_ = 0U;
@@ -125,50 +130,77 @@ bool TriggerEventBuilder::ProcessWindowed(const FrameLease& in_lease,
   if (wall_ns > 0U) {
     last_input_timestamp_ns_ = wall_ns;
   }
-  if (diags_slot_ != kInvalidSlotId && in_lease->SlotWritten(diags_slot_)) {
-    const auto& in_diags = in_lease->ConstColumn<ChipDiag>(diags_slot_);
-    for (const auto& cd : in_diags.rows()) {
-      pending_diags_.push_back(cd);
-      if (pending_diags_.size() > 16384U) {
-        pending_diags_.pop_front();
-      }
-    }
-  }
-  const auto& in_clusters = in_lease->ConstColumn<Cluster1D>(in_slot_);
-  for (const auto& c : in_clusters.rows()) {
-    if (retired_set_.count(c.event_key) > 0U) {
-      continue;
-    }
-    auto it = open_events_.find(c.event_key);
+
+  auto find_or_open = [&](std::uint64_t ekey,
+                          std::uint32_t trig_id,
+                          std::uint64_t unwrapped_ticks) -> OpenEvent& {
+    auto it = open_events_.find(ekey);
     if (it == open_events_.end()) {
       OpenEvent oe;
-      oe.event_key = c.event_key;
-      oe.trigger_id = c.trigger_id;
-      oe.t0_ns = (c.unwrapped_ticks > 0U)
+      oe.event_key = ekey;
+      oe.trigger_id = trig_id;
+      oe.t0_ns = (unwrapped_ticks > 0U)
                      ? static_cast<std::uint64_t>(
-                           std::llround(static_cast<double>(c.unwrapped_ticks) * tick_ns_))
+                           std::llround(static_cast<double>(unwrapped_ticks) * tick_ns_))
                      : 0U;
       oe.first_seen_wall_ns = is_utc_online ? wall_ns : 0U;
       oe.batch_timestamp_ns = wall_ns;
       oe.exposure_epoch_idx = in_lease->exposure_epoch_idx();
       oe.slice_opaque = in_lease->conditions_slice_opaque();
-      it = open_events_.emplace(c.event_key, std::move(oe)).first;
-      open_order_.push_back(c.event_key);
+      it = open_events_.emplace(ekey, std::move(oe)).first;
+      open_order_.push_back(ekey);
     }
     auto& oe = it->second;
-    if (c.unwrapped_ticks > 0U) {
+    if (unwrapped_ticks > 0U) {
       const auto t_c = static_cast<std::uint64_t>(
-          std::llround(static_cast<double>(c.unwrapped_ticks) * tick_ns_));
+          std::llround(static_cast<double>(unwrapped_ticks) * tick_ns_));
       if (oe.t0_ns == 0U || t_c < oe.t0_ns) {
         oe.t0_ns = t_c;
       }
     }
+    return oe;
+  };
+
+  const auto& in_clusters = in_lease->ConstColumn<Cluster1D>(in_slot_);
+  for (const auto& c : in_clusters.rows()) {
+    if (retired_set_.count(c.event_key) > 0U) {
+      continue;
+    }
+    auto& oe = find_or_open(c.event_key, c.trigger_id, c.unwrapped_ticks);
+    if (!oe.has_clusters) {
+      oe.has_clusters = true;
+      oe.trigger_id = c.trigger_id;
+      oe.batch_timestamp_ns = wall_ns;
+      oe.exposure_epoch_idx = in_lease->exposure_epoch_idx();
+      oe.slice_opaque = in_lease->conditions_slice_opaque();
+      ++open_cluster_events_;
+    }
     oe.clusters.push_back(c);
   }
 
+  if (diags_in_slot_ != kInvalidSlotId && in_lease->SlotWritten(diags_in_slot_)) {
+    saw_input_diags_ = true;
+    const auto& in_diags = in_lease->ConstColumn<ChipDiag>(diags_in_slot_);
+    for (const auto& cd : in_diags.rows()) {
+      std::uint64_t diag_key = cd.event_key;
+      if (diag_key == 0U && cd.trigger_id != 0U &&
+          open_events_.find(0U) == open_events_.end() &&
+          open_events_.find(static_cast<std::uint64_t>(cd.trigger_id)) != open_events_.end()) {
+        diag_key = static_cast<std::uint64_t>(cd.trigger_id);
+      }
+      if (retired_set_.count(diag_key) > 0U) {
+        continue;
+      }
+      auto& oe = find_or_open(diag_key, cd.trigger_id, cd.unwrapped_ticks);
+      oe.diags.push_back(cd);
+    }
+  }
+
+  const std::size_t max_open_total = std::max<std::size_t>(window_triggers_ * 4U, 32U);
   std::vector<OpenEvent> ready;
   while (!open_order_.empty()) {
-    bool should_pop = (open_order_.size() > window_triggers_);
+    bool should_pop =
+        (open_cluster_events_ > window_triggers_) || (open_order_.size() > max_open_total);
     if (!should_pop && is_utc_online) {
       auto front_it = open_events_.find(open_order_.front());
       if (front_it != open_events_.end() && front_it->second.first_seen_wall_ns > 0U &&
@@ -184,7 +216,10 @@ bool TriggerEventBuilder::ProcessWindowed(const FrameLease& in_lease,
     MarkRetired(key);
     auto it = open_events_.find(key);
     if (it != open_events_.end()) {
-      ready.push_back(std::move(it->second));
+      if (it->second.has_clusters && !it->second.clusters.empty()) {
+        if (open_cluster_events_ > 0U) --open_cluster_events_;
+        ready.push_back(std::move(it->second));
+      }
       open_events_.erase(it);
     }
   }
@@ -207,22 +242,27 @@ bool TriggerEventBuilder::FlushWindowed(std::vector<FrameLease>& out_leases,
                                           StageExecContext& ctx,
                                           std::string& error_out) {
   std::vector<OpenEvent> remaining;
-  remaining.reserve(open_order_.size());
+  remaining.reserve(open_cluster_events_);
   while (!open_order_.empty()) {
     const std::uint64_t key = open_order_.front();
     open_order_.pop_front();
     MarkRetired(key);
     auto it = open_events_.find(key);
     if (it != open_events_.end()) {
-      remaining.push_back(std::move(it->second));
+      if (it->second.has_clusters && !it->second.clusters.empty()) {
+        remaining.push_back(std::move(it->second));
+      }
       open_events_.erase(it);
     }
   }
   for (auto& kv : open_events_) {
     MarkRetired(kv.first);
-    remaining.push_back(std::move(kv.second));
+    if (kv.second.has_clusters && !kv.second.clusters.empty()) {
+      remaining.push_back(std::move(kv.second));
+    }
   }
   open_events_.clear();
+  open_cluster_events_ = 0U;
   return EmitEventBatches(remaining, /*flush_partial=*/true, out_leases, ctx, error_out);
 }
 
@@ -263,15 +303,20 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
     ev_tbl.clear_keep_capacity();
     cl_tbl.clear_keep_capacity();
     ev_tbl.reserve(take);
-    if (diags_slot_ != kInvalidSlotId && !pending_diags_.empty()) {
-      auto& diag_tbl = out_lease->MutableColumn<ChipDiag>(diags_slot_);
-      diag_tbl.clear_keep_capacity();
-      diag_tbl.reserve(pending_diags_.size());
-      for (const auto& cd : pending_diags_) {
-        diag_tbl.push_back(cd);
+    bool any_batch_diags = saw_input_diags_;
+    std::size_t total_batch_diags = 0U;
+    for (std::size_t i = 0U; i < take; ++i) {
+      total_batch_diags += buffered_events_[i].diags.size();
+      if (!buffered_events_[i].diags.empty()) {
+        any_batch_diags = true;
       }
-      out_lease->MarkSlotWritten(diags_slot_);
-      pending_diags_.clear();
+    }
+    const bool emit_diags = (ev_diags_slot_ != kInvalidSlotId) && any_batch_diags;
+    FlatTable<ChipDiag>* diag_tbl =
+        emit_diags ? &out_lease->MutableColumn<ChipDiag>(ev_diags_slot_) : nullptr;
+    if (diag_tbl != nullptr) {
+      diag_tbl->clear_keep_capacity();
+      diag_tbl->reserve(total_batch_diags, take);
     }
 
     const std::uint64_t idx = emitted_batches_++;
@@ -334,6 +379,14 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
       }
       cl_tbl.end_event();
 
+      if (diag_tbl != nullptr) {
+        diag_tbl->begin_event();
+        for (const auto& cd : oe.diags) {
+          diag_tbl->push_back(cd);
+        }
+        diag_tbl->end_event();
+      }
+
       auto popcnt16 = [](std::uint16_t m) {
         std::uint8_t c = 0U;
         while (m != 0U) {
@@ -393,6 +446,11 @@ bool TriggerEventBuilder::EmitEventBatches(std::vector<OpenEvent>& newly_ready,
       eh.event_status = status;
       eh.total_charge_fc = qsum;
       ev_tbl.push_back(eh);
+    }
+    out_lease->MarkSlotWritten(events_slot_);
+    out_lease->MarkSlotWritten(ev_clusters_slot_);
+    if (diag_tbl != nullptr) {
+      out_lease->MarkSlotWritten(ev_diags_slot_);
     }
     if (ctx.metrics != nullptr && batch_burst_events > 0U) {
       ctx.metrics->AddCustomGauge("event_coherent_burst_count",

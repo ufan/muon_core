@@ -1025,11 +1025,22 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
                             ("muon_tune_polish_resp_" + std::to_string(::getpid()) + "_" +
                              std::to_string(++s_pol_seq) + ".cond.toml");
       std::ofstream ofs(tmp_resp_guard.path, std::ios::binary | std::ios::trunc);
-      if (ofs.is_open()) {
-        ofs << rep.payload_toml;
-        ofs.close();
-        aopts.cli_overrides.push_back("planar.chamber_response=" + tmp_resp_guard.path.string());
+      if (!ofs.is_open()) {
+        rep.error = "failed to open temporary chamber_response file for alignment polish: '" +
+                    tmp_resp_guard.path.string() + "'";
+        rep.ok = false;
+        return rep;
       }
+      ofs << rep.payload_toml;
+      ofs.flush();
+      if (!ofs.good()) {
+        rep.error = "failed writing temporary chamber_response file for alignment polish: '" +
+                    tmp_resp_guard.path.string() + "'";
+        rep.ok = false;
+        return rep;
+      }
+      ofs.close();
+      aopts.cli_overrides.push_back("planar.chamber_response=" + tmp_resp_guard.path.string());
     }
     aopts.dut_layers = opts.dut_layers;
     aopts.disabled_layers = opts.disabled_layers;

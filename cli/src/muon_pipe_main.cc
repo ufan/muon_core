@@ -1117,7 +1117,7 @@ bool CompileSingleFilePipeline(const std::string& config_path,
       bool has_outputs = false;
       bool all_present = true;
       for (const auto& p : desc.ports) {
-        if (!p.is_output) continue;
+        if (!p.is_output || !p.required) continue;
         has_outputs = true;
         const std::string eff_tag =
             muon::pipeline::ResolveEffectivePortTag(cfg.stages[i], desc, p.port);

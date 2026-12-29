@@ -921,7 +921,7 @@ bool SqliteConditionsStoreV3::OpenWriter(const std::string& db_path,
     error_out = "OpenWriter requires non-empty db_path";
     return false;
   }
-  const std::string resolved_path = ResolveConditionsDbFilePath(db_path, true);
+  const std::string resolved_path = ResolveConditionsDbFilePath(db_path, false);
   struct stat st {};
   if (::stat(resolved_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 100) {
     error_out = "v3 conditions db does not exist or is empty: " + resolved_path;

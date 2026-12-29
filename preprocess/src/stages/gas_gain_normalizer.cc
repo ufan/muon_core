@@ -324,13 +324,13 @@ bool GasGainNormalizer::Process(BatchFrame& frame,
             : 0U;
     if (hw_f != 0U) {
       observed_hw_f = hw_f;
+      const float hw_fc_per_lsb = static_cast<float>(
+          static_cast<double>(hw_f) * detail::kDefaultAdas2048FcCoeff);
+      if (std::fabs(hw_fc_per_lsb - nominal_fc_per_lsb) >
+          1e-3f * std::max(1e-6f, nominal_fc_per_lsb)) {
+        ++mismatch_digis;
+      }
       if (auto_scale_reg0_gain_) {
-        const float hw_fc_per_lsb = static_cast<float>(
-            static_cast<double>(hw_f) * detail::kDefaultAdas2048FcCoeff);
-        if (std::fabs(hw_fc_per_lsb - nominal_fc_per_lsb) >
-            1e-3f * std::max(1e-6f, nominal_fc_per_lsb)) {
-          ++mismatch_digis;
-        }
         fc_scale = hw_fc_per_lsb;
       }
     }

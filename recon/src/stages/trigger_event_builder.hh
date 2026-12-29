@@ -42,8 +42,10 @@ class TriggerEventBuilder final : public muon::pipeline::IStage {
     std::uint64_t first_seen_wall_ns{0};
     std::uint64_t batch_timestamp_ns{0};
     std::uint32_t exposure_epoch_idx{0};
+    bool has_clusters{false};
     std::shared_ptr<const void> slice_opaque{};
     std::vector<muon::edm::Cluster1D> clusters{};
+    std::vector<muon::edm::ChipDiag> diags{};
   };
 
   [[nodiscard]] bool EmitEventBatches(std::vector<OpenEvent>& newly_ready,
@@ -55,10 +57,12 @@ class TriggerEventBuilder final : public muon::pipeline::IStage {
   void MarkRetired(std::uint64_t event_key);
 
   muon::edm::SlotId in_slot_{muon::edm::kInvalidSlotId};
-  muon::edm::SlotId diags_slot_{muon::edm::kInvalidSlotId};
+  muon::edm::SlotId diags_in_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId events_slot_{muon::edm::kInvalidSlotId};
   muon::edm::SlotId ev_clusters_slot_{muon::edm::kInvalidSlotId};
-  std::deque<muon::edm::ChipDiag> pending_diags_{};
+  muon::edm::SlotId ev_diags_slot_{muon::edm::kInvalidSlotId};
+  std::size_t open_cluster_events_{0U};
+  bool saw_input_diags_{false};
   std::unordered_set<std::int32_t> dut_chambers_{};
   std::unordered_set<std::int32_t> disabled_chambers_{};
   bool has_explicit_expected_layers_{false};

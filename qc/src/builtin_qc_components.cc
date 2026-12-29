@@ -1266,7 +1266,10 @@ class TrackingStatisticalQc final : public IQcComponent {
     tracks_slot_ = schema.FindSlot("tracks");
     if (tracks_slot_ == kInvalidSlotId) tracks_slot_ = schema.FindSlot("tracks.world");
     sp_slot_ = schema.FindSlot("spacepoints");
-    diags_slot_ = schema.FindSlot("chips.diag");
+    diags_slot_ = schema.FindSlot("event.chips.diag");
+    if (diags_slot_ == kInvalidSlotId) {
+      diags_slot_ = schema.FindSlot("chips.diag");
+    }
     roles_.Init(conds.tuning);
     eff_geom_ = conds.initial_slice
                     ? conds.initial_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()

@@ -192,7 +192,10 @@ bool QcEngine::Configure(const QcProfile& profile,
   if (tracks_slot_ == muon::edm::kInvalidSlotId) {
     tracks_slot_ = schema.FindSlot("tracks");
   }
-  diags_slot_ = schema.FindSlot("chips.diag");
+  diags_slot_ = schema.FindSlot("event.chips.diag");
+  if (diags_slot_ == muon::edm::kInvalidSlotId) {
+    diags_slot_ = schema.FindSlot("chips.diag");
+  }
   total_events_ = 0U;
   total_clusters_ = 0U;
   total_tracks_ = 0U;
