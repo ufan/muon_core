@@ -1997,8 +1997,11 @@ bool CompiledPipeline::Run(std::string& error_out) {
         sr->limiter =
             std::make_unique<tbb::flow::limiter_node<muon::edm::FrameLease>>(graph, max_inflight);
         tbb::flow::limiter_node<muon::edm::FrameLease>* lim_ptr = sr->limiter.get();
-        sr->depot->SetOnRecycle([lim_ptr]() {
-          lim_ptr->decrementer().try_put(tbb::flow::continue_msg{});
+        tbb::task_arena* arena_ptr = &arena;
+        sr->depot->SetOnRecycle([lim_ptr, arena_ptr]() {
+          arena_ptr->execute([lim_ptr]() {
+            lim_ptr->decrementer().try_put(tbb::flow::continue_msg{});
+          });
         });
 
         SourceRuntime* sr_raw = sr.get();
@@ -2587,10 +2590,23 @@ bool CompiledPipeline::Run(std::string& error_out) {
     }
 
     // 4. Execute Phase 1 (streaming sources to EOF) + deterministic Phase 2 EOF flushes.
+    // Note: External `TapDispatcher` consumer threads may hold up to `max_inflight` ReadoutDepot
+    // FrameLeases across multiple tapped stages simultaneously. At `workers = 1`, `sr->limiter`
+    // temporarily pauses `sr->input` until a tap thread drops a lease and pulses `decrementer()`,
+    // causing `graph.wait_for_all()` to observe 0 active TBB tasks before `sr->input` reaches EOF.
+    // Loop until all non-loop sources reach `eof` (or `failed` is set) before entering Phase 2.
     arena.execute([&]() {
       for (auto& sr : src_runtimes) {
         if (sr->input) {
           sr->input->activate();
+        }
+      }
+      while (active_non_loop_sources.load(std::memory_order_acquire) > 0U &&
+             !failed.load(std::memory_order_acquire)) {
+        graph.wait_for_all();
+        if (active_non_loop_sources.load(std::memory_order_acquire) > 0U &&
+            !failed.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::microseconds(250));
         }
       }
       graph.wait_for_all();
@@ -2724,6 +2740,13 @@ bool CompiledPipeline::Run(std::string& error_out) {
         }
       }
     });
+
+    // Detach depot recycle hooks before stopping tap consumer threads or tearing down limiter_node.
+    for (auto& rd : readout_depots) {
+      if (rd) {
+        rd->SetOnRecycle(nullptr);
+      }
+    }
 
     // Stop any running tap consumer threads cleanly so 100% of FrameLeases recycle before exit.
     for (auto& cs_ptr : impl_->stages) {

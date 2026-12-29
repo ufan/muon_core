@@ -3777,3 +3777,41 @@ TEST_CASE("Muon::Io ExportDatasetToFile capability contract and native ROOT/Parq
   std::error_code ec;
   fs::remove_all(scratch, ec);
 }
+
+TEST_CASE("BENCH-QUAL-05: muon-pipe build-thresholds rejects invalid --policy and non-positive --k-sigma with rc=2",
+          "[core][cli][build-thresholds]") {
+  const std::string scratch = MakeScratchDir("muon_core_build_th_cli_neg");
+  const std::string ped_csv = scratch + "/ped.csv";
+  {
+    std::ofstream ofs(ped_csv);
+    ofs << "adm,chip,ch,n_samples,mean_adc,sigma_adc,quality_flag\n"
+        << "0,0,0,1000,16384.0,50.0,good\n";
+  }
+  const std::string out_th = scratch + "/th.cond.ecsv";
+
+  auto run_status = [](const std::string& cmd) -> int {
+    const int st = std::system(cmd.c_str());
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+  };
+
+  const int rc_bad_policy = run_status(
+      std::string(MUON_PIPE_BIN) + " build-thresholds --pedestal \"" + ped_csv +
+      "\" --policy invalid_policy_xyz -o \"" + out_th + "\" >/dev/null 2>&1");
+  CHECK(rc_bad_policy == 2);
+  CHECK_FALSE(fs::exists(out_th));
+
+  const int rc_neg_ksigma = run_status(
+      std::string(MUON_PIPE_BIN) + " build-thresholds --pedestal \"" + ped_csv +
+      "\" --k-sigma -4.0 -o \"" + out_th + "\" >/dev/null 2>&1");
+  CHECK(rc_neg_ksigma == 2);
+  CHECK_FALSE(fs::exists(out_th));
+
+  const int rc_zero_ksigma = run_status(
+      std::string(MUON_PIPE_BIN) + " build-thresholds --pedestal \"" + ped_csv +
+      "\" --k-sigma 0.0 -o \"" + out_th + "\" >/dev/null 2>&1");
+  CHECK(rc_zero_ksigma == 2);
+  CHECK_FALSE(fs::exists(out_th));
+
+  std::error_code ec;
+  fs::remove_all(scratch, ec);
+}

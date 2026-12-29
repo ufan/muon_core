@@ -55,6 +55,7 @@ struct BuildThresholdsCliOptions {
   std::string hot_mask_arg{};
   std::string field_relative_mode_str{};
   double k_sigma_override{-1.0};
+  bool has_k_sigma_override{false};
   std::int64_t valid_from_utc_ns{-1};
   muon::calibration::ThresholdBuilderOptions opts{};
 };

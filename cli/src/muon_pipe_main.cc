@@ -3195,7 +3195,8 @@ int main(int argc, char** argv) {
                            "Input planar.pedestal.cond.ecsv or CSV")
       ->required();
   cmd_build_th->add_option("--policy", build_th_opt.policy_preset, "Policy preset (field_tbm_4sigma|lab_3sigma)");
-  cmd_build_th->add_option("--k-sigma", build_th_opt.k_sigma_override, "Optional k_sigma override");
+  auto* opt_build_th_ksigma =
+      cmd_build_th->add_option("--k-sigma", build_th_opt.k_sigma_override, "Optional k_sigma override (> 0)");
   cmd_build_th->add_option("-o,--output", build_th_opt.out_file,
                            "Output candidate planar.trigger_threshold.cond.ecsv");
   cmd_build_th->add_option("--out-csv", build_th_opt.out_csv, "Alias output path");
@@ -3418,7 +3419,10 @@ int main(int argc, char** argv) {
                      run_workers, run_taps);
   }
   if (*cmd_cal) return muon::cli::RunCalibExtract(cal_opt);
-  if (*cmd_build_th) return muon::cli::RunCalibBuildThresholds(build_th_opt);
+  if (*cmd_build_th) {
+    build_th_opt.has_k_sigma_override = (opt_build_th_ksigma->count() > 0U);
+    return muon::cli::RunCalibBuildThresholds(build_th_opt);
+  }
   if (*cmd_pose) return muon::cli::RunCalibPublishPose(pose_opt);
   if (*cmd_inspect_calib) return muon::cli::RunCalibInspect(inspect_calib_opt);
   if (*cmd_list) return HandleListStages(list_plugins);

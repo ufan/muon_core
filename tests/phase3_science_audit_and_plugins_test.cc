@@ -1568,3 +1568,52 @@ TEST_CASE("StripClusterFinder keeps nominal/fallback pedestals unmasked under ma
   REQUIRE(cls[5].seed_strip == 26);
   REQUIRE(cls[6].seed_strip == 28);
 }
+
+TEST_CASE("BENCH-QUAL-06: Single-worker arena (-j 1) with all 13 stages tapped preserves 100% of EventDepot batches",
+          "[core][phase3][tap][concurrency]") {
+  std::string err;
+  const std::string f2_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f2_cosmic_t0.dat";
+  const std::string t1_toml = std::string(MUON_CORE_TOPOLOGIES_DIR) + "/T1_standard_muon.toml";
+
+  PipelineConfig cfg;
+  REQUIRE(LoadPipelineConfigFromToml(t1_toml, cfg, err));
+  cfg.workers = 1U;
+  cfg.readout_depot_capacity = 4U;
+  cfg.event_depot_capacity = 4U;
+  cfg.max_inflight = 2U;
+  for (auto& st : cfg.stages) {
+    if (st.id == "event_builder") {
+      st.params.Set("window_triggers", "32");
+      st.params.Set("events_per_frame", "8");
+    }
+  }
+
+  std::unique_ptr<CompiledPipeline> pipe;
+  REQUIRE(PipelineCompiler::Compile(cfg, {}, pipe, err));
+  REQUIRE(pipe->AttachSource("primary",
+                             std::make_shared<muon::io::RawDatFileSource>(f2_dat, 16U), err));
+  auto sink = std::make_shared<CollectOutputSink>();
+  REQUIRE(pipe->AttachSink("default", sink, err));
+
+  std::atomic<std::uint64_t> tap_callbacks{0U};
+  for (const auto& st_id : pipe->execution_order()) {
+    REQUIRE(pipe->EnableTap(
+        st_id,
+        500.0,
+        [&tap_callbacks](std::string_view, const FrameLease& lease) {
+          if (lease.valid()) {
+            tap_callbacks.fetch_add(1U, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+        },
+        err));
+  }
+
+  REQUIRE(pipe->Run(err));
+  REQUIRE(sink->events.size() == 110U);
+  REQUIRE(tap_callbacks.load(std::memory_order_relaxed) > 0U);
+  REQUIRE(pipe->DepotStats().readout_active == 0U);
+  REQUIRE(pipe->DepotStats().event_active == 0U);
+  REQUIRE(pipe->DepotStats().readout_acquired == pipe->DepotStats().readout_recycled);
+  REQUIRE(pipe->DepotStats().event_acquired == pipe->DepotStats().event_recycled);
+}

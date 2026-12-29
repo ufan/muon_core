@@ -503,6 +503,17 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
 int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
   muon::calibration::ThresholdBuilderOptions opts = opt.opts;
   std::string err;
+  if (opt.policy_preset != "field_tbm_4sigma" && opt.policy_preset != "lab_3sigma") {
+    PrintErrorJson(
+        "build-thresholds",
+        "invalid --policy: '" + opt.policy_preset + "' (expected field_tbm_4sigma or lab_3sigma)");
+    return kCalibExitUsage;
+  }
+  const bool explicit_k_sigma = opt.has_k_sigma_override || (opt.k_sigma_override != -1.0);
+  if (explicit_k_sigma && (!std::isfinite(opt.k_sigma_override) || opt.k_sigma_override <= 0.0)) {
+    PrintErrorJson("build-thresholds", "--k-sigma must be a finite positive number (> 0)");
+    return kCalibExitUsage;
+  }
   if (!opt.field_relative_mode_str.empty() &&
       !muon::calibration::ParseFieldRelativeMode(opt.field_relative_mode_str,
                                                  opts.field_relative_mode)) {
@@ -524,7 +535,7 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
       (opt.policy_preset == "lab_3sigma")
           ? muon::calibration::MakeDefaultLab3SigmaPolicy()
           : muon::calibration::MakeDefaultFieldTbm4SigmaPolicy();
-  if (opt.k_sigma_override > 0.0) {
+  if (explicit_k_sigma) {
     policy.k_sigma = opt.k_sigma_override;
   }
 
