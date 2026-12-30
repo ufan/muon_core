@@ -352,9 +352,15 @@ muon::recon::CosmicAlignmentSolution ComposeTwoPassAlignment(
     dst.dy_mm = s2 * l1->dx_mm + c2 * l1->dy_mm + dst.dy_mm;
     dst.dz_mm = l1->dz_mm + dst.dz_mm;
     dst.dphi_rad = l1->dphi_rad + dst.dphi_rad;
-    dst.sigma_dx_mm = std::hypot(l1->sigma_dx_mm, dst.sigma_dx_mm);
-    dst.sigma_dy_mm = std::hypot(l1->sigma_dy_mm, dst.sigma_dy_mm);
-    dst.sigma_dphi_rad = std::hypot(l1->sigma_dphi_rad, dst.sigma_dphi_rad);
+    if (!(dst.sigma_dx_mm > 0.0) && l1->sigma_dx_mm > 0.0) {
+      dst.sigma_dx_mm = l1->sigma_dx_mm;
+    }
+    if (!(dst.sigma_dy_mm > 0.0) && l1->sigma_dy_mm > 0.0) {
+      dst.sigma_dy_mm = l1->sigma_dy_mm;
+    }
+    if (!(dst.sigma_dphi_rad > 0.0) && l1->sigma_dphi_rad > 0.0) {
+      dst.sigma_dphi_rad = l1->sigma_dphi_rad;
+    }
     dst.mean_res_x_before_mm = l1->mean_res_x_before_mm;
     dst.mean_res_y_before_mm = l1->mean_res_y_before_mm;
 
@@ -407,6 +413,7 @@ bool BuildAlignmentDocument(const muon::recon::CosmicAlignmentSolution& sol,
       {"max_iterations", opts.max_iterations},
       {"restrict_to_calib_core", opts.restrict_to_calib_core},
       {"enable_two_pass_refinement", opts.enable_two_pass_refinement},
+      {"from_base_survey", opts.from_base_survey},
       {"min_tracks_for_qualification", opts.min_tracks_for_qualification},
   };
   const nlohmann::json diag{
@@ -481,7 +488,42 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
   muon::recon::CosmicAlignmentOptions aopts1{};
   muon::recon::CosmicAlignmentSolution best_sol{};
 
-  if (opts.seed_alignment.has_value()) {
+  auto has_nonzero_alignment = [](const v3::PlanarAlignment& aln) noexcept -> bool {
+    for (const auto& ch : aln.chambers) {
+      if (std::abs(ch.dx_mm) > 1e-6 || std::abs(ch.dy_mm) > 1e-6 ||
+          std::abs(ch.dz_mm) > 1e-6 || std::abs(ch.dphi_z_rad) > 1e-7) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto init_seed_solution = [&](const v3::PlanarAlignment& seed,
+                                muon::recon::CosmicAlignmentSolution& out_sol) {
+    out_sol = muon::recon::CosmicAlignmentSolution{};
+    out_sol.ok = true;
+    out_sol.alignment = seed;
+    out_sol.payload.tracks_used = 0U;
+    out_sol.payload.layers.resize(aopts1.layer_count);
+    for (std::size_t l = 0U; l < aopts1.layer_count; ++l) {
+      out_sol.payload.layers[l].layer = static_cast<std::int32_t>(l);
+      if (const auto* ch = seed.FindChamber(static_cast<std::int32_t>(l))) {
+        out_sol.payload.layers[l].dx_mm = ch->dx_mm;
+        out_sol.payload.layers[l].dy_mm = ch->dy_mm;
+        out_sol.payload.layers[l].dz_mm = ch->dz_mm;
+        out_sol.payload.layers[l].dphi_rad = ch->dphi_z_rad;
+      }
+    }
+  };
+
+  std::optional<v3::PlanarAlignment> active_seed = opts.seed_alignment;
+  bool auto_seeded_from_conditions = false;
+
+  // Probe active conditions when explicitly seeded or when auto-seeding from non-zero
+  // active planar.alignment (unless --from-base-survey is requested).
+  const bool want_auto_seed_probe = !active_seed.has_value() && !opts.from_base_survey &&
+                                    opts.dut_layers.empty() && opts.enable_two_pass_refinement;
+  if (active_seed.has_value() || want_auto_seed_probe) {
     PipelineConfig probe_cfg = orig_cfg;
     if (!probe_cfg.sources.empty()) {
       probe_cfg.sources[0].path = opts.input_files.front();
@@ -502,53 +544,42 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       }
     }
     std::unique_ptr<CompiledPipeline> pipe;
-    if (!PipelineCompiler::Compile(probe_cfg, copts, pipe, err)) {
+    if (PipelineCompiler::Compile(probe_cfg, copts, pipe, err)) {
+      if (pipe->initial_conditions_slice()) {
+        eff_geom = pipe->initial_conditions_slice()->GetDerived<v3::PlanarEffectiveGeometry>();
+        if (inferred_detector_model.empty()) {
+          const auto cslot =
+              v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChannelMap::kTypeId);
+          const auto cmap = pipe->initial_conditions_slice()->Get<v3::PlanarChannelMap>(cslot);
+          inferred_detector_model = muon::calibration::detail::InferDetectorModelFromConditions(
+              pipe->config().conditions.binding, eff_geom.get(), cmap.get());
+        }
+        if (want_auto_seed_probe) {
+          const auto aslot =
+              v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarAlignment::kTypeId);
+          const auto cur_aln = pipe->initial_conditions_slice()->Get<v3::PlanarAlignment>(aslot);
+          if (cur_aln && has_nonzero_alignment(*cur_aln)) {
+            active_seed = *cur_aln;
+            auto_seeded_from_conditions = true;
+          }
+        }
+      }
+      receipt = pipe->conditions_receipt();
+    } else if (active_seed.has_value()) {
       rep.error = "seeded alignment compile failed: " + err;
       return rep;
     }
-    if (pipe->initial_conditions_slice()) {
-      eff_geom = pipe->initial_conditions_slice()->GetDerived<v3::PlanarEffectiveGeometry>();
-      if (inferred_detector_model.empty()) {
-        const auto cslot =
-            v3::ConditionTypeRegistry::Instance().SlotForType(v3::PlanarChannelMap::kTypeId);
-        const auto cmap = pipe->initial_conditions_slice()->Get<v3::PlanarChannelMap>(cslot);
-        inferred_detector_model = muon::calibration::detail::InferDetectorModelFromConditions(
-            pipe->config().conditions.binding, eff_geom.get(), cmap.get());
-      }
-    }
-    receipt = pipe->conditions_receipt();
-    aopts1.layer_count = (eff_geom && !eff_geom->chambers.empty()) ? eff_geom->chambers.size() : 3U;
-    aopts1.max_iterations = opts.max_iterations;
-    aopts1.detector_model =
-        inferred_detector_model.empty() ? std::string("shentie") : inferred_detector_model;
-    aopts1.trigger_reason = opts.trigger_reason;
-    aopts1.eff_geometry = eff_geom.get();
-    aopts1.dut_chambers = opts.dut_layers;
-    aopts1.restrict_to_calib_core = opts.restrict_to_calib_core;
+  }
 
-    best_sol.ok = true;
-    best_sol.alignment = *opts.seed_alignment;
-    best_sol.payload.tracks_used = 200U;
-    best_sol.payload.layers.resize(aopts1.layer_count);
-    for (std::size_t l = 0U; l < aopts1.layer_count; ++l) {
-      best_sol.payload.layers[l].layer = static_cast<std::int32_t>(l);
-      if (const auto* ch = opts.seed_alignment->FindChamber(static_cast<std::int32_t>(l))) {
-        best_sol.payload.layers[l].dx_mm = ch->dx_mm;
-        best_sol.payload.layers[l].dy_mm = ch->dy_mm;
-        best_sol.payload.layers[l].dz_mm = ch->dz_mm;
-        best_sol.payload.layers[l].dphi_rad = ch->dphi_z_rad;
-      }
-    }
-  } else {
+  auto run_cold_start_pass1 = [&]() -> bool {
     std::vector<muon::recon::AlignmentTrackSample> pass1_samples;
     if (!CollectAlignmentSamplesForPass(pass1_cfg, opts, /*fine_closest_inlier=*/false, eff_geom,
                                         receipt, pass1_samples, err, &rep.files_processed,
                                         &rep.stop_reason, &inferred_detector_model,
                                         &min_observed_utc_ns)) {
       rep.error = err;
-      return rep;
+      return false;
     }
-
     aopts1.layer_count = (eff_geom && !eff_geom->chambers.empty()) ? eff_geom->chambers.size() : 3U;
     aopts1.max_iterations = opts.max_iterations;
     aopts1.detector_model =
@@ -557,8 +588,24 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
     aopts1.eff_geometry = eff_geom.get();
     aopts1.dut_chambers = opts.dut_layers;
     aopts1.restrict_to_calib_core = opts.restrict_to_calib_core;
-
     best_sol = muon::recon::SolveCosmicLayerAlignment(pass1_samples, aopts1);
+    return true;
+  };
+
+  if (active_seed.has_value()) {
+    aopts1.layer_count = (eff_geom && !eff_geom->chambers.empty()) ? eff_geom->chambers.size() : 3U;
+    aopts1.max_iterations = opts.max_iterations;
+    aopts1.detector_model =
+        inferred_detector_model.empty() ? std::string("shentie") : inferred_detector_model;
+    aopts1.trigger_reason = opts.trigger_reason;
+    aopts1.eff_geometry = eff_geom.get();
+    aopts1.dut_chambers = opts.dut_layers;
+    aopts1.restrict_to_calib_core = opts.restrict_to_calib_core;
+    init_seed_solution(*active_seed, best_sol);
+  } else {
+    if (!run_cold_start_pass1()) {
+      return rep;
+    }
   }
 
   muon::calibration::detail::PopulateUpstreamFromReceipt(receipt, rep.upstream_conditions);
@@ -568,9 +615,9 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
   eff_opts.detector_model =
       inferred_detector_model.empty() ? std::string("shentie") : inferred_detector_model;
 
-  if (opts.enable_two_pass_refinement && best_sol.ok && best_sol.payload.tracks_used >= 20U &&
-      opts.dut_layers.empty()) {
-    const int start_pass = opts.seed_alignment.has_value() ? 1 : 0;
+  auto run_fine_passes = [&](bool seeded_mode) -> bool {
+    bool composed_any = false;
+    const int start_pass = seeded_mode ? 1 : 0;
     const int end_pass = 3;
     for (int fine_pass = start_pass; fine_pass < end_pass; ++fine_pass) {
       v3::ConditionDocument tmp_doc;
@@ -614,8 +661,10 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       std::vector<muon::recon::AlignmentTrackSample> fine_samples;
       std::string err2;
       if (!CollectAlignmentSamplesForPass(fine_cfg, fine_opts, /*fine_closest_inlier=*/true,
-                                          aligned_geom, fine_rec, fine_samples, err2, nullptr,
-                                          nullptr, nullptr, &min_observed_utc_ns) ||
+                                          aligned_geom, fine_rec, fine_samples, err2,
+                                          seeded_mode ? &rep.files_processed : nullptr,
+                                          seeded_mode ? &rep.stop_reason : nullptr, nullptr,
+                                          &min_observed_utc_ns) ||
           fine_samples.size() < 20U) {
         break;
       }
@@ -623,7 +672,7 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       muon::recon::CosmicAlignmentOptions aopts_fine = aopts1;
       aopts_fine.eff_geometry = aligned_geom.get();
       aopts_fine.max_iterations = std::max<std::size_t>(25U, opts.max_iterations);
-      if (opts.seed_alignment.has_value()) {
+      if (seeded_mode) {
         aopts_fine.initial_residual_cut_mm = 2.0;
         aopts_fine.final_residual_cut_mm = 1.6;
       } else {
@@ -641,8 +690,29 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       const auto composed = ComposeTwoPassAlignment(best_sol, sol_delta);
       if (composed.shadow_canary_passed || !best_sol.shadow_canary_passed) {
         best_sol = composed;
+        composed_any = true;
       }
       if (max_delta_mm < 0.05) break;
+    }
+    return composed_any;
+  };
+
+  if (opts.enable_two_pass_refinement && best_sol.ok &&
+      (active_seed.has_value() || best_sol.payload.tracks_used >= 20U) &&
+      opts.dut_layers.empty()) {
+    const bool composed_any = run_fine_passes(active_seed.has_value());
+    if (auto_seeded_from_conditions && !composed_any) {
+      // Auto-seeded active alignment failed to compose (e.g. corrupt prior); fall back to cold-start.
+      if (!run_cold_start_pass1()) {
+        return rep;
+      }
+      muon::calibration::detail::PopulateUpstreamFromReceipt(receipt, rep.upstream_conditions);
+      rep.upstream_conditions.erase(std::string(v3::PlanarAlignment::kTypeId));
+      eff_opts.detector_model =
+          inferred_detector_model.empty() ? std::string("shentie") : inferred_detector_model;
+      if (best_sol.ok && best_sol.payload.tracks_used >= 20U) {
+        (void)run_fine_passes(/*seeded_mode=*/false);
+      }
     }
   }
 

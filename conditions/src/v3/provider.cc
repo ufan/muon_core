@@ -276,6 +276,7 @@ bool SynthesizeDefaultCompiled(std::string_view condition_type,
     if (!codec->Decompile(&v, meta, doc, error_out)) return false;
   } else if (condition_type == GasOperatingState::kTypeId) {
     GasOperatingState v{};
+    v.hv_state = "on";
     v.chamber_mesh_hv_v = {0.0};
     v.chamber_mesh_current_na = {0.0};
     if (!codec->Decompile(&v, meta, doc, error_out)) return false;

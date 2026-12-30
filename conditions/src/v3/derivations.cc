@@ -221,6 +221,12 @@ class PlanarGasGainDerivation final : public IConditionDerivation {
         v_mesh = gas->chamber_mesh_hv_v.back();
       }
       const double v_ref = ch.ref_mesh_hv_v;
+      // When HV is not disabled ("off"/"tripped") and mesh HV is unpopulated (<= 0.0,
+      // e.g. synthetic default gas state on standalone --conditions-package), fall back
+      // to each chamber's nominal ref_mesh_hv_v so relative_gain == 1.0.
+      if (!(v_mesh > 0.0) && v_ref > 0.0) {
+        v_mesh = v_ref;
+      }
       if (!(v_mesh > 0.0) || !(v_ref > 0.0)) {
         tbl->relative_gain_per_chamber.push_back(0.0);
         continue;

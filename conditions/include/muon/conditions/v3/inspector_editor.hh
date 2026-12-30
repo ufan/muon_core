@@ -160,6 +160,20 @@ struct PatchPlanReport {
 
 class ConditionsEditor {
  public:
+  // Registers all known built-in condition types/timelines and default LIVE_ONLINE/LATEST_RECONCILED sets.
+  [[nodiscard]] static bool EnsureBuiltinTypesAndSets(SqliteConditionsStoreV3& store,
+                                                      std::int64_t now_utc_ns,
+                                                      std::string_view author,
+                                                      std::string& error_out);
+
+  // Appends missing day-0 nominal seed docs (station.* and gas.operating_state) derived from
+  // existing planar.geometry / planar.chamber_response docs in `docs_io`.
+  [[nodiscard]] static bool AppendMissingNominalSeedDocs(std::vector<ConditionDocument>& docs_io,
+                                                         std::string_view station_id,
+                                                         std::string_view author,
+                                                         std::int64_t now_utc_ns,
+                                                         std::string& error_out);
+
   // Day-0 genesis seeding (validates channel_map <= geometry and seeds t=0 nominal stream rows).
   [[nodiscard]] static bool InitStore(const std::string& db_path,
                                       const std::string& package_dir,

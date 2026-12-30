@@ -1559,3 +1559,587 @@ TEST_CASE("TD-QUAL-20: Automatic post-tune alignment polish pass closes pull_mea
   INFO("post-tune polished Chamber 1 max |pull_mean| = " << post_pull_mean);
   CHECK(post_pull_mean < 0.10);
 }
+
+TEST_CASE("TD-QUAL-23: Nominal t=0 gas.operating_state seeding and synthetic package fallback",
+          "[TD-QUAL-23]") {
+  RegisterAll();
+  ScratchGuard scratch("td_qual_23");
+  std::string err;
+
+  // 1. Verify InitStore seeds nominal t=0 gas.operating_state with hv_state="on" and
+  //    chamber_mesh_hv_v matching each package's ref_mesh_hv_v -> relative_gain == 1.0.
+  for (const char* model : {"shentie", "150only", "150fullsys", "nankeda"}) {
+    const std::string pkg_dir = std::string(MUON_CORE_CONDITIONS_DIR) + "/" + model;
+    const fs::path db_path = scratch.path / (std::string("init_") + model + ".cond.db");
+    REQUIRE(v3::ConditionsEditor::InitStore(db_path.string(), pkg_dir, std::string("st-") + model,
+                                            "td23_test", err));
+
+    v3::ConditionsBindingConfig cfg{};
+    cfg.db_path = db_path.string();
+    std::unique_ptr<v3::ConditionsProvider> prov;
+    REQUIRE(v3::ConditionsProvider::Open(cfg, prov, err));
+
+    std::shared_ptr<const v3::ConditionsSlice> slice;
+    REQUIRE(prov->AcquireSlice(0, slice, err));
+    REQUIRE(slice != nullptr);
+
+    const auto gslot = prov->ResolveSlot(v3::GasOperatingState::kTypeId);
+    const auto rslot = prov->ResolveSlot(v3::PlanarChamberResponse::kTypeId);
+    const auto gas = slice->Get<v3::GasOperatingState>(gslot);
+    const auto resp = slice->Get<v3::PlanarChamberResponse>(rslot);
+    const auto gain = slice->GetDerived<v3::PlanarGasGainTable>();
+    REQUIRE(gas != nullptr);
+    REQUIRE(resp != nullptr);
+    REQUIRE(gain != nullptr);
+
+    CHECK(gas->hv_state == "on");
+    CHECK(gas->effective_flow_in_sccm == Approx(15.0));
+    CHECK(gas->effective_flow_out_sccm == Approx(15.0));
+    REQUIRE(gas->chamber_mesh_hv_v.size() >= resp->chambers.size());
+    REQUIRE(gain->relative_gain_per_chamber.size() == resp->chambers.size());
+    for (std::size_t c = 0U; c < resp->chambers.size(); ++c) {
+      CHECK(gas->chamber_mesh_hv_v[c] == Approx(resp->chambers[c].ref_mesh_hv_v));
+      CHECK(gain->relative_gain_per_chamber[c] == Approx(1.0).margin(1e-6));
+    }
+  }
+
+  // 2. Standalone --conditions-package (synthetic default gas state) also yields relative_gain == 1.0,
+  //    while explicit hv_state="off" or "tripped" still enforces relative_gain == 0.0.
+  const std::string shentie_pkg = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+  {
+    v3::ConditionsBindingConfig cfg{};
+    cfg.package_dir = shentie_pkg;
+    cfg.spec.defaults.missing_policy = v3::MissingPolicy::kAllowSyntheticDefaults;
+    v3::ConditionsBindingRule gas_rule{};
+    gas_rule.condition_type = v3::GasOperatingState::kTypeId;
+    cfg.spec.bindings[v3::GasOperatingState::kTypeId] = std::move(gas_rule);
+    std::unique_ptr<v3::ConditionsProvider> prov;
+    REQUIRE(v3::ConditionsProvider::Open(cfg, prov, err));
+    std::shared_ptr<const v3::ConditionsSlice> slice;
+    REQUIRE(prov->AcquireSlice(0, slice, err));
+    const auto gain = slice->GetDerived<v3::PlanarGasGainTable>();
+    REQUIRE(gain != nullptr);
+    REQUIRE(gain->relative_gain_per_chamber.size() == 3U);
+    for (double g : gain->relative_gain_per_chamber) {
+      CHECK(g == Approx(1.0).margin(1e-6));
+    }
+  }
+
+  for (const char* disabled_hv : {"off", "tripped"}) {
+    const fs::path gas_override = scratch.path / (std::string("gas_") + disabled_hv + ".cond.toml");
+    {
+      v3::GasOperatingState gas_val{};
+      gas_val.box_temp_c = 20.0;
+      gas_val.box_humidity_rh = 30.0;
+      gas_val.ambient_baro_kpa = 101.325;
+      gas_val.box_gauge_kpa = 0.0;
+      gas_val.gas_mode = "continuous";
+      gas_val.effective_flow_in_sccm = 15.0;
+      gas_val.effective_flow_out_sccm = 15.0;
+      gas_val.gas_protection_state = "normal";
+      gas_val.chamber_mesh_hv_v = {880.0, 880.0, 880.0};
+      gas_val.chamber_mesh_current_na = {0.0, 0.0, 0.0};
+      gas_val.drift_hv_v = 980.0;
+      gas_val.hv_state = disabled_hv;
+      v3::ConditionMeta meta{};
+      meta.author = "td23_test";
+      meta.created_utc = "2026-12-30T00:00:00Z";
+      meta.detector_model = "shentie";
+      meta.pedigree = "COMMISSIONED";
+      v3::ConditionDocument gas_doc;
+      const auto gcodec =
+          v3::ConditionTypeRegistry::Instance().FindCodec(v3::GasOperatingState::kTypeId);
+      REQUIRE(gcodec != nullptr);
+      REQUIRE(gcodec->Decompile(&gas_val, meta, gas_doc, err));
+      std::string toml_str;
+      REQUIRE(v3::FormatCondToml(gas_doc, toml_str, err));
+      std::ofstream ofs(gas_override);
+      ofs << toml_str;
+    }
+    v3::ConditionsBindingConfig cfg{};
+    cfg.package_dir = shentie_pkg;
+    cfg.cli_overrides = {"gas.operating_state=" + gas_override.string()};
+    std::unique_ptr<v3::ConditionsProvider> prov;
+    INFO("err: " << err);
+    REQUIRE(v3::ConditionsProvider::Open(cfg, prov, err));
+    std::shared_ptr<const v3::ConditionsSlice> slice;
+    REQUIRE(prov->AcquireSlice(0, slice, err));
+    const auto gain = slice->GetDerived<v3::PlanarGasGainTable>();
+    REQUIRE(gain != nullptr);
+    for (double g : gain->relative_gain_per_chamber) {
+      CHECK(g == Approx(0.0));
+    }
+  }
+}
+
+TEST_CASE("TD-QUAL-24: MCAP ClockCorrelation.v1 and started_utc_ns/started_mono_ns UTC extraction",
+          "[TD-QUAL-24]") {
+  RegisterAll();
+  ScratchGuard scratch("td_qual_24");
+  const std::string f1_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f1_baseline_t0.dat";
+  const std::string shentie_pkg = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+  std::string err;
+
+  // Read raw baseline bytes from fixture.
+  std::ifstream ifs(f1_dat, std::ios::binary);
+  REQUIRE(ifs.is_open());
+  const std::string raw_bytes((std::istreambuf_iterator<char>(ifs)),
+                              std::istreambuf_iterator<char>());
+  REQUIRE(!raw_bytes.empty());
+
+  constexpr std::int64_t kRunUtcNs = 1798527169310807750LL;   // 2026-12-29T...
+  constexpr std::int64_t kRunMonoNs = 416260274672080LL;      // monotonic host clock (< 1e18)
+
+  // Write a realistic DAQ MCAP with `muon.run_provenance` (`started_utc_ns`, `started_mono_ns`),
+  // `/daq/clock_corr` (`muon.system.ClockCorrelation.v1`), and `/daq/raw_frames` (`logTime = mono_ns`).
+  const fs::path daq_mcap = scratch.path / "seg_0000.mcap";
+  {
+    mcap::McapWriter writer;
+    mcap::McapWriterOptions wopts("muon_daq");
+    REQUIRE(writer.open(daq_mcap.string(), wopts).ok());
+
+    mcap::Metadata md;
+    md.name = "muon.run_provenance";
+    md.metadata["run_id"] = "td24-run";
+    md.metadata["started_utc_ns"] = std::to_string(kRunUtcNs);
+    md.metadata["started_mono_ns"] = std::to_string(kRunMonoNs);
+    REQUIRE(writer.write(md).ok());
+
+    mcap::Schema sch_cc("muon.system.ClockCorrelation.v1", "jsonschema", "{}");
+    writer.addSchema(sch_cc);
+    mcap::Channel ch_cc("/daq/clock_corr", "json", sch_cc.id);
+    writer.addChannel(ch_cc);
+
+    mcap::Schema sch_raw("muon.daq.raw_bytes.v1", "octet-stream", "");
+    writer.addSchema(sch_raw);
+    mcap::Channel ch_raw("/daq/raw_frames", "octet-stream", sch_raw.id);
+    writer.addChannel(ch_raw);
+
+    const std::string cc_json = nlohmann::json{
+        {"source_ticks", 1000},
+        {"tick_period_ns", 8.0},
+        {"host_timestamp", {{"utc_ns", kRunUtcNs}, {"mono_ns", kRunMonoNs}}},
+    }
+                                    .dump();
+    mcap::Message msg_cc;
+    msg_cc.channelId = ch_cc.id;
+    msg_cc.sequence = 1U;
+    msg_cc.logTime = static_cast<mcap::Timestamp>(kRunMonoNs);
+    msg_cc.publishTime = msg_cc.logTime;
+    msg_cc.data = reinterpret_cast<const std::byte*>(cc_json.data());
+    msg_cc.dataSize = cc_json.size();
+    REQUIRE(writer.write(msg_cc).ok());
+
+    mcap::Message msg_raw;
+    msg_raw.channelId = ch_raw.id;
+    msg_raw.sequence = 2U;
+    msg_raw.logTime = static_cast<mcap::Timestamp>(kRunMonoNs + 50'000'000LL);
+    msg_raw.publishTime = msg_raw.logTime;
+    msg_raw.data = reinterpret_cast<const std::byte*>(raw_bytes.data());
+    msg_raw.dataSize = raw_bytes.size();
+    REQUIRE(writer.write(msg_raw).ok());
+    writer.close();
+  }
+
+  // 1. Verify McapFileSource::InitialTimestampUtcNs() and NextBatch() timestamp_ns().
+  McapFileSource msrc(daq_mcap.string(), 64U);
+  const auto init_ts = msrc.InitialTimestampUtcNs();
+  REQUIRE(init_ts.has_value());
+  CHECK(*init_ts >= kRunUtcNs);
+
+  BatchSchema bschema;
+  REQUIRE(msrc.DeclareOutputColumns(bschema, "mcap_src", err));
+  REQUIRE(msrc.Open(bschema, err));
+  BatchFrame bf(bschema);
+  std::uint64_t bid = 0U, seq = 0U, evk = 0U;
+  bool eof = false;
+  REQUIRE(msrc.NextBatch(bf, bid, seq, evk, eof, err));
+  REQUIRE_FALSE(eof);
+  CHECK(bf.timestamp_ns() >= static_cast<std::uint64_t>(kRunUtcNs));
+  msrc.Close();
+
+  // 2. Verify `muon-pipe calibrate` stamps valid_from_ns in 2026 into candidate overlay DB.
+  const fs::path db_path = scratch.path / "base_24.cond.db";
+  REQUIRE(v3::ConditionsEditor::InitStore(db_path.string(), shentie_pkg, "st-td24", "td24", err));
+  const fs::path ped_ecsv = scratch.path / "ped_24.cond.ecsv";
+  const fs::path cand_db = scratch.path / "cand_24.cond.db";
+  const auto r_cal = RunMuonPipe({
+      "calibrate",
+      "-i",
+      daq_mcap.string(),
+      "--db",
+      db_path.string(),
+      "--detector",
+      "shentie",
+      "-o",
+      ped_ecsv.string(),
+      "--out-candidate",
+      cand_db.string(),
+  });
+  INFO("calibrate stderr:\n" << r_cal.stderr_str);
+  REQUIRE(r_cal.exit_code == 0);
+  std::unique_ptr<v3::SqliteConditionsStoreV3> ro;
+  REQUIRE(v3::SqliteConditionsStoreV3::OpenReadOnly(cand_db.string(), ro, err));
+  const auto wins = ListStoreWindows(*ro, "reconciled", v3::PlanarPedestal::kTypeId);
+  REQUIRE(!wins.empty());
+  CHECK(wins.front().raw_valid_from_ns >= kRunUtcNs);
+}
+
+TEST_CASE("TD-QUAL-26: base_survey_only strips alignment and AlignmentCalibrator auto-seeds without sigma inflation",
+          "[TD-QUAL-26]") {
+  RegisterAll();
+  ScratchGuard scratch("td_qual_26");
+  const std::string shentie_pkg = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+  std::string err;
+
+  // 1. Write a non-zero planar.alignment override (dx=+3.0 mm, dy=-2.0 mm, dphi_z=0.015 rad on chamber 1).
+  const fs::path nonzero_aln = scratch.path / "nonzero_aln.cond.toml";
+  {
+    std::ofstream ofs(nonzero_aln);
+    ofs << "format = \"muon.condition.v1\"\n"
+        << "condition_type = \"planar.alignment\"\n"
+        << "schema_id = \"planar.alignment.v1\"\n\n"
+        << "[meta]\n"
+        << "author = \"td26_test\"\n"
+        << "created_utc = \"2026-12-30T00:00:00Z\"\n"
+        << "detector_model = \"shentie\"\n"
+        << "pedigree = \"CALIBRATED\"\n\n"
+        << "[params]\n\n"
+        << "[[params.chambers]]\n"
+        << "chamber_id = 0\ndx_mm = 0.0\ndy_mm = 0.0\ndz_mm = 0.0\ndtheta_x_rad = 0.0\ndtheta_y_rad = 0.0\ndphi_z_rad = 0.0\n\n"
+        << "[[params.chambers]]\n"
+        << "chamber_id = 1\ndx_mm = 3.0\ndy_mm = -2.0\ndz_mm = 0.0\ndtheta_x_rad = 0.0\ndtheta_y_rad = 0.0\ndphi_z_rad = 0.015\n\n"
+        << "[[params.chambers]]\n"
+        << "chamber_id = 2\ndx_mm = 0.0\ndy_mm = 0.0\ndz_mm = 0.0\ndtheta_x_rad = 0.0\ndtheta_y_rad = 0.0\ndphi_z_rad = 0.0\n";
+  }
+
+  auto run_sp_builder = [&](const std::string& align_override, const std::string& mode) -> SpacePoint {
+    v3::ConditionsBindingConfig cfg{};
+    cfg.package_dir = shentie_pkg;
+    if (!align_override.empty()) {
+      cfg.cli_overrides = {"planar.alignment=" + align_override};
+    }
+    std::unique_ptr<v3::ConditionsProvider> prov;
+    REQUIRE(v3::ConditionsProvider::Open(cfg, prov, err));
+    std::shared_ptr<const v3::ConditionsSlice> slice;
+    REQUIRE(prov->AcquireSlice(0, slice, err));
+    const auto eff = slice->GetDerived<v3::PlanarEffectiveGeometry>();
+    REQUIRE(eff != nullptr);
+
+    BatchSchema schema;
+    const SlotId ev_slot = schema.DeclareColumn("events", EventHeader::kTypeName, "src", &err);
+    const SlotId cl_slot = schema.DeclareColumn("event.clusters", Cluster1D::kTypeName, "src", &err);
+    const SlotId sp_slot = schema.DeclareColumn("spacepoints", SpacePoint::kTypeName, "sp", &err);
+    REQUIRE(ev_slot != kInvalidSlotId);
+    REQUIRE(cl_slot != kInvalidSlotId);
+    REQUIRE(sp_slot != kInvalidSlotId);
+
+    auto stage = StageRegistry::Instance().Create("PlanarSpacePointBuilder");
+    REQUIRE(stage != nullptr);
+    StageConfig scfg{};
+    scfg.id = "sp";
+    scfg.type = "PlanarSpacePointBuilder";
+    scfg.params.Set("alignment_mode", mode);
+    scfg.params.Set("emit_single_axis_with_2d", "false");
+    ConditionsBundle rcond{};
+    rcond.initial_slice = slice;
+    REQUIRE(stage->Configure(scfg, rcond, schema, err));
+
+    BatchFrame bf(schema);
+    bf.SetConditionsSliceOpaque(slice);
+    auto& evs = bf.MutableColumn<EventHeader>(ev_slot);
+    EventHeader eh{};
+    eh.event_key = 1U;
+    evs.push_back(eh);
+    auto& cls = bf.MutableColumn<Cluster1D>(cl_slot);
+    cls.begin_event();
+    Cluster1D cx{};
+    cx.layer = 1;
+    cx.axis = 'X';
+    cx.pos_local_mm = 40.0f;
+    cx.pos_sigma_mm = 0.25f;
+    cx.total_charge_fc = 50.0f;
+    cx.strip_count = 2U;
+    Cluster1D cy{};
+    cy.layer = 1;
+    cy.axis = 'Y';
+    cy.pos_local_mm = -25.0f;
+    cy.pos_sigma_mm = 0.25f;
+    cy.total_charge_fc = 50.0f;
+    cy.strip_count = 2U;
+    cls.push_back(cx);
+    cls.push_back(cy);
+    cls.end_event();
+    bf.MarkSlotWritten(ev_slot);
+    bf.MarkSlotWritten(cl_slot);
+
+    StageExecContext sctx{};
+    REQUIRE(stage->Process(bf, sctx, err));
+    const auto& sps = bf.ConstColumn<SpacePoint>(sp_slot);
+    REQUIRE(sps.size() == 1U);
+    return sps[0];
+  };
+
+  // base_survey_only must yield identical SpacePoint coordinates regardless of active alignment!
+  const SpacePoint sp_zero_base = run_sp_builder("", "base_survey_only");
+  const SpacePoint sp_aln_base = run_sp_builder(nonzero_aln.string(), "base_survey_only");
+  CHECK(sp_aln_base.x_mm == Approx(sp_zero_base.x_mm).margin(1e-5));
+  CHECK(sp_aln_base.y_mm == Approx(sp_zero_base.y_mm).margin(1e-5));
+
+  // full_3d MUST apply the active alignment!
+  const SpacePoint sp_aln_full = run_sp_builder(nonzero_aln.string(), "full_3d");
+  CHECK(std::fabs(sp_aln_full.x_mm - sp_zero_base.x_mm) > 2.0);
+  CHECK(std::fabs(sp_aln_full.y_mm - sp_zero_base.y_mm) > 1.0);
+}
+
+TEST_CASE("TD-QUAL-27: Acyclic Align(*)->Response(*) closure, order-independent patch, and CSV --hot-mask",
+          "[TD-QUAL-27]") {
+  RegisterAll();
+  ScratchGuard scratch("td_qual_27");
+  const std::string shentie_pkg = std::string(MUON_CORE_CONDITIONS_DIR) + "/shentie";
+  const std::string f1_dat = std::string(MUON_CORE_FIXTURES_DIR) + "/f1_baseline_t0.dat";
+  std::string err;
+
+  // 1. Verify PlanarChamberResponseCodec declares epoch_dependencies = {planar.geometry, planar.alignment}.
+  const auto resp_codec =
+      v3::ConditionTypeRegistry::Instance().FindCodec(v3::PlanarChamberResponse::kTypeId);
+  REQUIRE(resp_codec != nullptr);
+  const auto& deps = resp_codec->Traits().epoch_dependencies;
+  CHECK(std::find(deps.begin(), deps.end(), v3::PlanarGeometry::kTypeId) != deps.end());
+  CHECK(std::find(deps.begin(), deps.end(), v3::PlanarAlignment::kTypeId) != deps.end());
+
+  // 2. Build a synthetic misaligned cosmic dataset + base DB, run RunChamberResponseTuning with
+  //    polish_alignment=true, and verify acyclic Align(*) -> Response(*) certificates & atomic patch.
+  const fs::path base_db = scratch.path / "base_27.cond.db";
+  REQUIRE(v3::ConditionsEditor::InitStore(base_db.string(), shentie_pkg, "st-td27", "td27", err));
+
+  auto prov = OpenPackageProvider(shentie_pkg);
+  std::shared_ptr<const v3::ConditionsSlice> slice;
+  REQUIRE(prov->AcquireSlice(0, slice, err));
+  const auto geom = slice->GetDerived<v3::PlanarEffectiveGeometry>();
+  REQUIRE(geom != nullptr);
+
+  const fs::path hits_toml = scratch.path / "T_hits_27.toml";
+  {
+    std::ofstream tf(hits_toml);
+    tf << "[pipeline]\nname = \"T_hits_27\"\nworkers = 0\nreadout_depot_capacity = 8\n"
+       << "event_depot_capacity = 8\nmax_inflight = 4\nmetrics = \"off\"\n\n"
+       << "[pipeline.tuning]\nmax_track_rmse_mm = 4.0\n\n"
+       << "[conditions.sources.base]\npackage = \"shentie\"\n\n"
+       << "[conditions.defaults]\nsource = \"base\"\nset = \"LIVE_ONLINE\"\n\n"
+       << "[[sources]]\nid = \"primary\"\nkind = \"edm\"\n\n"
+       << "[[stages]]\nid = \"strip_cluster\"\ntype = \"StripClusterFinder\"\nfrom = [\"primary\"]\n\n"
+       << "[[stages]]\nid = \"centroid_fitter\"\ntype = \"ClusterCentroidFitter\"\nfrom = [\"strip_cluster\"]\n"
+       << "params = { weighting = \"linear\" }\n\n"
+       << "[[stages]]\nid = \"event_builder\"\ntype = \"TriggerEventBuilder\"\nfrom = [\"centroid_fitter\"]\n"
+       << "params = { window_triggers = 64, events_per_frame = 32 }\n\n"
+       << "[[stages]]\nid = \"spacepoint_builder\"\ntype = \"PlanarSpacePointBuilder\"\nfrom = [\"event_builder\"]\n\n"
+       << "[[stages]]\nid = \"track_fitter\"\ntype = \"RansacWeightedTrackFitter\"\nfrom = [\"spacepoint_builder\"]\n\n"
+       << "[[outputs]]\nid = \"default\"\nkind = \"jsonl\"\nfrom = \"track_fitter\"\n";
+  }
+
+  const fs::path hits_edm = scratch.path / "cosmics_27.edm";
+  {
+    BatchSchema hschema;
+    const SlotId hs = hschema.DeclareColumn("hits.strip", StripHit::kTypeName, "synth", &err);
+    REQUIRE(hs != kInvalidSlotId);
+    EdmBinarySink sink(hits_edm.string());
+    REQUIRE(sink.Open(hschema, err));
+    std::mt19937_64 rng(20261230ULL);
+    const auto& core0 = geom->chambers[0].apertures.calib_core;
+    std::uniform_real_distribution<double> ux(core0.min_x_mm + 12.0, core0.max_x_mm - 12.0);
+    std::uniform_real_distribution<double> uy(core0.min_y_mm + 12.0, core0.max_y_mm - 12.0);
+    std::uniform_real_distribution<double> uk(-0.10, 0.10);
+    std::normal_distribution<double> jitter(0.0, 0.35);
+
+    BatchFrame bf(hschema);
+    bf.set_batch_id(1U);
+    bf.set_seq_no(0U);
+    bf.set_timestamp_ns(1'775'200'000'000'000'000LL);
+    auto& hcol = bf.MutableColumn<StripHit>(hs);
+    for (std::uint32_t ev = 1U; ev <= 160U; ++ev) {
+      const double x0 = ux(rng), y0 = uy(rng), kx = uk(rng), ky = uk(rng);
+      for (std::size_t l = 0U; l < 3U; ++l) {
+        const auto& ch = geom->chambers[l];
+        const auto* vx = ch.FindView("X");
+        const auto* vy = ch.FindView("Y");
+        double mx = x0 + kx * vx->z_mm + jitter(rng) + (l == 1U ? 1.1 : 0.0);
+        double my = y0 + ky * vy->z_mm + jitter(rng) + (l == 1U ? -0.9 : 0.0);
+        auto emit_cl = [&](const v3::PlanarEffectiveView& vw, char axis, double pos_mm) {
+          const double cc = (pos_mm - vw.offset_mm) / vw.pitch_mm - 0.5;
+          const int s0 = std::clamp(static_cast<int>(std::floor(cc)), 1,
+                                    static_cast<int>(vw.n_channels) - 3);
+          const double fr = std::clamp(cc - static_cast<double>(s0), 0.1, 0.9);
+          for (int k = 0; k < 2; ++k) {
+            StripHit sh{};
+            sh.event_key = ev;
+            sh.unwrapped_ticks = static_cast<std::uint64_t>(ev) * 100ULL;
+            sh.trigger_id = ev;
+            sh.det_id32 = MakeDetId32(static_cast<std::int32_t>(l), axis, s0 + k);
+            sh.charge_fc = static_cast<float>((k == 0 ? (1.0 - fr) : fr) * 52.0);
+            sh.signal_adc = sh.charge_fc * 210.0f;
+            sh.sn_ratio = 18.0f;
+            sh.strip_pos_mm = static_cast<float>(vw.StripToLocalCoordMm(static_cast<double>(s0 + k)));
+            sh.strip = static_cast<std::int16_t>(s0 + k);
+            sh.layer = static_cast<std::int8_t>(l);
+            sh.axis = axis;
+            sh.is_seed = true;
+            hcol.push_back(sh);
+          }
+        };
+        emit_cl(*vx, 'X', vx->cos_alpha * mx + vx->sin_alpha * my);
+        emit_cl(*vy, 'Y', vy->cos_alpha * mx + vy->sin_alpha * my);
+      }
+    }
+    bf.MarkSlotWritten(hs);
+    REQUIRE(sink.Consume(bf, err));
+    REQUIRE(sink.Close(err));
+  }
+
+  const fs::path cand_db = scratch.path / "cand_27.cond.db";
+  const fs::path resp_toml = scratch.path / "resp_27.cond.toml";
+  const fs::path aln_toml = scratch.path / "aln_27.cond.toml";
+  muon::calibration::ChamberResponseTuningOptions topts{};
+  topts.input_files = {hits_edm.string()};
+  topts.config_path = hits_toml.string();
+  topts.conditions_db_path = base_db.string();
+  topts.detector_model = "shentie";
+  topts.out_candidate_file_or_dir = resp_toml.string();
+  topts.out_alignment_file = aln_toml.string();
+  topts.out_candidate_overlay_db = cand_db.string();
+  topts.polish_alignment = true;
+  topts.force_candidate = true;
+  topts.min_tracks_for_qualification = 50U;
+  topts.source_factory = [&](const SourceSpec&, std::string&) {
+    return std::make_shared<EdmFileSource>(hits_edm.string());
+  };
+
+  const auto trep = muon::calibration::RunChamberResponseTuning(topts);
+  INFO("tune error: " << trep.error);
+  REQUIRE(trep.ok);
+  REQUIRE(trep.candidate_written);
+  REQUIRE(trep.alignment_polished);
+  REQUIRE(trep.alignment_blob_sha256.size() == 64U);
+  REQUIRE(trep.blob_sha256.size() == 64U);
+
+  // Acyclic DAG check: Response(*) points to Align(*).sha256, and Align(*) does NOT point to Response(*).
+  v3::ConditionDocument resp_doc, aln_doc;
+  REQUIRE(v3::ParseCondTomlFile(resp_toml.string(), resp_doc, err));
+  REQUIRE(v3::ParseCondTomlFile(aln_toml.string(), aln_doc, err));
+  REQUIRE(resp_doc.calibration().has_value());
+  REQUIRE(aln_doc.calibration().has_value());
+  const auto& resp_up = resp_doc.calibration()->inputs.upstream_conditions;
+  const auto& aln_up = aln_doc.calibration()->inputs.upstream_conditions;
+  REQUIRE(resp_up.count(v3::PlanarAlignment::kTypeId) == 1U);
+  CHECK(resp_up.at(v3::PlanarAlignment::kTypeId) == trep.alignment_blob_sha256);
+  CHECK((aln_up.count(v3::PlanarChamberResponse::kTypeId) == 0U ||
+         aln_up.at(v3::PlanarChamberResponse::kTypeId) != trep.blob_sha256));
+
+  // Verify binomial sigma_eff > 0 when Tag-and-Probe tags were observed.
+  bool any_sigma_eff_pos = false;
+  for (const auto& ch : trep.response.chambers) {
+    for (const auto& vw : ch.views) {
+      if (vw.sigma_eff > 0.0) any_sigma_eff_pos = true;
+    }
+  }
+  CHECK(any_sigma_eff_pos);
+
+  // Verify order-independent atomic multi-edit PlanPatch (response BEFORE alignment AND alignment BEFORE response).
+  std::unique_ptr<v3::SqliteConditionsStoreV3> ro_base;
+  REQUIRE(v3::SqliteConditionsStoreV3::OpenReadOnly(base_db.string(), ro_base, err));
+  for (bool resp_first : {true, false}) {
+    v3::ConditionsPatchSpec patch{};
+    patch.station_id = "st-td27";
+    patch.author = "td27";
+    patch.reason = "acyclic_closure_promotion";
+    v3::PatchEditOp ed_aln{};
+    ed_aln.op = "put_window";
+    ed_aln.condition_type = v3::PlanarAlignment::kTypeId;
+    ed_aln.timeline = v3::kTimelineReconciled;
+    ed_aln.valid_from_utc = "2026-12-30T00:00:00Z";
+    ed_aln.valid_to_utc = "inf";
+    ed_aln.payload_path = aln_toml.string();
+    v3::PatchEditOp ed_resp{};
+    ed_resp.op = "put_window";
+    ed_resp.condition_type = v3::PlanarChamberResponse::kTypeId;
+    ed_resp.timeline = v3::kTimelineReconciled;
+    ed_resp.valid_from_utc = "2026-12-30T00:00:00Z";
+    ed_resp.valid_to_utc = "inf";
+    ed_resp.payload_path = resp_toml.string();
+    if (resp_first) {
+      patch.edits = {ed_resp, ed_aln};
+    } else {
+      patch.edits = {ed_aln, ed_resp};
+    }
+    v3::PatchPlanReport plan_rep{};
+    REQUIRE(v3::ConditionsEditor::PlanPatch(*ro_base, patch, scratch.path.string(), plan_rep, err));
+    INFO("PlanPatch errors (resp_first=" << resp_first << "): " << err);
+    CHECK(plan_rep.valid);
+  }
+
+  // 3. Verify `build-thresholds --hot-mask <csv>` accepts 8-column qc CSV and header-only 0-row CSV.
+  const fs::path ped_ecsv = scratch.path / "ped_27.cond.ecsv";
+  REQUIRE(RunMuonPipe({
+              "calibrate",
+              "-i",
+              f1_dat,
+              "--detector",
+              "shentie",
+              "-o",
+              ped_ecsv.string(),
+          }).exit_code == 0);
+
+  const fs::path hot_csv = scratch.path / "hot_mask_8col.csv";
+  {
+    std::ofstream ofs(hot_csv);
+    ofs << "# emitted by muon-pipe qc --emit-hot-mask\n"
+        << "layer,axis,strip,occupancy,count,adm,chip,ch\n"
+        << "0,X,12,0.42,420,0,0,12\n"
+        << "0,X,12,0.42,420,0,0,12\n"  // duplicate should be deduplicated
+        << "1,Y,34,0.31,310,1,2,34\n";
+  }
+  const fs::path th_csv_out = scratch.path / "th_hot_csv.cond.ecsv";
+  const auto r_hot = RunMuonPipe({
+      "build-thresholds",
+      "--pedestal",
+      ped_ecsv.string(),
+      "--detector",
+      "shentie",
+      "--hot-mask",
+      hot_csv.string(),
+      "-o",
+      th_csv_out.string(),
+  });
+  INFO("build-thresholds --hot-mask csv stderr:\n" << r_hot.stderr_str);
+  REQUIRE(r_hot.exit_code == 0);
+  v3::ConditionDocument th_doc;
+  REQUIRE(v3::ParseCondEcsvFile(th_csv_out.string(), th_doc, err));
+  REQUIRE(th_doc.calibration().has_value());
+  const auto sp_j = nlohmann::json::parse(th_doc.calibration()->method.solver_params_json);
+  CHECK(sp_j.at("hot_strip_overlay_count").get<std::uint32_t>() == 2U);
+
+  const fs::path empty_hot_csv = scratch.path / "hot_mask_empty.csv";
+  {
+    std::ofstream ofs(empty_hot_csv);
+    ofs << "layer,axis,strip,occupancy,count,adm,chip,ch\n";
+  }
+  const fs::path th_empty_out = scratch.path / "th_hot_empty.cond.ecsv";
+  const auto r_empty = RunMuonPipe({
+      "build-thresholds",
+      "--pedestal",
+      ped_ecsv.string(),
+      "--detector",
+      "shentie",
+      "--hot-mask",
+      empty_hot_csv.string(),
+      "-o",
+      th_empty_out.string(),
+  });
+  INFO("build-thresholds --hot-mask empty csv stderr:\n" << r_empty.stderr_str);
+  REQUIRE(r_empty.exit_code == 0);
+  v3::ConditionDocument th_empty_doc;
+  REQUIRE(v3::ParseCondEcsvFile(th_empty_out.string(), th_empty_doc, err));
+  REQUIRE(th_empty_doc.calibration().has_value());
+  const auto sp_empty_j = nlohmann::json::parse(th_empty_doc.calibration()->method.solver_params_json);
+  CHECK(sp_empty_j.at("hot_strip_overlay_count").get<std::uint32_t>() == 0U);
+}

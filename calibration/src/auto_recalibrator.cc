@@ -535,6 +535,27 @@ AutoRecalibrationReport RunAutoRecalibration(const AutoRecalibrationOptions& opt
     const auto cfiles = CollectCaptureFiles(cand.dir, opts.max_calib_segments, kMaxCalibBytes);
     if (cfiles.empty()) continue;
 
+    // Isolate each candidate trial on a per-attempt scratch overlay copy so a rejected
+    // trial never leaks stale windows into subsequent trials or the final overlay.
+    const fs::path attempt_overlay =
+        scratch_overlay.parent_path() /
+        (scratch_overlay.filename().string() + ".try" + std::to_string(ci));
+    struct AttemptOverlayCleanup {
+      fs::path p;
+      ~AttemptOverlayCleanup() {
+        std::error_code e;
+        fs::remove(p, e);
+        fs::remove(fs::path(p.string() + "-wal"), e);
+        fs::remove(fs::path(p.string() + "-shm"), e);
+      }
+    } attempt_cleanup{attempt_overlay};
+    fs::remove(attempt_overlay, ec);
+    fs::remove(fs::path(attempt_overlay.string() + "-wal"), ec);
+    fs::remove(fs::path(attempt_overlay.string() + "-shm"), ec);
+    if (fs::exists(scratch_overlay, ec)) {
+      fs::copy_file(scratch_overlay, attempt_overlay, fs::copy_options::overwrite_existing, ec);
+    }
+
     bool did_align = false;
     AlignmentCalibrationReport arep{};
     if (rep.need_alignment) {
@@ -545,11 +566,11 @@ AutoRecalibrationReport RunAutoRecalibration(const AutoRecalibrationOptions& opt
       aopts.conditions_db_path = opts.conditions_db_path;
       aopts.conditions_package_dir = opts.conditions_package_dir;
       aopts.conditions_binding = opts.conditions_binding;
-      if (fs::exists(scratch_overlay, ec)) {
-        aopts.candidate_overlays = {scratch_overlay.string()};
+      if (fs::exists(attempt_overlay, ec)) {
+        aopts.candidate_overlays = {attempt_overlay.string()};
       }
       aopts.out_candidate_file_or_dir = opts.out_candidate_dir;
-      aopts.out_candidate_overlay_db = scratch_overlay.string();
+      aopts.out_candidate_overlay_db = attempt_overlay.string();
       aopts.dut_layers = opts.dut_layers;
       aopts.has_mount_rotation_deg = opts.has_mount_rotation_deg;
       aopts.mount_rotation_deg = opts.mount_rotation_deg;
@@ -578,11 +599,11 @@ AutoRecalibrationReport RunAutoRecalibration(const AutoRecalibrationOptions& opt
       topts.conditions_db_path = opts.conditions_db_path;
       topts.conditions_package_dir = opts.conditions_package_dir;
       topts.conditions_binding = opts.conditions_binding;
-      if (fs::exists(scratch_overlay, ec)) {
-        topts.candidate_overlays = {scratch_overlay.string()};
+      if (fs::exists(attempt_overlay, ec)) {
+        topts.candidate_overlays = {attempt_overlay.string()};
       }
       topts.out_candidate_file_or_dir = opts.out_candidate_dir;
-      topts.out_candidate_overlay_db = scratch_overlay.string();
+      topts.out_candidate_overlay_db = attempt_overlay.string();
       topts.dut_layers = opts.dut_layers;
       topts.has_mount_rotation_deg = opts.has_mount_rotation_deg;
       topts.mount_rotation_deg = opts.mount_rotation_deg;
@@ -597,14 +618,26 @@ AutoRecalibrationReport RunAutoRecalibration(const AutoRecalibrationOptions& opt
     std::shared_ptr<const v3::PlanarEffectiveGeometry> g_tmp;
     std::shared_ptr<const v3::PlanarChannelMap> c_tmp;
     std::string tmp_sha, qerr;
-    if (!EvaluateQcOnFiles(target_files, opts.target_run_dir, opts, scratch_overlay.string(),
+    if (!EvaluateQcOnFiles(target_files, opts.target_run_dir, opts, attempt_overlay.string(),
                            profile, cand_qc, g_tmp, c_tmp, tmp_sha, qerr)) {
       continue;
     }
 
     if (is_better_qc(cand_qc, best_qc)) {
       best_qc = cand_qc;
-      if (did_align) {
+      if (fs::exists(attempt_overlay, ec)) {
+        fs::remove(fs::path(scratch_overlay.string() + "-wal"), ec);
+        fs::remove(fs::path(scratch_overlay.string() + "-shm"), ec);
+        fs::copy_file(attempt_overlay, scratch_overlay, fs::copy_options::overwrite_existing, ec);
+      }
+      if (did_tune && trep.alignment_polished && !trep.alignment_blob_sha256.empty()) {
+        rep.alignment_published = true;
+        rep.selected_alignment_source = tune_src_label;
+        rep.alignment_sha256 = trep.alignment_blob_sha256;
+        if (did_align) {
+          rep.alignment_tracks_used = arep.solution.payload.tracks_used;
+        }
+      } else if (did_align) {
         rep.alignment_published = true;
         rep.selected_alignment_source = cand.dir.string();
         rep.alignment_sha256 = arep.blob_sha256;

@@ -350,7 +350,7 @@ if(BUILD_TESTING)
       nlohmann_json::nlohmann_json
       Catch2::Catch2WithMain
   )
-  foreach(_tid TD-QUAL-14 TD-QUAL-21 TD-QUAL-19 TD-QUAL-09 TD-QUAL-16 TD-QUAL-20)
+  foreach(_tid TD-QUAL-14 TD-QUAL-21 TD-QUAL-19 TD-QUAL-09 TD-QUAL-16 TD-QUAL-20 TD-QUAL-23 TD-QUAL-24 TD-QUAL-26 TD-QUAL-27)
     add_test(NAME "core.${_tid}"
       COMMAND muon_core_wave1_qual_remediations_test "[${_tid}]"
     )

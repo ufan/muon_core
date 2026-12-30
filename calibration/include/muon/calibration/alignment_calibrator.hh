@@ -51,6 +51,7 @@ struct AlignmentCalibrationOptions {
   bool force_candidate{false};
   bool restrict_to_calib_core{true};
   bool enable_two_pass_refinement{true};
+  bool from_base_survey{false};
 
   std::optional<muon::conditions::v3::PlanarAlignment> seed_alignment{};
   std::function<std::shared_ptr<muon::pipeline::IDataSource>(

@@ -535,10 +535,72 @@ bool RegisterAllKnownTypes(SqliteConditionsStoreV3& store,
   return true;
 }
 
+struct NominalGasSeedSpec {
+  std::vector<double> chamber_mesh_hv_v{};
+  double drift_hv_v{980.0};
+  double box_temp_c{20.0};
+  double ambient_baro_kpa{101.325};
+  double effective_flow_in_sccm{15.0};
+  double effective_flow_out_sccm{15.0};
+};
+
+NominalGasSeedSpec DeriveNominalGasSeedSpec(const std::vector<ConditionDocument>& docs,
+                                            std::size_t chamber_count) {
+  constexpr double kDefaultNominalMeshHvV = 880.0;
+  constexpr double kDefaultDriftOffsetV = 100.0;
+  NominalGasSeedSpec spec{};
+  const std::size_t n = std::max<std::size_t>(1U, chamber_count);
+  spec.chamber_mesh_hv_v.assign(n, kDefaultNominalMeshHvV);
+
+  const ConditionDocument* resp_doc = nullptr;
+  for (const auto& d : docs) {
+    if (d.condition_type() == PlanarChamberResponse::kTypeId) {
+      resp_doc = &d;
+      break;
+    }
+  }
+  if (resp_doc != nullptr) {
+    const auto resp_codec =
+        ConditionTypeRegistry::Instance().FindCodec(PlanarChamberResponse::kTypeId);
+    CompiledPayloadPtr resp_ptr;
+    std::string ignored_err;
+    if (resp_codec != nullptr && resp_codec->Compile(*resp_doc, resp_ptr, ignored_err) &&
+        resp_ptr != nullptr) {
+      const auto* resp = static_cast<const PlanarChamberResponse*>(resp_ptr.get());
+      if (std::isfinite(resp->gas_gain_model.ref_temp_c)) {
+        spec.box_temp_c = resp->gas_gain_model.ref_temp_c;
+      }
+      if (std::isfinite(resp->gas_gain_model.ref_abs_pressure_kpa) &&
+          resp->gas_gain_model.ref_abs_pressure_kpa > 0.0) {
+        spec.ambient_baro_kpa = resp->gas_gain_model.ref_abs_pressure_kpa;
+      }
+      if (!resp->chambers.empty()) {
+        const std::size_t count = std::max<std::size_t>(n, resp->chambers.size());
+        spec.chamber_mesh_hv_v.assign(count, kDefaultNominalMeshHvV);
+        for (std::size_t i = 0U; i < resp->chambers.size(); ++i) {
+          const double v_ref = resp->chambers[i].ref_mesh_hv_v;
+          if (std::isfinite(v_ref) && v_ref > 0.0) {
+            spec.chamber_mesh_hv_v[i] = v_ref;
+          }
+        }
+      }
+    }
+  }
+
+  double max_mesh_hv = kDefaultNominalMeshHvV;
+  for (double v : spec.chamber_mesh_hv_v) {
+    if (std::isfinite(v) && v > max_mesh_hv) {
+      max_mesh_hv = v;
+    }
+  }
+  spec.drift_hv_v = max_mesh_hv + kDefaultDriftOffsetV;
+  return spec;
+}
+
 bool BuildNominalSeedDoc(std::string_view condition_type,
                          const ConditionMeta& meta,
                          std::string_view station_id,
-                         std::size_t chamber_count,
+                         const NominalGasSeedSpec& gas_spec,
                          ConditionDocument& out,
                          std::string& error_out) {
   nlohmann::json params = nlohmann::json::object();
@@ -576,20 +638,24 @@ bool BuildNominalSeedDoc(std::string_view condition_type,
         {"origin_tier", "commissioned_default"},
     };
   } else if (condition_type == GasOperatingState::kTypeId) {
-    const std::size_t n = std::max<std::size_t>(1U, chamber_count);
+    const std::size_t n = std::max<std::size_t>(1U, gas_spec.chamber_mesh_hv_v.size());
+    std::vector<double> mesh_hv = gas_spec.chamber_mesh_hv_v;
+    if (mesh_hv.empty()) {
+      mesh_hv.assign(n, 880.0);
+    }
     params = {
-        {"box_temp_c", 20.0},
+        {"box_temp_c", gas_spec.box_temp_c},
         {"box_humidity_rh", 30.0},
-        {"ambient_baro_kpa", 101.325},
+        {"ambient_baro_kpa", gas_spec.ambient_baro_kpa},
         {"box_gauge_kpa", 0.0},
         {"gas_mode", "continuous"},
-        {"effective_flow_in_sccm", 0.0},
-        {"effective_flow_out_sccm", 0.0},
+        {"effective_flow_in_sccm", gas_spec.effective_flow_in_sccm},
+        {"effective_flow_out_sccm", gas_spec.effective_flow_out_sccm},
         {"gas_protection_state", "normal"},
-        {"chamber_mesh_hv_v", std::vector<double>(n, 0.0)},
-        {"chamber_mesh_current_na", std::vector<double>(n, 0.0)},
-        {"drift_hv_v", 0.0},
-        {"hv_state", "off"},
+        {"chamber_mesh_hv_v", mesh_hv},
+        {"chamber_mesh_current_na", std::vector<double>(mesh_hv.size(), 0.0)},
+        {"drift_hv_v", gas_spec.drift_hv_v},
+        {"hv_state", "on"},
     };
   } else {
     error_out = "unsupported nominal seed type: " + std::string(condition_type);
@@ -790,10 +856,13 @@ bool LoadAndValidatePatchEdits(const IConditionsStore& ref_store,
     }
   }
 
-  // Track newly staged payload SHAs per (condition_type, timeline) so downstream edits in the
-  // same patch resolve against upstream edits in the same patch.
+  // Track newly staged payload SHAs per condition_type so downstream edits in the
+  // same patch resolve against upstream edits regardless of edit ordering.
   std::map<std::string, std::string> patch_latest_sha;
+  std::vector<LoadedPatchEdit> parsed_edits;
+  parsed_edits.reserve(patch.edits.size());
 
+  // Phase 1: Parse, validate, and compile all edits, pre-indexing put_window payload SHAs.
   for (const auto& ed : patch.edits) {
     if (ed.timeline == kTimelineOnline || ed.timeline == kTimelineStaged) {
       report_out.errors.push_back("edit cannot target reserved timeline '" + ed.timeline + "'");
@@ -846,82 +915,93 @@ bool LoadAndValidatePatchEdits(const IConditionsStore& ref_store,
       if (!le.doc.ExportCalibrationJsonString(le.calib_json, perr)) {
         le.calib_json = "{}";
       }
-
-      const auto codec = ConditionTypeRegistry::Instance().FindCodec(ed.condition_type);
-      if (codec != nullptr && !codec->Traits().epoch_dependencies.empty()) {
-        std::map<std::string, std::string> active_upstreams;
-        for (const auto& dep : codec->Traits().epoch_dependencies) {
-          const auto it_patch = patch_latest_sha.find(dep);
-          if (it_patch != patch_latest_sha.end()) {
-            active_upstreams[dep] = it_patch->second;
-          } else {
-            std::optional<EffectiveWindow> w;
-            std::string rerr;
-            if (ref_store.Resolve(dep, ed.timeline, false, le.valid_from_ns, w, rerr) &&
-                w.has_value()) {
-              active_upstreams[dep] = w->payload_sha256;
-            } else if (ref_store.Resolve(dep, kTimelineReconciled, false, le.valid_from_ns, w,
-                                         rerr) &&
-                       w.has_value()) {
-              active_upstreams[dep] = w->payload_sha256;
-            } else if (ref_store.Resolve(dep, kTimelineOnline, false, le.valid_from_ns, w, rerr) &&
-                       w.has_value()) {
-              active_upstreams[dep] = w->payload_sha256;
-            }
-          }
-        }
-        if (le.doc.calibration().has_value() &&
-            !le.doc.calibration()->inputs.upstream_conditions.empty()) {
-          std::string derr;
-          if (!ConditionTypeRegistry::Instance().CheckEpochDependencies(
-                  ed.condition_type, active_upstreams,
-                  le.doc.calibration()->inputs.upstream_conditions, derr)) {
-            if (check_epoch_deps) {
-              report_out.errors.push_back("epoch_dependencies mismatch for '" + ed.condition_type +
-                                          "': " + derr);
-              continue;
-            } else {
-              report_out.warnings.push_back("epoch_dependencies overridden (forced): " + derr);
-            }
-          }
-        }
-      }
-
-      // Compute planned diff against existing base_store payload if available.
-      if (codec != nullptr) {
-        std::optional<EffectiveWindow> prev_w;
-        std::string rerr;
-        const bool found_prev =
-            (ref_store.Resolve(ed.condition_type, ed.timeline, false, le.valid_from_ns, prev_w,
-                               rerr) &&
-             prev_w.has_value()) ||
-            (ref_store.Resolve(ed.condition_type, kTimelineReconciled, false, le.valid_from_ns,
-                               prev_w, rerr) &&
-             prev_w.has_value()) ||
-            (ref_store.Resolve(ed.condition_type, kTimelineOnline, false, le.valid_from_ns, prev_w,
-                               rerr) &&
-             prev_w.has_value());
-        if (found_prev) {
-          ConditionDocument prev_doc;
-          if (ref_store.LoadDocument(prev_w->payload_sha256, prev_w->calibration_json, prev_doc,
-                                     rerr)) {
-            ConditionDiffResult diff_res;
-            DiffQueryOpts dopts{};
-            if (codec->DiffPayloads(prev_doc, le.doc, dopts, diff_res, rerr)) {
-              report_out.planned_diffs.push_back(std::move(diff_res));
-            }
-          }
-        }
-      }
-
       patch_latest_sha[ed.condition_type] = le.payload_sha256;
-      edits_out.push_back(std::move(le));
+      parsed_edits.push_back(std::move(le));
     } else if (ed.op == "revert_range") {
       le.is_put = false;
-      edits_out.push_back(std::move(le));
+      parsed_edits.push_back(std::move(le));
     } else {
       report_out.errors.push_back("unknown edit op '" + ed.op + "'");
     }
+  }
+
+  // Phase 2: Verify epoch_dependencies against the complete pre-indexed patch + ref_store
+  // and compute planned diffs.
+  for (auto& le : parsed_edits) {
+    const auto& ed = le.op;
+    if (!le.is_put) {
+      edits_out.push_back(std::move(le));
+      continue;
+    }
+
+    const auto codec = ConditionTypeRegistry::Instance().FindCodec(ed.condition_type);
+    if (codec != nullptr && !codec->Traits().epoch_dependencies.empty()) {
+      std::map<std::string, std::string> active_upstreams;
+      for (const auto& dep : codec->Traits().epoch_dependencies) {
+        const auto it_patch = patch_latest_sha.find(dep);
+        if (it_patch != patch_latest_sha.end()) {
+          active_upstreams[dep] = it_patch->second;
+        } else {
+          std::optional<EffectiveWindow> w;
+          std::string rerr;
+          if (ref_store.Resolve(dep, ed.timeline, false, le.valid_from_ns, w, rerr) &&
+              w.has_value()) {
+            active_upstreams[dep] = w->payload_sha256;
+          } else if (ref_store.Resolve(dep, kTimelineReconciled, false, le.valid_from_ns, w,
+                                       rerr) &&
+                     w.has_value()) {
+            active_upstreams[dep] = w->payload_sha256;
+          } else if (ref_store.Resolve(dep, kTimelineOnline, false, le.valid_from_ns, w, rerr) &&
+                     w.has_value()) {
+            active_upstreams[dep] = w->payload_sha256;
+          }
+        }
+      }
+      if (le.doc.calibration().has_value() &&
+          !le.doc.calibration()->inputs.upstream_conditions.empty()) {
+        std::string derr;
+        if (!ConditionTypeRegistry::Instance().CheckEpochDependencies(
+                ed.condition_type, active_upstreams,
+                le.doc.calibration()->inputs.upstream_conditions, derr)) {
+          if (check_epoch_deps) {
+            report_out.errors.push_back("epoch_dependencies mismatch for '" + ed.condition_type +
+                                        "': " + derr);
+            continue;
+          } else {
+            report_out.warnings.push_back("epoch_dependencies overridden (forced): " + derr);
+          }
+        }
+      }
+    }
+
+    // Compute planned diff against existing base_store payload if available.
+    if (codec != nullptr) {
+      std::optional<EffectiveWindow> prev_w;
+      std::string rerr;
+      const bool found_prev =
+          (ref_store.Resolve(ed.condition_type, ed.timeline, false, le.valid_from_ns, prev_w,
+                             rerr) &&
+           prev_w.has_value()) ||
+          (ref_store.Resolve(ed.condition_type, kTimelineReconciled, false, le.valid_from_ns,
+                             prev_w, rerr) &&
+           prev_w.has_value()) ||
+          (ref_store.Resolve(ed.condition_type, kTimelineOnline, false, le.valid_from_ns, prev_w,
+                             rerr) &&
+           prev_w.has_value());
+      if (found_prev) {
+        ConditionDocument prev_doc;
+        if (ref_store.LoadDocument(prev_w->payload_sha256, prev_w->calibration_json, prev_doc,
+                                   rerr)) {
+          ConditionDiffResult diff_res;
+          DiffQueryOpts dopts{};
+          if (codec->DiffPayloads(prev_doc, le.doc, dopts, diff_res, rerr)) {
+            report_out.planned_diffs.push_back(std::move(diff_res));
+          }
+        }
+      }
+    }
+
+    edits_out.push_back(std::move(le));
   }
 
   report_out.valid = report_out.errors.empty();
@@ -1117,6 +1197,99 @@ bool ParseConditionsPatchToml(std::string_view toml_text,
   return true;
 }
 
+bool ConditionsEditor::EnsureBuiltinTypesAndSets(SqliteConditionsStoreV3& store,
+                                                 std::int64_t now_utc_ns,
+                                                 std::string_view author,
+                                                 std::string& error_out) {
+  error_out.clear();
+  RegisterBuiltinConditionTypes();
+  if (!RegisterAllKnownTypes(store, now_utc_ns, error_out)) {
+    return false;
+  }
+  const std::string eff_author = author.empty() ? std::string("Commissioning") : std::string(author);
+  const auto all_types = ConditionTypeRegistry::Instance().ListTypes();
+
+  ConditionSetRecord live_set{};
+  live_set.condition_set = kConditionSetLiveOnline;
+  live_set.locked = false;
+  live_set.description = "Live station online timeline";
+  live_set.created_utc_ns = now_utc_ns;
+  live_set.author = eff_author;
+
+  ConditionSetRecord rec_set{};
+  rec_set.condition_set = kConditionSetLatestReconciled;
+  rec_set.locked = false;
+  rec_set.description = "Latest reconciled offline timeline";
+  rec_set.created_utc_ns = now_utc_ns;
+  rec_set.author = eff_author;
+
+  for (const auto& t : all_types) {
+    live_set.members[t.condition_type] = kTimelineOnline;
+    rec_set.members[t.condition_type] = kTimelineReconciled;
+  }
+  return store.UpsertConditionSet(live_set, false, error_out) &&
+         store.UpsertConditionSet(rec_set, false, error_out);
+}
+
+bool ConditionsEditor::AppendMissingNominalSeedDocs(std::vector<ConditionDocument>& docs_io,
+                                                    std::string_view station_id,
+                                                    std::string_view author,
+                                                    std::int64_t now_utc_ns,
+                                                    std::string& error_out) {
+  error_out.clear();
+  RegisterBuiltinConditionTypes();
+
+  std::size_t chamber_count = 1U;
+  std::string detector_serial{};
+  std::set<std::string> present_types;
+  for (const auto& d : docs_io) {
+    present_types.insert(d.condition_type());
+    if (detector_serial.empty() && !d.meta().detector_model.empty()) {
+      detector_serial = d.meta().detector_model;
+    }
+    if (d.condition_type() == PlanarGeometry::kTypeId) {
+      const auto geom_codec =
+          ConditionTypeRegistry::Instance().FindCodec(PlanarGeometry::kTypeId);
+      CompiledPayloadPtr geom_ptr;
+      std::string ignored_err;
+      if (geom_codec != nullptr && geom_codec->Compile(d, geom_ptr, ignored_err) &&
+          geom_ptr != nullptr) {
+        const auto* geom = static_cast<const PlanarGeometry*>(geom_ptr.get());
+        if (!geom->chambers.empty()) {
+          chamber_count = geom->chambers.size();
+        }
+      }
+    }
+  }
+
+  const NominalGasSeedSpec gas_spec = DeriveNominalGasSeedSpec(docs_io, chamber_count);
+
+  ConditionMeta seed_meta{};
+  seed_meta.author = author.empty() ? std::string("Commissioning") : std::string(author);
+  seed_meta.created_utc = FormatUtcNs(now_utc_ns);
+  seed_meta.detector_model = detector_serial;
+  seed_meta.pedigree = "COMMISSIONED";
+  seed_meta.label = "day0-nominal";
+
+  const char* kNominalTypes[5] = {
+      StationImuMount::kTypeId,
+      StationAttitude::kTypeId,
+      StationExtrinsics::kTypeId,
+      StationContext::kTypeId,
+      GasOperatingState::kTypeId,
+  };
+  for (const char* ctype : kNominalTypes) {
+    if (present_types.count(ctype) == 0U) {
+      ConditionDocument seed_doc;
+      if (!BuildNominalSeedDoc(ctype, seed_meta, station_id, gas_spec, seed_doc, error_out)) {
+        return false;
+      }
+      docs_io.push_back(std::move(seed_doc));
+    }
+  }
+  return true;
+}
+
 bool ConditionsEditor::InitStore(const std::string& db_path,
                                  const std::string& package_dir,
                                  const std::string& station_id,
@@ -1166,38 +1339,14 @@ bool ConditionsEditor::InitStore(const std::string& db_path,
     return false;
   }
 
-  if (!RegisterAllKnownTypes(*store, now_ns, error_out)) {
+  const std::string eff_author = author.empty() ? std::string("Commissioning") : author;
+  if (!EnsureBuiltinTypesAndSets(*store, now_ns, eff_author, error_out)) {
     return false;
   }
 
   // Ensure nominal t=0 COMMISSIONED windows exist for station.* and gas.operating_state.
-  std::set<std::string> present_types;
-  for (const auto& d : docs) {
-    present_types.insert(d.condition_type());
-  }
-
-  ConditionMeta seed_meta{};
-  seed_meta.author = author.empty() ? std::string("Commissioning") : author;
-  seed_meta.created_utc = FormatUtcNs(now_ns);
-  seed_meta.detector_model = meta.detector_serial;
-  seed_meta.pedigree = "COMMISSIONED";
-  seed_meta.label = "day0-nominal";
-
-  const char* kNominalTypes[5] = {
-      StationImuMount::kTypeId,
-      StationAttitude::kTypeId,
-      StationExtrinsics::kTypeId,
-      StationContext::kTypeId,
-      GasOperatingState::kTypeId,
-  };
-  for (const char* ctype : kNominalTypes) {
-    if (present_types.count(ctype) == 0U) {
-      ConditionDocument seed_doc;
-      if (!BuildNominalSeedDoc(ctype, seed_meta, station_id, chamber_count, seed_doc, error_out)) {
-        return false;
-      }
-      docs.push_back(std::move(seed_doc));
-    }
+  if (!AppendMissingNominalSeedDocs(docs, station_id, eff_author, now_ns, error_out)) {
+    return false;
   }
 
   std::vector<WindowInsertSpec> windows;
@@ -1230,7 +1379,7 @@ bool ConditionsEditor::InitStore(const std::string& db_path,
     w.payload_sha256 = stored_sha;
     w.clock_quality = ClockQuality::kOfflineAuthored;
     w.committed_utc_ns = now_ns;
-    w.author = seed_meta.author;
+    w.author = eff_author;
     w.calibration_json = std::move(calib_json);
     windows.push_back(std::move(w));
   }
@@ -1241,35 +1390,11 @@ bool ConditionsEditor::InitStore(const std::string& db_path,
   promo.target_timeline = kTimelineOnline;
   promo.source_kind = "commissioning_bootstrap";
   promo.quality_grade = "COMMISSIONING_BASELINE";
-  promo.author = seed_meta.author;
+  promo.author = eff_author;
   promo.reason = "Day-0 InitStore commissioning genesis";
   promo.committed_utc_ns = now_ns;
 
   if (!store->RecordPromotionAndWindows(promo, windows, error_out)) {
-    return false;
-  }
-
-  const auto all_types = ConditionTypeRegistry::Instance().ListTypes();
-  ConditionSetRecord live_set{};
-  live_set.condition_set = kConditionSetLiveOnline;
-  live_set.locked = false;
-  live_set.description = "Live station online timeline";
-  live_set.created_utc_ns = now_ns;
-  live_set.author = seed_meta.author;
-
-  ConditionSetRecord rec_set{};
-  rec_set.condition_set = kConditionSetLatestReconciled;
-  rec_set.locked = false;
-  rec_set.description = "Latest reconciled offline timeline";
-  rec_set.created_utc_ns = now_ns;
-  rec_set.author = seed_meta.author;
-
-  for (const auto& t : all_types) {
-    live_set.members[t.condition_type] = kTimelineOnline;
-    rec_set.members[t.condition_type] = kTimelineReconciled;
-  }
-  if (!store->UpsertConditionSet(live_set, false, error_out) ||
-      !store->UpsertConditionSet(rec_set, false, error_out)) {
     return false;
   }
 

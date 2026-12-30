@@ -50,7 +50,8 @@ bool IsControlStatusTopic(std::string_view topic) noexcept {
 
 bool IsClockCorrTopic(std::string_view topic, std::string_view schema_name) noexcept {
   return topic == "/daq/clock_corr" || topic == "/clock_corr" || topic == "clock_corr" ||
-         schema_name == "muon.daq.clock_corr.v1";
+         schema_name == "muon.daq.clock_corr.v1" ||
+         schema_name == "muon.system.ClockCorrelation.v1";
 }
 
 struct McapClockAnchor {
@@ -60,6 +61,195 @@ struct McapClockAnchor {
   bool has_utc_pair{false};
   double slope{1.0};
 };
+
+bool TryParseJsonInt64(const nlohmann::json& j, std::int64_t& out) noexcept {
+  try {
+    if (j.is_number_integer()) {
+      out = j.get<std::int64_t>();
+      return true;
+    }
+    if (j.is_number_unsigned()) {
+      out = static_cast<std::int64_t>(j.get<std::uint64_t>());
+      return true;
+    }
+    if (j.is_string()) {
+      const auto s = j.get<std::string>();
+      if (!s.empty()) {
+        out = std::stoll(s);
+        return true;
+      }
+    }
+  } catch (...) {
+  }
+  return false;
+}
+
+bool TryParseClockCorrAnchor(const nlohmann::json& j,
+                             std::uint64_t msg_log_time_ns,
+                             McapClockAnchor& out) noexcept {
+  out = McapClockAnchor{};
+  try {
+    if (j.contains("slope") && j["slope"].is_number()) {
+      out.slope = j["slope"].get<double>();
+    }
+    // Canonical schema: muon.system.ClockCorrelation.v1
+    if (j.contains("host_timestamp") && j["host_timestamp"].is_object()) {
+      const auto& ht = j["host_timestamp"];
+      std::int64_t utc = 0;
+      if (ht.contains("utc_ns") && TryParseJsonInt64(ht["utc_ns"], utc) && utc > 0) {
+        out.utc_ns = utc;
+        out.has_utc_pair = true;
+        std::int64_t mono = 0;
+        if (ht.contains("mono_ns") && TryParseJsonInt64(ht["mono_ns"], mono) && mono > 0) {
+          out.dev_ns = mono;
+        } else if (msg_log_time_ns > 0U) {
+          out.dev_ns = static_cast<std::int64_t>(msg_log_time_ns);
+        } else {
+          std::int64_t ticks = 0;
+          std::int64_t period_ns = 8;
+          if (j.contains("source_ticks") && TryParseJsonInt64(j["source_ticks"], ticks)) {
+            if (j.contains("tick_period_ns") && j["tick_period_ns"].is_number()) {
+              period_ns = static_cast<std::int64_t>(std::llround(j["tick_period_ns"].get<double>()));
+            }
+            out.dev_ns = ticks * std::max<std::int64_t>(1, period_ns);
+          }
+        }
+        return true;
+      }
+    }
+    // Legacy flat schema: {"utc_ns": ..., "device_ns"|"mono_ns"|"unwrapped_ticks": ...}
+    if (j.contains("utc_ns")) {
+      std::int64_t utc = 0;
+      if (!TryParseJsonInt64(j["utc_ns"], utc)) {
+        return false;
+      }
+      out.utc_ns = utc;
+      out.has_utc_pair = true;
+      std::int64_t dev = 0;
+      if (j.contains("device_ns") && TryParseJsonInt64(j["device_ns"], dev)) {
+        out.dev_ns = dev;
+      } else if (j.contains("mono_ns") && TryParseJsonInt64(j["mono_ns"], dev)) {
+        out.dev_ns = dev;
+      } else if (j.contains("unwrapped_ticks") && TryParseJsonInt64(j["unwrapped_ticks"], dev)) {
+        out.dev_ns = dev * 8LL;
+      } else {
+        out.dev_ns = static_cast<std::int64_t>(msg_log_time_ns);
+      }
+      return true;
+    }
+    if (j.contains("offset_ns")) {
+      std::int64_t off = 0;
+      if (!TryParseJsonInt64(j["offset_ns"], off)) {
+        return false;
+      }
+      out.offset_ns = off;
+      out.dev_ns = static_cast<std::int64_t>(msg_log_time_ns);
+      return true;
+    }
+  } catch (...) {
+  }
+  return false;
+}
+
+void CollectMcapClockAnchorsAndProvenanceUtc(
+    mcap::McapReader& reader,
+    const std::unordered_set<std::string>& clock_topics,
+    bool has_channel_summary,
+    std::vector<McapClockAnchor>& anchors_out,
+    std::optional<std::int64_t>& provenance_utc_ns_out,
+    std::optional<std::int64_t>& provenance_mono_ns_out) {
+  constexpr std::int64_t kMinValidUtcEpochNs = 946'684'800'000'000'000LL;
+  anchors_out.clear();
+  provenance_utc_ns_out.reset();
+  provenance_mono_ns_out.reset();
+
+  // 1. Read `muon.run_provenance` metadata (`started_utc_ns` / `start_utc_ns` and `started_mono_ns` / `start_mono_ns`).
+  if (reader.dataSource() != nullptr) {
+    const auto md_range = reader.metadataIndexes().equal_range("muon.run_provenance");
+    for (auto it = md_range.first; it != md_range.second; ++it) {
+      mcap::Record rec;
+      mcap::Metadata md;
+      if (mcap::McapReader::ReadRecord(*reader.dataSource(), it->second.offset, &rec).ok() &&
+          mcap::McapReader::ParseMetadata(rec, &md).ok()) {
+        for (const char* k : {"started_utc_ns", "start_utc_ns"}) {
+          const auto sit = md.metadata.find(k);
+          if (sit != md.metadata.end() && !sit->second.empty()) {
+            try {
+              const std::int64_t v = std::stoll(sit->second);
+              if (v >= kMinValidUtcEpochNs &&
+                  (!provenance_utc_ns_out.has_value() || v < *provenance_utc_ns_out)) {
+                provenance_utc_ns_out = v;
+              }
+            } catch (...) {
+            }
+          }
+        }
+        for (const char* k : {"started_mono_ns", "start_mono_ns"}) {
+          const auto mit = md.metadata.find(k);
+          if (mit != md.metadata.end() && !mit->second.empty()) {
+            try {
+              const std::int64_t v = std::stoll(mit->second);
+              if (v > 0 && !provenance_mono_ns_out.has_value()) {
+                provenance_mono_ns_out = v;
+              }
+            } catch (...) {
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Read `/daq/clock_corr` anchors (supporting both ClockCorrelation.v1 and legacy flat JSON).
+  if (!has_channel_summary || !clock_topics.empty()) {
+    mcap::ReadMessageOptions clock_opts{};
+    clock_opts.readOrder = mcap::ReadMessageOptions::ReadOrder::FileOrder;
+    if (has_channel_summary) {
+      clock_opts.topicFilter = [clock_topics](std::string_view topic) {
+        return clock_topics.find(std::string(topic)) != clock_topics.end();
+      };
+    } else {
+      clock_opts.topicFilter = [](std::string_view topic) {
+        return IsClockCorrTopic(topic, {});
+      };
+    }
+    auto clock_view = reader.readMessages([](const mcap::Status&) {}, clock_opts);
+    for (const auto& msg_view : clock_view) {
+      const auto& ch = *msg_view.channel;
+      const std::string_view sch_name =
+          msg_view.schema ? std::string_view(msg_view.schema->name) : std::string_view{};
+      if (!IsClockCorrTopic(ch.topic, sch_name)) continue;
+      try {
+        const std::string payload(reinterpret_cast<const char*>(msg_view.message.data),
+                                  msg_view.message.dataSize);
+        const auto j = nlohmann::json::parse(payload);
+        McapClockAnchor a{};
+        if (TryParseClockCorrAnchor(j, msg_view.message.logTime, a)) {
+          anchors_out.push_back(a);
+        }
+      } catch (...) {
+      }
+    }
+  }
+
+  // 3. Fallback anchor from `muon.run_provenance` (started_mono_ns -> started_utc_ns) if no clock_corr anchors exist.
+  if (anchors_out.empty() && provenance_utc_ns_out.has_value() &&
+      provenance_mono_ns_out.has_value()) {
+    McapClockAnchor a{};
+    a.dev_ns = *provenance_mono_ns_out;
+    a.utc_ns = *provenance_utc_ns_out;
+    a.has_utc_pair = true;
+    a.slope = 1.0;
+    anchors_out.push_back(a);
+  }
+
+  if (!anchors_out.empty()) {
+    std::sort(anchors_out.begin(), anchors_out.end(),
+              [](const McapClockAnchor& a, const McapClockAnchor& b) noexcept {
+                return a.dev_ns < b.dev_ns;
+              });
+  }
+}
 
 std::uint64_t ApplyClockAnchors(std::uint64_t raw_ts_ns,
                                 const std::vector<McapClockAnchor>& anchors) noexcept {
@@ -534,63 +724,19 @@ bool McapFileSource::Open(const BatchSchema& schema, std::string& error_out) {
     }
   }
 
-  // Lightweight pre-pass strictly over `/daq/clock_corr` anchors (skipping raw-frame chunks
-  // whenever channel/chunk summary indexes exist; 0 chunks read if no clock_corr channel exists).
-  impl_->clock_anchors.clear();
-  if (!has_channel_summary || !clock_topics.empty()) {
-    mcap::ReadMessageOptions clock_opts{};
-    clock_opts.readOrder = mcap::ReadMessageOptions::ReadOrder::FileOrder;
-    if (has_channel_summary) {
-      clock_opts.topicFilter = [clock_topics](std::string_view topic) {
-        return clock_topics.find(std::string(topic)) != clock_topics.end();
-      };
-    } else {
-      clock_opts.topicFilter = [](std::string_view topic) {
-        return IsClockCorrTopic(topic, {});
-      };
-    }
-    auto clock_view = impl_->reader->readMessages([](const mcap::Status&) {}, clock_opts);
-    for (const auto& msg_view : clock_view) {
-      const auto& ch = *msg_view.channel;
-      const std::string_view sch_name =
-          msg_view.schema ? std::string_view(msg_view.schema->name) : std::string_view{};
-      if (!IsClockCorrTopic(ch.topic, sch_name)) continue;
-      try {
-        const std::string payload(reinterpret_cast<const char*>(msg_view.message.data),
-                                  msg_view.message.dataSize);
-        const auto j = nlohmann::json::parse(payload);
-        McapClockAnchor a{};
-        if (j.contains("slope")) a.slope = j["slope"].get<double>();
-        if (j.contains("utc_ns")) {
-          a.utc_ns = j["utc_ns"].get<std::int64_t>();
-          a.has_utc_pair = true;
-          if (j.contains("device_ns")) {
-            a.dev_ns = j["device_ns"].get<std::int64_t>();
-          } else if (j.contains("mono_ns")) {
-            a.dev_ns = j["mono_ns"].get<std::int64_t>();
-          } else if (j.contains("unwrapped_ticks")) {
-            a.dev_ns = j["unwrapped_ticks"].get<std::int64_t>() * 8LL;
-          } else {
-            a.dev_ns = static_cast<std::int64_t>(msg_view.message.logTime);
-          }
-          impl_->clock_anchors.push_back(a);
-        } else if (j.contains("offset_ns")) {
-          a.offset_ns = j["offset_ns"].get<std::int64_t>();
-          a.dev_ns = static_cast<std::int64_t>(msg_view.message.logTime);
-          impl_->clock_anchors.push_back(a);
-        }
-      } catch (...) {
-      }
-    }
-  }
+  // Lightweight pre-pass strictly over `/daq/clock_corr` anchors and `muon.run_provenance`
+  // metadata (skipping raw-frame chunks whenever channel/chunk summary indexes exist).
+  std::optional<std::int64_t> prov_utc_ns;
+  std::optional<std::int64_t> prov_mono_ns;
+  CollectMcapClockAnchorsAndProvenanceUtc(*impl_->reader, clock_topics, has_channel_summary,
+                                          impl_->clock_anchors, prov_utc_ns, prov_mono_ns);
 
   if (!impl_->clock_anchors.empty()) {
-    std::sort(impl_->clock_anchors.begin(), impl_->clock_anchors.end(),
-              [](const McapClockAnchor& a, const McapClockAnchor& b) noexcept {
-                return a.dev_ns < b.dev_ns;
-              });
     impl_->base_utc = 0U;
     impl_->framer->SetBaseTimestampUtcNs(0U);
+  } else if (impl_->base_utc == 0U && prov_utc_ns.has_value()) {
+    impl_->base_utc = static_cast<std::uint64_t>(*prov_utc_ns);
+    impl_->framer->SetBaseTimestampUtcNs(impl_->base_utc);
   }
 
   // Open lazy raw-frame iterator: `Open()` retains ZERO raw-frame payloads in RAM!
@@ -659,9 +805,10 @@ bool McapFileSource::NextBatch(BatchFrame& frame_out,
         impl_->base_utc = log_time_ns;
         impl_->framer->SetBaseTimestampUtcNs(impl_->base_utc);
       }
-      const std::uint64_t obs_ts = impl_->clock_anchors.empty()
-                                       ? log_time_ns
-                                       : ApplyClockAnchors(log_time_ns, impl_->clock_anchors);
+      const std::uint64_t obs_ts =
+          (log_time_ns == 0U || impl_->clock_anchors.empty())
+              ? log_time_ns
+              : ApplyClockAnchors(log_time_ns, impl_->clock_anchors);
       std::vector<FramedRawChunk> chunks;
       impl_->framer->IngestBytes(msg_view.message.data, msg_view.message.dataSize, obs_ts, chunks);
       ++(*impl_->it);
@@ -772,26 +919,8 @@ std::optional<std::int64_t> McapFileSource::InitialTimestampUtcNs() const noexce
     if (probe.open(mcap_path_).ok()) {
       (void)probe.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
 
-      // 1. Check `muon.run_provenance` metadata `start_utc_ns`.
-      if (probe.dataSource() != nullptr) {
-        const auto md_range = probe.metadataIndexes().equal_range("muon.run_provenance");
-        for (auto it = md_range.first; it != md_range.second; ++it) {
-          mcap::Record rec;
-          mcap::Metadata md;
-          if (mcap::McapReader::ReadRecord(*probe.dataSource(), it->second.offset, &rec).ok() &&
-              mcap::McapReader::ParseMetadata(rec, &md).ok()) {
-            const auto sit = md.metadata.find("start_utc_ns");
-            if (sit != md.metadata.end() && !sit->second.empty()) {
-              try {
-                consider_ts(std::stoll(sit->second));
-              } catch (...) {
-              }
-            }
-          }
-        }
-      }
-
-      // 2. Check `/daq/clock_corr` anchors and earliest raw-frame message `logTime`.
+      // 1 & 2. Check `muon.run_provenance` metadata and `/daq/clock_corr` anchors,
+      // plus earliest raw-frame message `logTime`.
       std::unordered_set<std::string> clock_topics;
       std::unordered_set<std::string> raw_topics;
       const bool has_ch = !probe.channels().empty();
@@ -807,51 +936,12 @@ std::optional<std::int64_t> McapFileSource::InitialTimestampUtcNs() const noexce
       }
 
       std::vector<McapClockAnchor> anchors;
-      if (!has_ch || !clock_topics.empty()) {
-        mcap::ReadMessageOptions copts{};
-        copts.readOrder = mcap::ReadMessageOptions::ReadOrder::FileOrder;
-        if (has_ch) {
-          copts.topicFilter = [clock_topics](std::string_view t) {
-            return clock_topics.find(std::string(t)) != clock_topics.end();
-          };
-        } else {
-          copts.topicFilter = [](std::string_view t) { return IsClockCorrTopic(t, {}); };
-        }
-        for (const auto& mv : probe.readMessages([](const mcap::Status&) {}, copts)) {
-          const std::string_view sch_name =
-              mv.schema ? std::string_view(mv.schema->name) : std::string_view{};
-          if (!IsClockCorrTopic(mv.channel->topic, sch_name)) continue;
-          try {
-            const std::string payload(reinterpret_cast<const char*>(mv.message.data),
-                                      mv.message.dataSize);
-            const auto j = nlohmann::json::parse(payload);
-            McapClockAnchor a{};
-            if (j.contains("slope")) a.slope = j["slope"].get<double>();
-            if (j.contains("utc_ns")) {
-              a.utc_ns = j["utc_ns"].get<std::int64_t>();
-              a.has_utc_pair = true;
-              if (j.contains("device_ns")) a.dev_ns = j["device_ns"].get<std::int64_t>();
-              else if (j.contains("mono_ns")) a.dev_ns = j["mono_ns"].get<std::int64_t>();
-              else if (j.contains("unwrapped_ticks")) {
-                a.dev_ns = j["unwrapped_ticks"].get<std::int64_t>() * 8LL;
-              } else {
-                a.dev_ns = static_cast<std::int64_t>(mv.message.logTime);
-              }
-              anchors.push_back(a);
-            } else if (j.contains("offset_ns")) {
-              a.offset_ns = j["offset_ns"].get<std::int64_t>();
-              a.dev_ns = static_cast<std::int64_t>(mv.message.logTime);
-              anchors.push_back(a);
-            }
-          } catch (...) {
-          }
-        }
-      }
-      if (!anchors.empty()) {
-        std::sort(anchors.begin(), anchors.end(),
-                  [](const McapClockAnchor& a, const McapClockAnchor& b) noexcept {
-                    return a.dev_ns < b.dev_ns;
-                  });
+      std::optional<std::int64_t> prov_utc_ns;
+      std::optional<std::int64_t> prov_mono_ns;
+      CollectMcapClockAnchorsAndProvenanceUtc(probe, clock_topics, has_ch, anchors, prov_utc_ns,
+                                              prov_mono_ns);
+      if (prov_utc_ns.has_value()) {
+        consider_ts(*prov_utc_ns);
       }
 
       if (!has_ch || !raw_topics.empty()) {

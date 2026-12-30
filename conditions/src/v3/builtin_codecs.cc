@@ -2341,7 +2341,7 @@ class PlanarChamberResponseCodec final : public IConditionCodec {
     traits_.repr_kind = ConditionReprKind::kJsonTree;
     traits_.supports_interp = false;
     traits_.interp_semantics = InterpSemantics::kDiscreteStep;
-    traits_.epoch_dependencies = {PlanarGeometry::kTypeId};
+    traits_.epoch_dependencies = {PlanarGeometry::kTypeId, PlanarAlignment::kTypeId};
     traits_.schema_json = LoadSchemaString("v1/planar.chamber_response.v1.schema.json");
   }
 

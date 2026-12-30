@@ -25,3 +25,10 @@ Defines the single-file SQLite v3 scientific conditions store (`0x4D434E33`), La
 #### Scenario: Historical replay timestamp isolation
 - **WHEN** a `BatchFrame` carries an authoritative historical UTC observation timestamp
 - **THEN** `ConditionsProvider` resolves the condition window valid at that observation time rather than current wall-clock time
+
+### Requirement: Nominal day-0 gas seeding and acyclic chamber-response epoch dependencies
+`ConditionsEditor::InitStore` and `ConditionsBridge::EnsureInitGenesis` SHALL seed day-0 `t=0` `gas.operating_state` at nominal `hv_state = "on"` and package `ref_mesh_hv_v` (`relative_gain == 1.0`, while `"off"`/`"tripped"` yields `0.0`). `PlanarChamberResponseCodec` SHALL declare `epoch_dependencies = ["planar.geometry", "planar.alignment"]`, and `PlanPatch`/`Promote` SHALL pre-index multi-edit payload SHAs (`ADR-029`, `TD-QUAL-23`, `TD-QUAL-27`).
+
+#### Scenario: Order-independent atomic promotion of alignment and chamber response
+- **WHEN** a `patch.toml` promotes both `planar.alignment` and `planar.chamber_response` whose certificate references the new `planar.alignment` SHA-256
+- **THEN** `PlanPatch` and `Promote` succeed regardless of edit ordering while rejecting stale alignment digests

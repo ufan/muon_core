@@ -19,6 +19,10 @@ Defines the `oneTBB` configurable dataflow pipeline (`Muon::Pipeline`), shared `
 - **WHEN** `muon-pipe` runs `calibrate` or `align` on valid input fixtures
 - **THEN** outputs include fit quality metrics, provenance digests, and valid threshold/alignment documents
 
+#### Scenario: Acyclic 3-stage closure and CSV hot-mask threshold building
+- **WHEN** `ChamberResponseTuner` runs with alignment polish enabled or `muon-pipe build-thresholds --hot-mask <csv>` consumes a `qc --emit-hot-mask` CSV
+- **THEN** `Align(*)` is committed before `Response(*)` (whose certificate references `Align(*)` SHA-256 without cycles), `base_survey_only` strips active alignment, and `hot_strip_overlay_count` is recorded in `[calibration.method.solver_params]`
+
 ### Requirement: Modular Boost.Histogram QC with 5-state usability
 `Muon::Qc` SHALL isolate `Boost.Histogram` behind pImpl boundaries, execute declarative TOML QC profiles through `QcComponentRegistry`, and classify detector/run health with the 5-state `UsabilityStatus` enum (`ADR-021`).
 

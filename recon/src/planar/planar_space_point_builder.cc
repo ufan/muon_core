@@ -164,9 +164,9 @@ bool PlanarSpacePointBuilder::Process(BatchFrame& frame,
   const auto eff_geom_shared = detail::ResolveEffectiveGeometry(slice);
   const auto* active_geom = eff_geom_shared.get();
 
-  const bool apply_align = (alignment_mode_ != "off");
-  const bool include_rot =
-      (alignment_mode_ == "full_3d" || alignment_mode_ == "base_survey_only");
+  const bool apply_align =
+      (alignment_mode_ != "off" && alignment_mode_ != "base_survey_only");
+  const bool include_rot = (alignment_mode_ == "full_3d");
   constexpr double kHalfPi = 1.57079632679489661923;
 
   struct ClRef {

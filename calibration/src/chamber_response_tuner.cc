@@ -694,19 +694,22 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
       cd.empirical_apertures.readout = {rx_min, rx_max, ry_min, ry_max};
     }
 
-    // Tag-and-probe view efficiency
+    // Tag-and-probe view efficiency (with binomial uncertainty sigma_eff)
     if (l < collector->tp_tags_2d.size() && collector->tp_tags_2d[l] > 0U) {
       constexpr double kAreaRatio2D = (15.0 * 15.0) / (60.0 * 60.0 - 30.0 * 30.0);
-      const double raw = static_cast<double>(collector->tp_hits_2d[l]) /
-                         static_cast<double>(collector->tp_tags_2d[l]);
+      const double n_tags = static_cast<double>(collector->tp_tags_2d[l]);
+      const double raw = static_cast<double>(collector->tp_hits_2d[l]) / n_tags;
       const double acc = std::clamp(kAreaRatio2D * static_cast<double>(collector->tp_sb_2d[l]) /
-                                        static_cast<double>(collector->tp_tags_2d[l]),
+                                        n_tags,
                                     0.0, 0.99);
       const double net = std::clamp((raw - acc) / std::max(1e-6, 1.0 - acc), 0.0, 1.0);
+      const double sig_eff =
+          std::sqrt(std::max(1e-12, net * (1.0 - net) / std::max(1.0, n_tags)));
       cd.tag_probe_eff_x = net;
       cd.tag_probe_eff_y = net;
       for (auto& vw : cr.views) {
         vw.eff = net;
+        vw.sigma_eff = sig_eff;
       }
     }
 
@@ -826,8 +829,64 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
     }
   }
 
-  // T4 Optional negative control
+  if (inferred_detector_model.empty()) {
+    inferred_detector_model = "shentie";
+  }
+  ChamberResponseTuningOptions eff_opts = opts;
+  eff_opts.detector_model = inferred_detector_model;
+
+  // Materialize temporary Response(1) for T4 negative control & T5 polish-align so
+  // both evaluate the newly tuned response before any candidate DB write occurs.
+  TempFileGuard tmp_resp1_guard{};
+  auto ensure_tmp_resp1_file = [&](std::string& path_out, std::string& ferr) -> bool {
+    if (!tmp_resp1_guard.path.empty()) {
+      path_out = tmp_resp1_guard.path.string();
+      return true;
+    }
+    v3::ConditionDocument tmp_doc;
+    std::string tmp_toml;
+    const std::string saved_grade = rep.quality_grade;
+    const std::string saved_reason = rep.qualification_reason;
+    if (rep.quality_grade.empty() || rep.quality_grade == "FAIL") {
+      rep.quality_grade = "PASS";
+    }
+    if (rep.qualification_reason.empty() || rep.qualification_reason == "UNINITIALIZED") {
+      rep.qualification_reason = "TEMP_RESPONSE_1";
+    }
+    const bool built = BuildChamberResponseDoc(rep, eff_opts, tmp_doc, tmp_toml, ferr);
+    rep.quality_grade = saved_grade;
+    rep.qualification_reason = saved_reason;
+    if (!built) {
+      return false;
+    }
+    static std::atomic<std::uint64_t> s_resp1_seq{0U};
+    tmp_resp1_guard.path = std::filesystem::temp_directory_path() /
+                           ("muon_tune_resp1_" + std::to_string(::getpid()) + "_" +
+                            std::to_string(++s_resp1_seq) + ".cond.toml");
+    std::ofstream ofs(tmp_resp1_guard.path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      ferr = "failed to open temporary chamber_response file: '" + tmp_resp1_guard.path.string() + "'";
+      return false;
+    }
+    ofs << tmp_toml;
+    ofs.flush();
+    if (!ofs.good()) {
+      ferr = "failed writing temporary chamber_response file: '" + tmp_resp1_guard.path.string() + "'";
+      return false;
+    }
+    ofs.close();
+    path_out = tmp_resp1_guard.path.string();
+    return true;
+  };
+
+  // T4 Optional negative control (evaluated WITH the candidate Response(1) active)
   if (!opts.negative_control_files.empty()) {
+    ChamberResponseTuningOptions neg_opts = opts;
+    std::string tmp_resp1_path;
+    std::string tmp_err;
+    if (ensure_tmp_resp1_file(tmp_resp1_path, tmp_err)) {
+      neg_opts.cli_overrides.push_back("planar.chamber_response=" + tmp_resp1_path);
+    }
     auto neg_collector = std::make_shared<TuningCollectorSink>(eff_geom, opts.dut_layers,
                                                                opts.disabled_layers);
     for (const auto& nf : opts.negative_control_files) {
@@ -837,7 +896,7 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
         const auto ext = std::filesystem::path(nf).extension().string();
         ncfg.sources[0].kind = (ext == ".mcap") ? "mcap" : ((ext == ".edm") ? "edm" : "raw_dat");
       }
-      ApplyTuningBinding(ncfg, opts);
+      ApplyTuningBinding(ncfg, neg_opts);
       CompileOptions copts{};
       copts.until_stage = "track_fitter";
       bool src_ok = true;
@@ -935,43 +994,24 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
                 std::to_string(opts.min_tracks_for_qualification);
   }
 
-  if (inferred_detector_model.empty()) {
-    inferred_detector_model = "shentie";
-  }
-  ChamberResponseTuningOptions eff_opts = opts;
-  eff_opts.detector_model = inferred_detector_model;
-
-  v3::ConditionDocument doc;
-  if (!BuildChamberResponseDoc(rep, eff_opts, doc, rep.payload_toml, err)) {
-    rep.error = "failed building v3 planar.chamber_response document: " + err;
-    rep.ok = false;
-    return rep;
-  }
-
   const std::int64_t eff_valid_from_ns =
       (opts.valid_from_utc_ns >= 0) ? opts.valid_from_utc_ns : min_observed_utc_ns.value_or(0);
   const bool want_write =
       !opts.out_candidate_file_or_dir.empty() || !opts.out_candidate_overlay_db.empty();
-  if (want_write) {
-    if (!rep.qualified && !opts.force_candidate) {
-      rep.error = "tuning qualification failed (" + rep.qualification_reason +
-                  "); refusing to write candidate without --force";
-      rep.ok = false;
-      return rep;
-    }
-    if (!muon::calibration::detail::WriteCandidateDocumentAndOverlay(
-            doc, opts.out_candidate_file_or_dir, opts.out_candidate_overlay_db,
-            eff_valid_from_ns, eff_opts.detector_model, rep.written_file, rep.blob_sha256,
-            err)) {
-      rep.error = "failed writing planar.chamber_response candidate: " + err;
-      rep.ok = false;
-      return rep;
-    }
-    rep.candidate_written = true;
+  if (want_write && !rep.qualified && !opts.force_candidate) {
+    v3::ConditionDocument preview_doc;
+    (void)BuildChamberResponseDoc(rep, eff_opts, preview_doc, rep.payload_toml, err);
+    rep.error = "tuning qualification failed (" + rep.qualification_reason +
+                "); refusing to write candidate without --force";
+    rep.ok = false;
+    return rep;
   }
 
-  // TD-QUAL-20: Automatic post-tune alignment polish pass (`align -> tune -> align` closure)
-  // with the newly tuned `planar.chamber_response` active so studentized `pull_mean` closes near 0.
+  // TD-QUAL-27 Acyclic 3-Stage Closure:
+  // Commit Polish-Align `Align(*)` FIRST using in-memory `Response(1)` override, optionally
+  // refresh LOO pull variance if `Align(*)` shifted > 25 um or > 0.10 mrad, then stamp
+  // `Response(*)`'s `upstream_conditions["planar.alignment"] = Align(*).sha256` and commit
+  // `Response(*)` SECOND so the provenance DAG is strictly acyclic (`Align(*) -> Response(*)`).
   std::error_code dir_ec;
   const bool out_is_dir =
       !opts.out_candidate_file_or_dir.empty() &&
@@ -986,7 +1026,12 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
       opts.polish_alignment && (rep.qualified || opts.force_candidate) &&
       (!opts.out_candidate_overlay_db.empty() || !eff_out_align_file.empty());
   if (should_polish_align) {
-    TempFileGuard tmp_resp_guard{};
+    std::string tmp_resp1_path;
+    if (!ensure_tmp_resp1_file(tmp_resp1_path, err)) {
+      rep.error = "failed preparing temporary chamber_response for alignment polish: " + err;
+      rep.ok = false;
+      return rep;
+    }
     AlignmentCalibrationOptions aopts{};
     aopts.input_files = opts.input_files;
     aopts.config_path = opts.config_path;
@@ -997,51 +1042,7 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
     aopts.conditions_binding = opts.conditions_binding;
     aopts.candidate_overlays = opts.candidate_overlays;
     aopts.cli_overrides = opts.cli_overrides;
-    if (!opts.out_candidate_overlay_db.empty()) {
-      const std::string resolved_ovl =
-          v3::ResolveConditionsDbFilePath(opts.out_candidate_overlay_db, false);
-      if (std::find(aopts.candidate_overlays.begin(), aopts.candidate_overlays.end(),
-                    resolved_ovl) == aopts.candidate_overlays.end() &&
-          std::find(aopts.candidate_overlays.begin(), aopts.candidate_overlays.end(),
-                    opts.out_candidate_overlay_db) == aopts.candidate_overlays.end()) {
-        aopts.candidate_overlays.push_back(resolved_ovl);
-      }
-      if (aopts.conditions_binding.has_value()) {
-        auto& b_ovls = aopts.conditions_binding->candidate_overlay_paths;
-        if (std::find(b_ovls.begin(), b_ovls.end(), resolved_ovl) == b_ovls.end()) {
-          b_ovls.push_back(resolved_ovl);
-        }
-        if (aopts.conditions_binding->spec.defaults.condition_set.empty() ||
-            aopts.conditions_binding->spec.defaults.condition_set == v3::kConditionSetLiveOnline) {
-          aopts.conditions_binding->spec.defaults.condition_set =
-              v3::kConditionSetLatestReconciled;
-        }
-      }
-    } else if (!rep.written_file.empty()) {
-      aopts.cli_overrides.push_back("planar.chamber_response=" + rep.written_file);
-    } else {
-      static std::atomic<std::uint64_t> s_pol_seq{0U};
-      tmp_resp_guard.path = std::filesystem::temp_directory_path() /
-                            ("muon_tune_polish_resp_" + std::to_string(::getpid()) + "_" +
-                             std::to_string(++s_pol_seq) + ".cond.toml");
-      std::ofstream ofs(tmp_resp_guard.path, std::ios::binary | std::ios::trunc);
-      if (!ofs.is_open()) {
-        rep.error = "failed to open temporary chamber_response file for alignment polish: '" +
-                    tmp_resp_guard.path.string() + "'";
-        rep.ok = false;
-        return rep;
-      }
-      ofs << rep.payload_toml;
-      ofs.flush();
-      if (!ofs.good()) {
-        rep.error = "failed writing temporary chamber_response file for alignment polish: '" +
-                    tmp_resp_guard.path.string() + "'";
-        rep.ok = false;
-        return rep;
-      }
-      ofs.close();
-      aopts.cli_overrides.push_back("planar.chamber_response=" + tmp_resp_guard.path.string());
-    }
+    aopts.cli_overrides.push_back("planar.chamber_response=" + tmp_resp1_path);
     aopts.dut_layers = opts.dut_layers;
     aopts.disabled_layers = opts.disabled_layers;
     aopts.hot_mask_spec = opts.hot_mask_spec;
@@ -1084,6 +1085,105 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
       rep.alignment_written_file = arep.written_file;
       rep.alignment_blob_sha256 = arep.blob_sha256;
       rep.alignment_payload_toml = arep.payload_toml;
+      if (arep.blob_sha256.size() == 64U) {
+        rep.upstream_conditions[std::string(v3::PlanarAlignment::kTypeId)] = arep.blob_sha256;
+      }
+
+      // Conditional LOO pull variance refresh when Align(*) shifted > 25 um or > 0.10 mrad.
+      double max_shift_mm = 0.0;
+      double max_rot_rad = 0.0;
+      for (const auto& ch_new : arep.solution.alignment.chambers) {
+        const auto* ch_old = prev_align ? prev_align->FindChamber(ch_new.chamber_id) : nullptr;
+        const double old_dx = ch_old ? ch_old->dx_mm : 0.0;
+        const double old_dy = ch_old ? ch_old->dy_mm : 0.0;
+        const double old_dphi = ch_old ? ch_old->dphi_z_rad : 0.0;
+        max_shift_mm = std::max(max_shift_mm, std::fabs(ch_new.dx_mm - old_dx));
+        max_shift_mm = std::max(max_shift_mm, std::fabs(ch_new.dy_mm - old_dy));
+        max_rot_rad = std::max(max_rot_rad, std::fabs(ch_new.dphi_z_rad - old_dphi));
+      }
+      if ((max_shift_mm > 0.025 || max_rot_rad > 1.0e-4) && collector->full_tracks_seen >= 30U) {
+        TempFileGuard tmp_aln_guard{};
+        std::string aln_override_path = arep.written_file;
+        if (aln_override_path.empty() && !arep.payload_toml.empty()) {
+          static std::atomic<std::uint64_t> s_aln_ref_seq{0U};
+          tmp_aln_guard.path = std::filesystem::temp_directory_path() /
+                               ("muon_tune_aln_ref_" + std::to_string(::getpid()) + "_" +
+                                std::to_string(++s_aln_ref_seq) + ".cond.toml");
+          std::ofstream aofs(tmp_aln_guard.path, std::ios::binary | std::ios::trunc);
+          if (aofs.is_open()) {
+            aofs << arep.payload_toml;
+            aofs.close();
+            aln_override_path = tmp_aln_guard.path.string();
+          }
+        }
+        if (!aln_override_path.empty()) {
+          ChamberResponseTuningOptions var_opts = opts;
+          var_opts.cli_overrides.push_back("planar.chamber_response=" + tmp_resp1_path);
+          var_opts.cli_overrides.push_back("planar.alignment=" + aln_override_path);
+          std::shared_ptr<TuningCollectorSink> var_collector;
+          bool var_ok = true;
+          std::string verr;
+          for (const auto& fpath : opts.input_files) {
+            PipelineConfig vcfg = base_cfg;
+            if (!vcfg.sources.empty()) {
+              vcfg.sources[0].path = fpath;
+              const auto ext = std::filesystem::path(fpath).extension().string();
+              vcfg.sources[0].kind = (ext == ".mcap") ? "mcap" : ((ext == ".edm") ? "edm" : "raw_dat");
+            }
+            ApplyTuningBinding(vcfg, var_opts);
+            CompileOptions copts{};
+            copts.until_stage = "track_fitter";
+            if (opts.source_factory && !vcfg.sources.empty()) {
+              auto pre_src = opts.source_factory(vcfg.sources[0], verr);
+              if (!pre_src) {
+                var_ok = false;
+                break;
+              }
+              copts.preattached_sources[vcfg.sources[0].id] = std::move(pre_src);
+            }
+            std::unique_ptr<CompiledPipeline> vpipe;
+            if (!PipelineCompiler::Compile(vcfg, copts, vpipe, verr)) {
+              var_ok = false;
+              break;
+            }
+            if (!var_collector && vpipe->initial_conditions_slice()) {
+              auto vg = vpipe->initial_conditions_slice()->GetDerived<v3::PlanarEffectiveGeometry>();
+              var_collector =
+                  std::make_shared<TuningCollectorSink>(vg, opts.dut_layers, opts.disabled_layers);
+            }
+            const std::string out_id =
+                vpipe->config().outputs.empty() ? std::string("default") : vpipe->config().outputs[0].id;
+            if (!var_collector || !vpipe->AttachSink(out_id, var_collector, verr) ||
+                !vpipe->Run(verr)) {
+              var_ok = false;
+              break;
+            }
+          }
+          if (var_ok && var_collector && var_collector->full_tracks_seen >= 30U) {
+            min_scale = 1e9;
+            max_scale = 0.0;
+            for (std::size_t l = 0U; l < nl; ++l) {
+              auto& cr = rep.response.chambers[l];
+              auto& cd = rep.chamber_diagnostics[l];
+              if (var_collector->layer_pulls_x[l].size() >= 20U &&
+                  var_collector->layer_pulls_y[l].size() >= 20U) {
+                const double mx = ComputeMadSigma(var_collector->layer_pulls_x[l]);
+                const double my = ComputeMadSigma(var_collector->layer_pulls_y[l]);
+                const double avg_v = 0.5 * (mx + my);
+                cr.pos_sigma_scale = std::clamp(cr.pos_sigma_scale * avg_v, 0.25, 3.0);
+                cr.drift_broadening_mm_per_slope =
+                    std::clamp(cr.drift_broadening_mm_per_slope * avg_v, 0.05, 1.80);
+                cd.loo_pull_mad_x = mx / std::max(0.25, avg_v);
+                cd.loo_pull_mad_y = my / std::max(0.25, avg_v);
+              }
+              min_scale = std::min(min_scale, cr.pos_sigma_scale);
+              max_scale = std::max(max_scale, cr.pos_sigma_scale);
+            }
+            rep.pull_condition_number =
+                (min_scale > 1e-6 && max_scale >= min_scale) ? (max_scale / min_scale) : 1.0;
+          }
+        }
+      }
     } else if (!opts.out_alignment_file.empty()) {
       rep.error = "post-tune alignment polish failed: " + arep.error;
       rep.ok = false;
@@ -1091,6 +1191,25 @@ ChamberResponseTuningReport RunChamberResponseTuning(const ChamberResponseTuning
     } else if (!arep.error.empty()) {
       rep.residual_warnings.push_back("post_tune_alignment_polish_skipped: " + arep.error);
     }
+  }
+
+  v3::ConditionDocument doc;
+  if (!BuildChamberResponseDoc(rep, eff_opts, doc, rep.payload_toml, err)) {
+    rep.error = "failed building v3 planar.chamber_response document: " + err;
+    rep.ok = false;
+    return rep;
+  }
+
+  if (want_write) {
+    if (!muon::calibration::detail::WriteCandidateDocumentAndOverlay(
+            doc, opts.out_candidate_file_or_dir, opts.out_candidate_overlay_db,
+            eff_valid_from_ns, eff_opts.detector_model, rep.written_file, rep.blob_sha256,
+            err)) {
+      rep.error = "failed writing planar.chamber_response candidate: " + err;
+      rep.ok = false;
+      return rep;
+    }
+    rep.candidate_written = true;
   }
 
   return rep;

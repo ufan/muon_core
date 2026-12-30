@@ -1166,7 +1166,8 @@ int HandleAlign(const std::string& input_path,
                 bool force_candidate,
                 std::size_t max_iterations,
                 std::size_t max_segments,
-                std::size_t target_tracks) {
+                std::size_t target_tracks,
+                bool from_base_survey = false) {
   const std::string cfg_path = ResolveDefaultTopologyConfig(config_path);
   const auto all_files = CollectInputFiles(input_path, 0U);
   const std::size_t files_available = all_files.size();
@@ -1214,6 +1215,7 @@ int HandleAlign(const std::string& input_path,
   opts.out_candidate_overlay_db =
       out_candidate.empty() ? std::string{} : v3::ResolveConditionsDbFilePath(out_candidate, true);
   opts.force_candidate = force_candidate;
+  opts.from_base_survey = from_base_survey;
   opts.source_factory = [cond_flags](const muon::pipeline::SourceSpec& s, std::string& e) {
     auto src = muon::io::CreateDataSourceFromSpec(s, e);
     if (src) ConfigureRawDatSourceTiming(src, cond_flags);
@@ -3328,6 +3330,7 @@ int main(int argc, char** argv) {
       align_trigger_reason = "manual_calibration";
   std::int64_t align_valid_from = -1;
   bool align_force = false;
+  bool align_from_base_survey = false;
   std::size_t align_iters = 10U, align_max_segs = 4U, align_target_tracks = 0U;
   UniformCondCliFlags align_cond{};
   cmd_align->add_option("-i,--input", align_input, "Input .mcap/.dat file or run dir")->required();
@@ -3335,6 +3338,8 @@ int main(int argc, char** argv) {
   cmd_align->add_option("-o,--output", align_output, "Output planar.alignment.cond.toml");
   cmd_align->add_option("--out-candidate", align_out_candidate, "Candidate overlay SQLite DB");
   cmd_align->add_flag("--force", align_force, "Write candidate even if Shadow-Canary gate warns");
+  cmd_align->add_flag("--from-base-survey", align_from_base_survey,
+                      "Force cold-start Pass-1 from base_survey_only (ignore active planar.alignment)");
   cmd_align->add_option("--trigger-reason", align_trigger_reason, "Trigger reason");
   cmd_align->add_option("--valid-from-utc-ns", align_valid_from, "Valid-from UTC ns")
       ->check(CLI::NonNegativeNumber);
@@ -3508,7 +3513,7 @@ int main(int argc, char** argv) {
   if (*cmd_align) {
     return HandleAlign(align_input, align_config, align_output, align_out_candidate, align_cond,
                        align_trigger_reason, align_valid_from, align_force, align_iters,
-                       align_max_segs, align_target_tracks);
+                       align_max_segs, align_target_tracks, align_from_base_survey);
   }
   if (*cmd_export) {
     return HandleExport(

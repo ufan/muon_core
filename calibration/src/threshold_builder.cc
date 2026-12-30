@@ -722,6 +722,7 @@ bool ToPlanarTriggerThresholdConditionDocument(
       {"min_delta_adc", snapshot.meta.min_delta_adc},
       {"max_delta_adc", snapshot.meta.max_delta_adc},
       {"preset_origin", snapshot.meta.preset_origin},
+      {"hot_strip_overlay_count", snapshot.meta.masked_hot_overlay_count},
   };
   const nlohmann::json diag{
       {"channel_count", snapshot.meta.channel_count},

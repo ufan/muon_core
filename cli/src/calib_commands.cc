@@ -268,32 +268,153 @@ bool ParseInt64Simple(std::string_view sv, std::int64_t& out) noexcept {
 bool ParseHotMaskArg(std::string_view arg,
                      std::vector<muon::calibration::ChannelAddress>& out,
                      std::string& error_out) {
+  std::set<std::tuple<std::uint8_t, std::uint8_t, std::uint8_t>> seen;
+  for (const auto& existing : out) {
+    seen.emplace(existing.adm, existing.chip, existing.ch);
+  }
+  auto add_entry = [&](std::int64_t adm, std::int64_t chip, std::int64_t ch) -> bool {
+    if (adm < 0 || adm > 7 || chip < 0 || chip > 23 || ch < 0 || ch > 127) {
+      return false;
+    }
+    const auto key = std::make_tuple(static_cast<std::uint8_t>(adm),
+                                     static_cast<std::uint8_t>(chip),
+                                     static_cast<std::uint8_t>(ch));
+    if (seen.insert(key).second) {
+      out.push_back(muon::calibration::ChannelAddress{
+          std::get<0>(key),
+          std::get<1>(key),
+          std::get<2>(key),
+      });
+    }
+    return true;
+  };
+
+  auto trim_sv = [](std::string_view s) -> std::string_view {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) s.remove_prefix(1U);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())) != 0) s.remove_suffix(1U);
+    return s;
+  };
+
+  // Support CSV file path emitted by `muon-pipe qc --emit-hot-mask <csv>` (8-col or 3-col).
+  std::error_code ec;
+  const std::filesystem::path maybe_path{std::string(trim_sv(arg))};
+  if (!maybe_path.empty() && std::filesystem::is_regular_file(maybe_path, ec)) {
+    std::string content;
+    if (!ReadFileToString(maybe_path.string(), content, error_out)) {
+      return false;
+    }
+    std::istringstream iss(content);
+    std::string line;
+    bool checked_header = false;
+    int col_adm = 0;
+    int col_chip = 1;
+    int col_ch = 2;
+    std::size_t line_no = 0U;
+    while (std::getline(iss, line)) {
+      ++line_no;
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      const std::string_view trimmed = trim_sv(line);
+      if (trimmed.empty() || trimmed.front() == '#') continue;
+
+      std::vector<std::string_view> cells;
+      std::size_t cpos = 0U;
+      while (true) {
+        const std::size_t c = trimmed.find(',', cpos);
+        if (c == std::string_view::npos) {
+          cells.push_back(trim_sv(trimmed.substr(cpos)));
+          break;
+        }
+        cells.push_back(trim_sv(trimmed.substr(cpos, c - cpos)));
+        cpos = c + 1U;
+      }
+
+      if (!checked_header) {
+        checked_header = true;
+        bool has_alpha = false;
+        for (const auto cell : cells) {
+          for (char ch_c : cell) {
+            if (std::isalpha(static_cast<unsigned char>(ch_c)) != 0) {
+              has_alpha = true;
+              break;
+            }
+          }
+          if (has_alpha) break;
+        }
+        if (has_alpha) {
+          col_adm = -1;
+          col_chip = -1;
+          col_ch = -1;
+          for (std::size_t idx = 0U; idx < cells.size(); ++idx) {
+            std::string low(cells[idx]);
+            std::transform(low.begin(), low.end(), low.begin(),
+                           [](unsigned char ch_c) { return static_cast<char>(std::tolower(ch_c)); });
+            if (low == "adm") col_adm = static_cast<int>(idx);
+            else if (low == "chip") col_chip = static_cast<int>(idx);
+            else if (low == "ch" || low == "channel") col_ch = static_cast<int>(idx);
+          }
+          if (col_adm < 0 || col_chip < 0 || col_ch < 0) {
+            error_out = "invalid --hot-mask CSV header in '" + maybe_path.string() +
+                        "' (expected columns 'adm', 'chip', 'ch')";
+            return false;
+          }
+          continue;
+        }
+        // Headerless CSV: support 8-col (layer,axis,strip,occupancy,count,adm,chip,ch) or 3-col (adm,chip,ch).
+        if (cells.size() >= 8U) {
+          col_adm = 5;
+          col_chip = 6;
+          col_ch = 7;
+        } else if (cells.size() == 3U) {
+          col_adm = 0;
+          col_chip = 1;
+          col_ch = 2;
+        } else {
+          error_out = "malformed --hot-mask CSV row at line " + std::to_string(line_no) +
+                      " in '" + maybe_path.string() + "'";
+          return false;
+        }
+      }
+
+      const int max_col = std::max({col_adm, col_chip, col_ch});
+      if (static_cast<int>(cells.size()) <= max_col) {
+        error_out = "short --hot-mask CSV row at line " + std::to_string(line_no) + " in '" +
+                    maybe_path.string() + "'";
+        return false;
+      }
+      std::int64_t adm = 0, chip = 0, ch = 0;
+      if (!ParseInt64Simple(cells[static_cast<std::size_t>(col_adm)], adm) ||
+          !ParseInt64Simple(cells[static_cast<std::size_t>(col_chip)], chip) ||
+          !ParseInt64Simple(cells[static_cast<std::size_t>(col_ch)], ch) ||
+          !add_entry(adm, chip, ch)) {
+        error_out = "invalid or out-of-range --hot-mask CSV entry at line " +
+                    std::to_string(line_no) + " in '" + maybe_path.string() + "'";
+        return false;
+      }
+    }
+    return true;
+  }
+
   std::size_t pos = 0;
   while (pos < arg.size()) {
     const std::size_t comma = arg.find(',', pos);
-    const std::string_view token =
-        (comma == std::string_view::npos) ? arg.substr(pos) : arg.substr(pos, comma - pos);
+    const std::string_view token = trim_sv(
+        (comma == std::string_view::npos) ? arg.substr(pos) : arg.substr(pos, comma - pos));
     if (!token.empty()) {
       const std::size_t c1 = token.find(':');
       const std::size_t c2 = (c1 == std::string_view::npos) ? c1 : token.find(':', c1 + 1U);
       if (c1 == std::string_view::npos || c2 == std::string_view::npos ||
           token.find(':', c2 + 1U) != std::string_view::npos) {
-        error_out = "invalid --hot-mask entry '" + std::string(token) + "' (expected adm:chip:ch)";
+        error_out = "invalid --hot-mask entry '" + std::string(token) +
+                    "' (expected adm:chip:ch or path to hot-mask CSV)";
         return false;
       }
       std::int64_t adm = 0, chip = 0, ch = 0;
       if (!ParseInt64Simple(token.substr(0, c1), adm) ||
           !ParseInt64Simple(token.substr(c1 + 1U, c2 - c1 - 1U), chip) ||
-          !ParseInt64Simple(token.substr(c2 + 1U), ch) || adm < 0 || adm > 7 ||
-          chip < 0 || chip > 23 || ch < 0 || ch > 127) {
+          !ParseInt64Simple(token.substr(c2 + 1U), ch) || !add_entry(adm, chip, ch)) {
         error_out = "out-of-range --hot-mask entry '" + std::string(token) + "'";
         return false;
       }
-      out.push_back(muon::calibration::ChannelAddress{
-          static_cast<std::uint8_t>(adm),
-          static_cast<std::uint8_t>(chip),
-          static_cast<std::uint8_t>(ch),
-      });
     }
     if (comma == std::string_view::npos) break;
     pos = comma + 1U;
@@ -446,10 +567,21 @@ bool LoadV3ChannelMapAndLogic(
   if (!v3::ConditionsProvider::Open(cfg, prov, error_out)) {
     return false;
   }
-  const std::int64_t q_ns = (at_utc_ns >= 0) ? at_utc_ns : NowUtcNs();
+  std::int64_t q_ns = (at_utc_ns >= 0) ? at_utc_ns : NowUtcNs();
   std::shared_ptr<const v3::ConditionsSlice> slice;
   if (!prov->AcquireSlice(q_ns, slice, error_out)) {
-    return false;
+    if (q_ns == 0) {
+      std::string fallback_err;
+      const std::int64_t now_ns = NowUtcNs();
+      if (prov->AcquireSlice(now_ns, slice, fallback_err)) {
+        q_ns = now_ns;
+        error_out.clear();
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
   }
   if (!cfg.candidate_overlay_paths.empty() && slice) {
     bool any_ovl_used = false;
@@ -597,10 +729,7 @@ int RunCalibExtract(const ExtractCliOptions& opt) {
   const std::optional<std::int64_t> probed_utc_ns = ProbeSegmentsEarliestUtcNs(segments);
   const std::int64_t eff_valid_from_ns =
       (opt.valid_from_utc_ns >= 0) ? opt.valid_from_utc_ns : probed_utc_ns.value_or(0);
-  const std::int64_t query_utc_ns =
-      (opt.valid_from_utc_ns >= 0)
-          ? opt.valid_from_utc_ns
-          : (probed_utc_ns.has_value() ? *probed_utc_ns : -1);
+  const std::int64_t query_utc_ns = eff_valid_from_ns;
 
   std::shared_ptr<const v3::PlanarChannelMap> cmap;
   std::shared_ptr<const v3::PlanarTriggerLogic> tlogic;
@@ -783,6 +912,8 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
   }
   const std::string load_detector_model =
       !opt.detector_model.empty() ? opt.detector_model : ped_doc_detector_model;
+  const std::int64_t eff_valid_from_ns =
+      (opt.valid_from_utc_ns >= 0) ? opt.valid_from_utc_ns : ped_probed_utc_ns.value_or(0);
 
   std::shared_ptr<const v3::PlanarChannelMap> cmap;
   std::shared_ptr<const v3::PlanarTriggerLogic> tlogic;
@@ -790,7 +921,7 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
   if (!LoadV3ChannelMapAndLogic(
           opt.channel_map_path, opt.conditions_db_path, opt.conditions_package_dir,
           opt.candidate_overlays, opt.cli_overrides, opt.bind_file, opt.condition_set,
-          load_detector_model, opt.valid_from_utc_ns, cmap, tlogic, upstream, err)) {
+          load_detector_model, eff_valid_from_ns, cmap, tlogic, upstream, err)) {
     PrintErrorJson("build-thresholds", err);
     return kCalibExitFail;
   }
@@ -889,8 +1020,6 @@ int RunCalibBuildThresholds(const BuildThresholdsCliOptions& opt) {
   const std::string resolved_out_cand =
       opt.out_candidate_db.empty() ? std::string{}
                                    : v3::ResolveConditionsDbFilePath(opt.out_candidate_db, true);
-  const std::int64_t eff_valid_from_ns =
-      (opt.valid_from_utc_ns >= 0) ? opt.valid_from_utc_ns : ped_probed_utc_ns.value_or(0);
   std::string written_file;
   std::string written_sha;
   if (!muon::calibration::WriteCandidateThresholdDocument(

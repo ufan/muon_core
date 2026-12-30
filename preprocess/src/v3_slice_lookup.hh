@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -202,11 +203,12 @@ class EpochChannelMapHolder {
     return static_cast<double>(strip);
   }
   const double u = vw->StripToLocalCoordMm(static_cast<double>(strip));
+  const double base_angle = vw->angle_rad - ch->dphi_z_rad;
   if (up_axis == 'X') {
-    return u * vw->cos_alpha;
+    return u * std::cos(base_angle);
   }
   if (up_axis == 'Y') {
-    return u * vw->sin_alpha;
+    return u * std::sin(base_angle);
   }
   return u;
 }
