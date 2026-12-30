@@ -610,6 +610,7 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
 
   muon::calibration::detail::PopulateUpstreamFromReceipt(receipt, rep.upstream_conditions);
   rep.upstream_conditions.erase(std::string(v3::PlanarAlignment::kTypeId));
+  rep.upstream_conditions.erase(std::string(v3::PlanarChamberResponse::kTypeId));
 
   AlignmentCalibrationOptions eff_opts = opts;
   eff_opts.detector_model =
@@ -708,6 +709,7 @@ AlignmentCalibrationReport RunAlignmentCalibration(const AlignmentCalibrationOpt
       }
       muon::calibration::detail::PopulateUpstreamFromReceipt(receipt, rep.upstream_conditions);
       rep.upstream_conditions.erase(std::string(v3::PlanarAlignment::kTypeId));
+      rep.upstream_conditions.erase(std::string(v3::PlanarChamberResponse::kTypeId));
       eff_opts.detector_model =
           inferred_detector_model.empty() ? std::string("shentie") : inferred_detector_model;
       if (best_sol.ok && best_sol.payload.tracks_used >= 20U) {
